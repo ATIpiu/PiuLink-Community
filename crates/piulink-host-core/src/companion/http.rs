@@ -47,6 +47,13 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::R
     String::from_utf8(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
 }
 
+fn extract_upstream_http_status(detail: &str) -> Option<u16> {
+    let marker = "failed with HTTP ";
+    let rest = detail.split_once(marker)?.1;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 pub(super) fn write_json_response<W: Write>(
     writer: &mut W,
     status: u16,
@@ -265,7 +272,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                 let allow_shared = !req.exclusive_display.unwrap_or(false) && !wants_managed_vdd;
                 if let Err(err) = ctx.arm_stream_launch(&request_id, fp, peer_ip) {
                     let detail = err.to_string();
-                    let status = if detail.contains("409") { 409 } else { 503 };
+                    let upstream = extract_upstream_http_status(&detail);
+                    let status = if upstream == Some(409) { 409 } else { 503 };
                     let code = if status == 409 {
                         "stream_active"
                     } else {
@@ -274,7 +282,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     return write_json_response(
                         reader.into_inner(),
                         status,
-                        &serde_json::json!({"error": code, "detail": detail}),
+                        &serde_json::json!({
+                            "error": code,
+                            "detail": detail,
+                            "upstreamStatus": upstream,
+                        }),
                     );
                 }
                 let joined_shared = match ctx.prepare_display_lease_shared(
@@ -287,18 +299,33 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                 ) {
                     Ok(joined) => joined,
                     Err(err) => {
+                        let _ = crate::stream_admin::abort_stream_prepared(
+                            host_fp,
+                            &request_id,
+                            fp,
+                        );
                         let detail = err.to_string();
-                        if detail.contains("409") {
+                        let upstream = extract_upstream_http_status(&detail);
+                        if upstream == Some(409) {
                             return write_json_response(
                                 reader.into_inner(),
                                 409,
-                                &serde_json::json!({"error": "stream_active", "retrySamePermit": true, "detail": detail}),
+                                &serde_json::json!({
+                                    "error": "stream_active",
+                                    "retrySamePermit": true,
+                                    "detail": detail,
+                                    "upstreamStatus": upstream,
+                                }),
                             );
                         }
                         return write_json_response(
                             reader.into_inner(),
                             503,
-                            &serde_json::json!({"error": "display_lease_prepare_failed", "detail": detail}),
+                            &serde_json::json!({
+                                "error": "display_lease_prepare_failed",
+                                "detail": detail,
+                                "upstreamStatus": upstream,
+                            }),
                         );
                     }
                 };
@@ -311,8 +338,14 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         mode_str.as_deref(),
                         true,
                     ) {
+                        let _ = crate::stream_admin::abort_stream_prepared(
+                            host_fp,
+                            &request_id,
+                            fp,
+                        );
                         let detail = err.to_string();
-                        let status = if detail.contains("409") { 409 } else { 503 };
+                        let upstream = extract_upstream_http_status(&detail);
+                        let status = if upstream == Some(409) { 409 } else { 503 };
                         let code = if status == 409 {
                             "stream_active"
                         } else {
@@ -321,7 +354,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         return write_json_response(
                             reader.into_inner(),
                             status,
-                            &serde_json::json!({"error": code, "detail": detail}),
+                            &serde_json::json!({
+                                "error": code,
+                                "detail": detail,
+                                "upstreamStatus": upstream,
+                            }),
                         );
                     }
                     let selected_display_id = ctx
@@ -433,7 +470,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     &request_id,
                                     fp,
                                 );
-                                let status = if detail.contains("400") || detail.contains("409") {
+                                let upstream = extract_upstream_http_status(&detail);
+                                let status = if matches!(upstream, Some(400 | 409)) {
                                     409
                                 } else {
                                     503
@@ -449,6 +487,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     &serde_json::json!({
                                         "error": code,
                                         "detail": detail,
+                                        "upstreamStatus": upstream,
                                         "reselectDisplay": status == 409,
                                     }),
                                 );
@@ -467,7 +506,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     fp,
                                 );
                                 let fb_detail = fallback_err.to_string();
-                                let status = if fb_detail.contains("409") { 409 } else { 503 };
+                                let upstream = extract_upstream_http_status(&fb_detail);
+                                let status = if upstream == Some(409) { 409 } else { 503 };
                                 let code = if status == 409 {
                                     "stream_active"
                                 } else {
@@ -479,6 +519,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     &serde_json::json!({
                                         "error": code,
                                         "detail": fb_detail,
+                                        "upstreamStatus": upstream,
                                     }),
                                 );
                             }
@@ -579,7 +620,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     }
                                 }
                                 let detail = err.to_string();
-                                let status = if detail.contains("409") { 409 } else { 503 };
+                                let status =
+                                    extract_upstream_http_status(&detail).unwrap_or(503);
                                 return write_json_response(
                                     reader.into_inner(),
                                     status,

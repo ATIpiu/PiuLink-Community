@@ -246,6 +246,7 @@ pub(super) struct State {
     pub silent_start: bool,
     pub recover_windows: bool,
     pub session_guardian: bool,
+    pub auto_unlock_agent: bool,
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,
@@ -335,6 +336,8 @@ struct WireState {
     recover_windows: bool,
     #[serde(default, rename = "sessionGuardian")]
     session_guardian: bool,
+    #[serde(default = "default_display_ready", rename = "autoUnlockAgent")]
+    auto_unlock_agent: bool,
     #[serde(default, rename = "vddInstalled")]
     vdd_installed: bool,
     #[serde(default, rename = "vddEnabled")]
@@ -457,6 +460,7 @@ fn decode(response: &[u8]) -> Result<State, String> {
         silent_start: state.silent_start,
         recover_windows: state.recover_windows,
         session_guardian: state.session_guardian,
+        auto_unlock_agent: state.auto_unlock_agent,
         vdd_installed: state.vdd_installed,
         vdd_enabled: state.vdd_enabled,
         vdd_status: state.vdd_status,
@@ -1010,6 +1014,7 @@ mod tests {
             "silentStart",
             "recoverWindows",
             "sessionGuardian",
+            "autoUnlockAgent",
             "exclusiveDisplay",
             "smartDisplay",
         ] {

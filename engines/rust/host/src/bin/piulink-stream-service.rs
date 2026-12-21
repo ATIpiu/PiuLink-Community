@@ -578,6 +578,9 @@ fn should_run_worker_recovery(consecutive_failures: u32) -> bool {
 }
 
 #[cfg(windows)]
+const EXIT_ALREADY_RUNNING: u32 = 2;
+
+#[cfg(windows)]
 fn worker_restart_backoff(failures: u32) -> Duration {
     match failures {
         0 | 1 => Duration::from_secs(5),
@@ -585,6 +588,92 @@ fn worker_restart_backoff(failures: u32) -> Duration {
         3 => Duration::from_secs(20),
         4 => Duration::from_secs(40),
         _ => Duration::from_secs(60),
+    }
+}
+
+#[cfg(windows)]
+fn worker_exit_backoff(failures: u32, exit_code: Option<u32>) -> Duration {
+    if exit_code == Some(EXIT_ALREADY_RUNNING) {
+        match failures {
+            0 | 1 => Duration::from_secs(30),
+            _ => Duration::from_secs(60),
+        }
+    } else {
+        worker_restart_backoff(failures)
+    }
+}
+
+#[cfg(windows)]
+fn format_worker_exit_log(
+    session: u32,
+    exit_code: Option<u32>,
+    failures: u32,
+    delay: Duration,
+) -> String {
+    if exit_code == Some(EXIT_ALREADY_RUNNING) {
+        format!(
+            "Service: worker(session={session}) exited — 检测到旧实例占用单实例锁（exit code 2），请检查残留 PiuLink.Host / piulink-stream-host 进程或执行 --exit (failure={failures}, retrying in {} s)",
+            delay.as_secs()
+        )
+    } else {
+        let code_text = exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string());
+        format!(
+            "Service: worker(session={session}) exited (code={code_text}, failure={failures}, retrying in {} s)",
+            delay.as_secs()
+        )
+    }
+}
+
+#[cfg(windows)]
+const REPEATED_LOG_SUMMARY_INTERVAL: u32 = 10;
+
+#[cfg(windows)]
+#[derive(Default)]
+struct RepeatedLogSuppressor {
+    last_message: Option<String>,
+    suppressed: u32,
+}
+
+#[cfg(windows)]
+impl RepeatedLogSuppressor {
+    /// Returns `Some(line)` when the message should be emitted, or `None` if suppressed.
+    fn filter(&mut self, message: String) -> Option<String> {
+        if self.last_message.as_deref() == Some(message.as_str()) {
+            self.suppressed = self.suppressed.saturating_add(1);
+            if self.suppressed.is_multiple_of(REPEATED_LOG_SUMMARY_INTERVAL) {
+                return Some(format!(
+                    "{message} (repeated {} additional times)",
+                    self.suppressed
+                ));
+            }
+            return None;
+        }
+        let prefix = if self.suppressed > 0 {
+            let prev = self.last_message.as_deref().unwrap_or("");
+            let count = self.suppressed;
+            self.suppressed = 0;
+            Some(format!("(previous log suppressed {count}x: {prev}) "))
+        } else {
+            None
+        };
+        self.last_message = Some(message.clone());
+        Some(match prefix {
+            Some(p) => format!("{p}{message}"),
+            None => message,
+        })
+    }
+
+    fn reset(&mut self) -> Option<String> {
+        let suppressed = std::mem::take(&mut self.suppressed);
+        let prev = self.last_message.take();
+        if suppressed > 0 {
+            Some(format!(
+                "Service: previous error stopped after {suppressed} suppressed repeat(s): {}",
+                prev.as_deref().unwrap_or("")
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -1011,6 +1100,16 @@ impl Worker {
         unsafe { WaitForSingleObject(child.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
     }
 
+    fn exit_code(&self) -> Option<u32> {
+        let child = self.child.as_ref()?;
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut code) } != 0 {
+            Some(code)
+        } else {
+            None
+        }
+    }
+
     fn launch_tray_with_token(token: &OwnedHandle) -> io::Result<()> {
         let service = std::env::current_exe()?;
         let install_root = service
@@ -1101,13 +1200,26 @@ impl Worker {
             unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
         });
         if exited {
+            let bridge_exit_code = self.prelogin_bridge.as_ref().and_then(|bridge| {
+                let mut code = 0u32;
+                (unsafe { GetExitCodeProcess(bridge.process.as_raw_handle(), &mut code) } != 0)
+                    .then_some(code)
+            });
             drop(self.prelogin_bridge.take());
             if let Some(delay) = self.prelogin_bridge_state.record_failure(now) {
-                eprintln!(
-                    "PiuLink service: pre-login bridge exited unexpectedly (failure {}/{MAX_PRELOGIN_BRIDGE_FAILURES}); scheduling restart in {} s",
-                    self.prelogin_bridge_state.failures,
-                    delay.as_secs()
-                );
+                if bridge_exit_code == Some(EXIT_ALREADY_RUNNING) {
+                    eprintln!(
+                        "PiuLink service: pre-login bridge exited — 检测到旧实例占用单实例锁（exit code 2），请检查残留 PiuLink.Host / piulink-stream-host 进程或执行 --exit (failure {}/{MAX_PRELOGIN_BRIDGE_FAILURES}); scheduling restart in {} s",
+                        self.prelogin_bridge_state.failures,
+                        delay.as_secs()
+                    );
+                } else {
+                    eprintln!(
+                        "PiuLink service: pre-login bridge exited unexpectedly (failure {}/{MAX_PRELOGIN_BRIDGE_FAILURES}); scheduling restart in {} s",
+                        self.prelogin_bridge_state.failures,
+                        delay.as_secs()
+                    );
+                }
             } else {
                 eprintln!(
                     "PiuLink service: pre-login bridge hit consecutive failure circuit breaker ({}/{MAX_PRELOGIN_BRIDGE_FAILURES}); disabling further automatic restarts",
@@ -1247,6 +1359,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let mut worker_started_at: Option<std::time::Instant> = None;
     let mut start_failures: u32 = 0;
     let mut sign_in_restarts: u32 = 0;
+    let mut log_suppressor = RepeatedLogSuppressor::default();
     let mut tray_session = None;
     let mut retry = std::time::Instant::now();
     let allow_single_active_wts = ALLOW_SINGLE_ACTIVE_WTS.load(Ordering::Acquire);
@@ -1258,11 +1371,15 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         {
             start_failures = 0;
             sign_in_restarts = 0;
+            if let Some(summary) = log_suppressor.reset() {
+                eprintln!("{summary}");
+            }
         }
-        if let Some(exited) = worker
-            .as_ref()
-            .and_then(|w| (Some(w.session) != session || w.exited()).then_some(w.exited()))
-        {
+        if let Some((exited, worker_session, exit_code)) = worker.as_ref().and_then(|w| {
+            let exited = w.exited();
+            (Some(w.session) != session || exited)
+                .then(|| (exited, w.session, exited.then(|| w.exit_code()).flatten()))
+        }) {
             let healthy = worker_started_at.is_some_and(|at| at.elapsed() >= HEALTHY_UPTIME_RESET);
             if healthy || !exited {
                 start_failures = 0;
@@ -1274,11 +1391,17 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             }
             worker.take();
             worker_started_at = None;
-            retry = if exited {
-                std::time::Instant::now() + worker_restart_backoff(start_failures)
+            let delay = if exited {
+                let d = worker_exit_backoff(start_failures, exit_code);
+                let msg = format_worker_exit_log(worker_session, exit_code, start_failures, d);
+                if let Some(line) = log_suppressor.filter(msg) {
+                    eprintln!("{line}");
+                }
+                d
             } else {
-                std::time::Instant::now()
+                Duration::ZERO
             };
+            retry = std::time::Instant::now() + delay;
         }
         if let Some(session) =
             session.filter(|_| worker.is_none() && std::time::Instant::now() >= retry)
@@ -1302,10 +1425,13 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                 Err(error) => {
                     start_failures = start_failures.saturating_add(1);
                     let delay = worker_restart_backoff(start_failures);
-                    eprintln!(
+                    let msg = format!(
                         "Service: Worker::start(session={session}) failed (retrying in {} s): {error:#}",
                         delay.as_secs()
                     );
+                    if let Some(line) = log_suppressor.filter(msg) {
+                        eprintln!("{line}");
+                    }
                     retry = std::time::Instant::now() + delay;
                     None
                 }
@@ -1508,6 +1634,37 @@ mod tests {
     }
 
     #[test]
+    fn worker_exit_code_2_uses_longer_backoff_and_clear_diagnostic() {
+        assert_eq!(
+            worker_exit_backoff(0, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            worker_exit_backoff(1, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            worker_exit_backoff(2, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            worker_exit_backoff(10, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(worker_exit_backoff(1, Some(1)), Duration::from_secs(5));
+        assert_eq!(worker_exit_backoff(2, None), Duration::from_secs(10));
+
+        let msg = format_worker_exit_log(1, Some(EXIT_ALREADY_RUNNING), 1, Duration::from_secs(30));
+        assert!(msg.contains("检测到旧实例占用单实例锁（exit code 2）"));
+        assert!(msg.contains("PiuLink.Host / piulink-stream-host"));
+        assert!(msg.contains("--exit"));
+
+        let other = format_worker_exit_log(1, Some(1), 1, Duration::from_secs(5));
+        assert!(other.contains("code=1"));
+        assert!(!other.contains("单实例锁"));
+    }
+
+    #[test]
     fn worker_restart_backoff_and_recovery_suppression() {
         assert_eq!(worker_restart_backoff(0), Duration::from_secs(5));
         assert_eq!(worker_restart_backoff(1), Duration::from_secs(5));
@@ -1522,6 +1679,21 @@ mod tests {
         assert!(should_run_worker_recovery(2));
         assert!(!should_run_worker_recovery(3));
         assert!(!should_run_worker_recovery(4));
+    }
+
+    #[test]
+    fn repeated_log_suppressor_deduplicates_and_summarizes() {
+        let mut s = RepeatedLogSuppressor::default();
+        assert_eq!(s.filter("err A".into()), Some("err A".into()));
+        for _ in 1..REPEATED_LOG_SUMMARY_INTERVAL {
+            assert_eq!(s.filter("err A".into()), None);
+        }
+        let summary = s.filter("err A".into()).expect("summary expected");
+        assert!(summary.contains("repeated 10 additional times"));
+        let next = s.filter("err B".into()).expect("new message expected");
+        assert!(next.contains("suppressed 10x"));
+        assert!(next.contains("err B"));
+        assert_eq!(s.reset(), None);
     }
 
     #[test]

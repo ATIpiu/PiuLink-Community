@@ -498,6 +498,14 @@ fn extract_elapsed_ms(detail: &str) -> Option<u32> {
 fn extract_symbol(detail: &str) -> Option<String> {
     for token in detail.split_whitespace() {
         let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'));
+        if let Some(stage) = trimmed.strip_prefix("stage=") {
+            if symbol(stage) {
+                return Some(stage.to_owned());
+            }
+        }
+    }
+    for token in detail.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'));
         if trimmed.starts_with("s_") && symbol(trimmed) {
             return Some(trimmed.to_owned());
         }
@@ -1413,5 +1421,21 @@ mod tests {
         let err = upload_value(&payload, &endpoint).unwrap_err();
         assert!(err.contains("HTTP 400"));
         fixture.join().unwrap();
+    }
+
+    #[test]
+    fn extract_symbol_prefers_stage_token_over_session_id() {
+        assert_eq!(
+            extract_symbol("s_deadbeef ms=3021 stage=tcp_connect host: timed out").as_deref(),
+            Some("tcp_connect")
+        );
+        assert_eq!(
+            extract_symbol("s_deadbeef ms=5120 stage=http_headers host: timed out").as_deref(),
+            Some("http_headers")
+        );
+        assert_eq!(
+            extract_symbol("s_deadbeef ms=900 host: timed out").as_deref(),
+            Some("s_deadbeef")
+        );
     }
 }

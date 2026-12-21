@@ -229,11 +229,20 @@ unsafe extern "system" fn tray_wnd_proc(
                     close_main_window();
                 }
                 CMD_EXIT_STOP_SERVICE => {
-                    std::thread::spawn(|| {
-                        if stop_host_and_service() {
-                            close_main_window();
-                        }
-                    });
+                    if !EXIT_STOP_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                        std::thread::spawn(|| {
+                            struct ResetGuard;
+                            impl Drop for ResetGuard {
+                                fn drop(&mut self) {
+                                    EXIT_STOP_IN_PROGRESS.store(false, Ordering::Release);
+                                }
+                            }
+                            let _guard = ResetGuard;
+                            if stop_host_and_service() {
+                                close_main_window();
+                            }
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -285,6 +294,7 @@ static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
 static POPUP_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 static POPUP_HOVER_IDX: AtomicI32 = AtomicI32::new(-1);
 static POPUP_CLASS_ONCE: OnceLock<()> = OnceLock::new();
+static EXIT_STOP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -721,6 +731,7 @@ fn stop_host_and_service() -> bool {
         }
     }
 
+    let mut uac_cancelled = false;
     if !stopped {
         let verb = to_wide("runas");
         let file = to_wide("powershell.exe");
@@ -736,7 +747,8 @@ fn stop_host_and_service() -> bool {
                 null(),
                 0, // SW_HIDE
             );
-            if (res as isize) > 32 {
+            let code = res as isize;
+            if code > 32 {
                 for _ in 0..20 {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     match query_rust_stream_service() {
@@ -747,21 +759,26 @@ fn stop_host_and_service() -> bool {
                         ServiceQueryState::RunningOrOther | ServiceQueryState::Unknown => {}
                     }
                 }
+            } else {
+                uac_cancelled = code == 5 || code == 1223;
             }
         }
     }
 
     if !stopped {
         let title = to_wide("PiuLink");
-        let msg = to_wide(
-            "未能停止后台被控服务（可能已取消管理员权限授权），PiuLink 被控服务仍在后台运行。\n\n如需完全退出，请重新选择「完全退出」并允许管理员权限。",
-        );
+        let text = if uac_cancelled {
+            "已取消管理员权限授权，PiuLink 后台被控服务仍在运行。\n\n如需完全退出，请再次右键托盘图标选择「完全退出（停止被控服务）」并点击「是」。"
+        } else {
+            "未能停止后台被控服务，PiuLink 被控服务仍在后台运行。\n\n请再次右键托盘图标选择「完全退出（停止被控服务）」重试，或以管理员身份运行服务管理器停止 PiuLinkRustStream。"
+        };
+        let msg = to_wide(text);
         unsafe {
             MessageBoxW(
                 null_mut(),
                 msg.as_ptr(),
                 title.as_ptr(),
-                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | 0x0004_0000, // MB_TOPMOST
             );
         }
     }

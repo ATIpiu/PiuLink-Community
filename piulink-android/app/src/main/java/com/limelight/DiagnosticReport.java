@@ -29,12 +29,6 @@ import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
-import okhttp3.MediaType;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
-
 /** Constructs a report from selected diagnostics. Never serialize the original log record. */
 public final class DiagnosticReport {
     private static final String URL = "https://47.93.41.226:8443/piulink/v1/diagnostics";
@@ -189,6 +183,7 @@ public final class DiagnosticReport {
         String level = event.optString("level", "");
         if ("error".equals(level) || "warning".equals(level)) return true;
         String code = event.optString("code", "");
+        if ("transfer.android.pair_refresh_failed".equals(code) && "info".equals(level)) return false;
         return "diag.snapshot".equals(code)
                 || code.startsWith("connect.")
                 || code.startsWith("crash.")
@@ -245,8 +240,8 @@ public final class DiagnosticReport {
                         }
                         JSONObject event = entry(ts, code);
                         String rawLevel = local.optString("level", "");
-                        if (code.equals("transfer.android.pair_refresh_failed") && "INFO".equals(rawLevel)) {
-                            event.put("level", "warning");
+                        if (code.equals("transfer.android.pair_refresh_failed") && "INFO".equalsIgnoreCase(rawLevel)) {
+                            event.put("level", "info");
                         } else if ("ERROR".equalsIgnoreCase(rawLevel) || "SEVERE".equalsIgnoreCase(rawLevel)) {
                             event.put("level", "error");
                         } else if ("WARN".equalsIgnoreCase(rawLevel) || "WARNING".equalsIgnoreCase(rawLevel)) {
@@ -537,16 +532,6 @@ public final class DiagnosticReport {
         }
     }
 
-    private static OkHttpClient createHttpClient(boolean direct) {
-        OkHttpClient.Builder builder = new OkHttpClient.Builder()
-                .callTimeout(18, TimeUnit.SECONDS)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .retryOnConnectionFailure(true);
-        if (direct) builder.proxy(Proxy.NO_PROXY);
-        return builder.build();
-    }
-
     private static String networkSummary(Context ctx) {
         try {
             ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -675,46 +660,36 @@ public final class DiagnosticReport {
     }
 
     private static String executeUpload(String endpoint, byte[] payload) throws java.io.IOException {
-        Request request = new Request.Builder().url(endpoint).post(RequestBody.create(
-                MediaType.get("application/json"), payload)).build();
-        java.io.IOException lastError = null;
-        boolean[] attempts = { true, false };
-        for (int i = 0; i < attempts.length; i++) {
-            OkHttpClient http = createHttpClient(attempts[i]);
-            try (Response response = http.newCall(request).execute()) {
-                int code = response.code();
-                if (i + 1 < attempts.length && (code == 502 || code == 503 || code == 504)) {
-                    lastError = new java.io.IOException("服务器暂时不可用（HTTP " + code + "）");
-                    continue;
-                }
-                if (code == 400 || (code == 413 && payload.length > LEGACY_MAX_PAYLOAD_BYTES)) {
-                    String detail = "";
-                    if (code == 400 && response.body() != null) {
-                        try {
-                            String raw = response.body().string();
-                            if (raw != null) {
-                                detail = raw.trim();
-                                if (detail.length() > 200) detail = detail.substring(0, 200);
-                            }
-                        } catch (java.io.IOException ignored) { }
-                    }
-                    throw new LegacyFallbackRequiredException(detail);
-                }
-                if (code == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
-                if (code != 201 || response.body() == null)
-                    throw new java.io.IOException("服务器未确认接收（HTTP " + code + "）");
-                String id = response.body().source().readUtf8(20);
-                if (!id.matches("[a-f0-9]{20}")) throw new java.io.IOException("报告编号无效");
-                return id;
-            } catch (java.io.IOException ex) {
-                if (ex instanceof LegacyFallbackRequiredException) throw ex;
-                if (i + 1 < attempts.length) {
-                    lastError = ex;
-                    continue;
-                }
-                throw ex;
+        try {
+            org.json.JSONObject rpc = new org.json.JSONObject();
+            rpc.put("url", endpoint);
+            rpc.put("method", "POST");
+            rpc.put("contentType", "application/json");
+            rpc.put("body", new String(payload, StandardCharsets.UTF_8));
+            rpc.put("timeoutMs", 15000);
+            rpc.put("followRedirects", false);
+            String raw = com.limelight.piulink.PiuLinkRustBridge.invoke("publicHttpsRequest", rpc.toString());
+            org.json.JSONObject resp = new org.json.JSONObject(raw);
+            if (!resp.optBoolean("ok", false)) {
+                throw new java.io.IOException(resp.optString("error", "Rust diagnostic upload failed"));
             }
+            org.json.JSONObject data = resp.optJSONObject("data");
+            int code = data != null ? data.optInt("status", 0) : 0;
+            String body = data != null ? data.optString("body", "") : "";
+            if (code == 400 || (code == 413 && payload.length > LEGACY_MAX_PAYLOAD_BYTES)) {
+                String detail = body.trim();
+                if (detail.length() > 200) detail = detail.substring(0, 200);
+                throw new LegacyFallbackRequiredException(detail);
+            }
+            if (code == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
+            if (code != 201) throw new java.io.IOException("服务器未确认接收（HTTP " + code + "）");
+            String id = body.length() >= 20 ? body.substring(0, 20) : body.trim();
+            if (!id.matches("[a-f0-9]{20}")) throw new java.io.IOException("报告编号无效");
+            return id;
+        } catch (java.io.IOException ioEx) {
+            throw ioEx;
+        } catch (Exception e) {
+            throw new java.io.IOException(e.getMessage(), e);
         }
-        throw lastError != null ? lastError : new java.io.IOException("无法连接诊断服务器");
     }
 }

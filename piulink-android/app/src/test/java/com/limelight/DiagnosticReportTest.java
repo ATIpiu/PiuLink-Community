@@ -85,7 +85,7 @@ public class DiagnosticReportTest {
         }
     }
 
-    @Test public void infoPairRefreshFailureProjectsAsWarning() throws Exception {
+    @Test public void infoPairRefreshFailureRemainsInfo() throws Exception {
         File file = logs.newFile("piulink-android-20261126-00.jsonl");
         String infoRefresh = new JSONObject(line("transfer.android.pair_refresh_failed", 1))
                 .put("level", "INFO").toString();
@@ -93,7 +93,7 @@ public class DiagnosticReportTest {
         JSONArray rows = new JSONArray();
         DiagnosticReport.recentEvents(new File[]{file}, rows);
         assertEquals(1, rows.length());
-        assertEquals("warning", rows.getJSONObject(0).getString("level"));
+        assertEquals("info", rows.getJSONObject(0).getString("level"));
     }
 
     @Test public void streamReasonMapsTimeoutAndUnreachableCodes() {

@@ -28,6 +28,7 @@ pub struct PackageDebOptions {
     pub skip_elf_check: bool,
     pub pure_rust_ar: bool,
     pub min_glibc: Option<String>,
+    pub max_glibc: Option<String>,
     pub json: bool,
 }
 
@@ -335,6 +336,26 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
             .map(|d| d.max(baseline_glibc))
             .unwrap_or(baseline_glibc),
     };
+    if let Some(max_raw) = opts.max_glibc.as_deref() {
+        let max_glibc = parse_glibc_version(max_raw).ok_or_else(|| {
+            format!("invalid --max-glibc version '{max_raw}'; expected '<major>.<minor>'")
+        })?;
+        if effective_glibc > max_glibc {
+            return Err(format!(
+                "effective glibc requirement ({}) exceeds --max-glibc ({}); build on an older glibc host/container or use cargo-zigbuild",
+                format_glibc_version(effective_glibc),
+                format_glibc_version(max_glibc),
+            ));
+        }
+    }
+    if effective_glibc > baseline_glibc {
+        eprintln!(
+            "WARNING: effective glibc requirement ({}) exceeds baseline ({}). \
+             This package was built on a newer glibc host (e.g. Ubuntu 24.04) and may fail to install on older distributions (e.g. Ubuntu 22.04).",
+            format_glibc_version(effective_glibc),
+            format_glibc_version(baseline_glibc),
+        );
+    }
     let depends = format_deb_depends(&format_glibc_version(effective_glibc))?;
     validate_deb_control_fields(&depends, DEB_RECOMMENDS)?;
 

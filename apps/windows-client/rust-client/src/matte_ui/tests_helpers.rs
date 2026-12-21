@@ -86,6 +86,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
             silent_start: true,
             recover_windows: true,
             session_guardian: true,
+            auto_unlock_agent: true,
             vdd_installed: true,
             vdd_enabled: true,
             vdd_status: "已启用".to_string(),

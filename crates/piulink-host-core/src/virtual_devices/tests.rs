@@ -332,3 +332,25 @@ fn build_1167_recovery_ps_script_handles_devcon_pnputil_and_scan() {
     assert!(with_pnputil_only.contains(r"/scan-devices"));
     assert!(with_pnputil_only.contains(r"/enable-device $targetId"));
 }
+
+#[test]
+fn matches_vdd_adapter_handles_hw_variants_and_friendly_names() {
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\MttVDD"), ""));
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\VirtualDisplayDriver"), ""));
+    assert!(vdd::matches_vdd_adapter(None, "PiuLink Virtual Display"));
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\DISPLAY\0001"), "Virtual Display Driver"));
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\DISPLAY\0002"), "MikeTheTech Virtual Monitor"));
+    assert!(!vdd::matches_vdd_adapter(Some(r"PCI\VEN_10DE"), "NVIDIA GeForce RTX 4090"));
+    assert!(!vdd::matches_vdd_adapter(None, "Generic PnP Monitor"));
+}
+
+#[cfg(windows)]
+#[test]
+fn setup_api_error_explains_untrusted_authenticode_publisher() {
+    let err = std::io::Error::from_raw_os_error(-536870334);
+    let msg = vdd_setup::format_setup_api_error("SetupCopyOEMInfW", &err);
+    assert!(msg.contains("0xE0000242"));
+    assert!(msg.contains("ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED"));
+    assert!(msg.contains("SetupCopyOEMInfW failed:"));
+    assert!(vdd_setup::format_setup_api_code(Some(5)).is_none());
+}

@@ -23,6 +23,7 @@ param(
     [string]$AndroidSigningDir,
     [string]$LinuxBuildHost = 'atipiu-home-lan',
     [string]$LinuxRemoteDir = '~/piulink-linux-pure-rust',
+    [string]$LinuxMaxGlibc = '',
     [string]$OutputDir,
     [string]$VpsHost = 'atipiu-vps',
     [string]$QuarkCli,
@@ -377,7 +378,7 @@ function Complete-WindowsSuiteBundle(
     return $stagedExe
 }
 
-function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$RemoteHost, [string]$RemoteDir) {
+function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$RemoteHost, [string]$RemoteDir, [string]$MaxGlibc = '') {
     $runId = "{0}-{1}-{2}" -f $LinuxVersion, (Get-Date -Format 'yyyyMMddHHmmss'), $PID
     $syncTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-linux-sync-$runId.tar.gz"
     Remove-Item -LiteralPath $syncTgz -Force -ErrorAction SilentlyContinue
@@ -392,7 +393,7 @@ function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$
     }
 
     return Start-Job -ScriptBlock {
-        param($syncTgz, $stageDir, $linuxVer, $remoteHost, $remoteDir, $runId, $pathEnv)
+        param($syncTgz, $stageDir, $linuxVer, $remoteHost, $remoteDir, $maxGlibc, $runId, $pathEnv)
         $ErrorActionPreference = 'Stop'
         $env:PATH = $pathEnv
         function Quote-Posix([string]$Value) {
@@ -409,22 +410,42 @@ function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$
             $qRemoteTgz = Quote-Posix $remoteTgz
             $qLinuxVer = Quote-Posix $linuxVer
             $qDebPath = Quote-Posix "target/suite-dist/$debName"
+            $qMaxGlibc = Quote-Posix $maxGlibc.Trim()
+            $maxGlibcArg = if ([string]::IsNullOrWhiteSpace($maxGlibc)) { '' } else { " --max-glibc $qMaxGlibc" }
             $remoteScript = @"
 set -euo pipefail
-export PATH="`$HOME/.cargo/bin:`$PATH"
+export PATH="`$HOME/.cargo/bin:`$HOME/.local/bin:`$PATH"
 trap 'rm -f $qRemoteTgz' EXIT
+REMOTE_GLIBC="`$(ldd --version 2>/dev/null | head -n 1 || echo unknown)"
+echo "Linux build host glibc: `$REMOTE_GLIBC"
+ZIG_GLIBC=$qMaxGlibc
+CARGO_SUBCMD="build"
+CARGO_TARGET_ARGS=()
+RELEASE_DIR="target/release"
+if [ -n "`$ZIG_GLIBC" ] && command -v cargo-zigbuild >/dev/null 2>&1; then
+  echo "Low-glibc helper active: cargo-zigbuild (target glibc `$ZIG_GLIBC)"
+  CARGO_SUBCMD="zigbuild"
+  CARGO_TARGET_ARGS=(--target "x86_64-unknown-linux-gnu.`$ZIG_GLIBC")
+  RELEASE_DIR="target/x86_64-unknown-linux-gnu/release"
+elif command -v cargo-zigbuild >/dev/null 2>&1; then
+  echo "Low-glibc helper available: cargo-zigbuild (pass -LinuxMaxGlibc e.g. 2.31 or 2.35 to enable)"
+elif command -v docker >/dev/null 2>&1; then
+  echo "Low-glibc helper available: docker"
+else
+  echo "Note: neither cargo-zigbuild nor docker found on build host; native glibc will be used."
+fi
 mkdir -p $qRemoteWorkDir
 tar -xzf $qRemoteTgz -C $qRemoteWorkDir
 rm -f $qRemoteTgz
 cd $qRemoteWorkDir
-cargo build --release --manifest-path apps/linux-suite/rust-suite/Cargo.toml --bins
-cargo build --release --manifest-path apps/linux-host/rust-host/Cargo.toml --bins
-cargo build --release --manifest-path apps/linux-client/rust-client/Cargo.toml --bins
-cargo build --release --manifest-path engines/rust/host/Cargo.toml --bin piulink-stream-host
-cargo build --release --manifest-path engines/rust/integration/linux-player/Cargo.toml --bin piulink-linux-player
+cargo "`$CARGO_SUBCMD" --release "`${CARGO_TARGET_ARGS[@]}" --manifest-path apps/linux-suite/rust-suite/Cargo.toml --bins
+cargo "`$CARGO_SUBCMD" --release "`${CARGO_TARGET_ARGS[@]}" --manifest-path apps/linux-host/rust-host/Cargo.toml --bins
+cargo "`$CARGO_SUBCMD" --release "`${CARGO_TARGET_ARGS[@]}" --manifest-path apps/linux-client/rust-client/Cargo.toml --bins
+cargo "`$CARGO_SUBCMD" --release "`${CARGO_TARGET_ARGS[@]}" --manifest-path engines/rust/host/Cargo.toml --bin piulink-stream-host
+cargo "`$CARGO_SUBCMD" --release "`${CARGO_TARGET_ARGS[@]}" --manifest-path engines/rust/integration/linux-player/Cargo.toml --bin piulink-linux-player
 mkdir -p target/suite-bin target/suite-dist
-cp -f target/release/piulink-suite target/release/piulink-linux-host target/release/piulink-linux-client target/release/piulink-stream-host target/release/piulink-linux-player target/suite-bin/
-./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist --version $qLinuxVer
+cp -f "`$RELEASE_DIR/piulink-suite" "`$RELEASE_DIR/piulink-linux-host" "`$RELEASE_DIR/piulink-linux-client" "`$RELEASE_DIR/piulink-stream-host" "`$RELEASE_DIR/piulink-linux-player" target/suite-bin/
+./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist --version $qLinuxVer$maxGlibcArg
 ls -lh $qDebPath
 "@
             & ssh $remoteHost ($remoteScript -replace "`r", '')
@@ -437,7 +458,7 @@ ls -lh $qDebPath
         } finally {
             Remove-Item -LiteralPath $syncTgz -Force -ErrorAction SilentlyContinue
         }
-    } -ArgumentList $syncTgz, $StageDir, $LinuxVersion, $RemoteHost, $RemoteDir, $runId, $env:PATH
+    } -ArgumentList $syncTgz, $StageDir, $LinuxVersion, $RemoteHost, $RemoteDir, $LinuxMaxGlibc, $runId, $env:PATH
 }
 
 function Build-AndroidRelease([string]$StageDir, [string]$AndroidVersion, [string]$SigningDir) {
@@ -691,7 +712,7 @@ if (-not $SkipBuild) {
         $msiState = Start-WindowsMsiJobs -OutBase $OutputDir -HostVersion $HostVersion -EngineDir $RustEngineDir -ShareDir $PrebuiltShareDir
     }
     if ($Linux) {
-        $linuxJob = Start-LinuxSuiteJob -StageDir $StageDir -LinuxVersion $LinuxVersion -RemoteHost $LinuxBuildHost -RemoteDir $LinuxRemoteDir
+        $linuxJob = Start-LinuxSuiteJob -StageDir $StageDir -LinuxVersion $LinuxVersion -RemoteHost $LinuxBuildHost -RemoteDir $LinuxRemoteDir -MaxGlibc $LinuxMaxGlibc
     }
 
     try {

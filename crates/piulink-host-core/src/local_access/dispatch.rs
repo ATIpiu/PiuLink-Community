@@ -213,6 +213,7 @@ impl HostRuntimeState {
                     "silentStart" => self.preferences.silent_start = value,
                     "recoverWindows" => self.preferences.recover_windows = value,
                     "sessionGuardian" => self.preferences.session_guardian = value,
+                    "autoUnlockAgent" => self.preferences.auto_unlock_agent = value,
                     "exclusiveDisplay" => {
                         self.preferences.exclusive_display = value;
                     }
@@ -695,7 +696,7 @@ impl HostRuntimeState {
                             WireReply::ok_with_message(
                                 self.snapshot_state(false, false, None, false),
                                 format!(
-                                    "winget install MikeTheTech.VirtualDisplayDriver (live status: {})",
+                                    "winget install VirtualDrivers.Virtual-Display-Driver (live status: {})",
                                     self.cached_vdev.vdd_status
                                 ),
                             )

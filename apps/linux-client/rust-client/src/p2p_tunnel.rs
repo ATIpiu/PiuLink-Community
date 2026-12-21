@@ -602,6 +602,7 @@ pub fn connect_p2p_invite_with_servers(
             tcp_ports: Vec::new(),
             udp_ports: Vec::new(),
             reverse_file_transfer: true,
+            default_gateway_v4: None,
         },
         true,
         DESKTOP_FILE_RECEIVE_PORT,

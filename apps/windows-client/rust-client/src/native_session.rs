@@ -76,7 +76,16 @@ pub(crate) fn stream_advertisement_cancellable(
     address: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<StreamAdvertisement, String> {
-    let (endpoint, peer, status) = discover_endpoint(address, cancel)?;
+    stream_advertisement_cancellable_staged(address, cancel).map_err(|(_, err)| err)
+}
+
+pub(crate) fn stream_advertisement_cancellable_staged(
+    address: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<StreamAdvertisement, (&'static str, String)> {
+    let mut stage = "endpoint_parse";
+    let (endpoint, peer, status) =
+        discover_endpoint_staged(address, cancel, &mut stage).map_err(|err| (stage, err))?;
     Ok(StreamAdvertisement {
         host_id: status.id,
         host: endpoint.host,
@@ -589,15 +598,26 @@ fn discover_endpoint(
     address: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<(Endpoint, SocketAddr, HostStatus), String> {
+    let mut stage = "endpoint_parse";
+    discover_endpoint_staged(address, cancel, &mut stage)
+}
+
+fn discover_endpoint_staged(
+    address: &str,
+    cancel: Option<&AtomicBool>,
+    stage: &mut &'static str,
+) -> Result<(Endpoint, SocketAddr, HostStatus), String> {
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
         return Err("操作已取消。".into());
     }
+    *stage = "endpoint_parse";
     let endpoint = Endpoint::parse(address)?;
+    *stage = "tcp_connect";
     let mut stream = endpoint
         .connect(Instant::now() + PROBE_TIMEOUT)?
         .with_cancel(cancel);
     let peer = stream.peer_addr()?;
-    let response = wire::request(
+    let response = wire::request_staged(
         &mut stream,
         &endpoint.authority(endpoint.port),
         "GET",
@@ -605,10 +625,14 @@ fn discover_endpoint(
         &[],
         &[],
         XML_LIMIT,
+        Some(stage),
     )?;
+    *stage = "http_status";
     require_success(&response)?;
+    *stage = "xml_parse";
     let xml = parse_xml(&response.body)?;
     let root = success_root(&xml)?;
+    *stage = "host_status";
     let status = HostStatus {
         id: child_text(root, "uniqueid")
             .filter(|id| !id.trim().is_empty() && id.len() <= 128)

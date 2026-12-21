@@ -106,9 +106,6 @@ impl Gate {
             "invalid display request ID"
         );
         let mut grants = self.0.lock().unwrap();
-        if busy() {
-            return Ok(PrepareOutcome::Conflict("stream active"));
-        }
         let now = Instant::now();
         if grants.display.as_ref().is_some_and(|l| l.expires <= now) {
             grants.display = None;
@@ -117,17 +114,20 @@ impl Gate {
             .display
             .as_ref()
             .is_some_and(|l| l.id.eq_ignore_ascii_case(id) && l.owner == owner);
+        if obj["action"].as_str() == Some("abort") {
+            if same_id {
+                grants.display = None;
+            }
+            return Ok(PrepareOutcome::Ready);
+        }
+        if busy() {
+            return Ok(PrepareOutcome::Conflict("stream active"));
+        }
         let same_owner = grants
             .display
             .as_ref()
             .is_some_and(|l| l.owner == owner);
         match obj["action"].as_str().unwrap_or("") {
-            "abort" => {
-                if same_id {
-                    grants.display = None;
-                }
-                return Ok(PrepareOutcome::Ready);
-            }
             "" => {}
             _ => anyhow::bail!("unsupported display action"),
         }
@@ -920,8 +920,22 @@ fn handle<R: BufRead>(
                     host.sessions.display_busy(&owner)
                 }
             })? {
-                eprintln!("Host admin /api/piulink/prepared returned 409: {reason}");
-                return Ok((409, json!({"status":false,"error":"stream_active","detail":reason})).into());
+                let conflict_kind = if reason == "another display session owns the desktop" {
+                    "display_lease_busy"
+                } else {
+                    "stream_active"
+                };
+                eprintln!("Host admin /api/piulink/prepared returned 409 ({conflict_kind}): {reason}");
+                return Ok((
+                    409,
+                    json!({
+                        "status": false,
+                        "error": "stream_active",
+                        "conflictKind": conflict_kind,
+                        "detail": reason,
+                    }),
+                )
+                    .into());
             }
             return Ok((
                 200,

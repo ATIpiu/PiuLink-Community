@@ -197,6 +197,7 @@ fn deb_staging_layout_and_pure_rust_archive() {
         skip_elf_check: false,
         pure_rust_ar: true,
         min_glibc: None,
+        max_glibc: None,
         json: false,
     };
 
@@ -285,6 +286,7 @@ fn rejects_legacy_non_rust_artifacts_and_wrong_elf_arch() {
         skip_elf_check: false,
         pure_rust_ar: true,
         min_glibc: None,
+        max_glibc: None,
         json: false,
     });
     assert!(wrong_arch.is_err());
@@ -303,6 +305,7 @@ fn rejects_legacy_non_rust_artifacts_and_wrong_elf_arch() {
         skip_elf_check: false,
         pure_rust_ar: true,
         min_glibc: None,
+        max_glibc: None,
         json: false,
     });
     assert!(legacy_err.is_err());
@@ -443,6 +446,7 @@ fn deb_enforces_libc6_min_version_and_pulseaudio_utils_recommends() {
         skip_elf_check: false,
         pure_rust_ar: true,
         min_glibc: None,
+        max_glibc: None,
         json: false,
     };
     stage_deb_tree(&opts, &stage_dir).expect("stage_deb_tree with GLIBC_2.38");
@@ -451,11 +455,26 @@ fn deb_enforces_libc6_min_version_and_pulseaudio_utils_recommends() {
     assert!(control.contains("pulseaudio-utils"));
 
     // Explicitly passing --min-glibc lower than ELF requirement must fail
-    let mut lower_opts = opts;
+    let mut lower_opts = opts.clone();
     lower_opts.min_glibc = Some("2.31".to_string());
     let stage_dir2 = tmp.path().join("stage2");
     let err = stage_deb_tree(&lower_opts, &stage_dir2)
         .err()
         .expect("lower --min-glibc must fail");
     assert!(err.contains("lower than ELF required GLIBC_2.38"));
+
+    // Explicitly passing --max-glibc lower than effective glibc must fail
+    let mut max_fail_opts = opts.clone();
+    max_fail_opts.max_glibc = Some("2.35".to_string());
+    let stage_dir3 = tmp.path().join("stage3");
+    let max_err = stage_deb_tree(&max_fail_opts, &stage_dir3)
+        .err()
+        .expect("lower --max-glibc must fail");
+    assert!(max_err.contains("exceeds --max-glibc (2.35)"));
+
+    // Passing --max-glibc matching effective glibc must succeed
+    let mut max_ok_opts = opts;
+    max_ok_opts.max_glibc = Some("2.38".to_string());
+    let stage_dir4 = tmp.path().join("stage4");
+    stage_deb_tree(&max_ok_opts, &stage_dir4).expect("matching --max-glibc must succeed");
 }

@@ -102,7 +102,7 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                     label { class: "p-setting-row",
                         span {
                             "独占虚拟屏（超级屏）策略"
-                            small { "串流时优先切至虚拟屏并临时屏蔽物理显示器输出" }
+                            small { "串流时优先切至虚拟屏并临时屏蔽物理显示器输出（与首页「超级屏隔离」同步）" }
                         }
                         input {
                             class: "p-switch",

@@ -764,7 +764,9 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             ];
             let out = hidden_command("winget.exe").args(args).output();
             match out {
-                Err(err) => bail!("Failed to launch winget: {err}{bundled_diag}"),
+                Err(err) => {
+                    winget_diag = format!(" (winget launch failed: {err})");
+                }
                 Ok(output) => {
                     if !output.status.success() {
                         winget_diag = format!(
@@ -782,17 +784,23 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             settings_path = found.2;
         }
 
+        let mut dl_diag = String::new();
         if inf_path.is_none() {
-            if let Ok((dl_inf, dl_settings)) = download_latest_vdd_release() {
-                inf_path = Some(dl_inf);
-                if settings_path.is_none() {
-                    settings_path = dl_settings;
+            match download_latest_vdd_release() {
+                Ok((dl_inf, dl_settings)) => {
+                    inf_path = Some(dl_inf);
+                    if settings_path.is_none() {
+                        settings_path = dl_settings;
+                    }
+                }
+                Err(err) => {
+                    dl_diag = format!(" (GitHub download failed: {err})");
                 }
             }
         }
 
         let Some(inf) = inf_path else {
-            bail!("WinGet and GitHub release download did not provide MttVDD.inf{winget_diag}; please install Virtual Display Driver manually.");
+            bail!("WinGet and GitHub release download did not provide MttVDD.inf{bundled_diag}{winget_diag}{dl_diag}; please install Virtual Display Driver manually.");
         };
 
         // Ensure C:\VirtualDisplayDriver\vdd_settings.xml exists before driver arrival.
@@ -1000,6 +1008,24 @@ pub(super) fn read_hklm_sz(subkey: &str, value_name: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn matches_vdd_adapter(hardware_id: Option<&str>, display_name: &str) -> bool {
+    if let Some(hw) = hardware_id {
+        let lower = hw.to_ascii_lowercase();
+        if lower.contains(r"root\mttvdd")
+            || lower.contains("mttvdd")
+            || lower.contains("virtualdisplaydriver")
+            || lower.contains("virtual_display_driver")
+        {
+            return true;
+        }
+    }
+    let name_lower = display_name.to_ascii_lowercase();
+    name_lower.contains("mttvdd")
+        || name_lower.contains("piulink virtual display")
+        || name_lower.contains("virtual display driver")
+        || name_lower.contains("mikethetech")
+}
+
 #[cfg(windows)]
 fn inspect_vdd_windows(expected_instance_id: Option<&str>) -> VddDeviceInfo {
     use std::ptr::null_mut;
@@ -1096,20 +1122,11 @@ fn inspect_vdd_windows(expected_instance_id: Option<&str>) -> VddDeviceInfo {
             && (hw_type == REG_MULTI_SZ || hw_type == REG_SZ)
             && hw_len >= 2;
 
-        let is_mttvdd = if hw_ok {
-            let hw_str = String::from_utf16_lossy(&hw_buf[..(hw_len as usize / 2).min(hw_buf.len())]);
-            let lower = hw_str.to_ascii_lowercase();
-            lower.contains(r"root\mttvdd") || lower.contains("mttvdd")
-        } else {
-            false
-        };
+        let hw_str = hw_ok.then(|| {
+            String::from_utf16_lossy(&hw_buf[..(hw_len as usize / 2).min(hw_buf.len())])
+        });
 
-        if !is_mttvdd {
-            unsafe { RegCloseKey(dev_key) };
-            continue;
-        }
-
-        let mut display_name = "Virtual Display Driver".to_string();
+        let mut display_name = String::new();
         for val in [&friendly_val, &desc_val] {
             let mut vt = 0u32;
             let mut dbuf = [0u16; 256];
@@ -1138,6 +1155,13 @@ fn inspect_vdd_windows(expected_instance_id: Option<&str>) -> VddDeviceInfo {
             }
         }
         unsafe { RegCloseKey(dev_key) };
+
+        if !matches_vdd_adapter(hw_str.as_deref(), &display_name) {
+            continue;
+        }
+        if display_name.is_empty() {
+            display_name = "Virtual Display Driver".to_string();
+        }
 
         let wide_inst = wide(&instance_id);
         let mut dev_node: u32 = 0;

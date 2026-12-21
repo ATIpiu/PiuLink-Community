@@ -48,9 +48,16 @@ function Get-OwnedProcesses {
             $_.ExecutablePath.StartsWith($clientRoot+'\',[StringComparison]::OrdinalIgnoreCase))
     }
 }
+$startupValueNames = @('PiuLinkHost','PiuLink Host')
 function Get-Startup {
-    $cmd = (Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).'PiuLink Host'
-    return $cmd -in @("""$hostRoot\PiuLink.Host.exe""","""$hostRoot\PiuLink.Host.exe"" --silent","""$hostRoot\PiuLink.Host.exe"" --sign-in")
+    $run = Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue
+    if (!$run) { return $false }
+    $expected = @("""$hostRoot\PiuLink.Host.exe""","""$hostRoot\PiuLink.Host.exe"" --silent","""$hostRoot\PiuLink.Host.exe"" --sign-in")
+    foreach ($name in $startupValueNames) {
+        $cmd = $run.$name
+        if ($cmd -in $expected) { return $true }
+    }
+    return $false
 }
 function Get-Suite {
     Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object {
@@ -203,7 +210,11 @@ function Remove-Product {
         $process = Get-Process -Id $record.ProcessId -ErrorAction SilentlyContinue
         if ($process -and $process.Path -eq $record.ExecutablePath) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
     }
-    if (Get-Startup) { Remove-ItemProperty -LiteralPath $runKey -Name 'PiuLink Host' }
+    if (Get-Startup) {
+        foreach ($name in $startupValueNames) {
+            Remove-ItemProperty -LiteralPath $runKey -Name $name -ErrorAction SilentlyContinue
+        }
+    }
     $after = Get-Inventory
     if ($after.ReceiverFirewallRules) { throw '仍有 PiuLink 接收端防火墙放行记录，请重试卸载与清理。' }
     if ($after.Service -or $after.Processes -or $after.Startup -or $after.Suite -or $after.EngineProgram -or $after.HostProgram -or $after.ClientProgram) {

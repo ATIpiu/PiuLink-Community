@@ -177,6 +177,8 @@ pub struct InputConfig {
     pub udp_ports: Vec<u16>,
     #[serde(default)]
     pub reverse_file_transfer: bool,
+    #[serde(default)]
+    pub default_gateway_v4: Option<String>,
 }
 
 #[derive(Clone)]
@@ -193,6 +195,7 @@ pub struct Config {
     pub reverse_file_target_port: u16,
     pub tcp_ports: Vec<u16>,
     pub udp_ports: Vec<u16>,
+    pub default_gateway_v4: Option<std::net::Ipv4Addr>,
     pub startup_timeout: Duration,
     pub idle_timeout: Duration,
     pub allow_loopback_test: bool,
@@ -200,6 +203,11 @@ pub struct Config {
 
 impl Config {
     pub fn from_input(input: InputConfig, ephemeral_file_port: bool, reverse_target: u16) -> Self {
+        let default_gateway_v4 = input
+            .default_gateway_v4
+            .as_deref()
+            .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
         Self {
             lease: input.lease,
             client_id: input.client_id,
@@ -217,6 +225,7 @@ impl Config {
             },
             tcp_ports: input.tcp_ports,
             udp_ports: input.udp_ports,
+            default_gateway_v4,
             startup_timeout: Duration::ZERO,
             idle_timeout: Duration::ZERO,
             allow_loopback_test: false,
@@ -700,7 +709,7 @@ async fn establish_path(
     stopping: Arc<AtomicBool>,
 ) -> Result<TransportPath, String> {
     if !cfg.allow_loopback_test {
-        match punch::rendezvous_v3(
+        match punch::rendezvous_v3_with_gateway(
             base,
             &cfg.lease.lease_id,
             &cfg.lease.ticket,
@@ -708,6 +717,7 @@ async fn establish_path(
             cfg.role,
             host_fp_ref,
             bound.map(|(iface, binder)| (iface.as_str(), binder)),
+            cfg.default_gateway_v4,
             stopping.clone(),
         )
         .await
@@ -1259,6 +1269,7 @@ mod tests {
                 tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
                 reverse_file_transfer: false,
+                default_gateway_v4: None,
             },
             false,
             0,
@@ -1279,6 +1290,7 @@ mod tests {
                 tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
                 reverse_file_transfer: false,
+                default_gateway_v4: None,
             },
             false,
             0,
@@ -1491,11 +1503,51 @@ mod tests {
                     tcp_ports: Vec::new(),
                     udp_ports: Vec::new(),
                     reverse_file_transfer: false,
+                    default_gateway_v4: None,
                 },
                 true,
                 0,
             )
         };
+        let valid = make_cfg(Some(OffsetDateTime::now_utc()));
+        assert!(valid.default_gateway_v4.is_none());
+        let json = serde_json::json!({
+            "role": "source",
+            "clientId": "source",
+            "defaultGatewayV4": "192.168.1.1",
+            "lease": {
+                "serviceBase": "https://47.93.41.226:8443/piulink/",
+                "leaseId": "0123456789abcdef0123456789abcdef",
+                "ticket": "a".repeat(64),
+                "transportKey": URL_SAFE_NO_PAD.encode([7u8; 32]),
+                "sourceClientId": "source",
+                "hostClientId": "host"
+            }
+        });
+        let parsed: InputConfig = serde_json::from_value(json).expect("InputConfig with gateway");
+        let cfg = Config::from_input(parsed, true, 0);
+        assert_eq!(
+            cfg.default_gateway_v4,
+            Some(std::net::Ipv4Addr::new(192, 168, 1, 1))
+        );
+        let bad_json = serde_json::json!({
+            "role": "source",
+            "clientId": "source",
+            "defaultGatewayV4": "0.0.0.0",
+            "lease": {
+                "serviceBase": "https://47.93.41.226:8443/piulink/",
+                "leaseId": "0123456789abcdef0123456789abcdef",
+                "ticket": "a".repeat(64),
+                "transportKey": URL_SAFE_NO_PAD.encode([7u8; 32]),
+                "sourceClientId": "source",
+                "hostClientId": "host"
+            }
+        });
+        let bad_parsed: InputConfig =
+            serde_json::from_value(bad_json).expect("InputConfig with unspecified gateway");
+        assert!(Config::from_input(bad_parsed, true, 0)
+            .default_gateway_v4
+            .is_none());
 
         // Skewed local clock 8 hours ahead of server expires_at must still be accepted locally.
         let mut skewed = make_cfg(Some(OffsetDateTime::now_utc() - time::Duration::hours(8)));

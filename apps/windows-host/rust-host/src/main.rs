@@ -150,6 +150,19 @@ fn print_help() {
     );
 }
 
+const EXIT_ALREADY_RUNNING: u8 = 2;
+
+#[derive(Debug)]
+struct AlreadyRunningError(String);
+
+impl std::fmt::Display for AlreadyRunningError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AlreadyRunningError {}
+
 #[cfg(windows)]
 struct SingleInstanceGuard {
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -169,11 +182,15 @@ impl SingleInstanceGuard {
         let wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
         let handle = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
         if handle.is_null() {
-            bail!("Failed to create single-instance mutex.");
+            bail!("Failed to create single-instance mutex '{mutex_name}'.");
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe { CloseHandle(handle) };
-            bail!("Another PiuLink.Host instance is already running for pipe '{pipe_name}'.");
+            let msg = format!(
+                "Another PiuLink.Host instance is already running for pipe '{pipe_name}' (mutex='{mutex_name}', current_pid={}). If this happened after an upgrade, check for a leftover PiuLink.Host.exe process holding the lock or run 'PiuLink.Host.exe --exit'.",
+                std::process::id()
+            );
+            return Err(anyhow::Error::new(AlreadyRunningError(msg)));
         }
         Ok(Self { handle })
     }
@@ -957,7 +974,15 @@ fn wait_for_prelogin_handoff_event() {
         }
     }
     let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
-    let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    // OpenEventW can fail transiently (event not created yet); retry for a
+    // bounded window before falling back to the wait-forever path below.
+    let mut handle = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    let mut attempts = 0u32;
+    while handle.is_null() && attempts < 60 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        handle = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+        attempts += 1;
+    }
     if handle.is_null() {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
@@ -1010,7 +1035,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("PiuLink.Host error: {err}");
-            ExitCode::FAILURE
+            if err.downcast_ref::<AlreadyRunningError>().is_some() {
+                ExitCode::from(EXIT_ALREADY_RUNNING)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

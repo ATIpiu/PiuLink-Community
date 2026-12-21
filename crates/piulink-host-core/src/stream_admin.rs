@@ -284,7 +284,15 @@ fn post_admin_json_response(
         Some(body),
     )?;
     if status != 200 {
-        bail!("Stream admin {path} failed with HTTP {status}");
+        let server_detail = val
+            .get("detail")
+            .or_else(|| val.get("error"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        match server_detail {
+            Some(d) => bail!("Stream admin {path} failed with HTTP {status}: {d}"),
+            None => bail!("Stream admin {path} failed with HTTP {status}"),
+        }
     }
     Ok(val)
 }

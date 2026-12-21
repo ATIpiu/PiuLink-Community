@@ -13,6 +13,24 @@
 @implementation PLDeviceSigner
 @end
 
+static NSString *PLAuthorizeExchangeSymbol(NSError *error) {
+    NSString *domain = error.domain.length ? error.domain : @"unknown";
+    if ([domain rangeOfString:@"^[A-Za-z0-9_.-]+$" options:NSRegularExpressionSearch].location == NSNotFound) {
+        domain = @"other";
+    }
+    NSInteger code = error.code;
+    NSString *codeToken = code < 0
+        ? [NSString stringWithFormat:@"n%ld", (long)(code == NSIntegerMin ? 0 : -code)]
+        : [NSString stringWithFormat:@"%ld", (long)code];
+    return [NSString stringWithFormat:@"AuthorizeExchangeFailed.%@.%@", domain, codeToken];
+}
+
+static NSString *PLInviteRequiredMessage(TemporaryHost *host) {
+    return host.serverCert.length
+        ? @"已配对主机的邀请已过期或不可用，请在主机重新开启邀请或生成新邀请后再试。"
+        : @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。";
+}
+
 @interface PLDeviceAccess ()
 @property (strong) UIViewController *presenter;
 @property (strong) TemporaryHost *host;
@@ -393,7 +411,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                     [self fail:[NSString stringWithFormat:@"无法连接主机的设备授权服务（TCP %u）。请检查电脑上的 PiuLink 主机是否正在运行。",
                         (unsigned)self.companionPort]];
                 } else {
-                    PLConnectionFailureDetail(@"auth", @"tls", @"AuthorizeExchangeFailed", self.companionPort, elapsedMs, (int)error.code);
+                    PLConnectionFailureDetail(@"auth", @"tls", PLAuthorizeExchangeSymbol(error), self.companionPort, elapsedMs, (int)error.code);
                     [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
                 }
                 return;
@@ -419,7 +437,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
                 grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
             NSString *failureMessage = [grant.status isEqualToString:@"InviteRequired"]
-                ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                ? PLInviteRequiredMessage(self.host)
                 : @"主机未授权此设备。";
             [self fail:failureMessage];
         });
@@ -495,7 +513,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
                 grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
             NSString *failureMessage = [grant.status isEqualToString:@"InviteRequired"]
-                ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                ? PLInviteRequiredMessage(self.host)
                 : @"主机未授权此设备。";
             [self fail:failureMessage];
         });
@@ -538,9 +556,10 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                         (unsigned)self.companionPort]];
                     Log(LOG_W, @"Protected device access service not reachable on TCP %u", (unsigned)self.companionPort);
                 } else {
-                    PLConnectionFailureDetail(@"auth", @"tls", @"AuthorizeExchangeFailed", self.companionPort, elapsedMs, (int)error.code);
+                    PLConnectionFailureDetail(@"auth", @"tls", PLAuthorizeExchangeSymbol(error), self.companionPort, elapsedMs, (int)error.code);
                     [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
-                    Log(LOG_W, @"Protected device authorization exchange failed on TCP %u", (unsigned)self.companionPort);
+                    Log(LOG_W, @"Protected device authorization exchange failed on TCP %u (domain=%@, code=%ld)",
+                        (unsigned)self.companionPort, error.domain ?: @"unknown", (long)error.code);
                 }
                 return;
             }
@@ -573,7 +592,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 NSString *failureMessage = ([grant.status isEqualToString:@"Declined"] || [grant.status isEqualToString:@"ApprovalDenied"])
                     ? @"主机已拒绝本次连接"
                     : [grant.status isEqualToString:@"InviteRequired"]
-                        ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                        ? PLInviteRequiredMessage(self.host)
                         : @"主机未授权此设备。";
                 [self fail:failureMessage]; return;
             }

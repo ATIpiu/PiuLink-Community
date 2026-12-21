@@ -722,7 +722,7 @@ func TestPunchAuditSanitizationAndEnumAllowlisting(t *testing.T) {
 	}
 
 	// Verify UTF-8 rune-safe truncation (multi-byte CJK characters must never be split mid-rune).
-	longUTF8 := strings.Repeat("打洞失败", 60)
+	longUTF8 := strings.Repeat("打洞失败", 80)
 	truncated := sanitizeDiagText(longUTF8)
 	if !utf8.ValidString(truncated) {
 		t.Fatalf("truncated diag text is not valid UTF-8: %q", truncated)

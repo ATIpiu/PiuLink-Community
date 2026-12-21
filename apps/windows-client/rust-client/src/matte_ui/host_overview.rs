@@ -581,6 +581,7 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                 div { class: "p-super-topology", dangerous_inner_html: "{topology_svg}" }
                 div { class: "p-bento-toggle-pair",
                     label { class: "p-bento-toggle-item",
+                        title: "与「设置 → 虚拟显示器与恢复 → 独占虚拟屏（超级屏）策略」同步",
                         span { "超级屏隔离" }
                         input {
                             class: "p-switch",
@@ -849,11 +850,11 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                 r#type: "checkbox",
                                 "data-act": "bento-lock-wake",
                                 "aria-label": "锁屏无感唤醒代理",
-                                checked: host.session_guardian,
+                                checked: host.auto_unlock_agent,
                                 onchange: move |e| {
                                     let on = e.checked();
-                                    state.write().local_host.session_guardian = on;
-                                    spawn_host_pref(state, "sessionGuardian", on, "已更新锁屏无感唤醒代理");
+                                    state.write().local_host.auto_unlock_agent = on;
+                                    spawn_host_pref(state, "autoUnlockAgent", on, "已更新锁屏无感唤醒代理");
                                 },
                             }
                         }

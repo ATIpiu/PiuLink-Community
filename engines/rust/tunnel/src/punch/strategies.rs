@@ -113,19 +113,22 @@ pub(super) fn compute_start_after(local_rtt: u32, peer_rtt: u32) -> u64 {
     (half as u64 + 15).clamp(15, 160)
 }
 
-pub(super) fn birthday_params(factory: &dyn UdpSocketFactory) -> (usize, usize) {
-    if factory.is_simulated() {
+pub(super) fn birthday_params_for_os(is_simulated: bool, os: &str) -> (usize, usize) {
+    if is_simulated {
         return (96, 1536);
     }
-    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
-    {
+    match os {
         // Keep ephemeral UDP socket count safely below macOS/iOS default RLIMIT_NOFILE (256).
-        (64, 2048)
+        "ios" | "macos" => (64, 2048),
+        // Android's default RLIMIT_NOFILE is far higher than 256 (typically >= 1024),
+        // so allow 96 sockets to reduce the SymHard->Cone asymmetry vs desktop (128).
+        "android" => (96, 2048),
+        _ => (128, 2048),
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
-    {
-        (128, 2048)
-    }
+}
+
+pub(super) fn birthday_params(factory: &dyn UdpSocketFactory) -> (usize, usize) {
+    birthday_params_for_os(factory.is_simulated(), std::env::consts::OS)
 }
 
 pub(super) fn dual_predict_socket_count(factory: &dyn UdpSocketFactory) -> usize {
@@ -687,10 +690,10 @@ pub(super) fn launch_birthday_side(
         } else {
             probe_count.saturating_mul(5).clamp(2048, 12_288)
         };
-        let per_ip_count = (total_budget / target_ips.len().max(1)).min(64_512);
+        let per_ip_budgets = allocate_ip_budgets(total_budget, target_ips.len());
         let mut per_ip_ports: Vec<(IpAddr, Vec<u16>)> = Vec::with_capacity(target_ips.len());
-        for addr in &target_ips {
-            let mut ports = build_birthday_spray_ports(addr.port(), remote_nat, per_ip_count);
+        for (addr, ip_budget) in target_ips.iter().zip(per_ip_budgets) {
+            let mut ports = build_birthday_spray_ports(addr.port(), remote_nat, ip_budget);
             if !ports.contains(&addr.port()) {
                 ports.insert(0, addr.port());
             }
@@ -745,6 +748,31 @@ pub(super) fn launch_birthday_side(
             }
         }));
     }
+}
+
+/// Allocates birthday-spray port budget across unique remote egress IPs.
+/// The primary (first / highest-priority) egress IP receives at least 50% of
+/// `total_budget`, and any secondary egress IPs split the remaining 50% (floored
+/// at 512 ports per IP when `total_budget >= 512`) so MultiWan peers with 3–4
+/// egress IPs do not dilute primary spray density to 1/3–1/4.
+pub(super) fn allocate_ip_budgets(total_budget: usize, num_ips: usize) -> Vec<usize> {
+    if num_ips == 0 {
+        return Vec::new();
+    }
+    if num_ips == 1 {
+        return vec![total_budget.min(64_512)];
+    }
+    let secondary_count = num_ips - 1;
+    let floor = 512.min(total_budget);
+    let primary_budget = ((total_budget + 1) / 2).max(floor).min(total_budget);
+    let remaining = total_budget.saturating_sub(primary_budget);
+    let per_secondary = (remaining / secondary_count).max(floor);
+    let mut budgets = Vec::with_capacity(num_ips);
+    budgets.push(primary_budget.min(64_512));
+    for _ in 0..secondary_count {
+        budgets.push(per_secondary.min(64_512));
+    }
+    budgets
 }
 
 /// Build target port list for bilateral `SymHard <-> SymHard` spray.
@@ -928,52 +956,87 @@ pub(super) fn build_hard_target_addrs(
     }
 }
 
+/// Port tiers partitioning the full unprivileged range `1024..=65535` (64,512 ports):
+/// - `49152..=60999` (11,848): overlap of Windows/iOS/macOS/BSD (`49152..=65535`) and Linux (`32768..=60999`)
+/// - `61000..=65535` ( 4,536): upper Windows/iOS/macOS/BSD ephemeral range
+/// - `32768..=49151` (16,384): lower Linux/Android/OpenWrt ephemeral range
+/// - `10000..=32767` (22,768): common carrier CGNAT / campus / router mid-range NAT pool
+/// - ` 1024..= 9999` ( 8,976): rare low-range pool (still sampled to avoid blind spots)
+///
+/// Weights sum to 100 and are derived from observed PiuLink audit traffic where `full`
+/// accounts for 85.8% of `sym_hard <-> cone` and 62.6% of `multi_wan` failures.
+fn port_tier_specs(hint: PortPoolHint) -> [(u16, u16, i64); 5] {
+    match hint {
+        // 80% in >=49152 (55 overlap + 25 upper), 12% in 32768..=49151, 6% mid, 2% rare low.
+        PortPoolHint::Iana49k => [
+            (49152, 60999, 55),
+            (61000, 65535, 25),
+            (32768, 49151, 12),
+            (10000, 32767, 6),
+            (1024, 9999, 2),
+        ],
+        // 80% in >=32768 (34 overlap + 14 upper + 32 linux-low), 16% mid CGNAT, 4% rare low.
+        PortPoolHint::High32k => [
+            (49152, 60999, 34),
+            (61000, 65535, 14),
+            (32768, 49151, 32),
+            (10000, 32767, 16),
+            (1024, 9999, 4),
+        ],
+        // 60% in >=32768 (26 overlap + 10 upper + 24 linux-low), 32% mid CGNAT, 8% rare low.
+        PortPoolHint::Full => [
+            (49152, 60999, 26),
+            (61000, 65535, 10),
+            (32768, 49151, 24),
+            (10000, 32767, 32),
+            (1024, 9999, 8),
+        ],
+    }
+}
+
 pub fn stratified_random_ports(hint: PortPoolHint, count: usize) -> Vec<u16> {
     let count = count.min(64_512);
+    if count == 0 {
+        return Vec::new();
+    }
     let mut rng = rand::rngs::StdRng::from_entropy();
-    let (primary_start, primary_end, primary_ratio, primary_weight): (u16, u16, usize, usize) =
-        match hint {
-            PortPoolHint::Iana49k => (49152, 65535, (count * 80) / 100, 4),
-            PortPoolHint::High32k => (32768, 65535, (count * 80) / 100, 4),
-            PortPoolHint::Full => (32768, 65535, (count * 60) / 100, 3),
-        };
+    let specs = port_tier_specs(hint);
 
-    let mut primary_pool: Vec<u16> = (primary_start..=primary_end).collect();
-    primary_pool.shuffle(&mut rng);
-    let primary: Vec<u16> = primary_pool.into_iter().take(primary_ratio).collect();
+    let mut pools: Vec<(Vec<u16>, usize, i64, i64)> = specs
+        .iter()
+        .map(|&(start, end, weight)| {
+            let mut pool: Vec<u16> = (start..=end).collect();
+            pool.shuffle(&mut rng);
+            (pool, 0usize, weight, 0i64)
+        })
+        .collect();
 
-    let rest_target = count.saturating_sub(primary.len());
-    let mut rest_pool: Vec<u16> = (1024..primary_start).collect();
-    rest_pool.shuffle(&mut rng);
-    let rest: Vec<u16> = rest_pool.into_iter().take(rest_target).collect();
-
-    // Interleave primary (high) and rest (low) pools so peers with low-range NAT ports
-    // are probed within the first 1-2s instead of waiting until all high ports finish.
-    let mut chosen = Vec::with_capacity(primary.len() + rest.len());
-    let mut p_it = primary.into_iter();
-    let mut r_it = rest.into_iter();
-    let rest_weight = if primary_weight == 3 { 2 } else { 1 };
+    // Smooth weighted round-robin (deficit scheduling) across all non-exhausted tiers:
+    // preserves exact target ratios in every prefix window (first 100/500/2000 ports),
+    // never emits duplicates, and seamlessly redistributes weight once a smaller tier drains.
+    let mut chosen = Vec::with_capacity(count);
     while chosen.len() < count {
-        let mut progressed = false;
-        for _ in 0..primary_weight {
-            if let Some(p) = p_it.next() {
-                chosen.push(p);
-                progressed = true;
-            } else {
-                break;
+        let mut active_weight: i64 = 0;
+        let mut best_idx: Option<usize> = None;
+        let mut best_current: i64 = i64::MIN;
+        for (idx, (pool, cursor, weight, current)) in pools.iter_mut().enumerate() {
+            if *cursor >= pool.len() {
+                continue;
+            }
+            active_weight += *weight;
+            *current += *weight;
+            if *current > best_current {
+                best_current = *current;
+                best_idx = Some(idx);
             }
         }
-        for _ in 0..rest_weight {
-            if let Some(r) = r_it.next() {
-                chosen.push(r);
-                progressed = true;
-            } else {
-                break;
-            }
-        }
-        if !progressed {
+        let Some(idx) = best_idx else {
             break;
-        }
+        };
+        let (pool, cursor, _, current) = &mut pools[idx];
+        chosen.push(pool[*cursor]);
+        *cursor += 1;
+        *current -= active_weight;
     }
     chosen
 }
@@ -992,6 +1055,32 @@ mod tests {
             upnp_mapped: false,
             v4_anchor: None,
         }
+    }
+
+    #[test]
+    fn birthday_params_splits_android_from_ios_macos() {
+        assert_eq!(birthday_params_for_os(true, "android"), (96, 1536));
+        assert_eq!(birthday_params_for_os(false, "ios"), (64, 2048));
+        assert_eq!(birthday_params_for_os(false, "macos"), (64, 2048));
+        assert_eq!(birthday_params_for_os(false, "android"), (96, 2048));
+        assert_eq!(birthday_params_for_os(false, "windows"), (128, 2048));
+        assert_eq!(birthday_params_for_os(false, "linux"), (128, 2048));
+    }
+
+    #[test]
+    fn multi_wan_allocate_ip_budgets_prioritizes_primary_ip() {
+        assert!(allocate_ip_budgets(10_240, 0).is_empty());
+        assert_eq!(allocate_ip_budgets(10_240, 1), vec![10_240]);
+        assert_eq!(allocate_ip_budgets(10_240, 2), vec![5_120, 5_120]);
+        assert_eq!(allocate_ip_budgets(10_240, 3), vec![5_120, 2_560, 2_560]);
+        assert_eq!(
+            allocate_ip_budgets(10_240, 4),
+            vec![5_120, 1_706, 1_706, 1_706]
+        );
+        // Tight budget still keeps primary >= 50% and floors secondaries at 512.
+        assert_eq!(allocate_ip_budgets(2_048, 4), vec![1_024, 512, 512, 512]);
+        assert_eq!(allocate_ip_budgets(1_024, 3), vec![512, 512, 512]);
+        assert_eq!(allocate_ip_budgets(200, 3), vec![200, 200, 200]);
     }
 
     #[test]
@@ -1066,5 +1155,53 @@ mod tests {
         let high_count = first_100.iter().filter(|&&p| p >= 32768).count();
         let low_count = first_100.iter().filter(|&&p| p < 32768).count();
         assert!(high_count >= 50 && low_count >= 30, "expected interleaved high/low in first 100: high={high_count}, low={low_count}");
+    }
+
+    #[test]
+    fn stratified_random_ports_matches_tiered_weights_and_is_unique() {
+        fn tier_counts(ports: &[u16]) -> (usize, usize, usize, usize, usize) {
+            let mut c = (0, 0, 0, 0, 0);
+            for &p in ports {
+                assert!(p >= 1024, "privileged port emitted: {p}");
+                if (49152..=60999).contains(&p) {
+                    c.0 += 1;
+                } else if p >= 61000 {
+                    c.1 += 1;
+                } else if (32768..=49151).contains(&p) {
+                    c.2 += 1;
+                } else if (10000..=32767).contains(&p) {
+                    c.3 += 1;
+                } else {
+                    c.4 += 1;
+                }
+            }
+            c
+        }
+
+        // Iana49k: 55 / 25 / 12 / 6 / 2 => 1100 / 500 / 240 / 120 / 40 in 2000
+        let iana = stratified_random_ports(PortPoolHint::Iana49k, 2000);
+        assert_eq!(iana.len(), 2000);
+        assert_eq!(iana.iter().copied().collect::<HashSet<_>>().len(), 2000);
+        assert_eq!(tier_counts(&iana), (1100, 500, 240, 120, 40));
+
+        // High32k: 34 / 14 / 32 / 16 / 4 => 680 / 280 / 640 / 320 / 80 in 2000
+        let high = stratified_random_ports(PortPoolHint::High32k, 2000);
+        assert_eq!(high.len(), 2000);
+        assert_eq!(high.iter().copied().collect::<HashSet<_>>().len(), 2000);
+        assert_eq!(tier_counts(&high), (680, 280, 640, 320, 80));
+
+        // Full: 26 / 10 / 24 / 32 / 8 => 520 / 200 / 480 / 640 / 160 in 2000
+        let full = stratified_random_ports(PortPoolHint::Full, 2000);
+        assert_eq!(full.len(), 2000);
+        assert_eq!(full.iter().copied().collect::<HashSet<_>>().len(), 2000);
+        assert_eq!(tier_counts(&full), (520, 200, 480, 640, 160));
+        // Prefix stability in first 100 ports
+        assert_eq!(tier_counts(&full[..100]), (26, 10, 24, 32, 8));
+
+        // Full range exhaustion returns all 64,512 unique unprivileged ports.
+        let all = stratified_random_ports(PortPoolHint::Full, 64_512);
+        assert_eq!(all.len(), 64_512);
+        assert_eq!(all.iter().copied().collect::<HashSet<_>>().len(), 64_512);
+        assert!(stratified_random_ports(PortPoolHint::Full, 0).is_empty());
     }
 }

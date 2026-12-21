@@ -188,6 +188,7 @@ impl Transport {
             let mut extra = String::new();
             let mut payload = String::new();
             let mut play = false;
+            let mut announce_reason: Option<&'static str> = None;
             let code = match method {
                 "OPTIONS" => 200,
                 "DESCRIBE" => {
@@ -238,8 +239,11 @@ impl Transport {
                         }
                         Err(e) => {
                             mode = None;
-                            eprintln!("ANNOUNCE rejected: {e}");
-                            media::announce_failure_code(&e)
+                            let code = media::announce_failure_code(&e);
+                            let reason_token = media::announce_failure_reason(&e);
+                            announce_reason = Some(reason_token);
+                            eprintln!("ANNOUNCE rejected (code={code}, reason={reason_token}): {e:#}");
+                            code
                         }
                     }
                 }
@@ -250,6 +254,9 @@ impl Transport {
                 "SETUP" | "ANNOUNCE" | "PLAY" => 455,
                 _ => 404,
             };
+            if let Some(token) = announce_reason {
+                extra.push_str(&format!("X-PiuLink-Reason: {token}\r\n"));
+            }
             let persist = keep_alive && !play;
             if persist {
                 extra.push_str("Connection: keep-alive\r\n");

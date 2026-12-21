@@ -8,7 +8,9 @@ mod tests;
 
 pub use conn::{Path, RendezvousOutcome};
 pub use frame::{MAGIC_BYTE, PUNCH_FRAME_LEN, PUNCH_MAGIC};
-pub use rendezvous::{rendezvous_v3, rendezvous_v3_with_deps, PunchOptions};
+pub use rendezvous::{
+    rendezvous_v3, rendezvous_v3_with_deps, rendezvous_v3_with_gateway, PunchOptions,
+};
 pub use strategies::stratified_random_ports;
 
 use conn::{IncomingPacket, PunchedConn, SocketPool};

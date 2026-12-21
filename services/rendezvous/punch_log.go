@@ -20,7 +20,7 @@ const (
 	defaultPunchLogRetentionDays int   = 7
 	defaultPunchStatsInterval          = 10 * time.Minute
 	punchReportGrace                   = 5 * time.Second
-	maxDiagTextLen                     = 160
+	maxDiagTextLen                     = 256
 )
 
 type punchAuditRecord struct {

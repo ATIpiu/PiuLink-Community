@@ -24,6 +24,8 @@ pub struct HostPreferences {
     pub recover_windows: bool,
     #[serde(default = "default_true")]
     pub session_guardian: bool,
+    #[serde(default = "default_true")]
+    pub auto_unlock_agent: bool,
     #[serde(default)]
     pub exclusive_display: bool,
     #[serde(default = "default_true")]
@@ -53,6 +55,7 @@ impl Default for HostPreferences {
             silent_start: false,
             recover_windows: true,
             session_guardian: true,
+            auto_unlock_agent: true,
             exclusive_display: false,
             smart_display: true,
             static_low_hz: false,

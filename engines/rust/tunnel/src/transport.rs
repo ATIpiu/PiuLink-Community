@@ -96,6 +96,7 @@ pub struct OsSocketFactory {
     bound_iface: Option<String>,
     #[allow(dead_code)]
     binder: Option<Arc<SocketBinder>>,
+    default_gateway_v4_override: Option<Ipv4Addr>,
 }
 
 impl OsSocketFactory {
@@ -104,12 +105,19 @@ impl OsSocketFactory {
             Some((iface, binder)) => Self {
                 bound_iface: Some(iface),
                 binder: Some(binder),
+                default_gateway_v4_override: None,
             },
             None => Self {
                 bound_iface: None,
                 binder: None,
+                default_gateway_v4_override: None,
             },
         }
+    }
+
+    pub fn with_default_gateway_v4(mut self, gateway: Option<Ipv4Addr>) -> Self {
+        self.default_gateway_v4_override = gateway;
+        self
     }
 
     fn apply_binder_or_iface_v4(&self, sock: &std::net::UdpSocket, if_index: u32) -> io::Result<()> {
@@ -244,6 +252,7 @@ impl UdpSocketFactory for OsSocketFactory {
     }
 
     fn default_gateway_v4(&self) -> Option<Ipv4Addr> {
-        default_ipv4_gateway()
+        self.default_gateway_v4_override
+            .or_else(default_ipv4_gateway)
     }
 }

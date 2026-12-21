@@ -37,6 +37,7 @@ pub fn usage() -> &'static str {
        --version <VER>       Override package version (default: apps/linux-suite/VERSION)\n\
        --arch <amd64|arm64>  Target Debian architecture (default: amd64)\n\
        --min-glibc <VER>     Minimum libc6 version constraint for package-deb (e.g. 2.31)\n\
+       --max-glibc <VER>     Fail package-deb if effective libc6 requirement exceeds VER (e.g. 2.35)\n\
        --strict              Exit non-zero in doctor/status unless both client and host are READY\n\
        --json                Emit structured JSON output\n"
 }
@@ -284,6 +285,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let mut skip_elf_check = false;
             let mut pure_rust_ar = false;
             let mut min_glibc: Option<String> = None;
+            let mut max_glibc: Option<String> = None;
             let mut json = false;
 
             let mut i = 0;
@@ -299,6 +301,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     "--skip-elf-check" => skip_elf_check = true,
                     "--pure-rust-ar" => pure_rust_ar = true,
                     "--min-glibc" => min_glibc = Some(next_value(rest, &mut i, "--min-glibc")?),
+                    "--max-glibc" => max_glibc = Some(next_value(rest, &mut i, "--max-glibc")?),
                     "--json" => json = true,
                     "-h" | "--help" => {
                         println!("{}", usage());
@@ -328,6 +331,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 skip_elf_check,
                 pure_rust_ar,
                 min_glibc,
+                max_glibc,
                 json,
             };
             let result = package_deb(&opts)?;

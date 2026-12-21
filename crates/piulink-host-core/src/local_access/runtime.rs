@@ -292,6 +292,7 @@ impl HostRuntimeState {
             silent_start: self.preferences.silent_start,
             recover_windows: self.preferences.recover_windows,
             session_guardian: self.preferences.session_guardian,
+            auto_unlock_agent: self.preferences.auto_unlock_agent,
             vdd_installed: self.cached_vdev.vdd_installed,
             vdd_enabled,
             vdd_status,

@@ -493,6 +493,10 @@ impl<'a> Lease<'a> {
             if response.status == 409 {
                 let error: Value = parse(&response.body).unwrap_or(Value::Null);
                 let reason = error["error"].as_str().unwrap_or_default();
+                let detail = error["detail"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 match reason {
                     "display_recovery_failed" => {
                         return Err("请在 Host 的显示设置中点击“修复桌面布局”，再重新连接。".into())
@@ -502,18 +506,28 @@ impl<'a> Lease<'a> {
                         return Err("Host 屏幕不支持当前分辨率、帧率或显示模式。".into())
                     }
                     "" | "stream_active" | "display_recovering" | "display_preparing" => {}
-                    _ => return Err("Host 无法准备屏幕。".into()),
+                    _ => {
+                        let msg = match detail {
+                            Some(d) => format!("Host 无法准备屏幕：{d}"),
+                            None => "Host 无法准备屏幕。".to_string(),
+                        };
+                        return Err(msg.into());
+                    }
                 }
                 if permit.is_some() && error["retrySamePermit"].as_bool() != Some(true) {
                     return Err("主机正在使用或恢复桌面。请稍后重新连接。".into());
                 }
                 if attempt == 39 {
-                    return Err(if reason == "display_recovering" {
+                    let base = if reason == "display_recovering" {
                         "Host 仍在恢复屏幕，请稍后重试。"
                     } else {
                         "Host 仍有串流连接，请稍后重试。"
-                    }
-                    .into());
+                    };
+                    let msg = match detail {
+                        Some(d) => format!("{base}（{d}）"),
+                        None => base.to_string(),
+                    };
+                    return Err(msg.into());
                 }
                 let backoff = if attempt < 12 {
                     Duration::from_millis(120)

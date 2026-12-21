@@ -131,6 +131,8 @@ pub struct WireState {
     pub silent_start: bool,
     pub recover_windows: bool,
     pub session_guardian: bool,
+    #[serde(default = "default_true")]
+    pub auto_unlock_agent: bool,
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,

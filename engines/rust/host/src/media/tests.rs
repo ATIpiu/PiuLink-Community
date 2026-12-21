@@ -258,12 +258,40 @@ fn announce_failure_statuses_are_typed_and_keep_unsupported_at_461() {
         400
     );
     assert_eq!(
+        super::announce_failure_reason(&anyhow::Error::new(AnnounceFailure::BadRequest)),
+        "bad_request"
+    );
+    assert_eq!(
         super::announce_failure_code(&anyhow::Error::new(AnnounceFailure::Forbidden)),
         403
     );
     assert_eq!(
-        super::announce_failure_code(&anyhow::anyhow!("unsupported codec")),
+        super::announce_failure_reason(&anyhow::Error::new(AnnounceFailure::Forbidden)),
+        "encryption_required"
+    );
+    assert_eq!(
+        super::announce_failure_code(&anyhow::anyhow!("unsupported video codec (offer=1)")),
         461
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("unsupported video codec (offer=1)")),
+        "unsupported_codec"
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("unsupported 10-bit video mode (hdr=1)")),
+        "unsupported_hdr_10bit"
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("unsupported chroma sampling mode (chroma=1)")),
+        "unsupported_chroma_444"
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("unsupported audio channel count (channels=6)")),
+        "unsupported_audio_channels"
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("announced mode differs from launch")),
+        "launch_mode_mismatch"
     );
 }
 
