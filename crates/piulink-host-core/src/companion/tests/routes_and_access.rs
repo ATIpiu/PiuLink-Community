@@ -625,6 +625,46 @@ fn microphone_capability_get_post_and_input_status_return_structured_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+#[test]
+fn input_status_text_focus_probe_returns_active_boolean() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-textfocus-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da-textfocus.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "TextFocusClient", true)
+        .unwrap();
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth.clone())
+        .with_tls_identity(&host_id)
+        .with_text_focus_probe(|| true);
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
+            .unwrap();
+    let (st, probe) = send_mtls_http(
+        server.local_addr(),
+        &client_id,
+        "POST",
+        "/v1/displays/input-status",
+        Some(&serde_json::json!({
+            "sessionId": "66666666-6666-4666-8666-666666666666",
+            "action": "textFocus"
+        })),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(probe["active"], true);
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn file_transfer_pair_response_includes_transport_and_client_fields() {
     let dir = std::env::temp_dir().join(format!(
