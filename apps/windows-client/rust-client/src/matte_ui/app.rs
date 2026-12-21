@@ -16,6 +16,7 @@ use crate::matte_theme::NavDirection;
 use crate::settings::{self};
 
 use super::actions::*;
+use super::ai_drawer::*;
 use super::host_overview::*;
 use super::modals_connection::*;
 use super::modals_routes_auth::*;

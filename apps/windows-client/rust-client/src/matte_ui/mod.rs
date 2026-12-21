@@ -1,4 +1,5 @@
 mod actions;
+mod ai_drawer;
 mod app;
 mod app_events;
 mod home;
