@@ -47,6 +47,13 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::R
     String::from_utf8(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
 }
 
+fn extract_upstream_http_status(detail: &str) -> Option<u16> {
+    let marker = "failed with HTTP ";
+    let rest = detail.split_once(marker)?.1;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 pub(super) fn write_json_response<W: Write>(
     writer: &mut W,
     status: u16,
@@ -118,7 +125,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
             let _ = reader.read_exact(&mut drain);
         }
         return write_json_response(
-            reader.into_inner(),
+            &mut reader.into_inner(),
             403,
             &serde_json::json!({"error": "paired_tls_required"}),
         );
@@ -265,7 +272,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                 let allow_shared = !req.exclusive_display.unwrap_or(false) && !wants_managed_vdd;
                 if let Err(err) = ctx.arm_stream_launch(&request_id, fp, peer_ip) {
                     let detail = err.to_string();
-                    let status = if detail.contains("409") { 409 } else { 503 };
+                    let upstream = extract_upstream_http_status(&detail);
+                    let status = if upstream == Some(409) { 409 } else { 503 };
                     let code = if status == 409 {
                         "stream_active"
                     } else {
@@ -274,7 +282,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     return write_json_response(
                         reader.into_inner(),
                         status,
-                        &serde_json::json!({"error": code, "detail": detail}),
+                        &serde_json::json!({
+                            "error": code,
+                            "detail": detail,
+                            "upstreamStatus": upstream,
+                        }),
                     );
                 }
                 let joined_shared = match ctx.prepare_display_lease_shared(
@@ -287,18 +299,33 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                 ) {
                     Ok(joined) => joined,
                     Err(err) => {
+                        let _ = crate::stream_admin::abort_stream_prepared(
+                            host_fp,
+                            &request_id,
+                            fp,
+                        );
                         let detail = err.to_string();
-                        if detail.contains("409") {
+                        let upstream = extract_upstream_http_status(&detail);
+                        if upstream == Some(409) {
                             return write_json_response(
                                 reader.into_inner(),
                                 409,
-                                &serde_json::json!({"error": "stream_active", "retrySamePermit": true, "detail": detail}),
+                                &serde_json::json!({
+                                    "error": "stream_active",
+                                    "retrySamePermit": true,
+                                    "detail": detail,
+                                    "upstreamStatus": upstream,
+                                }),
                             );
                         }
                         return write_json_response(
                             reader.into_inner(),
                             503,
-                            &serde_json::json!({"error": "display_lease_prepare_failed", "detail": detail}),
+                            &serde_json::json!({
+                                "error": "display_lease_prepare_failed",
+                                "detail": detail,
+                                "upstreamStatus": upstream,
+                            }),
                         );
                     }
                 };
@@ -311,8 +338,14 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         mode_str.as_deref(),
                         true,
                     ) {
+                        let _ = crate::stream_admin::abort_stream_prepared(
+                            host_fp,
+                            &request_id,
+                            fp,
+                        );
                         let detail = err.to_string();
-                        let status = if detail.contains("409") { 409 } else { 503 };
+                        let upstream = extract_upstream_http_status(&detail);
+                        let status = if upstream == Some(409) { 409 } else { 503 };
                         let code = if status == 409 {
                             "stream_active"
                         } else {
@@ -321,7 +354,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         return write_json_response(
                             reader.into_inner(),
                             status,
-                            &serde_json::json!({"error": code, "detail": detail}),
+                            &serde_json::json!({
+                                "error": code,
+                                "detail": detail,
+                                "upstreamStatus": upstream,
+                            }),
                         );
                     }
                     let selected_display_id = ctx
@@ -433,7 +470,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     &request_id,
                                     fp,
                                 );
-                                let status = if detail.contains("400") || detail.contains("409") {
+                                let upstream = extract_upstream_http_status(&detail);
+                                let status = if matches!(upstream, Some(400 | 409)) {
                                     409
                                 } else {
                                     503
@@ -449,6 +487,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     &serde_json::json!({
                                         "error": code,
                                         "detail": detail,
+                                        "upstreamStatus": upstream,
                                         "reselectDisplay": status == 409,
                                     }),
                                 );
@@ -467,7 +506,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     fp,
                                 );
                                 let fb_detail = fallback_err.to_string();
-                                let status = if fb_detail.contains("409") { 409 } else { 503 };
+                                let upstream = extract_upstream_http_status(&fb_detail);
+                                let status = if upstream == Some(409) { 409 } else { 503 };
                                 let code = if status == 409 {
                                     "stream_active"
                                 } else {
@@ -479,6 +519,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     &serde_json::json!({
                                         "error": code,
                                         "detail": fb_detail,
+                                        "upstreamStatus": upstream,
                                     }),
                                 );
                             }
@@ -579,7 +620,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                     }
                                 }
                                 let detail = err.to_string();
-                                let status = if detail.contains("409") { 409 } else { 503 };
+                                let status =
+                                    extract_upstream_http_status(&detail).unwrap_or(503);
                                 return write_json_response(
                                     reader.into_inner(),
                                     status,
@@ -689,12 +731,102 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
         ("POST", "/v1/transfer/download") => {
             handle_transfer_download_route(reader, content_length, paired_tls)
         }
+        ("POST", "/v1/diagnostics/upload") => {
+            handle_joint_diagnostics_upload_route(reader, content_length, paired_tls)
+        }
         _ => write_json_response(
             reader.into_inner(),
             404,
             &serde_json::json!({"error": "not_found"}),
         ),
     }
+}
+
+fn handle_joint_diagnostics_upload_route<S: Read + Write>(
+    mut reader: BufReader<S>,
+    content_length: usize,
+    paired_tls: bool,
+) -> std::io::Result<()> {
+    if !paired_tls {
+        if content_length > 0 && content_length <= MAX_HTTP_BODY_BYTES {
+            let mut drain = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut drain);
+        }
+        return write_json_response(
+            &mut reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "paired_tls_required"}),
+        );
+    }
+    let body = if content_length > 0 && content_length <= 8192 {
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else {
+        Vec::new()
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let correlation_id = parsed
+        .get("correlationId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let client_platform = parsed
+        .get("clientPlatform")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let client_report_id = parsed
+        .get("clientReportId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&correlation_id)
+        .to_string();
+
+    let corr_bg = correlation_id.clone();
+    std::thread::Builder::new()
+        .name("piulink-host-joint-diag".into())
+        .spawn(move || {
+            let now_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let payload = serde_json::json!({
+                "schema": 1,
+                "platform": if cfg!(target_os = "windows") { "windows-host" } else if cfg!(target_os = "macos") { "macos-host" } else { "linux-host" },
+                "version": env!("CARGO_PKG_VERSION"),
+                "description": format!("joint-upload correlation={} client={} clientReport={}", corr_bg, client_platform, client_report_id),
+                "events": [{
+                    "time": now_sec,
+                    "code": "diag.snapshot",
+                    "level": "info",
+                    "detail": format!("joint_upload correlation={} client={} client_report={}", corr_bg, client_platform, client_report_id),
+                }],
+            })
+            .to_string();
+            let cfg = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(10)))
+                .http_status_as_error(false)
+                .build();
+            let agent = ureq::Agent::new_with_config(cfg);
+            let _ = agent
+                .post("https://47.93.41.226:8443/piulink/v1/diagnostics")
+                .header("Content-Type", "application/json")
+                .header("User-Agent", "PiuLink-Host-JointDiag")
+                .send(payload.as_str());
+        })
+        .ok();
+
+    write_json_response(
+        &mut reader.into_inner(),
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "accepted": true,
+            "correlationId": correlation_id,
+            "hostPlatform": if cfg!(target_os = "windows") { "windows-host" } else if cfg!(target_os = "macos") { "macos-host" } else { "linux-host" },
+        }),
+    )
 }
 
 impl CompanionContext {

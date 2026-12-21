@@ -603,6 +603,69 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 }
             }
         }
+        ("POST", "/v1/diagnostics/upload") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            let correlation_id = parsed
+                .get("correlationId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let client_platform = parsed
+                .get("clientPlatform")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let client_report_id = parsed
+                .get("clientReportId")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&correlation_id)
+                .to_string();
+            let corr_bg = correlation_id.clone();
+            std::thread::Builder::new()
+                .name("piulink-host-joint-diag".into())
+                .spawn(move || {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let payload = serde_json::json!({
+                        "schema": 1,
+                        "platform": "linux-host",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "description": format!("joint-upload correlation={} client={} clientReport={}", corr_bg, client_platform, client_report_id),
+                        "events": [{
+                            "time": now_sec,
+                            "code": "diag.snapshot",
+                            "level": "info",
+                            "detail": format!("joint_upload correlation={} client={} client_report={}", corr_bg, client_platform, client_report_id),
+                        }],
+                    })
+                    .to_string();
+                    let _ = std::process::Command::new("curl")
+                        .args([
+                            "-sS",
+                            "--max-time",
+                            "10",
+                            "-X",
+                            "POST",
+                            "-H",
+                            "Content-Type: application/json",
+                            "-d",
+                            &payload,
+                            "https://47.93.41.226:8443/piulink/v1/diagnostics",
+                        ])
+                        .status();
+                })
+                .ok();
+            let resp = serde_json::json!({
+                "ok": true,
+                "accepted": true,
+                "correlationId": correlation_id,
+                "hostPlatform": "linux-host",
+            });
+            write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+        }
         ("POST", "/v1/transfer/pair") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(&body);
             match parsed {

@@ -10,7 +10,10 @@ pub use companion::{
     parse_ready_response, CompanionInventory, CompanionReady, DisplayBounds, DisplayInfo,
     DisplayMode, DisplaySelectionRequest, Resolution,
 };
-pub use hud::{append_bounded_log_line, HudMode, HudSnapshot, DEFAULT_GLOBAL_LOG_MAX_BYTES};
+pub use hud::{
+    append_bounded_log_line, HudMode, HudSnapshot, JointUploadSignal,
+    DEFAULT_GLOBAL_LOG_MAX_BYTES, JOINT_DIAGNOSTICS_UPLOAD_PATH,
+};
 pub use prefs::{AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref};
 pub use registry::{ComputerRecord, ComputerRegistry, ComputerState, PairState};
 pub use wol::{build_wol_packet, parse_mac_address, send_wol, DEFAULT_WOL_PORT, WOL_PACKET_LEN};

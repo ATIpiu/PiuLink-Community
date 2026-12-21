@@ -23,6 +23,26 @@ use serde::{Deserialize, Serialize};
 /// Default hard cap for a single global log file (4 MiB).
 pub const DEFAULT_GLOBAL_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Companion mTLS endpoint for joint (client + host) diagnostic log upload.
+pub const JOINT_DIAGNOSTICS_UPLOAD_PATH: &str = "/v1/diagnostics/upload";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JointUploadSignal {
+    pub correlation_id: String,
+    pub client_platform: String,
+    #[serde(default)]
+    pub client_report_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl JointUploadSignal {
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HudMode {
@@ -91,7 +111,14 @@ pub struct HudSnapshot {
     pub target_bitrate_mbps: f32,
     pub rtt_ms: u32,
     pub rtt_variance_ms: u32,
+    /// Host GPU capture + encode latency in milliseconds (from stream header `host_latency_100us`).
+    #[serde(default)]
+    pub host_encode_ms: f32,
+    /// Client hardware/software decode latency in milliseconds.
     pub avg_decode_ms: f32,
+    /// Client receive-to-decode queue / render latency in milliseconds.
+    #[serde(default)]
+    pub queue_render_ms: f32,
     pub dropped_frames: u64,
     pub total_frames: u64,
     pub route: String,
@@ -105,6 +132,14 @@ impl HudSnapshot {
         } else {
             (self.dropped_frames as f32 * 100.0) / (self.total_frames as f32)
         }
+    }
+
+    /// Estimated one-way end-to-end latency (RTT/2 + host encode + client decode + queue/render).
+    pub fn estimated_e2e_ms(&self) -> f32 {
+        (self.rtt_ms as f32 * 0.5)
+            + self.host_encode_ms.max(0.0)
+            + self.avg_decode_ms.max(0.0)
+            + self.queue_render_ms.max(0.0)
     }
 
     /// Compact 1-2 line summary for Simple HUD mode.
@@ -129,7 +164,7 @@ impl HudSnapshot {
 
     /// Rich multi-line telemetry for Detailed (Advanced) HUD mode.
     pub fn format_detailed(&self) -> String {
-        let mut lines = Vec::with_capacity(6);
+        let mut lines = Vec::with_capacity(7);
         let codec = if self.codec.is_empty() {
             "Auto"
         } else {
@@ -150,22 +185,36 @@ impl HudSnapshot {
         ));
         if self.target_bitrate_mbps > 0.0 {
             lines.push(format!(
-                "码率: {:.2} / {:.1} Mbps · 解码 {:.2} ms",
-                self.bitrate_mbps, self.target_bitrate_mbps, self.avg_decode_ms
+                "码率: {:.2} / {:.1} Mbps · 丢帧 {}/{} ({:.2}%)",
+                self.bitrate_mbps,
+                self.target_bitrate_mbps,
+                self.dropped_frames,
+                self.total_frames,
+                self.drop_pct()
             ));
         } else {
             lines.push(format!(
-                "码率: {:.2} Mbps · 解码 {:.2} ms",
-                self.bitrate_mbps, self.avg_decode_ms
+                "码率: {:.2} Mbps · 丢帧 {}/{} ({:.2}%)",
+                self.bitrate_mbps,
+                self.dropped_frames,
+                self.total_frames,
+                self.drop_pct()
             ));
         }
+        let host_enc = if self.host_encode_ms > 0.0 {
+            format!("{:.1} ms", self.host_encode_ms)
+        } else {
+            "—".to_string()
+        };
         lines.push(format!(
-            "网络: RTT {} ms (±{} ms) · 丢帧 {}/{} ({:.2}%)",
+            "耗时: 主机编码 {} · 客户端解码 {:.2} ms · 排队 {:.1} ms",
+            host_enc, self.avg_decode_ms, self.queue_render_ms
+        ));
+        lines.push(format!(
+            "网络: RTT {} ms (±{} ms) · 端到端估算 {:.1} ms",
             self.rtt_ms,
             self.rtt_variance_ms,
-            self.dropped_frames,
-            self.total_frames,
-            self.drop_pct()
+            self.estimated_e2e_ms()
         ));
         let mut tail = Vec::new();
         if !self.route.is_empty() {
@@ -206,7 +255,10 @@ impl HudSnapshot {
             "target_bitrate_mbps": (self.target_bitrate_mbps * 10.0).round() / 10.0,
             "rtt_ms": self.rtt_ms,
             "rtt_variance_ms": self.rtt_variance_ms,
+            "host_encode_ms": (self.host_encode_ms * 100.0).round() / 100.0,
             "avg_decode_ms": (self.avg_decode_ms * 100.0).round() / 100.0,
+            "queue_render_ms": (self.queue_render_ms * 100.0).round() / 100.0,
+            "estimated_e2e_ms": (self.estimated_e2e_ms() * 10.0).round() / 10.0,
             "dropped_frames": self.dropped_frames,
             "total_frames": self.total_frames,
             "drop_pct": (self.drop_pct() * 100.0).round() / 100.0,

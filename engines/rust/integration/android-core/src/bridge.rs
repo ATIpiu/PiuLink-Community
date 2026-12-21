@@ -49,9 +49,9 @@ impl VideoSink for SharedNdkVideoSink {
         unit_type: i32,
         _frame_number: i32,
         frame_type: i32,
-        _host_latency_100us: u16,
-        _receive_time_ms: i64,
-        _enqueue_time_ms: i64,
+        host_latency_100us: u16,
+        receive_time_ms: i64,
+        enqueue_time_ms: i64,
     ) -> i32 {
         // Moonlight unit_type: 1=SPS, 2=PPS, 3=VPS -> AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG (2)
         // frame_type: 2=IDR -> AMEDIACODEC_BUFFER_FLAG_KEY_FRAME (1)
@@ -65,6 +65,14 @@ impl VideoSink for SharedNdkVideoSink {
         let pts_us = self.start_instant.elapsed().as_micros() as u64;
         let t0 = std::time::Instant::now();
         let is_video_frame = unit_type == 0;
+        let queue_ms = if enqueue_time_ms >= receive_time_ms && receive_time_ms > 0 {
+            (enqueue_time_ms - receive_time_ms).min(500) as u64
+        } else {
+            0
+        };
+        if is_video_frame {
+            note_ndk_host_and_queue(host_latency_100us, queue_ms);
+        }
         // Dedicated `piulink-ndk-out` thread drains decoded frames asynchronously with zero
         // lock contention against this input thread.
         match self.decoder.queue_nalu(data, pts_us, flags, 12_000) {
@@ -139,12 +147,18 @@ struct NdkTelemetryState {
     win_bytes: u64,
     win_decode_us: u64,
     win_decode_samples: u64,
+    win_host_encode_100us: u64,
+    win_host_encode_samples: u64,
+    win_queue_ms: u64,
+    win_queue_samples: u64,
     total_frames: u64,
     dropped_frames: u64,
     last_recv_fps: f32,
     last_rendered_fps: f32,
     last_bitrate_mbps: f32,
     last_avg_decode_ms: f32,
+    last_host_encode_ms: f32,
+    last_queue_ms: f32,
 }
 
 impl NdkTelemetryState {
@@ -159,12 +173,18 @@ impl NdkTelemetryState {
             win_bytes: 0,
             win_decode_us: 0,
             win_decode_samples: 0,
+            win_host_encode_100us: 0,
+            win_host_encode_samples: 0,
+            win_queue_ms: 0,
+            win_queue_samples: 0,
             total_frames: 0,
             dropped_frames: 0,
             last_recv_fps: 0.0,
             last_rendered_fps: 0.0,
             last_bitrate_mbps: 0.0,
             last_avg_decode_ms: 0.0,
+            last_host_encode_ms: 0.0,
+            last_queue_ms: 0.0,
         }
     }
 
@@ -186,12 +206,23 @@ impl NdkTelemetryState {
             } else {
                 0.0
             };
+            if self.win_host_encode_samples > 0 {
+                self.last_host_encode_ms =
+                    (self.win_host_encode_100us as f32 / self.win_host_encode_samples as f32) / 10.0;
+            }
+            if self.win_queue_samples > 0 {
+                self.last_queue_ms = self.win_queue_ms as f32 / self.win_queue_samples as f32;
+            }
             self.window_start = std::time::Instant::now();
             self.win_recv_frames = 0;
             self.win_rendered_frames = 0;
             self.win_bytes = 0;
             self.win_decode_us = 0;
             self.win_decode_samples = 0;
+            self.win_host_encode_100us = 0;
+            self.win_host_encode_samples = 0;
+            self.win_queue_ms = 0;
+            self.win_queue_samples = 0;
         }
     }
 }
@@ -210,6 +241,19 @@ fn codec_label_from_video_format(video_format: i32) -> &'static str {
     } else {
         "H.264"
     }
+}
+
+#[allow(dead_code)]
+fn note_ndk_host_and_queue(host_latency_100us: u16, queue_ms: u64) {
+    let mut st = ndk_telemetry().lock().unwrap_or_else(|e| e.into_inner());
+    if host_latency_100us > 0 {
+        st.win_host_encode_100us = st
+            .win_host_encode_100us
+            .saturating_add(host_latency_100us as u64);
+        st.win_host_encode_samples += 1;
+    }
+    st.win_queue_ms = st.win_queue_ms.saturating_add(queue_ms);
+    st.win_queue_samples += 1;
 }
 
 #[allow(dead_code)]
@@ -267,7 +311,9 @@ pub fn build_hud_snapshot(
         target_bitrate_mbps: target_bitrate_kbps as f32 / 1000.0,
         rtt_ms,
         rtt_variance_ms,
+        host_encode_ms: st.last_host_encode_ms,
         avg_decode_ms: st.last_avg_decode_ms,
+        queue_render_ms: st.last_queue_ms,
         dropped_frames: st.dropped_frames,
         total_frames: st.total_frames,
         route,
