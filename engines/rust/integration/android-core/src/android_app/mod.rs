@@ -7,6 +7,7 @@
 pub mod discovery;
 pub mod gamestream;
 pub mod identity;
+pub mod policies;
 pub mod storage;
 
 use std::path::PathBuf;
@@ -50,6 +51,45 @@ impl AndroidAppEngine {
 
     fn invoke_inner(&self, method: &str, params: &Value) -> anyhow::Result<Value> {
         match method {
+            "getMatteThemeCss" => Ok(json!({
+                "css": piulink_matte_ui::full_theme_css(),
+            })),
+
+            "evalPreferAv1" => {
+                let host = params.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                let width = params.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let height = params.get("height").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let metered = params
+                    .get("meteredNetwork")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(json!({
+                    "preferAv1": policies::prefer_av1(host, width, height, metered),
+                    "isTailscale": policies::is_tailscale_address(host),
+                }))
+            }
+
+            "evalPhysicalMode" => {
+                let route = params.get("route").and_then(|v| v.as_str()).unwrap_or("local");
+                let width = params.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let height = params.get("height").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let fps = params.get("fps").and_then(|v| v.as_i64()).unwrap_or(60) as i32;
+                let automatic = params
+                    .get("automatic")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let pref = params
+                    .get("preference")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("balanced");
+                let save_data = params
+                    .get("saveData")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mode = policies::physical_mode(route, width, height, fps, automatic, pref, save_data);
+                Ok(serde_json::to_value(mode)?)
+            }
+
             "getIdentity" => Ok(json!({
                 "uniqueId": self.identity.unique_id,
                 "fingerprint": self.identity.fingerprint_sha256,
