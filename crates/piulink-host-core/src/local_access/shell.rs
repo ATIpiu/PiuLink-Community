@@ -35,7 +35,7 @@ pub const AUTOSTART_VALUE_NAME: &str = "PiuLinkHost";
 #[cfg(windows)]
 const AUTOSTART_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-pub(super) fn autostart_command_line() -> String {
+pub fn autostart_command_line() -> String {
     match std::env::current_exe() {
         Ok(exe) => format!("\"{}\" --silent", exe.display()),
         Err(_) => "PiuLink.Host.exe --silent".to_string(),

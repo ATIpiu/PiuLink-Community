@@ -108,6 +108,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                 }
                 "recoverWindows" => update_host_prefs(|hp| hp.recover_windows = *value)?,
                 "sessionGuardian" => update_host_prefs(|hp| hp.session_guardian = *value)?,
+                "autoUnlockEnabled" => update_host_prefs(|hp| hp.auto_unlock_enabled = *value)?,
                 "exclusiveDisplay" => update_host_prefs(|hp| hp.exclusive_display = *value)?,
                 "smartDisplay" => update_host_prefs(|hp| {
                     hp.smart_display = *value;
@@ -333,7 +334,11 @@ fn build_state() -> State {
         auto_start: host_prefs.auto_start || is_registry_autostart_enabled(),
         silent_start: load_tray_prefs().silent_start,
         recover_windows: host_prefs.recover_windows,
+        exclusive_display: host_prefs.exclusive_display,
+        smart_display: host_prefs.smart_display,
+        static_low_hz: host_prefs.static_low_hz,
         session_guardian: host_prefs.session_guardian,
+        auto_unlock_enabled: host_prefs.auto_unlock_enabled,
         vdd_installed: vdev.vdd_installed,
         vdd_enabled: vdev.vdd_enabled,
         vdd_status: vdev.vdd_status,

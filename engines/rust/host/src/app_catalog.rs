@@ -217,6 +217,22 @@ impl Catalog {
         })
     }
 
+    pub fn auto_unlock_enabled(&self) -> bool {
+        #[derive(Deserialize)]
+        struct HostPreferences {
+            #[serde(default = "default_true", rename = "autoUnlockEnabled")]
+            auto_unlock_enabled: bool,
+        }
+        fn default_true() -> bool {
+            true
+        }
+        let path = self.path.with_file_name("host-prefs.json");
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HostPreferences>(&bytes).ok())
+            .map_or(true, |prefs| prefs.auto_unlock_enabled)
+    }
+
     pub fn current_video(&self) -> Arc<crate::engine_config::VideoSettings> {
         let mut cached = self.video_cache.lock().unwrap();
         let config_path = self.path.with_file_name("host.conf");
@@ -624,6 +640,27 @@ mod tests {
             .plan
             .prep
             .is_empty());
+    }
+
+    #[test]
+    fn auto_unlock_enabled_reads_live_host_preferences_and_defaults_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = temp.path().join("engine");
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&engine).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let catalog = Catalog::open(&profile, engine, false).unwrap();
+        assert!(catalog.auto_unlock_enabled());
+
+        let prefs = profile.join("host-prefs.json");
+        fs::write(&prefs, r#"{"autoUnlockEnabled":false}"#).unwrap();
+        assert!(!catalog.auto_unlock_enabled());
+        fs::write(&prefs, r#"{"autoUnlockEnabled":true}"#).unwrap();
+        assert!(catalog.auto_unlock_enabled());
+        fs::write(&prefs, r#"{"sessionGuardian":false}"#).unwrap();
+        assert!(catalog.auto_unlock_enabled());
+        fs::remove_file(&prefs).unwrap();
+        assert!(catalog.auto_unlock_enabled());
     }
 
     #[test]
