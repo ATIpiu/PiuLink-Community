@@ -1,8 +1,13 @@
-# PiuLink macOS 整合版（预览）
+# PiuLink macOS 纯 Rust 整合版（`0.1.48`）
 
-同一个 PiuLink.app 可将这台 Mac 作为串流主机，也可连接其他设备。两个角色可独立使用。
+同一个纯 Rust `PiuLink.app` 可将这台 Mac 作为串流主机，也可连接其他设备（零 .NET / Avalonia / Qt / SDL2 / OpenSSL / FFmpeg 依赖）。两个角色可独立使用。
 
-可连接 Windows 和 Linux Host，支持邀请链接 P2P 打洞。粘贴 Host 的完整邀请会自动选择相应打洞服务；在首页「添加电脑」也可选择「用邀请链接打洞」。支持保存主机、设备授权、应用列表、窗口或全屏串流。重新打开时会选中最近连接的主机，恢复它的串流设置和上次使用的应用，可直接开始串流。点「刷新应用」可获取主机当前发布的列表。Linux 客户端与 Mac 共用这个界面。
+- **主界面外壳**：`PiuLink.app/Contents/MacOS/piulink-mac`（`engines/rust/apple-app`，原生 Cocoa + WKWebView Matte UI）
+- **纯 Rust 串流播放器**：`PiuLink.app/Contents/Helpers/PiuLinkStream.app/Contents/MacOS/PiuLinkStream`（`engines/rust/integration/macos-player`，VideoToolbox + CoreAudio + Cocoa）
+- **纯 Rust 被控端主机**：`PiuLink.app/Contents/Helpers/PiuLinkHost.app/Contents/MacOS/PiuLinkHost`（`engines/rust/integration/macos-host`，ScreenCaptureKit + VideoToolbox + SVT-AV1 + CoreAudio）
+- **P2P 打洞助手**：`PiuLink.app/Contents/Helpers/piulink-direct`（`engines/rust/tunnel`）
+
+可连接 Windows、Linux 与 macOS Host，支持邀请链接 P2P 打洞、Companion mTLS 双向文件传输、串流内快捷组合键、自定义分辨率/自适应客户端分辨率（`match_client`）、**3 态性能 HUD（关 / 简单 / 详细，开启详细自动记录日志，关闭即停，全局 4 MiB 滚动上限）** 与 **双端联合诊断日志上传（`POST /v1/diagnostics/upload`）**。
 
 ## 将这台 Mac 作为 Host
 
@@ -25,10 +30,10 @@ Host 使用 Rust 处理配对、串流会话和封包，使用 ScreenCaptureKit 
 同一个应用内的命令行入口可在桌面锁屏时运行。自检和探测读取状态，无需启动主机或修改配对。
 
 ```sh
-/Applications/PiuLink.app/Contents/MacOS/PiuLink.Mac --check --json
-/Applications/PiuLink.app/Contents/MacOS/PiuLink.Mac --probe 192.168.1.8
-/Applications/PiuLink.app/Contents/MacOS/PiuLink.Mac --ports
-/Applications/PiuLink.app/Contents/MacOS/PiuLink.Mac --set-port 45691
+/Applications/PiuLink.app/Contents/MacOS/piulink-mac --check --json
+/Applications/PiuLink.app/Contents/MacOS/piulink-mac --probe 192.168.1.8
+/Applications/PiuLink.app/Contents/MacOS/piulink-mac --ports
+/Applications/PiuLink.app/Contents/MacOS/piulink-mac --set-port 45691
 ```
 
 `--probe` 对未指定端口的地址依次检查 48989 和 47989，并列出 HTTP、HTTPS、RTSP 和伴随服务的探测结果。`--set-port default` 恢复默认端口，保存后在下次启动主机时应用。
@@ -75,22 +80,18 @@ Mac Host 同时监听 IPv4 和 IPv6。另一台 Mac 可以通过「我的设备 
 
 ## 将这台 Mac 作为 Client
 
-1. macOS 12 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）包。
-2. macOS 原生构建内置支持设备签名的 PiuLinkStream。仅含界面的交叉构建包需要在「串流引擎」里选择同版本的 PiuLinkStream 可执行文件。
-3. 解压，将 PiuLink.app 放到“应用程序”。打开「我的设备」，粘贴 Host 复制的直连邀请链接，或填写局域网 IP、Tailscale 地址。新主机默认使用 TCP 48989，旧主机可通过原有记录或明确填写 `地址:47989` 连接。在「我的设备」可单独编辑设备备注。保存后回到「连接」选择电脑和应用。
+1. macOS 12 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）整合包。
+2. 整合包内置纯 Rust `PiuLinkStream.app`（VideoToolbox 硬解 + CoreAudio 音频 + Cocoa 渲染），开箱即用，无需外部 Qt / FFmpeg 依赖。
+3. 解压，将 `PiuLink.app` 拖入「应用程序」。打开「我的设备」，粘贴 Host 复制的直连邀请链接，或填写局域网 IP、Tailscale 地址。新主机默认使用 TCP `48989`，旧主机可通过原有记录或明确填写 `地址:47989` 连接。在「我的设备」可单独编辑设备备注。保存后回到「连接」选择电脑和应用。
 4. 首次 IP 直连时，与电脑主人核对主机首页的标识。核对后可输入连接密码，或点击「请求主机授权」，由电脑主人在 Host 的「远程连接请求」中确认。只有选择信任的设备可以在后续连接时免密。
-5. 「串流设置」可保存所选电脑的画面、音频和输入偏好。配对后可读取 Host 的屏幕列表并为下次连接选屏。Host 和引擎必须支持对应功能。
-6. 选择已配对的 PiuLink Host，点击「发送文件到所选电脑」并确认发送。可使用局域网或已连接且支持文件传输的 P2P 邀请。主机使用已有配对授权接收文件。接收端保存到「下载 → PiuLink」后，发送窗口会显示已确认的文件数。
-   点「发送文件夹」可向支持目录接收的 Host 发送完整文件夹。此功能也使用已有配对和接收确认。
-7. 在「我的设备 → 远程唤醒」选择电脑，从已配对主机读取或手动保存网卡 MAC 地址，再点击「发送唤醒包」。电脑和网卡需支持远程唤醒。
-
-随包接收器默认对通过配对证书验证的局域网 PiuLink 主机使用共享 Rust 引擎，支持 H.264 或 HEVC SDR 和立体声。其他串流模式使用兼容引擎。可在「串流设置」中对每台主机关闭共享 Rust 引擎。
-
-随包接收器收到首个由 VideoToolbox 解码的 H.264 或 HEVC 帧后，若 Host 提供会话画面控制，「远程控制」会显示「调整当前串流画面」。可在此读取当前模式并统一调整分辨率与帧率。
+5. 「串流设置」可保存所选电脑的画面（含 `match_client` 自适应客户端分辨率）、音频和输入偏好。配对后可读取 Host 的屏幕列表并为下次连接选屏。
+6. 串流内提供顶部悬浮控制栏：支持「调整当前串流画面」、「快捷组合键」（`Ctrl+Alt+Del`、`Win+L`、`Alt+Tab`、`Ctrl+Shift+Esc`、`Win+D` 及自定义快捷键）、「隐私屏（隐藏被控端）」、**双向文件传输**（通过 Companion mTLS 上传文件或浏览主机目录下载）、**麦克风采集回传**（`PiuLinkMicrophoneCapture` → `/v1/microphone`）与 **3 态性能 HUD**（`关闭 → 简单 → 详细`，详细模式展示主机编码耗时、客户端解码耗时、排队/渲染耗时、端到端估算延迟、RTT 抖动与丢帧率，并自动每秒记录诊断日志，关闭即停，全局上限 4 MiB 滚动覆盖）。
+7. 在应用设置/诊断页上传脱敏诊断摘要时，若被控主机在线且已配对，客户端会自动通过 `POST /v1/diagnostics/upload` 发送轻量信号触发双端联合上传，生成同一关联编号的回执。
+8. 在「我的设备 → 远程唤醒」选择电脑，从已配对主机读取或手动保存网卡 MAC 地址，再点击「发送唤醒包」。电脑和网卡需支持远程唤醒。
 
 「我的设备 → 发现设备」会查找局域网中的 Bonjour 串流主机，并核对主机返回的服务信息。macOS 请求本地网络权限时，可在「系统设置 → 隐私与安全性 → 本地网络」查看 PiuLink 的权限。[Apple 本地网络隐私说明](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
 
-主机列表保存于 `~/Library/Application Support/PiuLink/hosts.json`。配对凭据由 Moonlight 管理。窗口关闭不会强制终止已运行的串流。配对等待最多 120 秒，应用列表等待最多 20 秒；失败后可重试。保存文件损坏时会禁止覆盖，需修复该文件后重新启动。
+主机列表与配置保存于 `~/Library/Application Support/PiuLink/`。窗口关闭不会强制终止已运行的串流。配对等待最多 120 秒，应用列表等待最多 20 秒；失败后可重试。保存文件损坏时会禁止覆盖，需修复该文件后重新启动。
 
 ## 构建与发布状态
 
@@ -98,11 +99,13 @@ Mac Host 同时监听 IPv4 和 IPv6。另一台 Mac 可以通过「我的设备 
 python3 apps/macos-client/installers/build-bundle.py ./artifacts/mac-build --runtime osx-arm64
 ```
 
-原生整合包需要 .NET 8 SDK、Rust、macOS Swift 工具链及 zstd（命令行工具或 Python 的 zstandard 模块）。构建会下载并核对固定版本的 SVT-AV1 包。省略 `--runtime` 会构建 Apple Silicon 和 Intel 两种整合包，需安装 Rust 的 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标。从固定 Moonlight Qt 源码重建 Client 还需要 Xcode、Qt 的 qmake 与 macdeployqt。已有包含相应 Rust 模块的 PiuLinkStream.app 可通过 `--receiver-bundle` 重用。
+默认构建纯 Rust 整合包（`--pure-rust` 与 `--preview-virtual-displays` 均默认开启），仅需 **Rust 工具链、macOS Xcode/Swift 工具链与 zstd**（零 .NET / Avalonia / Qt 依赖）。构建会自动下载并核对固定版本的 SVT-AV1 包。省略 `--runtime` 会同时构建 `osx-arm64`（Apple Silicon）与 `osx-x64`（Intel）两种整合包，需安装 Rust 的 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标。
 
-重用接收器时，可通过 `--opus-archive <Moonlight Qt 检出>/libs/mac/lib/libopus.a` 加入 Host 环绕声编码器。该静态库需要包含所构建的架构。
-
-若默认 SDK 已移除 Qt 6.7.3 使用的 AGL 框架，构建时可将 `SDKROOT` 指向已安装的兼容 macOS SDK，例如 macOS 15.4 SDK。
+常用可选参数：
+- `--sign-identity <签名身份>` / `--hardened-runtime`：使用 Apple Development 或 Developer ID 证书签名并开启 Hardened Runtime（免重配 TCC 权限的本地迭代方式见 [macOS 本地编译与免重配安装指南](../../docs/MACOS_LOCAL_INSTALL.md)）。
+- `--no-virtual-displays`：不包含虚拟屏幕助手。
+- `--app-store`：构建仅含控制端的 Mac App Store 沙盒包（移除 `PiuLinkHost.app` 与应用内更新器）。
+- `--host-gamepad-profile <配置文件>`：打包带 `com.apple.developer.hid.virtual.device` 授权的 Host 虚拟手柄支持。
 
 在 Mac 图形会话中可用随包的两个引擎做同机回环，验证设备授权、音视频传输和设备管理。测试使用临时主机配置，仅绑定到回环地址。运行前请停止正在监听默认端口的 Host。
 
@@ -110,7 +113,7 @@ python3 apps/macos-client/installers/build-bundle.py ./artifacts/mac-build --run
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app
 ```
 
-锁屏时，桌面应用会等待可用的显示器再初始化界面。可以先运行 `PiuLink.app/Contents/MacOS/PiuLink.Mac --probe-host <主机地址>`，使用已有配对读取主机应用列表并输出 JSON。
+锁屏时，桌面应用会等待可用的显示器再初始化界面。可以先运行 `PiuLink.app/Contents/MacOS/piulink-mac --probe-host <主机地址>`，使用已有配对读取主机应用列表并输出 JSON。
 
 无活动显示器时，可用构建后的整合包运行同机回环。测试用 Swift 工具链生成画面，通过随包的 Host 和 Client 验证设备授权、应用列表、实际解码和认证后的测试鼠标事件。`--verify-audio` 还会核对 Opus 解码后的左右声道测试音。测试使用随机的本机回环端口、临时配置和内存输入输出，不移动系统鼠标，也不播放测试音。
 
@@ -160,10 +163,8 @@ cargo test --locked --manifest-path engines/rust/integration/macos-host/Cargo.to
 
 打包参考：[Avalonia macOS 部署文档](https://docs.avaloniaui.net/docs/deployment/macos)。
 
-## 依赖
+## 架构与依赖
 
-- Avalonia 11.3.19（MIT）及其 NuGet 传递依赖，包括 SkiaSharp；准确版本见源码目录 `src/PiuLink.Mac/packages.lock.json`。
-- .NET 8 runtime（MIT）随 self-contained 包分发。
-- macOS 本机打包的串流引擎基于 Moonlight Qt（GPLv3）。
-
-设备授权原生扩展位于 `packages/client-core/qt-access`。在含递归子模块的 Moonlight Qt v6.2.0 检出上运行 `python3 packages/client-core/qt-access/prepare.py <moonlight-qt 源码目录>`，再依照该版本的 macOS 构建说明编译。原生包在 Qt 无法签名时使用内置的 Secure Enclave 助手。助手把只能由本机 Secure Enclave 恢复的加密密钥材料存入钥匙串。
+- **纯 Rust 统一栈**：`piulink-mac`（`engines/rust/apple-app`）、`PiuLinkStream`（`engines/rust/integration/macos-player`）、`PiuLinkHost`（`engines/rust/integration/macos-host`）、`piulink-direct`（`engines/rust/tunnel`），彻底移除历史 `.NET 8 / Avalonia / SkiaSharp / Moonlight Qt` 依赖。
+- **系统原生框架**：macOS Cocoa、WKWebView、ScreenCaptureKit、VideoToolbox、CoreAudio、Security / Secure Enclave。
+- **可选软件编码库**：固定版本 `libSvtAv1Enc.dylib`（供 Host AV1 CPU 软编使用）。

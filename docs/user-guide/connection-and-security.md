@@ -13,10 +13,10 @@
 | 控制流（Control / ENet） | `48999` | UDP（`基础端口 + 10`） | 键鼠、手柄与控制信令 |
 | 音频流（Audio） | `49000` | UDP（`基础端口 + 11`） | 音频与环绕声 |
 | RTSP 握手 | `49010` | TCP / UDP（`基础端口 + 21`） | 串流会话协商 |
-| 伴随安全通道（Companion） | `48011` | **TCP mTLS（固定）** | 设备授权、显示伴随、持久化终端（`/v1/terminal`）、状态同步 |
+| 伴随安全通道（Companion） | `48011` | **TCP mTLS（固定）** | 设备授权、显示伴随、持久化终端（`/v1/terminal`）、状态同步、**双端联合诊断触发（`POST /v1/diagnostics/upload`）** |
 | 文件传输（File Transfer） | `48012` | **TCP mTLS（固定）** | 双向文件/文件夹传输（隧道侧反向文件接收常量为 `48013`） |
 
-- **局域网发现**：通过 mDNS / DNS-SD 发布 `_nvstream._tcp.local`（Windows 经 `dnsapi.dll`，macOS 经 Bonjour，Android 经 jMDNS + MulticastLock）。
+- **局域网发现**：通过 mDNS / DNS-SD 发布 `_nvstream._tcp.local`（Windows 经 `dnsapi.dll`，macOS 经 Bonjour，Android 经纯 Rust `android-core` mDNS + MulticastLock）。
 - **网络唤醒（WoL）魔术包端口集**：`[7, 9, 47009, 48998, 48999, 49000, 49002, 49010]`。
 
 ---

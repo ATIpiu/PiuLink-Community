@@ -1,23 +1,24 @@
 # 串流控制、进阶功能与各端设置全表
 
-> **说明**：所有设置项、默认值与状态标签均基于 PiuLink 最新主线源码（`d880f639 / 384e489b`）逐端实证整理。  
+> **说明**：所有设置项、默认值与状态标签均基于 PiuLink 最新全端纯 Rust 源码（`554f6afc / 9dc53630`）逐端实证整理。  
 > 状态标签：`✅ 正式支持` · `🧪 公开预览` · `⚠️ 部分支持/有限制` · `🚧 占位/未实装` · `❌ 暂不支持`
 
 ---
 
 ## 一、全端核心能力对比矩阵
 
-| 功能维度 | Windows (`0.2.329`) | macOS (`0.1.48`) | Linux (`0.2.10`) | Android (`0.3.410`) | iOS (`0.1.30` 预览) | HarmonyOS (`0.1.28` 预览) |
+| 功能维度 | Windows (`0.2.329`) | macOS (`0.1.48`) | Linux (`0.2.12`) | Android (`0.3.412`) | iOS (`0.1.30` 预览) | HarmonyOS (`0.1.28` 预览) |
 | --- | --- | --- | --- | --- | --- | --- |
-| **被控端 Host** | ✅ 正式支持（`PiuLinkRustStream`） | ✅ 支持（macOS 13+） | ✅ 支持（`desktop`/`niri`/`headless`） | ❌ 纯控制端 | ❌ 纯控制端 | ❌ 纯控制端 |
-| **硬件解码 / 编码** | ✅ NVENC / AMF / QSV / 软编；控制端原生 D3D11VA HEVC RExt 4:4:4（免付费 HEVC 扩展） | ✅ VideoToolbox（H.264/HEVC/4:4:4/15+ Apple Silicon HDR）+ SVT-AV1 CPU 软编 | ✅ VA-API 硬解（需 `/dev/dri/renderD128`） | ✅ MediaCodec（H.264/HEVC/AV1） | ✅ VideoToolbox + 共享 Rust 引擎优先（SDR H.264/HEVC） | ✅ 系统硬解（真机待验）+ 超分/SDR→HDR |
-| **虚拟屏 / 超级屏** | ✅ MttVDD（支持独占、窗口迁移、DP 唤醒恢复、10Hz 降载） | 🧪 预览包最多 4 块（30–120Hz，≤4K） | ⚠️ 仅 `headless` 无头分辨率（无热插拔 UI） | ✅ 支持超级屏（平板支持「超级屏优先竖屏 1440×2160」选项，默认关闭） | ✅ 支持智能超级屏 | ✅ 支持超级屏切换 |
-| **远端麦克风回传** | ✅ PiuLinkMic（WASAPI / USB-IP） | ✅ Host 需装 **BlackHole 2ch** | ✅ `pactl` 虚拟源（16kHz mono） | ✅ 正式支持（Host/USB-IP/WASAPI） | 🧪 已实现（待真机验收） | 🧪 已实现（USB-IP / Opus，待真机验收） |
-| **文件互传（TCP `48012`）** | ✅ 双向 + **虚拟文件跨屏延迟拖拽**（OLE 8 MiB 滑动窗口） | ✅ 双向（单文件 2 GiB / 文件夹 16 GiB） | 🚧 Client 仅本地队列/SHA-256，**尚未打通 `48012` 发送** | ✅ 完整双向（含系统分享发送 + 后台接收） | ⚠️ **仅单向发送**（无后台接收） | 🚧 仅支持发文本到主机剪贴板（选文件为本地记录桩） |
-| **远程终端** | ✅ 内置 `piulink-terminal-v1`（ConPTY）+ OpenSSH 密钥管理 | ⚠️ 依赖系统/SSH 管理 | ✅ Client 内置 SSH 管理 + Host 公钥审批 | ✅ 内置持久化终端（`piulink-terminal-v1`）+ SSH（JSch+tmux） | ⚠️ 仅唤起外部 `ssh://` App | ⚠️ 仅查 `/v1/ssh` 状态并复制命令 |
+| **被控端 Host** | ✅ 正式支持（`PiuLinkRustStream`） | ✅ 支持（macOS 13+，纯 Rust `PiuLinkHost`） | ✅ 支持（`desktop`/`niri`/`headless`） | ❌ 纯控制端 | ❌ 纯控制端 | ❌ 纯控制端 |
+| **硬件解码 / 编码** | ✅ NVENC / AMF / QSV / 软编；控制端原生 D3D11VA HEVC RExt 4:4:4（免付费 HEVC 扩展） | ✅ 纯 Rust `PiuLinkStream` VideoToolbox（H.264/HEVC/4:4:4/15+ Apple Silicon HDR）+ SVT-AV1 CPU 软编 | ✅ VA-API 硬解（需 `/dev/dri/renderD128`） | ✅ 纯 Rust NDK `AMediaCodec` 异步低延迟硬解（H.264/HEVC/AV1）+ 无锁 SPSC AAudio | ✅ VideoToolbox + 共享 Rust 引擎优先（SDR H.264/HEVC） | ✅ 系统硬解（真机待验）+ 超分/SDR→HDR |
+| **虚拟屏 / 超级屏** | ✅ MttVDD（支持独占、窗口迁移、DP 唤醒恢复、10Hz 降载） | 🧪 默认构建含虚拟屏助手（最多 4 块，30–120Hz，≤4K） | ⚠️ 仅 `headless` 无头分辨率（无热插拔 UI） | ✅ 支持超级屏（平板支持「超级屏优先竖屏 1440×2160」选项，默认关闭） | ✅ 支持智能超级屏 | ✅ 支持超级屏切换 |
+| **远端麦克风回传** | ✅ PiuLinkMic（WASAPI / USB-IP） | ✅ Client `PiuLinkMicrophoneCapture` → `/v1/microphone`；Host 需装 **BlackHole 2ch** | ✅ `pactl` 虚拟源（16kHz mono） | ✅ 纯 Rust AAudio 采集回传（Host/USB-IP/WASAPI） | 🧪 已实现（待真机验收） | 🧪 已实现（WASAPI / USB-IP，待真机验收） |
+| **文件互传（Companion mTLS / `48012`）** | ✅ 双向 + **虚拟文件跨屏延迟拖拽**（OLE 8 MiB 滑动窗口） | ✅ 双向（单文件 2 GiB / 文件夹 16 GiB + 目录浏览下载） | ✅ 双向（Companion mTLS 上传 + 目录浏览下载） | ✅ 完整双向（纯 Rust `PIULINK1` mTLS + 系统分享 + 后台接收） | ✅ 双向（主界面与串流内上传 + 浏览主机目录下载） | ✅ 双向（主界面与串流内上传 + 浏览主机目录下载） |
+| **远程终端** | ✅ 内置 `piulink-terminal-v1`（ConPTY）+ OpenSSH 密钥管理 | ⚠️ 依赖系统/SSH 管理 | ✅ Client 内置 SSH 管理 + Host 公钥审批 | ✅ 全纯 Rust 持久化终端（`piulink-terminal-v1`）+ `russh` Ed25519 SSH（已移除 JSch） | ⚠️ 仅唤起外部 `ssh://` App | ⚠️ 仅查 `/v1/ssh` 状态并复制命令 |
 | **自定义多打洞服务器** | ✅ 正式支持 | ❌ 仅解析完整邀请 | ✅ 多行配置并发竞速 | ✅ `打洞服务器列表` | ❌ 无配置 UI | ❌ 硬编码双默认节点 |
-| **诊断回执上传（20 位 hex）** | ✅ 支持 + 导出 AI 诊断 Skill | ✅ 支持 + 导出 AI 诊断 Skill | ⚠️ 暂不支持一键上传（支持复制 JSON / CLI） | ✅ 支持 | ✅ 支持（含 MetricKit 崩溃栈） | ✅ 支持 |
-| **隐私屏（隐藏被控端） / 断开锁屏** | ✅ 正式支持 | — | — | ✅ 均支持并持久化 | ✅ 支持息屏（待真机验收） | ✅ 均支持 |
+| **3 态性能 HUD + 自动日志（4 MiB 上限）** | ✅ 关/简单/详细（含主机编码/客户端解码/排队/E2E） | ✅ 关/简单/详细（自动启停详细日志） | ✅ 关/简单/详细（自动启停详细日志） | ✅ 关/简单/详细（点击 HUD 或菜单循环切换） | ✅ 关/简单/详细（自动启停详细日志） | ✅ 关/简单/详细（自动启停详细日志） |
+| **诊断回执与双端联合上传（20 位 hex）** | ✅ 支持 + 双端联合上传 + 导出 AI 诊断 Skill | ✅ 支持 + 双端联合上传 + 导出 AI 诊断 Skill | ⚠️ 暂不支持一键上传（支持复制 JSON / CLI，Host 已支持联合上传接口） | ✅ 支持 + 自动触发在线主机联合上传 | ✅ 支持（含 MetricKit 崩溃栈） | ✅ 支持 + 自动触发在线主机联合上传 |
+| **隐私屏（隐藏被控端） / 断开锁屏** | ✅ 正式支持 | ✅ 串流栏支持隐私屏 | ✅ 串流栏支持隐私屏 / 断开锁屏 | ✅ 均支持并持久化 | ✅ 支持息屏（待真机验收） | ✅ 均支持 |
 | **一次性网页端（`/piulink/web`）** | ✅ 仅 Windows Host | ❌ 不支持 | ❌ 不支持 | ❌ 不支持 | ❌ 不支持 | ❌ 不支持 |
 
 ---
@@ -75,14 +76,15 @@
 
 ---
 
-## 三、macOS 端（`0.1.48`）设置与边界
+## 三、macOS 端（`0.1.48` 纯 Rust）设置与边界
 
-- **控制端**：外观（默认 `light` 浅色、雾面玻璃 `true`、减少动效 `false`）；单主机偏好默认 `1280×720` / `60 FPS` / `20000 Kbps`、自动码率 `true`（`balanced`）、全屏 `fullscreen`、VSync `true`、编码 `auto`、性能浮层 `true`、**共享 Rust 接收引擎默认开启**（局域网已配对 H.264/HEVC SDR 立体声优先，其余回退 Moonlight Qt）、**macOS 剪贴板默认关闭（需显式开启）**、手柄死区 `7%`。
-- **被控端（macOS 13+）**：登录后打开 PiuLink（默认 `false`）、启动时开启主机（默认 `false`）、会话守护（默认 `true`）、端口 `48989`（范围 `1029–65514`）、外部 P2P（默认 `false`，强制 `48989` 且需访问密码，邀请有效 **2 分钟**）、允许客户端共享纯文本剪贴板（默认 `false`）、麦克风回传（默认 `false`，依赖 **BlackHole 2ch**）、虚拟屏幕预览（仅 `--preview-virtual-displays` 构建，最多 4 块 30–120Hz ≤4K）。
+- **纯 Rust 架构**：主壳 `piulink-mac`（Cocoa + WKWebView）、播放器 `PiuLinkStream`（VideoToolbox + CoreAudio + Cocoa）、主机 `PiuLinkHost`（ScreenCaptureKit + VideoToolbox + SVT-AV1 + CoreAudio）、隧道 `piulink-direct`，零 `.NET / Avalonia / Qt / FFmpeg` 依赖。
+- **控制端**：外观（默认 `light` 浅色、雾面玻璃 `true`、减少动效 `false`）；单主机偏好支持自定义分辨率与 **`match_client` 自适应客户端分辨率**、自动码率（`balanced`）、全屏、VSync、编码 `auto`、**3 态性能 HUD（关 / 简单 / 详细）**、**macOS 剪贴板默认关闭（需显式开启）**、手柄死区 `7%`；串流控制栏内置快捷组合键、隐私屏（隐藏被控端）、Companion mTLS 双向文件传输与 `PiuLinkMicrophoneCapture` 麦克风回传。
+- **被控端（macOS 13+）**：登录后打开 PiuLink（默认 `false`）、启动时开启主机（默认 `false`）、会话守护（默认 `true`）、端口 `48989`（范围 `1029–65514`）、外部 P2P（默认 `false`，强制 `48989` 且需访问密码，邀请有效 **2 分钟**）、允许客户端共享纯文本剪贴板（默认 `false`）、麦克风回传（默认 `false`，依赖 **BlackHole 2ch**）、虚拟屏幕助手（默认直接分发构建内置，最多 4 块 30–120Hz ≤4K）、支持 `POST /v1/diagnostics/upload` 双端联合日志上传。
 
 ---
 
-## 四、Linux 端（`0.2.10`）设置与边界
+## 四、Linux 端（`0.2.12`）设置与边界
 
 - **控制端（GTK3 + WebKit2GTK，播放器需 X11/XWayland）**：默认 `1920×1080` / `60 FPS` / `20000 Kbps`、编码 `auto`、声道 `stereo`、帧节奏 `balanced`、HDR `false`（禁与 H.264 同开）；支持多行打洞服务器并发竞速、多窗口串流、SSH 终端管理；已接入 Companion mTLS **双向文件传输（上传 + 远程目录浏览下载）** 与 **串流内会话控制栏**（隐私屏、断开锁屏、快捷组合键与自定义快捷键、码率/静音/仅观看/全屏/文件传输入口）。剪贴板需 `wl-clipboard` / `xclip` / `xsel`。
 - **被控端（`piulink-linux-host`）**：会话模式 `desktop`（默认）| `niri` | `headless`（默认 `1920×1080`，`≤32MP`）；端口 `48989`（`1024–65514`）；`access-password`（已弃用 4 位 PIN）；`public-direct`（默认 `false`）；虚拟手柄 `auto` / `xone` / `ds5` / `switch` / `off`；虚拟麦克风默认关（`pactl` 16kHz mono）；`loginctl` 自动解锁与 `systemd-inhibit` 防休眠；OpenSSH 公钥审批。
@@ -91,8 +93,9 @@
 
 ## 五、移动端与 TV 端设置亮点
 
-### 1. Android / Android TV（`0.3.410` ✅ 正式支持）
-- **8 大设置分组**：`帧率与码率`（默认 `1920×1080` / `60 FPS` / 自动码率 `balanced` / 丢包保画质 `true` / 帧同步默认 `latency` / 码率 `0.5–150 Mbps`）、`触控与双指手势`（默认触控板 `1×`、原生 10 点多点触控、虚拟右摇杆控鼠标视角、侧边/底部快捷栏、外接键盘 Esc 透传、键盘拦截无障碍）、`音频`、`实体手柄`（X360/DS4/DS5 USB-IP、陀螺仪、设备震动回退、USB 驱动）、`虚拟手柄`（含自定义虚拟按键层 `virtualkeys`）、`外观与画中画`（PiP、后台保活默认 15 分钟、P2P 后台保活）、`主机与网络`（麦克风后端、**自定义打洞服务器列表**、锁屏自动解锁、SOPS）、`高级与诊断`（编码/HDR/完整色彩/性能浮层/更新/诊断回执上传）。
+### 1. Android / Android TV（`0.3.412` ✅ 纯 Rust 正式支持）
+- **纯 Rust 核心升级**：移除全部 32.24 MiB 遗留 C `jni/` 与 OkHttp/JSch/BouncyCastle/JmDNS/JCodec 依赖，所有协议、加密、文件传输、终端（`russh` + `piulink-terminal-v1`）、麦克风与输入状态机均由 Rust `libmoonlight-core.so` 处理；音频改用 **AAudio 无锁 SPSC 环形缓冲回调**（平滑淡出防断续），视频采用 **NDK `AMediaCodec` 独立异步排空低延迟硬解**，`arm64-v8a` APK 体积压缩至 ~`5.93 MiB`。
+- **8 大设置分组**：`帧率与码率`（默认 `1920×1080` / `60 FPS` / 自动码率 `balanced` / 丢包保画质 `true` / 帧同步默认 `latency` / 码率 `0.5–150 Mbps`；**显示器、分辨率与帧率已统一收敛到串流内「屏幕设置」并按电脑分别记忆**，`0.3.412+` 已移除旧版「解锁所有可用帧数」开关）、`触控与双指手势`（默认触控板 `1×`、原生 10 点多点触控、虚拟右摇杆控鼠标视角、侧边/底部快捷栏、外接键盘 Esc 透传、键盘拦截无障碍）、`音频`、`实体手柄`（X360/DS4/DS5 USB-IP、陀螺仪、设备震动回退、USB 驱动）、`虚拟手柄`（含自定义虚拟按键层 `virtualkeys`）、`外观与画中画`（PiP、后台保活默认 15 分钟、P2P 后台保活）、`主机与网络`（麦克风后端、**自定义打洞服务器列表**、锁屏自动解锁、SOPS）、`编码、HDR 与超级屏幕`（编码/HDR/完整色彩/性能浮层/检查更新/查看日志与诊断回执上传）。
 - **平板超级屏竖屏偏好**：在 Android 平板上可到「设置 → 画面」打开「超级屏优先竖屏（1440 × 2160）」（默认关闭），再启动超级屏。Windows Host 提供 1440 × 2160、60 Hz 档位时客户端优先选用，没有该档位时沿用可用分辨率（仅旋转平板不会给电脑增加显示模式）。串流中切换超级屏若当前解码器无法切换到竖屏高度，按提示确认重连即可；关闭竖屏偏好后下次进入超级屏按原有设置选档。
 - **Windows 独占超级屏恢复提示**：独占期间实体屏会暂时熄灭，退出串流后请等几秒让 Windows 重新识别显示器再检查主屏、位置、刷新率与缩放；网络中断自动重连时实体屏可能短暂亮起后再次熄灭。
 
@@ -122,3 +125,7 @@
   - Windows Host 打开虚拟麦克风时自动解除静音并保底音量，退出时恢复，修复 `usbip` 探测缓存锁死与 `Connection: keep-alive, Upgrade` 头兼容。
   - Windows 控制端修复无 display lease 时误回退至不支持的 UDP 通道（改为自动生成 UUID 直连 `/v1/microphone`），且 `eCommunications` 静音时自动回退至 `eConsole` / `eMultimedia`。
   - Android 修复缺 `EXTRA_DISPLAY_PREPARATION` 时按钮不可用、延长首次 ACK 超时至 12s 并支持 `VOICE_COMMUNICATION` → `MIC` 自动回退；HarmonyOS 改为同时支持 `wasapi` 与 `usbip`；iOS 修复菜单页弹出时触发中断；macOS 接通 `PiuLinkMicrophoneCapture` 到 `/v1/microphone`。
+- **全 6 端统一 3 态性能 HUD、双端联合日志上传与 `match_client` 分辨率**：
+  - 全 6 端统一 `关闭 → 简单 → 详细 → 关闭` 3 态 HUD：详细模式展示主机编码耗时、客户端解码耗时、排队/渲染耗时、端到端估算延迟、RTT/抖动与丢帧率，并自动每秒记录诊断日志；切离详细模式或退出串流立即停写，全局日志文件固定上限 **4 MiB** 自动滚动覆盖。
+  - 客户端上传诊断日志时，若被控主机在线且已配对，自动经 `48011` mTLS 调用 `POST /v1/diagnostics/upload` 触发双端联合上传（共享同一 `correlationId`）。
+  - 全平台支持 `match_client` 自适应客户端分辨率模式，并修复设备与路由重命名同步。

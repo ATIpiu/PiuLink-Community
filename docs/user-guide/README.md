@@ -3,7 +3,7 @@
 欢迎使用 **PiuLink**——跨平台远程桌面与游戏串流工具。你可以从手机、平板、电视或另一台电脑连接自己的电脑，远程使用桌面与应用，也可以用手柄、键鼠或触控板玩游戏；Windows 被控端还支持生成一次性网页链接（`/piulink/web`），供临时免安装控制或远程演示使用。
 
 > **官网下载**：[https://blog.atipiu.org/piulink/](https://blog.atipiu.org/piulink/) · **GitHub 发布页**：[ATIpiu/PiuLink-Community Releases](https://github.com/ATIpiu/PiuLink-Community/releases)  
-> **文档核验基线**：基于 PiuLink 主仓库最新源码（`d880f639 / 384e489b`）全端审阅校准。
+> **文档核验基线**：基于 PiuLink 主仓库最新全端纯 Rust 源码（`554f6afc / 9dc53630`）全端审阅校准。
 
 ---
 
@@ -12,9 +12,9 @@
 | 平台 | 最新版本 | 角色定位 | 架构概况 | 状态标签 |
 | --- | --- | --- | --- | --- |
 | **Windows** (x64) | `0.2.329` | 控制端 + 被控端（单包一体化） | 纯 Rust（Matte UI 基于 Dioxus Desktop / Edge WebView2） | ✅ 正式支持（零 .NET 依赖） |
-| **macOS** (Apple Silicon / Intel) | `0.1.48` | 控制端 + 被控端（单包一体化） | 纯 Rust（`piulink-mac` + 原生 Cocoa / WKWebView / VideoToolbox / CoreAudio） | ✅ 公开包可用（未签名 ZIP，零 .NET/Qt 依赖） |
-| **Linux** (`amd64`，支持打包 `arm64`) | `0.2.10` | 控制端 + 被控端（`piulink-suite` 整合端） | 纯 Rust（GTK3 + WebKit2GTK 动态加载，Player 需 X11/XWayland） | ✅ 正式支持（DEB / 免 root 用户安装） |
-| **Android**（含平板 / Android TV） | `0.3.410` | **仅控制端** | 原生 Android + 纯 Rust 核心（`android-core`） | ✅ 正式支持（多设备真机已验收） |
+| **macOS** (Apple Silicon / Intel) | `0.1.48` | 控制端 + 被控端（单包一体化） | 纯 Rust（`piulink-mac` + `PiuLinkStream` + `PiuLinkHost`，原生 Cocoa / WKWebView / VideoToolbox / CoreAudio） | ✅ 公开包可用（未签名 ZIP，零 .NET/Qt 依赖） |
+| **Linux** (`amd64`，支持打包 `arm64`) | `0.2.12` | 控制端 + 被控端（`piulink-suite` 整合端） | 纯 Rust（GTK3 + WebKit2GTK 动态加载，Player 需 X11/XWayland） | ✅ 正式支持（DEB / 免 root 用户安装） |
+| **Android**（含平板 / Android TV） | `0.3.412` | **仅控制端** | 轻壳 UI + 全量纯 Rust 核心（`android-core`，零 OkHttp/JSch/BouncyCastle/JmDNS/遗留 C `jni/`，AAudio 无锁 SPSC + NDK `AMediaCodec`） | ✅ 正式支持（多设备真机已验收，`arm64-v8a` ~5.93 MiB） |
 | **iOS / iPadOS** (ARM64) | `0.1.30` | **仅控制端** | Moonlight iOS 定制 + `PiuLinkCore.xcframework` | 🧪 公开预览（未签名 IPA，真机待验收） |
 | **HarmonyOS**（鸿蒙原生） | `0.1.28` | **仅控制端** | Moonlight Harmony 定制 + Rust 原生库 | 🧪 公开预览（未签名 HAP，模拟器已验，真机待验收） |
 

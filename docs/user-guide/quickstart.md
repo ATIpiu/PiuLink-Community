@@ -8,8 +8,8 @@
 | --- | --- | --- | --- | --- |
 | **Windows** | `0.2.329` | `PiuLink-Windows-0.2.329-win-x64.exe`（WiX v6 Burn 统一整合包，内部串联 Host MSI + Client MSI，零 .NET 依赖） | 64 位 **Windows 10 1809（17763）+** | ✅ 正式支持 |
 | **macOS** | `0.1.48` | `PiuLink-Mac-0.1.48-osx-arm64-unsigned.zip`（Apple Silicon）/ `osx-x64-unsigned.zip`（Intel） | 控制端 **macOS 12.0+**；被控端 **macOS 13.0+**；5.1/7.1 环绕声 **14.2+**；HEVC Main10 HDR **15.0+（仅 Apple Silicon）** | ✅ 可用（未签名 ZIP） |
-| **Linux** | `0.2.10` | `piulink-suite_<版本>_amd64.deb`（打包器亦支持 `arm64`，自动平滑替换旧版 `piulink-client`/`piulink-host`）；也支持免 root 用户目录安装 | `libc6 >= 2.31`；图形界面需 `GTK3` + `WebKit2GTK 4.1`；**播放器当前需 X11/XWayland** | ✅ 正式支持（无新版 AppImage/RPM） |
-| **Android** | `0.3.410` | `PiuLink-Android-0.3.410-nonRoot-universal-release.apk`（通用推荐）/ `...-arm64-v8a-release.apk`（ARM64 精简版） | **Android 8.0（API 26）+**（支持手机 / 平板 / Android TV） | ✅ 正式支持 |
+| **Linux** | `0.2.12` | `piulink-suite_<版本>_amd64.deb`（打包器亦支持 `arm64`，自动平滑替换旧版 `piulink-client`/`piulink-host`）；也支持免 root 用户目录安装 | `libc6 >= 2.31`；图形界面需 `GTK3` + `WebKit2GTK 4.1`；**播放器当前需 X11/XWayland** | ✅ 正式支持（无新版 AppImage/RPM） |
+| **Android** | `0.3.412` | `PiuLink-Android-0.3.412-nonRoot-universal-release.apk`（通用推荐）/ `...-arm64-v8a-release.apk`（ARM64 精简版 ~5.93 MiB） | **Android 8.0（API 26）+**（支持手机 / 平板 / Android TV） | ✅ 正式支持 |
 | **iOS / iPadOS** | `0.1.30` | `PiuLink-iOS-0.1.30-arm64-unsigned.ipa`（需自行签名安装） | **iOS / iPadOS 15.0+**（仅 ARM64） | 🧪 公开预览（真机待验收） |
 | **HarmonyOS** | `0.1.28` | `PiuLink-HarmonyOS-0.1.28-unsigned.hap`（含 `arm64-v8a` + `x86_64`，真机需自行签名） | API 26 编译（已在 HarmonyOS 6.0.1 / 6.1.1 模拟器验证） | 🧪 公开预览（真机待验收） |
 
@@ -37,12 +37,12 @@
   4. **系统音频录制**：macOS 14.2+ Core Audio 5.1/7.1 环绕声采集必需。
   5. **麦克风**：控制端向远端回传本机麦克风时必需。
   6. **「下载」文件夹**：接收文件保存至 `~/Downloads/PiuLink` 时首次触发。
-- **特殊说明**：虚拟 HID 手柄需要 Apple 签发的 `com.apple.developer.hid.virtual.device` 权限，默认未签名预览包不包含；虚拟屏幕助手仅在 `--preview-virtual-displays` 构建中提供。
+- **特殊说明**：虚拟 HID 手柄需要 Apple 签发的 `com.apple.developer.hid.virtual.device` 权限，默认未签名预览包不包含；直接分发纯 Rust 构建默认包含虚拟屏幕助手（`--no-virtual-displays` 可关闭），本地开发者使用固定证书签名可免重配 TCC 权限（见 `docs/MACOS_LOCAL_INSTALL.md`）。
 
-### 3. Linux（`0.2.10`）
+### 3. Linux（`0.2.12`）
 - **方式 A：DEB 安装（推荐）**
   ```bash
-  sudo apt install ./piulink-suite_0.2.10_amd64.deb
+  sudo apt install ./piulink-suite_0.2.12_amd64.deb
   ```
 - **方式 B：免 root 用户目录安装**
   ```bash
@@ -60,7 +60,7 @@
   - **输入权限**：Host 键鼠默认走 `XTest`，若 `/dev/uinput` 可写则自动启用 `xtest+uinput`。
   - **剪贴板**：依赖外部工具 `wl-clipboard`（Wayland）或 `xclip` / `xsel`（X11）。
 
-### 4. Android / Android TV（`0.3.410`）
+### 4. Android / Android TV（`0.3.412`）
 - 下载并安装 APK（普通手机/平板/电视优先选 `universal` 通用版，已知纯 ARM64 设备可选 `arm64-v8a` 精简版）。
 - 支持 Android TV（内置 Leanback 启动器与电视横幅）、平板双栏布局、自由窗口与后台画中画（PiP）。
 - 首次使用时按提示授予「本地网络 / 附近设备」权限；如需向远端回传语音或接收文件通知，按提示授予「麦克风」与「通知」权限。
