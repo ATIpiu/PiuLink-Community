@@ -146,7 +146,7 @@ impl LiveCapture {
                 && width % 2 == 0
                 && (240..=8192).contains(&height)
                 && height % 2 == 0
-                && (fps == 0 || (15..=240).contains(&fps)),
+                && (fps == 0 || (15..=480).contains(&fps)),
             "invalid encoder dimensions or frame rate"
         );
         let _change = self.lock_change(Duration::from_secs(4))?;
@@ -183,7 +183,7 @@ impl LiveCapture {
                     && height % 2 == 0),
             "invalid encoder dimensions"
         );
-        ensure!(fps == 0 || (15..=240).contains(&fps), "invalid encoder frame rate");
+        ensure!(fps == 0 || (15..=480).contains(&fps), "invalid encoder frame rate");
         let was_held = self.clear_topology_hold();
         let _change = self.lock_change(Duration::from_secs(4))?;
         let mut opened = self.current_within(Duration::from_secs(3))?;

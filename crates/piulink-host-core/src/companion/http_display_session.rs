@@ -93,21 +93,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     }
                     _ => false,
                 };
-                let fps_ok = cmd.fps.is_none_or(|f| (15..=240).contains(&f));
+                let fps_ok = cmd.fps.is_none_or(|f| (15..=480).contains(&f));
                 dims_ok && fps_ok && cmd.expected_count.is_none()
             }
             "stream-mode" => {
                 cmd.key.as_deref().is_some_and(is_valid_hex64)
                     && cmd.width.is_some_and(|w| (320..=8192).contains(&w) && w % 2 == 0)
                     && cmd.height.is_some_and(|h| (320..=8192).contains(&h) && h % 2 == 0)
-                    && cmd.fps.is_some_and(|f| (15..=240).contains(&f))
+                    && cmd.fps.is_some_and(|f| (15..=480).contains(&f))
                     && cmd.expected_count.is_none()
             }
             "resize" | "resize-stream" | "resize-display-stream" => {
                 cmd.key.as_deref().is_some_and(|k| !k.trim().is_empty())
                     && cmd.width.is_some_and(|w| w > 0)
                     && cmd.height.is_some_and(|h| h > 0)
-                    && cmd.fps.is_none_or(|f| (15..=240).contains(&f))
+                    && cmd.fps.is_none_or(|f| (15..=480).contains(&f))
                     && cmd.expected_count.is_none()
             }
             "enable" | "disable" => {

@@ -670,7 +670,7 @@ fn post_displays_select_propagates_arm_and_prepare_errors_and_never_drops_specif
     );
     srv_lease.stop();
 
-    // 5. /v1/displays/session rejects live FPS > 240 (unified with live_capture.rs).
+    // 5. /v1/displays/session rejects live FPS > 480 (unified with live_capture.rs).
     let (dir2, client_id2, _, mut srv_fps) = start_paired_test_server();
     let (st, j) = send_mtls_http(
         srv_fps.local_addr(),
@@ -682,7 +682,7 @@ fn post_displays_select_propagates_arm_and_prepare_errors_and_never_drops_specif
             "action": "enter-super-screen",
             "width": 1920,
             "height": 1080,
-            "fps": 300
+            "fps": 500
         })),
     );
     assert_eq!(st, 400, "{j}");

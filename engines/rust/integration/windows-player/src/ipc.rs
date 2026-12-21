@@ -206,7 +206,7 @@ impl Bridge {
                 }),
                 3 => {
                     stream_bar::pl_client_stream_display_finish(value != 0);
-                    if (15..=240).contains(&value) {
+                    if (15..=480).contains(&value) {
                         on_display_fps(value as u16);
                     }
                     None

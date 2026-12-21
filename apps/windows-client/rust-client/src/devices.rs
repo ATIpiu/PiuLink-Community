@@ -195,7 +195,7 @@ pub(crate) fn persist_live_stream_mode(
             .and_then(|d| d.stream_settings)
             .unwrap_or_else(load_default_stream_settings);
         settings.resolution = format!("{width}x{height}");
-        if let Some(fps) = fps.filter(|fps| (15..=240).contains(fps)) {
+        if let Some(fps) = fps.filter(|fps| (15..=480).contains(fps)) {
             settings.frames_per_second = fps;
         }
         if validate_settings(&settings).is_ok() {

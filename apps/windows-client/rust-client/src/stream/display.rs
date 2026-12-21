@@ -51,7 +51,7 @@ impl Mode {
     pub fn encoded(self) -> bool {
         (320..=8192).contains(&self.width)
             && (240..=8192).contains(&self.height)
-            && (15..=240).contains(&self.fps)
+            && (15..=480).contains(&self.fps)
     }
 }
 
