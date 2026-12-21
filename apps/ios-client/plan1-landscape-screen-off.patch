@@ -128,7 +128,7 @@
      switch (_streamMenuTab) {
          case 0: {
              StreamConfiguration *config = self.streamConfig;
-+            [self addStreamMenuToggle:PLClientText(@"Privacy screen (hide host)", @"隐私屏（隐藏被控端）")
++            [self addStreamMenuToggle:PLClientText(@"Turn off host screen", @"被控端息屏")
 +                           identifier:@"piulink.stream.host-screen-off" value:_hostScreenOff action:@selector(changeHostScreenOff:)];
              UIButton *hostDisplay = [self windowsSuperScreenButton] ?: [self liveMacDisplayButton];
              if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];

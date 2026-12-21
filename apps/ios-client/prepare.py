@@ -126,7 +126,7 @@ def main():
             if "NSMicrophoneUsageDescription" not in zh_text:
                 if zh_text and not zh_text.endswith("\n"):
                     zh_text += "\n"
-                zh_text += '"NSMicrophoneUsageDescription" = "鐐规寜鍏变韩楹﹀厠椋庡悗锛孭iuLink 灏嗘湰鏈哄０闊冲彂閫佺粰褰撳墠閰嶅鐨勪覆娴佷富鏈恒€?;\n'
+                zh_text += '"NSMicrophoneUsageDescription" = "点按共享麦克风后，PiuLink 将本机声音发送给当前配对的串流主机。";\n'
                 zh_strings.write_text(zh_text, encoding="utf-8")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m", "PLHostDevices.h", "PLHostDevices.m",
@@ -176,7 +176,7 @@ def main():
             r"\g<1>129\2", project_text, flags=re.DOTALL)
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
-        project_text = project_text.replace("MARKETING_VERSION = 0.1.29;", "MARKETING_VERSION = 0.1.29;")
+        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.29;")
         # Xcode's recommended deployment target changes across SDKs. Keep the iOS
         # app target in sync with the Rust library and documented minimum.
         project_text, count = re.subn(
@@ -252,14 +252,14 @@ def main():
         stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
         vc_text = stream_vc.read_text(encoding="utf-8")
         vc_text = vc_text.replace(
-            'PLClientText(@"Physical display resolution", @"瀹炰綋灞忓箷鍒嗚鲸鐜?)',
-            'PLClientText(@"Resolution", @"鍒嗚鲸鐜?)',
+            'PLClientText(@"Physical display resolution", @"实体屏幕分辨率")',
+            'PLClientText(@"Resolution", @"分辨率")',
         ).replace(
-            'PLClientText(@"Video resolution", @"瑙嗛鍒嗚鲸鐜?)',
-            'PLClientText(@"Resolution", @"鍒嗚鲸鐜?)',
+            'PLClientText(@"Video resolution", @"视频分辨率")',
+            'PLClientText(@"Resolution", @"分辨率")',
         ).replace(
-            '[NSString stringWithFormat:@"%@ 脳 %@ 路 %ld Hz", current[@"width"], current[@"height"], (long)rate]',
-            'rate > 0 ? [NSString stringWithFormat:@"%@ 脳 %@ 路 %ld Hz", current[@"width"], current[@"height"], (long)rate] : [NSString stringWithFormat:@"%@ 脳 %@", current[@"width"], current[@"height"]]',
+            '[NSString stringWithFormat:@"%@ × %@ · %ld Hz", current[@"width"], current[@"height"], (long)rate]',
+            'rate > 0 ? [NSString stringWithFormat:@"%@ × %@ · %ld Hz", current[@"width"], current[@"height"], (long)rate] : [NSString stringWithFormat:@"%@ × %@", current[@"width"], current[@"height"]]',
         ).replace(
             '            if (self.applyVideoMode) {\n                [_streamMenuContent addArrangedSubview:[self streamVideoModePickerForFrameRates:NO]];',
             '            if (self.applyVideoMode) {\n                if (!physicalDisplay) [_streamMenuContent addArrangedSubview:[self streamVideoModePickerForFrameRates:NO]];',
@@ -714,15 +714,15 @@ def main():
 }
 
 - (UIView *)streamOrientationControl {
-    UILabel *title = [self streamMenuLabel:PLClientText(@"Screen Orientation", @"灞忓箷鏂瑰悜")];
+    UILabel *title = [self streamMenuLabel:PLClientText(@"Screen Orientation", @"屏幕方向")];
     UISegmentedControl *seg = [self streamMenuChoices:@[
-        PLClientText(@"Auto", @"鑷姩"),
-        PLClientText(@"Landscape", @"妯睆"),
-        PLClientText(@"Portrait", @"绔栧睆"),
+        PLClientText(@"Auto", @"自动"),
+        PLClientText(@"Landscape", @"横屏"),
+        PLClientText(@"Portrait", @"竖屏"),
     ] selection:[self streamOrientationMode]
       identifier:@"piulink.stream.orientation"
           action:@selector(changeStreamOrientation:)];
-    seg.accessibilityLabel = PLClientText(@"Screen Orientation", @"灞忓箷鏂瑰悜");
+    seg.accessibilityLabel = PLClientText(@"Screen Orientation", @"屏幕方向");
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, seg]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 6;
@@ -775,14 +775,14 @@ def main():
     if (state.isEnabled) selected = 1;
     else if (state.virtualExtensionActive && state.virtualExtensionCapture) selected = 2;
     UISegmentedControl *seg = [self streamMenuChoices:@[
-        PLClientText(@"Physical", @"瀹炰綋灞?),
-        PLClientText(@"Super Screen", @"瓒呯骇灞?),
-        PLClientText(@"Virtual", @"铏氭嫙灞?)
+        PLClientText(@"Physical", @"实体屏"),
+        PLClientText(@"Super Screen", @"超级屏"),
+        PLClientText(@"Virtual", @"虚拟屏")
     ] selection:selected identifier:@"piulink.stream.windows-topology" action:@selector(changeWindowsDisplayTopology:)];
     seg.enabled = !_liveMacReadPending && !_liveMacSwitchPending;
     [seg setEnabled:state.superScreenAvailable || state.isEnabled forSegmentAtIndex:1];
     [seg setEnabled:state.virtualExtensionAvailable || state.virtualExtensionActive forSegmentAtIndex:2];
-    UILabel *caption = [self streamMenuLabel:[NSString stringWithFormat:@"%@ 路 %ld 脳 %ld 路 %ld FPS",
+    UILabel *caption = [self streamMenuLabel:[NSString stringWithFormat:@"%@ · %ld × %ld · %ld FPS",
         state.displayName ?: @"", (long)state.width, (long)state.height, (long)state.frameRate]];
     caption.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     caption.textColor = PLStreamColor(0xb1bdd1, 1);
@@ -889,7 +889,7 @@ def main():
                 "            [rightCol addArrangedSubview:keyboard];",
                 "            keyboard.accessibilityIdentifier = @\"piulink.stream.keyboard\";\n"
                 "            [rightCol addArrangedSubview:keyboard];\n"
-                "            UIButton *gestureGuide = [self streamMenuButton:PLClientText(@\"Touch Gestures\", @\"瑙︽帶鎵嬪娍璇存槑\") symbol:@\"hand.tap\" action:@selector(openStreamGestureGuide)];\n"
+                "            UIButton *gestureGuide = [self streamMenuButton:PLClientText(@\"Touch Gestures\", @\"触控手势说明\") symbol:@\"hand.tap\" action:@selector(openStreamGestureGuide)];\n"
                 "            gestureGuide.accessibilityIdentifier = @\"piulink.stream.gestures\";\n"
                 "            [leftCol addArrangedSubview:gestureGuide];\n"
                 "            UISwitch *bottomBarSwitch = [UISwitch new];\n"
@@ -906,7 +906,7 @@ def main():
                 "            rightDockSwitch.on = [self isRightDockVisible];\n"
                 "            rightDockSwitch.accessibilityIdentifier = @\"piulink.stream.right-dock-visible\";\n"
                 "            [rightDockSwitch addTarget:self action:@selector(changeRightDockVisible:) forControlEvents:UIControlEventValueChanged];\n"
-                "            UIStackView *rightDockRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Show Right Dock\", @\"鏄剧ず鍙充晶鎮诞鎸夐挳\")], rightDockSwitch]];\n"
+                "            UIStackView *rightDockRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Show Right Dock\", @\"显示右侧悬浮按钮\")], rightDockSwitch]];\n"
                 "            rightDockRow.alignment = UIStackViewAlignmentCenter;\n"
                 "            rightDockRow.spacing = 8;\n"
                 "            [leftCol addArrangedSubview:rightDockRow];\n"
