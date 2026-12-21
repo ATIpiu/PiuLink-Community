@@ -1,5 +1,7 @@
 use dioxus::desktop::tao::platform::windows::WindowExtWindows;
+use dioxus::desktop::tao::window::ResizeDirection;
 use dioxus::desktop::window;
+use dioxus::html::input_data::MouseButton;
 use windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow;
 use dioxus::prelude::*;
 use std::path::PathBuf;
@@ -25,6 +27,17 @@ use super::window::*;
 
 use super::app_events;
 use super::home::*;
+
+fn start_window_resize(e: MouseEvent, direction: ResizeDirection) {
+    e.stop_propagation();
+    if e.trigger_button() != Some(MouseButton::Primary) {
+        return;
+    }
+    let win = window();
+    if !win.is_maximized() {
+        let _ = win.window.drag_resize_window(direction);
+    }
+}
 
 #[component]
 pub(super) fn App() -> Element {
@@ -120,6 +133,7 @@ pub(super) fn App() -> Element {
         if heavy_modal { " is-heavy-modal" } else { "" },
     );
     let menu_open = s.menu_open;
+    let ai_drawer_open = s.ai_drawer_open;
     let toast = s.toast.clone();
     let toast_visible = s.toast_visible;
     let toast_serial = s.toast_serial;
@@ -144,6 +158,10 @@ pub(super) fn App() -> Element {
             },
             onkeydown: move |e| {
                 if e.key() == Key::Escape {
+                    if state.read().ai_drawer_open {
+                        state.write().ai_drawer_open = false;
+                        return;
+                    }
                     let has_modal = state.read().modal != ModalKind::None;
                     let has_menu = state.read().menu_open || state.read().settings_menu_open;
                     let connecting = state.read().connecting;
@@ -306,6 +324,14 @@ pub(super) fn App() -> Element {
                                 ondoubleclick: move |e| e.stop_propagation(),
                                 button {
                                     r#type: "button",
+                                    class: "v6-ai-btn",
+                                    "data-act": "nav-ai-assist",
+                                    "aria-label": "AI 排障助手",
+                                    onclick: move |_| open_ai_assist_drawer(state),
+                                    span { "AI 排障" }
+                                }
+                                button {
+                                    r#type: "button",
                                     class: if needs_check_attention { "v6-check-btn needs-review" } else { "v6-check-btn" },
                                     "data-act": "nav-check",
                                     "aria-label": "设备自查",
@@ -393,7 +419,14 @@ pub(super) fn App() -> Element {
                         }
                         HomeFooterBar { state }
                         div { class: "p-home-skill-hint",
-                            span { "遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下（上传日志前会先征求同意并供检查隐私）" }
+                            span { "遇到问题了？直接打开内置 AI 排障（优先复用本机 Codex / Claude / CC-Switch / 本地模型）或导出诊断 Skill" }
+                            button {
+                                r#type: "button",
+                                class: "p-home-skill-link",
+                                title: "打开 PiuLink 内置本机 AI 排障助手",
+                                onclick: move |_| open_ai_assist_drawer(state),
+                                "打开 AI 排障"
+                            }
                             button {
                                 r#type: "button",
                                 class: "p-home-skill-link",
@@ -416,6 +449,10 @@ pub(super) fn App() -> Element {
                         ContextMenu { state }
                     }
 
+                    if ai_drawer_open {
+                        AiAssistDrawer { state }
+                    }
+
                     div {
                         key: "toast-{toast_serial}",
                         id: "p-toast",
@@ -424,6 +461,48 @@ pub(super) fn App() -> Element {
                         "aria-live": "polite",
                         hidden: !toast_visible,
                         "{toast}"
+                    }
+
+                    // Invisible edge/corner handles so WebView2 forwards frameless window resizes to Win32.
+                    div {
+                        class: "p-resize-edge p-resize-n",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::North),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-s",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::South),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-w",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::West),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-e",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::East),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-nw",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::NorthWest),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-ne",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::NorthEast),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-sw",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::SouthWest),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-se",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::SouthEast),
                     }
                 }
             }

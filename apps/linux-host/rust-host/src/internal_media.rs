@@ -246,6 +246,7 @@ fn build_gstreamer_video_args(
     let gop = (fps / 2).max(15);
     let is_hevc = encoder.contains("265") || encoder.contains("hevc");
     let is_vaapi = encoder.contains("vaapi") || encoder == "vah264enc" || encoder == "vah265enc";
+    let is_nvenc = encoder.contains("nvenc") || encoder == "nvh264enc" || encoder == "nvh265enc";
 
     let mut args = vec!["-q".to_string()];
     if is_testsrc {
@@ -254,10 +255,16 @@ fn build_gstreamer_video_args(
             "is-live=true".into(),
             "pattern=smpte".into(),
         ]);
+    } else if std::env::var("PIULINK_CAPTURE_SOURCE")
+        .map(|v| v.eq_ignore_ascii_case("pipewire"))
+        .unwrap_or(false)
+    {
+        args.extend(["pipewiresrc".into(), "do-timestamp=true".into()]);
     } else {
+        let use_damage = matches!(std::env::var("PIULINK_XIMAGESRC_DAMAGE").as_deref(), Ok("1"));
         args.extend([
             "ximagesrc".into(),
-            "use-damage=false".into(),
+            format!("use-damage={}", if use_damage { "true" } else { "false" }),
             format!("show-pointer={}", if draw_mouse { "true" } else { "false" }),
         ]);
     }
@@ -273,7 +280,15 @@ fn build_gstreamer_video_args(
         "!".into(),
     ]);
     if is_hevc {
-        if is_vaapi {
+        if is_nvenc {
+            args.extend([
+                "nvh265enc".into(),
+                "preset=low-latency-hq".into(),
+                "zerolatency=true".into(),
+                format!("bitrate={bitrate_kbps}"),
+                format!("gop-size={gop}"),
+            ]);
+        } else if is_vaapi {
             args.extend([
                 "vah265enc".into(),
                 format!("bitrate={bitrate_kbps}"),
@@ -297,7 +312,15 @@ fn build_gstreamer_video_args(
             "video/x-h265,stream-format=byte-stream,alignment=au".into(),
         ]);
     } else {
-        if is_vaapi {
+        if is_nvenc {
+            args.extend([
+                "nvh264enc".into(),
+                "preset=low-latency-hq".into(),
+                "zerolatency=true".into(),
+                format!("bitrate={bitrate_kbps}"),
+                format!("gop-size={gop}"),
+            ]);
+        } else if is_vaapi {
             args.extend([
                 "vah264enc".into(),
                 format!("bitrate={bitrate_kbps}"),
@@ -351,7 +374,7 @@ fn try_run_gstreamer_video(
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .status()
 }
 

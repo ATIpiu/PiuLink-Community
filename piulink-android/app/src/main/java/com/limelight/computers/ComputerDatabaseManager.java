@@ -350,7 +350,13 @@ public class ComputerDatabaseManager {
                 return null;
             }
 
-            return getComputerFromCursor(c);
+            try {
+                return getComputerFromCursor(c);
+            } catch (RuntimeException badRow) {
+                LimeLog.warning("Skipping unreadable computer row in getComputerByName: " +
+                        badRow.getClass().getSimpleName());
+                return null;
+            }
         }
     }
 
@@ -370,7 +376,13 @@ public class ComputerDatabaseManager {
                 return null;
             }
 
-            return getComputerFromCursor(c);
+            try {
+                return getComputerFromCursor(c);
+            } catch (RuntimeException badRow) {
+                LimeLog.warning("Skipping unreadable computer row in getComputerByUUID: " +
+                        badRow.getClass().getSimpleName());
+                return null;
+            }
         }
     }
 

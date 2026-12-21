@@ -71,12 +71,17 @@ pub struct ActiveStreamSession {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<serde_json::Value>,
+    #[serde(default)]
+    pub should_reconnect: bool,
 }
 
 struct ManagedChild {
     meta: ActiveStreamSession,
     child: Child,
     stderr_tail: Arc<Mutex<Vec<String>>>,
+    telemetry: Arc<Mutex<Option<serde_json::Value>>>,
     ipc_socket_path: Option<PathBuf>,
     #[cfg(unix)]
     ipc_stream: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
@@ -155,6 +160,8 @@ impl PlayerManager {
         let mut cmd = Command::new(&player_bin);
         cmd.arg("--stdin-config");
 
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let telemetry_slot: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
         #[cfg(unix)]
         let (ipc_socket_path, ipc_stream) = {
             let ts = SystemTime::now()
@@ -173,14 +180,32 @@ impl PlayerManager {
                 Ok(listener) => {
                     cmd.arg("--ipc-socket").arg(&sock_path);
                     let slot_ref = Arc::clone(&stream_slot);
+                    let tel_ref = Arc::clone(&telemetry_slot);
+                    let err_ref = Arc::clone(&stderr_tail);
                     std::thread::spawn(move || {
                         if let Ok((stream, _)) = listener.accept() {
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                             if let Ok(reader_stream) = stream.try_clone() {
                                 std::thread::spawn(move || {
                                     let reader = BufReader::new(reader_stream);
-                                    for _line in reader.lines().map_while(Result::ok) {
-                                        // Drain telemetry lines so player writes never block.
+                                    for line in reader.lines().map_while(Result::ok) {
+                                        let trimmed = line.trim();
+                                        if trimmed.is_empty() {
+                                            continue;
+                                        }
+                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                                            if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                                let sanitized: String = err_msg.chars().take(240).collect();
+                                                let mut buf = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                                if buf.len() >= 12 {
+                                                    buf.remove(0);
+                                                }
+                                                buf.push(sanitized);
+                                            }
+                                            if let Ok(mut guard) = tel_ref.lock() {
+                                                *guard = Some(val);
+                                            }
+                                        }
                                     }
                                 });
                             }
@@ -211,7 +236,6 @@ impl PlayerManager {
             .spawn()
             .with_context(|| format!("spawn {}", player_bin.display()))?;
 
-        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         if let Some(stderr) = child.stderr.take() {
             let tail_ref = Arc::clone(&stderr_tail);
             std::thread::spawn(move || {
@@ -254,6 +278,8 @@ impl PlayerManager {
                 .map(|p| p.to_string_lossy().to_string()),
             exit_code: None,
             last_error: None,
+            telemetry: None,
+            should_reconnect: false,
         };
 
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,6 +289,7 @@ impl PlayerManager {
                 meta: meta.clone(),
                 child,
                 stderr_tail,
+                telemetry: telemetry_slot,
                 ipc_socket_path,
                 #[cfg(unix)]
                 ipc_stream,
@@ -337,6 +364,7 @@ impl PlayerManager {
                 if let Ok(Some(status)) = entry.child.try_wait() {
                     entry.meta.running = false;
                     entry.meta.exit_code = status.code();
+                    entry.meta.should_reconnect = status.code() == Some(10);
                     let tail = entry.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
                     if !tail.is_empty() {
                         entry.meta.last_error = Some(tail.join(" | "));
@@ -350,6 +378,9 @@ impl PlayerManager {
                         ));
                     }
                 }
+            }
+            if let Ok(guard) = entry.telemetry.lock() {
+                entry.meta.telemetry = guard.clone();
             }
             out.push(entry.meta.clone());
         }

@@ -31,7 +31,8 @@ if ($SkipUpload) {
 }
 
 Write-Host "[2/2] Syncing knowledge (*.md + code_index.json + lookup.py + src/) to $RemoteHost`:$RemoteKnowledgeDir..."
-$SrcTar = Join-Path $env:TEMP "piulink-support-knowledge-src.tar.gz"
+$TarName = "piulink-support-knowledge-src-$PID.tar.gz"
+$SrcTar = Join-Path $env:TEMP $TarName
 if (Test-Path $SrcTar) { Remove-Item $SrcTar -Force }
 tar -czf $SrcTar -C (Join-Path $KnowledgeDir "src") .
 if ($LASTEXITCODE -ne 0) {
@@ -49,7 +50,18 @@ if ($LASTEXITCODE -ne 0) {
     throw "scp sync failed with exit code $LASTEXITCODE"
 }
 
-ssh -o ConnectTimeout=8 $RemoteHost "mkdir -p $RemoteKnowledgeDir/src && tar -xzf $RemoteKnowledgeDir/piulink-support-knowledge-src.tar.gz -C $RemoteKnowledgeDir/src && rm -f $RemoteKnowledgeDir/piulink-support-knowledge-src.tar.gz"
+function ConvertTo-RemotePosixPathExpr {
+    param([string]$Path)
+    if ($Path -eq "~") { return '$HOME' }
+    if ($Path.StartsWith("~/")) {
+        $rest = $Path.Substring(2).Replace("'", "'\''")
+        return "`$HOME/'$rest'"
+    }
+    return "'" + $Path.Replace("'", "'\''") + "'"
+}
+$RemoteDirExpr = ConvertTo-RemotePosixPathExpr $RemoteKnowledgeDir
+$TarNameExpr = "'" + $TarName.Replace("'", "'\''") + "'"
+ssh -o ConnectTimeout=8 $RemoteHost "mkdir -p $RemoteDirExpr/src && tar -xzf $RemoteDirExpr/$TarNameExpr -C $RemoteDirExpr/src && rm -f $RemoteDirExpr/$TarNameExpr"
 if ($LASTEXITCODE -ne 0) {
     throw "remote extract failed with exit code $LASTEXITCODE"
 }

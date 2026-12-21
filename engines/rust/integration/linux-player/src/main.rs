@@ -307,7 +307,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     IpcCommand::SetBitrateKbps(kbps) => {
                         let _ = session::send_piulink_control(1, kbps);
                     }
-                    IpcCommand::SetDisplay(_idx) => {}
+                    IpcCommand::SetDisplay(idx) => {
+                        eprintln!(
+                            "piulink-linux-player: runtime SetDisplay({idx}) requires host Companion /v1/displays/select"
+                        );
+                    }
                     IpcCommand::SetPrivacyScreen { enabled } => {
                         let _ = session::send_piulink_control(6, if enabled { 1 } else { 0 });
                     }
@@ -501,7 +505,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         }
 
         if !presented {
-            thread::sleep(Duration::from_millis(2));
+            let idle_us = (1_000_000u64 / u64::from(cfg.fps.max(1)) / 4).clamp(500, 2_000);
+            thread::sleep(Duration::from_micros(idle_us));
         }
     }
 

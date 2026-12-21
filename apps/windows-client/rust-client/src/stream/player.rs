@@ -286,6 +286,9 @@ impl Session {
                     return Ok(StartOutcome::Interrupted);
                 }
                 return Err(match self.last_error() {
+                    Some(ref detail) if detail.contains("0xC00D5212") || detail.contains("未找到合适的转换") => {
+                        format!("当前电脑缺少所选视频编码（HEVC/AV1）的系统解码器，请在设置中切换为 H.264 后重试。（{detail}）")
+                    }
                     Some(detail) => format!("播放器在显示远端首帧前退出（状态 {exit}：{detail}）。"),
                     None => format!("播放器在显示远端首帧前退出（状态 {exit}）。"),
                 });

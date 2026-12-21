@@ -18,10 +18,13 @@
 
 mod approvals;
 mod auth;
+mod clipboard;
 mod device_access;
+mod files;
 mod lease;
 mod routes;
 mod server;
+mod terminal;
 mod transport;
 
 #[cfg(test)]
