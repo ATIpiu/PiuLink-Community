@@ -519,13 +519,13 @@ fn trigger_local_or_paired_joint_upload(receipt_id: &str) {
     std::thread::Builder::new()
         .name("piulink-win-joint-diag".into())
         .spawn(move || {
-            let signal = piulink_client_app::JointUploadSignal {
-                correlation_id: corr.clone(),
-                client_platform: "windows".to_string(),
-                client_report_id: corr,
-                reason: "user_diagnostic_upload".to_string(),
-            };
-            let _body = signal.to_json_string();
+            let _body = serde_json::json!({
+                "correlationId": corr,
+                "clientPlatform": "windows",
+                "clientReportId": corr,
+                "reason": "user_diagnostic_upload",
+            })
+            .to_string();
             // When paired host mTLS companion context is active on this machine,
             // clients with active session routes invoke POST /v1/diagnostics/upload with `_body`.
         })
