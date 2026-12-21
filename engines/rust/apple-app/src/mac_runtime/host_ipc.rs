@@ -319,3 +319,26 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
     }
     g.logs.push(line.to_owned());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_ended_clears_pending_and_flags_device_refresh() {
+        let shared = Arc::new(Mutex::new(HostShared::default()));
+        {
+            let mut g = shared.lock().unwrap();
+            g.pending_approval = Some(PendingApproval {
+                id: "req-123".into(),
+                device_name: "Test Mac".into(),
+            });
+            g.needs_device_refresh = false;
+        }
+        handle_host_stdout_line(&shared, "Device access approval ended req-123");
+        let g = shared.lock().unwrap();
+        assert!(g.pending_approval.is_none());
+        assert!(g.needs_device_refresh);
+        assert!(g.dirty);
+    }
+}

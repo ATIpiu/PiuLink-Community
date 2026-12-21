@@ -159,6 +159,12 @@ impl AppleAppController {
         self.state.live_stream.current_width = w;
         self.state.live_stream.current_height = h;
         self.state.live_stream.current_fps = target_fps;
+        self.state.stream.resolution = format!("{w}x{h}");
+        self.state.stream.fps = target_fps.to_string();
+        #[cfg(target_os = "macos")]
+        if self.mac_rt.is_some() {
+            crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream);
+        }
         DispatchResult::ok(
             cmd,
             format!("已切换串流模式 {w}x{h}@{}。", self.state.live_stream.current_fps),
@@ -968,6 +974,37 @@ impl AppleAppController {
                     .unwrap_or("auto-surround");
                 self.state.host_settings.audio_route = route.to_owned();
                 DispatchResult::ok(cmd, "已更新音频路由。")
+            }
+            "set-audio-sink" => {
+                let raw = payload
+                    .get("value")
+                    .or_else(|| payload.get("val"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let normalized = if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
+                    String::new()
+                } else {
+                    raw.to_owned()
+                };
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    if let Err(err) = crate::mac_runtime::write_host_audio_sink(
+                        &crate::mac_runtime::host_profile_dir(),
+                        (!normalized.is_empty()).then_some(normalized.as_str()),
+                    ) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(cmd, err);
+                    }
+                }
+                self.state.host_settings.audio_sink = normalized.clone();
+                let msg = if normalized.is_empty() {
+                    "已恢复默认主机音频输出设备（重启主机后生效）。".to_owned()
+                } else {
+                    format!("已设置主机音频输出设备为 {normalized}（重启主机后生效）。")
+                };
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(cmd, msg)
             }
             "set-default-display" => {
                 let disp = payload

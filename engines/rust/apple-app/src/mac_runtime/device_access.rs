@@ -44,6 +44,7 @@ impl MacRuntime {
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.pending_approval = None;
+            g.needs_device_refresh = true;
         }
         state.host_settings.pending_approval = None;
         self.apply_access_reply(&json_str, state)
@@ -288,6 +289,7 @@ fn apply_access_reply_json(json_str: &str, state: &mut AppleAppState) -> Result<
         }
     }
     state.host_settings.authorized_devices = merged;
+    state.host_settings.authorized_device_count = state.host_settings.authorized_devices.len();
     Ok(())
 }
 
@@ -356,4 +358,5 @@ fn apply_device_reply_json(json_str: &str, state: &mut AppleAppState) {
             });
         }
     }
+    state.host_settings.authorized_device_count = state.host_settings.authorized_devices.len();
 }

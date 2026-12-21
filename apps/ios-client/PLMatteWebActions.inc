@@ -29,6 +29,11 @@
         [defaults boolForKey:@"PiuLink.StreamBottomBar"];
     BOOL streamHandleAutoDim = [defaults objectForKey:@"PiuLink.StreamHandleAutoDim"] == nil ||
         [defaults boolForKey:@"PiuLink.StreamHandleAutoDim"];
+    BOOL rightDockVisible = [defaults objectForKey:@"PiuLink.RightDockVisible"] == nil ||
+        [defaults boolForKey:@"PiuLink.RightDockVisible"];
+    BOOL leftHandleHidden = [defaults boolForKey:@"PiuLink.LeftHandleHidden"];
+    BOOL nativeMultiTouch = [defaults boolForKey:@"PiuLink.NativeMultiTouch"];
+    BOOL oscRightStickMouseLook = [defaults boolForKey:@"PiuLink.OscRightStickMouseLook"];
     BOOL portraitSuperScreen = [defaults boolForKey:@"PiuLink.PortraitSuperScreen"];
     BOOL holdLossQuality = [defaults objectForKey:@"PiuLink.HoldLossQuality"] == nil ||
         [defaults boolForKey:@"PiuLink.HoldLossQuality"];
@@ -73,6 +78,10 @@
         @"streamBottomBar": @(streamBottomBar),
         @"bottomShortcutMode": bottomShortcutMode,
         @"streamHandleAutoDim": @(streamHandleAutoDim),
+        @"rightDockVisible": @(rightDockVisible),
+        @"leftHandleHidden": @(leftHandleHidden),
+        @"nativeMultiTouch": @(nativeMultiTouch),
+        @"oscRightStickMouseLook": @(oscRightStickMouseLook),
         @"trackpad": @(!prefs.absoluteTouchMode),
         @"absMouse": @(prefs.absoluteTouchMode),
         @"touchpadSpeed": touchpadSpeed,
@@ -118,6 +127,10 @@
         @"checkbox_esc_passthrough": @"PiuLink.EscPassthrough",
         @"checkbox_stream_bottom_bar": @"PiuLink.StreamBottomBar",
         @"checkbox_stream_handle_auto_dim": @"PiuLink.StreamHandleAutoDim",
+        @"checkbox_right_dock_visible": @"PiuLink.RightDockVisible",
+        @"checkbox_left_handle_hidden": @"PiuLink.LeftHandleHidden",
+        @"checkbox_native_multi_touch": @"PiuLink.NativeMultiTouch",
+        @"checkbox_osc_right_stick_mouse_look": @"PiuLink.OscRightStickMouseLook",
         @"checkbox_local_cursor": @"PiuLink.MatteLocalCursor",
         @"checkbox_picture_in_picture": @"PiuLink.PictureInPictureOnBackground",
         @"checkbox_hold_loss_quality": @"PiuLink.HoldLossQuality",

@@ -158,7 +158,8 @@ impl Inventory {
                         .refresh_rate
                         .map_or(u32::MAX, |rate| (rate.round() as u32).abs_diff(requested_fps));
                     (fps_diff, *mode != self.current, !same_scale(*mode), mode.id)
-                })?
+                })
+                .or_else(|| self.closest_mode(width, height, Some(requested_fps), &same_scale))?
         } else {
             let same_refresh = self
                 .available_modes()
@@ -176,7 +177,8 @@ impl Inventory {
                                 _ => u32::MAX,
                             };
                             (fps_diff, *mode != self.current, !same_scale(*mode), mode.id)
-                        })?
+                        })
+                        .or_else(|| self.closest_mode(width, height, current_fps, &same_scale))?
                 }
                 None => return None,
             }
@@ -194,6 +196,39 @@ impl Inventory {
             kind,
             previous: self.current,
             target,
+        })
+    }
+
+    fn closest_mode(
+        &self,
+        width: u32,
+        height: u32,
+        requested_fps: Option<u32>,
+        same_scale: impl Fn(NativeMode) -> bool,
+    ) -> Option<NativeMode> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let req_aspect = f64::from(width) / f64::from(height);
+        let req_area = u64::from(width) * u64::from(height);
+        let target_fps =
+            requested_fps.or_else(|| self.current.refresh_rate.map(|r| r.round() as u32));
+        self.valid_geometry_modes().min_by_key(|mode| {
+            let mode_aspect = f64::from(mode.width) / f64::from(mode.height);
+            let aspect_diff = ((mode_aspect - req_aspect).abs() * 10_000.0).round() as u64;
+            let area_diff = (u64::from(mode.width) * u64::from(mode.height)).abs_diff(req_area);
+            let fps_diff = match (mode.refresh_rate, target_fps) {
+                (Some(rate), Some(target)) => (rate.round() as u32).abs_diff(target),
+                _ => u32::MAX,
+            };
+            (
+                aspect_diff,
+                area_diff,
+                fps_diff,
+                *mode != self.current,
+                !same_scale(*mode),
+                mode.id,
+            )
         })
     }
 
@@ -569,6 +604,44 @@ mod tests {
             .describe_for_kind("virt".into(), DisplayKind::Virtual)
             .unwrap();
         assert_eq!(virtual_desc.modes.len(), 3);
+    }
+
+    #[test]
+    fn select_with_fps_falls_back_to_closest_mode_when_exact_resolution_is_unlisted() {
+        let original = mode(1, 1920, 1080, 1, Some(60.0));
+        let mode_1080_120 = mode(2, 1920, 1080, 1, Some(120.0));
+        let mode_1440_60 = mode(3, 2560, 1440, 1, Some(60.0));
+        let mode_ultrawide_60 = mode(4, 2800, 1260, 1, Some(60.0));
+        let mode_4k_60 = mode(5, 3840, 2160, 1, Some(60.0));
+        let inventory = Inventory {
+            display_id: 11,
+            current: original,
+            modes: vec![
+                original,
+                mode_1080_120,
+                mode_1440_60,
+                mode_ultrawide_60,
+                mode_4k_60,
+            ],
+        };
+
+        // Unlisted 16:9 (1280x720@120) -> closest 16:9 by area (1920x1080) and refresh (120Hz).
+        let fallback_16_9 = inventory
+            .select_with_fps(1280, 720, Some(120), DisplayKind::Virtual)
+            .unwrap();
+        assert_eq!(fallback_16_9.target, mode_1080_120);
+
+        // Unlisted phone ultrawide (2400x1080, 2.222 aspect) -> matches 2800x1260 (2.222 aspect).
+        let fallback_ultrawide = inventory
+            .select_with_fps(2400, 1080, Some(60), DisplayKind::Virtual)
+            .unwrap();
+        assert_eq!(fallback_ultrawide.target, mode_ultrawide_60);
+
+        // Virtual without explicit fps also falls back instead of returning None.
+        let fallback_no_fps = inventory
+            .select(2400, 1080, DisplayKind::Virtual)
+            .unwrap();
+        assert_eq!(fallback_no_fps.target, mode_ultrawide_60);
     }
 
     #[test]

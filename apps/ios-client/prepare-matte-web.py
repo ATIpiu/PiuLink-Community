@@ -93,6 +93,10 @@ function openModal(kind) {''', 1)
     streamBottomBar: true,
     bottomShortcutMode: 'bottom_lifted',
     streamHandleAutoDim: true,
+    rightDockVisible: true,
+    leftHandleHidden: false,
+    nativeMultiTouch: false,
+    oscRightStickMouseLook: false,
     autoBitrateMode: 'balanced',
     touchpadSpeed: '1.0',
     btMouseSupport: false,
@@ -299,6 +303,10 @@ function openModal(kind) {''', 1)
             <div class="p-setting-copy"><div>外接蓝牙鼠标支持</div><div class="p-setting-sub">启用 iPadOS / iOS 外接鼠标指针透传</div></div>
             <input class="p-switch" type="checkbox" aria-label="外接蓝牙鼠标支持" ${s.btMouseSupport ? 'checked' : ''} onchange="setPref('checkbox_bt_mouse_support', this.checked)">
           </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>原生多点触控直通</div><div class="p-setting-sub">直接向被控端透传多指触控事件（支持双指缩放与手势）</div></div>
+            <input class="p-switch" type="checkbox" aria-label="原生多点触控直通" ${s.nativeMultiTouch ? 'checked' : ''} onchange="state.settings.nativeMultiTouch=this.checked; setPref('checkbox_native_multi_touch', this.checked)">
+          </div>
         </div>
         <div class="p-flat-card p-flat-card-link">
           <button class="p-list-item" type="button" onclick="openModal('ios_shortcuts')">
@@ -493,6 +501,14 @@ function openModal(kind) {''', 1)
             <input class="p-switch" type="checkbox" aria-label="悬浮球自动半透明" ${s.streamHandleAutoDim !== false ? 'checked' : ''} onchange="state.settings.streamHandleAutoDim=this.checked; setPref('checkbox_stream_handle_auto_dim', this.checked)">
           </div>
           <div class="p-setting-row">
+            <div class="p-setting-copy"><div>显示右侧悬浮按钮</div><div class="p-setting-sub">在串流画面右侧显示可自定义快捷按钮（含屏幕键盘）</div></div>
+            <input class="p-switch" type="checkbox" aria-label="显示右侧悬浮按钮" ${s.rightDockVisible !== false ? 'checked' : ''} onchange="state.settings.rightDockVisible=this.checked; setPref('checkbox_right_dock_visible', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>隐藏左侧悬浮球</div><div class="p-setting-sub">隐藏左侧串流菜单悬浮球（仍可通过手势或右侧菜单打开）</div></div>
+            <input class="p-switch" type="checkbox" aria-label="隐藏左侧悬浮球" ${s.leftHandleHidden ? 'checked' : ''} onchange="state.settings.leftHandleHidden=this.checked; setPref('checkbox_left_handle_hidden', this.checked)">
+          </div>
+          <div class="p-setting-row">
             <div class="p-setting-copy"><div>点文本框自动弹键盘</div><div class="p-setting-sub">未连实体键盘时点击远程输入框弹出输入法</div></div>
             <input class="p-switch" type="checkbox" aria-label="点文本框自动弹键盘" ${s.autoTextKeyboard !== false ? 'checked' : ''} onchange="setPref('checkbox_auto_text_keyboard', this.checked)">
           </div>
@@ -534,6 +550,10 @@ function openModal(kind) {''', 1)
           <div class="p-setting-row">
             <div class="p-setting-copy"><div>交换手柄 A/B 与 X/Y 键位</div><div class="p-setting-sub">适配 Nintendo Switch 或日系确认键布局</div></div>
             <input class="p-switch" type="checkbox" aria-label="交换手柄键位" ${s.swapGamepadFaceButtons ? 'checked' : ''} onchange="setPref('checkbox_swap_gamepad_face_buttons', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>右摇杆模拟鼠标视角</div><div class="p-setting-sub">虚拟手柄右摇杆滑动转换为 3D 鼠标视角移动</div></div>
+            <input class="p-switch" type="checkbox" aria-label="右摇杆模拟鼠标视角" ${s.oscRightStickMouseLook ? 'checked' : ''} onchange="state.settings.oscRightStickMouseLook=this.checked; setPref('checkbox_osc_right_stick_mouse_look', this.checked)">
           </div>
         </div>
       </div>`;

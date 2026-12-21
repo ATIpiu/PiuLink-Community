@@ -6,7 +6,7 @@ use super::paths::{
 };
 use super::persistence::{
     evaluate_host_onboarding_first_install, load_hosts_json, load_rendezvous_servers,
-    read_host_port,
+    read_host_audio_sink, read_host_port,
 };
 use super::MacRuntime;
 use crate::state::AppleAppState;
@@ -36,6 +36,7 @@ impl MacRuntime {
         state.host_settings.port = port;
         state.host_settings.custom_port_enabled = port != 48989;
         state.host_settings.custom_port = (port != 48989).then_some(port);
+        state.host_settings.audio_sink = read_host_audio_sink(&host_profile_dir());
         let awdl_flag = awdl_flag_path().exists();
         state.host_settings.awdl_suppress_enabled = awdl_flag;
         if let Ok(mut g) = self.shared.lock() {
@@ -251,8 +252,9 @@ impl MacRuntime {
         }
         let host_name = if host_name.is_empty() { "Mac".to_owned() } else { host_name };
 
-        let mut child = Command::new(&self.paths.host_bin)
-            .current_dir(&self.paths.host_dir)
+        let audio_sink = read_host_audio_sink(&profile);
+        let mut cmd = Command::new(&self.paths.host_bin);
+        cmd.current_dir(&self.paths.host_dir)
             .args([
                 "--profile",
                 &profile.display().to_string(),
@@ -276,7 +278,11 @@ impl MacRuntime {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !audio_sink.is_empty() && !audio_sink.eq_ignore_ascii_case("default") {
+            cmd.env("PIULINK_AUDIO_SINK", &audio_sink);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 PiuLinkHost 失败：{e}"))?;
 

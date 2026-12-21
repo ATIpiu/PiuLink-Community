@@ -29,6 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)applyConfig;
 - (void)releaseAllKeys;
 - (void)setEditing:(BOOL)editing animated:(BOOL)animated;
+- (BOOL)containsTouchPoint:(CGPoint)point;
 
 @end
 

@@ -153,6 +153,59 @@ pub fn write_host_port(profile: &Path, port: Option<u16>) -> Result<(), String> 
     })
 }
 
+pub fn read_host_audio_sink(profile: &Path) -> String {
+    let path = profile.join("host.conf");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("audio_sink") {
+                let sink = v.trim();
+                if !sink.is_empty() && !sink.eq_ignore_ascii_case("default") {
+                    return sink.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn write_host_audio_sink(profile: &Path, sink: Option<&str>) -> Result<(), String> {
+    let normalized = sink
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+    let path = profile.join("host.conf");
+    let mut lines: Vec<String> = if path.exists() {
+        fs::read_to_string(&path)
+            .map_err(|e| format!("read host.conf failed: {e}"))?
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start_matches('\u{feff}').trim();
+                !t.split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("audio_sink"))
+            })
+            .map(str::to_owned)
+            .collect()
+    } else {
+        if normalized.is_none() {
+            return Ok(());
+        }
+        Vec::new()
+    };
+    if let Some(val) = normalized {
+        lines.push(format!("audio_sink = {val}"));
+    }
+    fs::create_dir_all(profile).map_err(|e| format!("create profile dir failed: {e}"))?;
+    let tmp = profile.join(format!(".sunshine.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write temp conf failed: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename conf failed: {e}")
+    })
+}
+
 // --- hosts.json Persistence ---
 
 pub fn load_hosts_json(state: &mut AppleAppState) {
@@ -336,7 +389,10 @@ pub(crate) fn deduplicate_loaded_devices(devices: Vec<DeviceEntry>) -> Vec<Devic
             } else {
                 dev.remark.clone()
             };
-            let merged_invite = existing.invite_link.clone().or(dev.invite_link.clone());
+            let merged_invite = dev
+                .invite_link
+                .clone()
+                .or_else(|| existing.invite_link.clone());
             let merged_mac = existing.mac_address.clone().or(dev.mac_address.clone());
             let mut merged_routes = existing.routes.clone();
             for r in &dev.routes {
@@ -702,5 +758,19 @@ mod tests {
         let second = deduplicate_loaded_devices(first.clone());
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].routes.len(), 2);
+    }
+
+    #[test]
+    fn deduplicate_loaded_devices_prefers_newly_added_invite_link() {
+        let mut old = sample_device("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "Workstation", "192.168.1.10", true);
+        old.invite_link = Some("https://47.93.41.226:8443/piulink/join#expired".into());
+        let mut newer = sample_device("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "Workstation", "192.168.1.10", false);
+        newer.invite_link = Some("https://47.93.41.226:8443/piulink/join#fresh".into());
+        let merged = deduplicate_loaded_devices(vec![old, newer]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].invite_link.as_deref(),
+            Some("https://47.93.41.226:8443/piulink/join#fresh")
+        );
     }
 }

@@ -506,6 +506,8 @@ pub struct HostSettingsState {
     #[serde(default)]
     pub audio_route: String,
     #[serde(default)]
+    pub audio_sink: String,
+    #[serde(default)]
     pub virtual_gamepad_status: String,
 }
 
@@ -563,6 +565,7 @@ impl Default for HostSettingsState {
             unlock_agent_enabled: true,
             awdl_suppress_enabled: false,
             audio_route: "auto-surround".into(),
+            audio_sink: String::new(),
             virtual_gamepad_status: "ViGEm 已就绪".into(),
         }
     }

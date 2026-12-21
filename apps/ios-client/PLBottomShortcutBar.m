@@ -16,6 +16,8 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
 @property (nonatomic, strong) NSArray<NSDictionary *> *builtInShortcuts;
 @property (nonatomic, strong) NSArray<NSDictionary *> *extraShortcuts;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *customShortcuts;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, UIButton *> *modifierButtons;
+@property (nonatomic, assign, readwrite) char armedModifiers;
 @property (nonatomic, assign) BOOL expandedExtras;
 @property (nonatomic, assign) CGPoint dragOffset;
 @end
@@ -49,6 +51,8 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
             @{@"label": @"Alt+F4", @"vk": @(0x73), @"mods": @(4)},
         ];
         _customShortcuts = [NSMutableArray array];
+        _modifierButtons = [NSMutableDictionary dictionary];
+        _armedModifiers = 0;
         _expandedExtras = NO;
 
         BOOL solid = PLMatteSolid();
@@ -173,10 +177,31 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
 
 - (void)reloadShortcuts {
     [self loadCustomShortcuts];
+    [self.modifierButtons removeAllObjects];
     for (UIView *sub in self.pillStack.arrangedSubviews.copy) {
         [self.pillStack removeArrangedSubview:sub];
         [sub removeFromSuperview];
     }
+
+    // Sticky modifier chips (Ctrl, Alt, Shift, Win) that arm and OR into the next tapped shortcut key
+    NSArray<NSDictionary *> *modSpecs = @[
+        @{@"label": @"Ctrl", @"mask": @(0x02)},
+        @{@"label": @"Alt", @"mask": @(0x04)},
+        @{@"label": @"Shift", @"mask": @(0x01)},
+        @{@"label": @"Win", @"mask": @(0x08)},
+    ];
+    for (NSDictionary *spec in modSpecs) {
+        char mask = (char)[spec[@"mask"] integerValue];
+        UIButton *chip = [self makeModifierChipWithTitle:spec[@"label"] mask:mask];
+        self.modifierButtons[@(mask)] = chip;
+        [self.pillStack addArrangedSubview:chip];
+    }
+    UIView *modDivider = [[UIView alloc] initWithFrame:CGRectZero];
+    modDivider.translatesAutoresizingMaskIntoConstraints = NO;
+    modDivider.backgroundColor = [UIColor colorWithRed:0x3C/255.0 green:0x4B/255.0 blue:0x66/255.0 alpha:0.9];
+    [modDivider.widthAnchor constraintEqualToConstant:1.0].active = YES;
+    [modDivider.heightAnchor constraintEqualToConstant:18.0].active = YES;
+    [self.pillStack addArrangedSubview:modDivider];
 
     NSInteger totalBuiltIn = (NSInteger)self.builtInShortcuts.count;
     for (NSInteger i = 0; i < totalBuiltIn; i++) {
@@ -201,6 +226,61 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
         [self.pillStack addArrangedSubview:pill];
     }
     self.addButton.hidden = self.collapsed || !self.expandedExtras;
+}
+
+- (UIButton *)makeModifierChipWithTitle:(NSString *)title mask:(char)mask {
+    UIButtonConfiguration *cfg = UIButtonConfiguration.filledButtonConfiguration;
+    cfg.title = title;
+    cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
+    cfg.background.strokeWidth = 1;
+    cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *incoming) {
+        NSMutableDictionary *attrs = incoming.mutableCopy;
+        attrs[NSFontAttributeName] = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+        return attrs;
+    };
+    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    btn.tag = (NSInteger)mask;
+    btn.accessibilityLabel = [NSString stringWithFormat:PLClientText(@"Sticky %@ modifier", @"粘滞 %@ 修饰键"), title];
+    [btn addTarget:self action:@selector(handleModifierChipTap:) forControlEvents:UIControlEventTouchUpInside];
+    [self applyModifierChipAppearance:btn armed:((self.armedModifiers & mask) != 0)];
+    return btn;
+}
+
+- (void)applyModifierChipAppearance:(UIButton *)btn armed:(BOOL)armed {
+    UIButtonConfiguration *cfg = btn.configuration ? [btn.configuration copy] : UIButtonConfiguration.filledButtonConfiguration;
+    cfg.baseBackgroundColor = armed
+        ? [UIColor colorWithRed:0x32/255.0 green:0x61/255.0 blue:0xE7/255.0 alpha:1.0]
+        : [UIColor colorWithRed:0x1C/255.0 green:0x24/255.0 blue:0x34/255.0 alpha:0.95];
+    cfg.baseForegroundColor = armed
+        ? UIColor.whiteColor
+        : [UIColor colorWithRed:0xB1/255.0 green:0xBD/255.0 blue:0xD1/255.0 alpha:1.0];
+    cfg.background.strokeColor = armed
+        ? [UIColor colorWithRed:0x7E/255.0 green:0xA6/255.0 blue:1.0 alpha:0.95]
+        : [UIColor colorWithRed:0x35/255.0 green:0x42/255.0 blue:0x5A/255.0 alpha:0.9];
+    btn.configuration = cfg;
+    btn.selected = armed;
+}
+
+- (void)refreshModifierChips {
+    for (NSNumber *key in self.modifierButtons) {
+        char mask = (char)key.integerValue;
+        UIButton *btn = self.modifierButtons[key];
+        [self applyModifierChipAppearance:btn armed:((self.armedModifiers & mask) != 0)];
+    }
+}
+
+- (void)clearArmedModifiers {
+    if (self.armedModifiers == 0) return;
+    self.armedModifiers = 0;
+    [self refreshModifierChips];
+}
+
+- (void)handleModifierChipTap:(UIButton *)sender {
+    char mask = (char)(sender.tag & 0x0F);
+    if (mask == 0) return;
+    self.armedModifiers ^= mask;
+    [self refreshModifierChips];
 }
 
 - (UIButton *)makePillWithTitle:(NSString *)title tag:(NSInteger)tag isCustom:(BOOL)isCustom {
@@ -253,8 +333,10 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
     short vk = (short)[entry[@"vk"] integerValue];
     NSInteger m = [entry[@"mods"] integerValue];
     // Map PLRightDock modifier bits (1=Shift, 2=Ctrl, 4=Alt, 8=Win) to Moonlight MODIFIER_* bits
-    char mods = (char)((m & 1 ? 0x01 : 0) | (m & 2 ? 0x02 : 0) | (m & 4 ? 0x04 : 0) | (m & 8 ? 0x08 : 0));
+    char baseMods = (char)((m & 1 ? 0x01 : 0) | (m & 2 ? 0x02 : 0) | (m & 4 ? 0x04 : 0) | (m & 8 ? 0x08 : 0));
+    char mods = (char)(baseMods | self.armedModifiers);
     self.onSendChord(vk, mods);
+    [self clearArmedModifiers];
 }
 
 - (void)handleCustomLongPress:(UILongPressGestureRecognizer *)gesture {

@@ -30,8 +30,8 @@ pub use paths::{
     local_rfc1918_ipv4s, rendezvous_servers_json_path, HelperPaths,
 };
 pub use persistence::{
-    load_hosts_json, load_rendezvous_servers, read_host_port, save_hosts_json,
-    save_rendezvous_servers, write_host_port,
+    load_hosts_json, load_rendezvous_servers, read_host_audio_sink, read_host_port,
+    save_hosts_json, save_rendezvous_servers, write_host_audio_sink, write_host_port,
 };
 pub use stream::AccessAuthOutcome;
 

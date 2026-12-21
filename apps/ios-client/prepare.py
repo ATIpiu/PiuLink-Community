@@ -282,6 +282,41 @@ def main():
             )
             if "PLStreamEngine.h" not in vc_text:
                 imports += '#import "../PLStreamEngine.h"\n'
+            imports += """
+@interface PLGameLookGestureDelegate : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) PLVirtualWasdView *virtualWasdView;
+@property (nonatomic, weak) UIView *rightDockView;
+@property (nonatomic, weak) UIView *bottomShortcutBar;
+@end
+
+@implementation PLGameLookGestureDelegate
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    PLVirtualWasdView *wasd = self.virtualWasdView;
+    if (wasd && !wasd.hidden && wasd.alpha > 0.01) {
+        if ([touch.view isDescendantOfView:wasd] ||
+            [wasd containsTouchPoint:[touch locationInView:wasd]]) {
+            return NO;
+        }
+    }
+    UIView *dock = self.rightDockView;
+    if (dock && !dock.hidden && [touch.view isDescendantOfView:dock]) {
+        return NO;
+    }
+    UIView *bar = self.bottomShortcutBar;
+    if (bar && !bar.hidden && [touch.view isDescendantOfView:bar]) {
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
+}
+
+@end
+"""
             vc_text = imports + vc_text
             ivar_anchor = "    UIButton *_streamMenuHandle;"
             if ivar_anchor not in vc_text:
@@ -292,9 +327,14 @@ def main():
     PLRightDockView *_rightDockView;
     PLBottomShortcutBarView *_bottomShortcutBar;
     NSTimer *_streamHandleDimTimer;
+    NSLayoutConstraint *_leftHandleCenterYConstraint;
+    NSLayoutConstraint *_rightDockCenterYConstraint;
+    CGFloat _leftHandleDragStartOffset;
+    CGFloat _rightDockDragStartOffset;
     PLVirtualWasdView *_virtualWasdView;
     UIView *_gameLookOverlay;
     UIPanGestureRecognizer *_gameLookPan;
+    PLGameLookGestureDelegate *_gameLookPanDelegate;
     BOOL _gameLookActive;
     CGFloat _gameLookAccumX;
     CGFloat _gameLookAccumY;""",
@@ -306,16 +346,20 @@ def main():
             vc_text = vc_text.replace(
                 install_anchor,
                 install_anchor + """
+    UIPanGestureRecognizer *leftHandlePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleLeftHandlePan:)];
+    [_streamMenuHandle addGestureRecognizer:leftHandlePan];
 
     _gameLookOverlay = [[UIView alloc] initWithFrame:self.view.bounds];
     _gameLookOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _gameLookOverlay.backgroundColor = UIColor.clearColor;
     _gameLookOverlay.multipleTouchEnabled = YES;
+    _gameLookOverlay.exclusiveTouch = NO;
     _gameLookOverlay.hidden = YES;
     _gameLookOverlay.accessibilityLabel = @"Game Look Area";
     _gameLookPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleGameLookPan:)];
     _gameLookPan.minimumNumberOfTouches = 1;
     _gameLookPan.maximumNumberOfTouches = 1;
+    _gameLookPan.cancelsTouchesInView = NO;
     [_gameLookOverlay addGestureRecognizer:_gameLookPan];
     [self.view insertSubview:_gameLookOverlay belowSubview:_streamMenuHandle];
 
@@ -343,6 +387,8 @@ def main():
     _rightDockView.onEditRequested = ^{
         [weakDockSelf openRightDockEditor];
     };
+    UIPanGestureRecognizer *rightDockPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleRightDockPan:)];
+    [_rightDockView addGestureRecognizer:rightDockPan];
     [self.view addSubview:_rightDockView];
     [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];
 
@@ -352,7 +398,31 @@ def main():
     _bottomShortcutBar.onSendChord = ^(short vk, char mods) {
         [weakDockSelf sendRightDockChordWithKeyCode:vk modifiers:mods];
     };
-    [self.view addSubview:_bottomShortcutBar];""",
+    [self.view addSubview:_bottomShortcutBar];
+
+    _gameLookPanDelegate = [PLGameLookGestureDelegate new];
+    _gameLookPanDelegate.virtualWasdView = _virtualWasdView;
+    _gameLookPanDelegate.rightDockView = _rightDockView;
+    _gameLookPanDelegate.bottomShortcutBar = _bottomShortcutBar;
+    _gameLookPan.delegate = _gameLookPanDelegate;""",
+                1,
+            )
+            center_y_anchor = (
+                "    [NSLayoutConstraint activateConstraints:@[\n"
+                "        [_streamMenuHandle.leftAnchor constraintEqualToAnchor:safe.leftAnchor],\n"
+                "        [_streamMenuHandle.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],"
+            )
+            if center_y_anchor not in vc_text:
+                raise ValueError("Missing _streamMenuHandle centerY constraint anchor for vertical drag")
+            vc_text = vc_text.replace(
+                center_y_anchor,
+                "    CGFloat savedLeftOffsetY = [NSUserDefaults.standardUserDefaults doubleForKey:@\"PiuLink.LeftHandleOffsetY\"];\n"
+                "    CGFloat savedRightOffsetY = [NSUserDefaults.standardUserDefaults doubleForKey:@\"PiuLink.RightDockOffsetY\"];\n"
+                "    _leftHandleCenterYConstraint = [_streamMenuHandle.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor constant:savedLeftOffsetY];\n"
+                "    _rightDockCenterYConstraint = [_rightDockView.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor constant:savedRightOffsetY];\n"
+                "    [NSLayoutConstraint activateConstraints:@[\n"
+                "        [_streamMenuHandle.leftAnchor constraintEqualToAnchor:safe.leftAnchor],\n"
+                "        _leftHandleCenterYConstraint,",
                 1,
             )
             constraint_anchor = "        [_streamMenuHandle.heightAnchor constraintEqualToConstant:80],"
@@ -362,7 +432,7 @@ def main():
                 constraint_anchor,
                 constraint_anchor + """
         [_rightDockView.rightAnchor constraintEqualToAnchor:safe.rightAnchor constant:-4],
-        [_rightDockView.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        _rightDockCenterYConstraint,
         [_bottomShortcutBar.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [_bottomShortcutBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-46],
         [_bottomShortcutBar.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24],""",
@@ -375,11 +445,11 @@ def main():
             )
             vc_text = vc_text.replace(
                 "    _streamMenuHandle.hidden = !_streamMenuReady;",
-                "    _streamMenuHandle.hidden = !_streamMenuReady;\n    _rightDockView.hidden = !_streamMenuReady;\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    if (_streamMenuReady) [self wakeStreamHandleAndScheduleDim];",
+                "    _streamMenuHandle.hidden = !_streamMenuReady || [self isLeftHandleHidden];\n    _rightDockView.hidden = !_streamMenuReady || ![self isRightDockVisible];\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    if (_streamMenuReady) [self wakeStreamHandleAndScheduleDim];",
             )
             vc_text = vc_text.replace(
                 "        strongSelf->_streamMenuHandle.hidden = NO;",
-                "        strongSelf->_streamMenuHandle.hidden = NO;\n        strongSelf->_rightDockView.hidden = NO;\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        [strongSelf wakeStreamHandleAndScheduleDim];",
+                "        strongSelf->_streamMenuHandle.hidden = [strongSelf isLeftHandleHidden];\n        strongSelf->_rightDockView.hidden = ![strongSelf isRightDockVisible];\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        [strongSelf wakeStreamHandleAndScheduleDim];",
             )
             vc_text = vc_text.replace(
                 "[_streamView releaseAllStreamInput];",
@@ -492,6 +562,7 @@ def main():
 
 - (void)executeRightDockItem:(PLRightDockItem *)item {
     if (!item) return;
+    [self wakeStreamHandleAndScheduleDim];
     if (item.type == PLRightDockItemTypeShortcut) {
         char mods = (char)((item.modifiers & 1 ? MODIFIER_SHIFT : 0) |
                            (item.modifiers & 2 ? MODIFIER_CTRL : 0) |
@@ -544,6 +615,14 @@ def main():
         [defaults boolForKey:@"PiuLink.StreamBottomBar"];
 }
 
+- (BOOL)isRightDockVisible {
+    return [PLRightDockConfig isRightDockVisible];
+}
+
+- (BOOL)isLeftHandleHidden {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.LeftHandleHidden"];
+}
+
 - (BOOL)isStreamHandleAutoDimEnabled {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     return [defaults objectForKey:@"PiuLink.StreamHandleAutoDim"] == nil ||
@@ -554,20 +633,127 @@ def main():
     [_streamHandleDimTimer invalidate];
     _streamHandleDimTimer = nil;
     _streamMenuHandle.alpha = 1.0;
-    if (![self isStreamHandleAutoDimEnabled] || _streamMenuOpen || _streamMenuHandle.hidden) return;
+    _rightDockView.alpha = 1.0;
+    if (![self isStreamHandleAutoDimEnabled] || _streamMenuOpen ||
+        (_streamMenuHandle.hidden && _rightDockView.hidden)) return;
     __weak typeof(self) weakSelf = self;
     _streamHandleDimTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(NSTimer *timer) {
         StreamFrameViewController *owner = weakSelf;
-        if (!owner || owner->_streamMenuOpen || owner->_streamMenuHandle.hidden || ![owner isStreamHandleAutoDimEnabled]) return;
+        if (!owner || owner->_streamMenuOpen || ![owner isStreamHandleAutoDimEnabled]) return;
         [UIView animateWithDuration:0.35 animations:^{
-            owner->_streamMenuHandle.alpha = 0.36;
+            if (!owner->_streamMenuHandle.hidden) owner->_streamMenuHandle.alpha = 0.36;
+            if (!owner->_rightDockView.hidden) owner->_rightDockView.alpha = 0.36;
         }];
     }];
 }
 
+- (CGFloat)clampedVerticalOffset:(CGFloat)offset forEdgeView:(UIView *)view {
+    CGFloat safeH = CGRectGetHeight(self.view.safeAreaLayoutGuide.layoutFrame);
+    CGFloat viewH = CGRectGetHeight(view.bounds);
+    CGFloat maxOffset = MAX(40.0, (safeH - viewH) * 0.5 - 8.0);
+    return MAX(-maxOffset, MIN(maxOffset, offset));
+}
+
+- (void)handleLeftHandlePan:(UIPanGestureRecognizer *)pan {
+    if (!_leftHandleCenterYConstraint) return;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        [self wakeStreamHandleAndScheduleDim];
+        _leftHandleDragStartOffset = _leftHandleCenterYConstraint.constant;
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint translation = [pan translationInView:self.view];
+        _leftHandleCenterYConstraint.constant = [self clampedVerticalOffset:(_leftHandleDragStartOffset + translation.y)
+                                                                forEdgeView:_streamMenuHandle];
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled ||
+               pan.state == UIGestureRecognizerStateFailed) {
+        [NSUserDefaults.standardUserDefaults setDouble:_leftHandleCenterYConstraint.constant
+                                                forKey:@"PiuLink.LeftHandleOffsetY"];
+        [self wakeStreamHandleAndScheduleDim];
+    }
+}
+
+- (void)handleRightDockPan:(UIPanGestureRecognizer *)pan {
+    if (!_rightDockCenterYConstraint) return;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        [self wakeStreamHandleAndScheduleDim];
+        _rightDockDragStartOffset = _rightDockCenterYConstraint.constant;
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint translation = [pan translationInView:self.view];
+        _rightDockCenterYConstraint.constant = [self clampedVerticalOffset:(_rightDockDragStartOffset + translation.y)
+                                                               forEdgeView:_rightDockView];
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled ||
+               pan.state == UIGestureRecognizerStateFailed) {
+        [NSUserDefaults.standardUserDefaults setDouble:_rightDockCenterYConstraint.constant
+                                                forKey:@"PiuLink.RightDockOffsetY"];
+        [self wakeStreamHandleAndScheduleDim];
+    }
+}
+
 - (void)changeStreamBottomBar:(UISwitch *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"PiuLink.StreamBottomBar"];
-    _bottomShortcutBar.hidden = !_streamMenuReady || !sender.isOn;
+    _bottomShortcutBar.hidden = !_streamMenuReady || _streamMenuOpen || !sender.isOn;
+}
+
+- (void)changeRightDockVisible:(UISwitch *)sender {
+    [PLRightDockConfig setRightDockVisible:sender.isOn];
+    _rightDockView.hidden = !_streamMenuReady || _streamMenuOpen || !sender.isOn;
+    [self wakeStreamHandleAndScheduleDim];
+}
+
+- (void)changeLeftHandleHidden:(UISwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"PiuLink.LeftHandleHidden"];
+    _streamMenuHandle.hidden = !_streamMenuReady || _streamMenuOpen || sender.isOn;
+    [self wakeStreamHandleAndScheduleDim];
+}
+
+- (NSInteger)streamOrientationMode {
+    NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:@"PiuLink.StreamOrientation"];
+    if (mode < 0 || mode > 2) return 0;
+    return mode;
+}
+
+- (UIView *)streamOrientationControl {
+    UILabel *title = [self streamMenuLabel:PLClientText(@"Screen Orientation", @"屏幕方向")];
+    UISegmentedControl *seg = [self streamMenuChoices:@[
+        PLClientText(@"Auto", @"自动"),
+        PLClientText(@"Landscape", @"横屏"),
+        PLClientText(@"Portrait", @"竖屏"),
+    ] selection:[self streamOrientationMode]
+      identifier:@"piulink.stream.orientation"
+          action:@selector(changeStreamOrientation:)];
+    seg.accessibilityLabel = PLClientText(@"Screen Orientation", @"屏幕方向");
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, seg]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 6;
+    return box;
+}
+
+- (void)applyStreamOrientationPreference {
+    NSInteger mode = [self streamOrientationMode];
+    UIInterfaceOrientationMask mask = (mode == 1) ? UIInterfaceOrientationMaskLandscape :
+        (mode == 2) ? UIInterfaceOrientationMaskPortrait :
+        (self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad ? UIInterfaceOrientationMaskAll : UIInterfaceOrientationMaskAllButUpsideDown);
+    if (@available(iOS 16.0, *)) {
+        [self setNeedsUpdateOfSupportedInterfaceOrientations];
+        UIWindowScene *scene = self.view.window.windowScene;
+        if (scene) {
+            UIWindowSceneGeometryPreferencesIOS *prefs =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
+            [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *error) {
+                if (error) Log(LOG_W, @"Stream orientation update error: %@", error);
+            }];
+        }
+    } else {
+        [UIViewController attemptRotationToDeviceOrientation];
+    }
+}
+
+- (void)changeStreamOrientation:(UISegmentedControl *)sender {
+    NSInteger mode = sender.selectedSegmentIndex;
+    if (mode < 0 || mode > 2) mode = 0;
+    [NSUserDefaults.standardUserDefaults setInteger:mode forKey:@"PiuLink.StreamOrientation"];
+    [self applyStreamOrientationPreference];
 }
 
 - (void)openStreamGestureGuide {
@@ -652,9 +838,11 @@ def main():
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
         [strongSelf->_rightDockView reloadButtons];
+        strongSelf->_rightDockView.hidden = !strongSelf->_streamMenuReady || strongSelf->_streamMenuOpen || ![strongSelf isRightDockVisible];
         [strongSelf->_rightDockView setAction:@"game_look" active:strongSelf->_gameLookActive];
         [strongSelf->_rightDockView setAction:@"virtual_wasd" active:strongSelf->_virtualWasdView.config.visible];
         [strongSelf->_rightDockView setAction:@"edit_wasd" active:strongSelf->_virtualWasdView.editing];
+        [strongSelf wakeStreamHandleAndScheduleDim];
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:editor];
     [self presentViewController:nav animated:YES completion:nil];
@@ -662,15 +850,40 @@ def main():
 
 """
             vc_text = vc_text.replace(helper_anchor, dock_methods + helper_anchor, 1)
-            # Upgrade Display tab (case 0) to 3-way Physical | Super Screen | Virtual Screen
+            # Upgrade Display tab (case 0) to 3-way Physical | Super Screen | Virtual Screen + Screen Orientation picker
             vc_text = vc_text.replace(
                 "            UIButton *hostDisplay = [self windowsSuperScreenButton] ?: [self liveMacDisplayButton];\n"
                 "            if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];",
                 "            UIView *hostDisplay = [self windowsDisplayTopologyControl] ?: [self liveMacDisplayButton];\n"
-                "            if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];",
+                "            if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];\n"
+                "            [_streamMenuContent addArrangedSubview:[self streamOrientationControl]];",
                 1,
             )
-            # Add Gesture Guide, Bottom Bar toggle, and Right Dock Editor to Input tab (case 1)
+            # Respect PiuLink.StreamOrientation in supportedInterfaceOrientations
+            vc_text = vc_text.replace(
+                "- (UIInterfaceOrientationMask)supportedInterfaceOrientations {\n"
+                "    if (self.streamConfig.height > self.streamConfig.width) {\n"
+                "        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;\n"
+                "    }\n"
+                "    return UIInterfaceOrientationMaskLandscape;\n"
+                "}",
+                "- (UIInterfaceOrientationMask)supportedInterfaceOrientations {\n"
+                "    NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:@\"PiuLink.StreamOrientation\"];\n"
+                "    if (mode == 1) return UIInterfaceOrientationMaskLandscape;\n"
+                "    if (mode == 2) return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;\n"
+                "    if ([NSUserDefaults.standardUserDefaults objectForKey:@\"PiuLink.StreamOrientation\"] != nil) {\n"
+                "        return self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad\n"
+                "            ? UIInterfaceOrientationMaskAll\n"
+                "            : UIInterfaceOrientationMaskAllButUpsideDown;\n"
+                "    }\n"
+                "    if (self.streamConfig.height > self.streamConfig.width) {\n"
+                "        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;\n"
+                "    }\n"
+                "    return UIInterfaceOrientationMaskLandscape;\n"
+                "}",
+                1,
+            )
+            # Add Gesture Guide, Bottom Bar toggle, Right Dock toggle, Left Handle toggle, and Right Dock Editor to Input tab (case 1)
             vc_text = vc_text.replace(
                 "            keyboard.accessibilityIdentifier = @\"piulink.stream.keyboard\";\n"
                 "            [rightCol addArrangedSubview:keyboard];",
@@ -688,6 +901,24 @@ def main():
                 "            bottomBarRow.alignment = UIStackViewAlignmentCenter;\n"
                 "            bottomBarRow.spacing = 8;\n"
                 "            [leftCol addArrangedSubview:bottomBarRow];\n"
+                "            UISwitch *rightDockSwitch = [UISwitch new];\n"
+                "            rightDockSwitch.onTintColor = PLStreamColor(0x3261e7, 1);\n"
+                "            rightDockSwitch.on = [self isRightDockVisible];\n"
+                "            rightDockSwitch.accessibilityIdentifier = @\"piulink.stream.right-dock-visible\";\n"
+                "            [rightDockSwitch addTarget:self action:@selector(changeRightDockVisible:) forControlEvents:UIControlEventValueChanged];\n"
+                "            UIStackView *rightDockRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Show Right Dock\", @\"显示右侧悬浮按钮\")], rightDockSwitch]];\n"
+                "            rightDockRow.alignment = UIStackViewAlignmentCenter;\n"
+                "            rightDockRow.spacing = 8;\n"
+                "            [leftCol addArrangedSubview:rightDockRow];\n"
+                "            UISwitch *leftHandleSwitch = [UISwitch new];\n"
+                "            leftHandleSwitch.onTintColor = PLStreamColor(0x3261e7, 1);\n"
+                "            leftHandleSwitch.on = [self isLeftHandleHidden];\n"
+                "            leftHandleSwitch.accessibilityIdentifier = @\"piulink.stream.left-handle-hidden\";\n"
+                "            [leftHandleSwitch addTarget:self action:@selector(changeLeftHandleHidden:) forControlEvents:UIControlEventValueChanged];\n"
+                "            UIStackView *leftHandleRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Hide Left Handle\", @\"隐藏左侧悬浮球\")], leftHandleSwitch]];\n"
+                "            leftHandleRow.alignment = UIStackViewAlignmentCenter;\n"
+                "            leftHandleRow.spacing = 8;\n"
+                "            [leftCol addArrangedSubview:leftHandleRow];\n"
                 "            UIButton *dockEditorBtn = [self streamMenuButton:PLClientText(@\"Right Dock Buttons\", @\"右侧按钮自定义\") symbol:@\"slider.horizontal.3\" action:@selector(openRightDockEditor)];\n"
                 "            dockEditorBtn.accessibilityIdentifier = @\"piulink.stream.right-dock-editor\";\n"
                 "            [rightCol addArrangedSubview:dockEditorBtn];",

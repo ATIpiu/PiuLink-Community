@@ -631,7 +631,7 @@ function paint(selector, html, force = false) {
   if (!force && seen.get(node) === html) return;
   const activeEl = node.contains(document.activeElement) ? document.activeElement : null;
   const active = activeEl ? focusKey(activeEl) : '';
-  if (!force && (active === 'p-host-pwd-input' || active === 'p-trust-pwd-input' || active === 'p-auth-password')) {
+  if (!force && (active === 'p-host-pwd-input' || active === 'p-trust-pwd-input' || active === 'p-auth-password' || active === 'p-host-audio-sink')) {
     return;
   }
   const body = node.querySelector('.p-modal-body');
@@ -676,7 +676,7 @@ let seenToast = '', toastTimeout;
 let streamDraft, newName = '', newAddress = '', newPort = '', newMode = 'invite', inputRevision;
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
 let remarkDraft = '', addressDraft = '', wakeMacDraft = '', hostPwdDraft = '', hostPortDraft = '48989', opener = '', lastMenu = false;
-let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPwdEditing = false, hostPortCustom = false, inviteCopied = false;
+let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPwdEditing = false, hostPwdSaving = false, hostPortCustom = false, inviteCopied = false;
 let liveResDraft = '', liveFpsDraft = '', trustPwdTargetId = '', trustPwdDraft = '';
 let vddWidthDraft = '1920', vddHeightDraft = '1080', vddFpsDraft = '120', rendezvousDraft = '';
 let transferHostId = '', transferPath = '', transferStatusLocal = '';
@@ -1047,6 +1047,7 @@ function renderHostSettingsBody() {
   const rawEnc = hs.hardwareEncoder || 'auto';
   const curEncoder = (rawEnc === 'videotoolbox' || rawEnc === 'software') ? rawEnc : 'auto';
   const curAudioRoute = hs.audioRoute || 'auto-surround';
+  const curHostAudioSink = hs.audioSink || '';
   const curDisplay = hs.defaultDisplay || 'DISPLAY1 · 2560×1440';
   const displayChoices = [curDisplay];
   for (const disp of (state.displays || [])) {
@@ -1117,12 +1118,13 @@ function renderHostSettingsBody() {
       }).join('')
     : '<p class="p-note" style="margin:2px 0 4px">暂无已配对设备，可通过左侧二维码或邀请链接添加。</p>';
 
+  const pwdBusy = hostPwdSaving || !!state.busy;
   const pwdEditor = hostPwdEditing
     ? '<div class="p-engine-row" style="margin-top:8px">' +
-        '<input class="p-field" id="p-host-pwd-input" type="' + (hostPwdRevealed ? 'text' : 'password') + '" placeholder="输入 8–128 位访问密码" value="' + esc(hostPwdDraft) + '" maxlength="128" autocomplete="off">' +
-        '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="host-toggle-pwd">' + (hostPwdRevealed ? '隐藏' : '显示') + '</button>' +
-        '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-save-pwd">保存密码</button>' +
-        (hs.hasPassword ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="view-current-password">查看当前</button>' : '') +
+        '<input class="p-field" id="p-host-pwd-input" type="' + (hostPwdRevealed ? 'text' : 'password') + '" placeholder="输入 8–128 位访问密码" value="' + esc(hostPwdDraft) + '" maxlength="128" autocomplete="off" ' + disabled(pwdBusy) + '>' +
+        '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="host-toggle-pwd" ' + disabled(pwdBusy) + '>' + (hostPwdRevealed ? '隐藏' : '显示') + '</button>' +
+        '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-save-pwd" ' + disabled(pwdBusy) + '>' + (pwdBusy ? (glyph('LoaderCircle', 14, 'p-spinner') + '<span>保存中…</span>') : '保存密码') + '</button>' +
+        (hs.hasPassword ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="view-current-password" ' + disabled(pwdBusy) + '>查看当前</button>' : '') +
       '</div>'
     : '';
 
@@ -1198,6 +1200,7 @@ function renderHostSettingsBody() {
             '<option value="' + v + '"' + (curAudioRoute === v ? ' selected' : '') + '>' + l + '</option>'
           ).join('') +
         '</select></div>' +
+        '<div class="p-setting-row"><span>主机音频输出设备<small>指定本机音频采集/输出设备（留空或 default 表示默认，重启主机生效）</small></span><input class="p-field" id="p-host-audio-sink" value="' + esc(curHostAudioSink) + '" placeholder="default" style="width:196px;max-width:52%"></div>' +
         '<div class="p-setting-row"><span>输入驱动</span><span class="p-badge' + (hs.inputAccessAllowed !== false ? '' : ' p-badge-warn') + '"><span class="p-host-dot ' + (hs.inputAccessAllowed !== false ? 'is-running' : 'is-changing') + '"></span><span>' + esc(macInputStatus) + '</span></span></div>' +
         '<label class="p-setting-row"><span>开机自启<small>登录 macOS 后自动在后台启动被控服务</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-autostart" ' + (hs.autoStart ? 'checked' : '') + '></label>' +
         '<label class="p-setting-row"><span>静默启动<small>自启时保持在菜单栏，不主动弹出主窗口</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-silentstart" ' + (hs.silentStart ? 'checked' : '') + '></label>' +
@@ -1265,6 +1268,7 @@ function renderHostSettingsBody() {
           '<option value="' + v + '"' + (curAudioRoute === v ? ' selected' : '') + '>' + l + '</option>'
         ).join('') +
       '</select></div>' +
+      '<div class="v6-mini-row"><span>音频输出设备</span><input class="p-field" id="p-host-audio-sink" value="' + esc(curHostAudioSink) + '" placeholder="default" style="min-width:120px;max-width:150px"></div>' +
       '<label class="v6-mini-row"><span>P2P 跨网穿透</span><input class="p-switch" type="checkbox" data-host-toggle="toggle-public-direct" ' + (hs.allowPublicDirect ? 'checked' : '') + '></label>' +
       '<label class="v6-mini-row"><span>Wi-Fi 低抖动 (AWDL)</span><input class="p-switch" type="checkbox" data-host-toggle="toggle-awdl-suppress" ' + (hs.awdlSuppressEnabled ? 'checked' : '') + '></label>' +
     '</section>';
@@ -2234,6 +2238,15 @@ window.PiuLinkRender = next => {
     hostPortCustom = !!next.hostSettings.customPortEnabled;
     hostPortDraft = String(next.hostSettings.customPort || next.hostSettings.port || next.defaultPort || 48989);
   }
+  if (hostPwdSaving && !next.busy) {
+    hostPwdSaving = false;
+    if (!next.formError) {
+      hostPwdDraft = '';
+      hostPwdRevealed = false;
+      hostPwdEditing = false;
+    }
+    seen.delete($('#p-home-content'));
+  }
   if (next.transfer && next.transfer.path != null) {
     transferPath = String(next.transfer.path);
     transferStatusLocal = '';
@@ -2524,16 +2537,18 @@ document.addEventListener('click', event => {
     return;
   }
   if(action==='host-edit-pwd') {
-    if (!hostPwdEditing && state.hostSettings?.hasPassword) {
+    const hasActiveSession = !!(state.hostSettings?.activeSessionPeer || (state.hostSettings?.activeStreamCount || 0) > 0);
+    if (!hostPwdEditing && state.hostSettings?.hasPassword && hasActiveSession) {
       if (!window.confirm('查看或修改本机访问密码将立即断开当前远端连接（防止远端控制者在不知道原密码的情况下查看或重置密码并设为信任）。确定断开并继续吗？')) {
         return;
       }
       msg('host-settings-action', { cmd: 'disconnect-stream' });
     }
-    hostPwdEditing=!hostPwdEditing; hostPwdDraft=''; hostPwdRevealed=false; paintWorkspace(); return;
+    hostPwdEditing=!hostPwdEditing; hostPwdDraft=''; hostPwdRevealed=false; hostPwdSaving=false; paintWorkspace(); return;
   }
   if(action==='host-toggle-pwd') { hostPwdRevealed=!hostPwdRevealed; paintWorkspace(); return; }
   if(action==='host-save-pwd') {
+    if (hostPwdSaving || state.busy) return;
     const pwd = hostPwdDraft || '';
     const chars = Array.from(pwd);
     const hasControl = chars.some(c => { const code = c.codePointAt(0); return code < 0x20 || code === 0x7f; });
@@ -2541,9 +2556,9 @@ document.addEventListener('click', event => {
       toast('访问密码长度须为 8 到 128 个字符，不能全为空白或包含控制字符');
       return;
     }
-    msg('host-settings-action',{cmd:'set-password',value:pwd});
-    hostPwdDraft=''; hostPwdRevealed=false; hostPwdEditing=false;
+    hostPwdSaving = true;
     seen.delete($('#p-home-content')); paintWorkspace();
+    msg('host-settings-action',{cmd:'set-password',value:pwd});
     return;
   }
   if(action==='reset-engine' || action==='pick-engine') {
@@ -2783,6 +2798,10 @@ document.addEventListener('change', event => {
   }
   if(event.target.id==='p-host-audio-route') {
     msg('host-settings-action', { cmd: 'set-audio-route', value: event.target.value });
+    return;
+  }
+  if(event.target.id==='p-host-audio-sink') {
+    msg('host-settings-action', { cmd: 'set-audio-sink', value: event.target.value.trim() });
     return;
   }
   if(event.target.dataset.hostToggle) {
