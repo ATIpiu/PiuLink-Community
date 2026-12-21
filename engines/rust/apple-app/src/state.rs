@@ -280,6 +280,8 @@ pub struct LiveStreamState {
     pub mic_detail: String,
     pub local_cursor: bool,
     pub hud: bool,
+    #[serde(default)]
+    pub hud_mode: String,
     pub compact: bool,
     pub fullscreen: bool,
     pub windows_super_screen: Option<bool>,
@@ -316,6 +318,7 @@ impl Default for LiveStreamState {
             mic_detail: String::new(),
             local_cursor: true,
             hud: false,
+            hud_mode: "off".into(),
             compact: false,
             fullscreen: false,
             windows_super_screen: None,

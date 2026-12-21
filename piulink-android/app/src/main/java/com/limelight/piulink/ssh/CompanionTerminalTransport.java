@@ -2,38 +2,32 @@ package com.limelight.piulink.ssh;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.net.Network;
-import com.limelight.binding.PlatformBinding;
+import android.util.Base64;
+
 import com.limelight.nvstream.http.ComputerDetails;
-import com.limelight.nvstream.http.LimelightCryptoProvider;
-import com.limelight.piulink.PairedSocketTls;
+import com.limelight.piulink.PiuLinkRustBridge;
 import com.limelight.piulink.access.DeviceAccessFlow;
 import com.limelight.utils.NetHelper;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import javax.net.ssl.SSLSocket;
 
 /**
- * Full-duplex {@code piulink-terminal-v1} transport over paired mTLS {@link SSLSocket}.
- * Disconnecting closes only the client socket and leaves the remote host terminal session alive.
+ * Thin Android wrapper over pure-Rust `piulink-terminal-v1` mTLS transport
+ * (`android_app/companion_term.rs`). Zero Java SSLSocket/PairedSocketTls usage.
  */
 public final class CompanionTerminalTransport implements TerminalTransport {
-    private static final int CONNECT_TIMEOUT_MS = 7000;
-    private static final int HANDSHAKE_TIMEOUT_MS = 10000;
-    private static final int KEEPALIVE_SECONDS = 15;
     private static final int PIPE_BUFFER_BYTES = 64 * 1024;
+    private static final OutputStream RUST_OUT_MARKER = new ByteArrayOutputStream(0);
 
     public interface MetaListener {
         void onMeta(CompanionTerminalProtocol.SessionInfo info);
@@ -47,14 +41,8 @@ public final class CompanionTerminalTransport implements TerminalTransport {
     private final MetaListener metaListener;
 
     private final AtomicBoolean cancelled = new AtomicBoolean();
-    private final Object writeLock = new Object();
-
-    private volatile Socket rawSocket;
-    private volatile SSLSocket tlsSocket;
-    private volatile OutputStream wireOut;
+    private volatile String rustConnId;
     private volatile PipedOutputStream outputPipe;
-    private volatile ScheduledExecutorService keepalive;
-
     private volatile int columns = 80;
     private volatile int rows = 24;
     private volatile boolean ended;
@@ -84,162 +72,128 @@ public final class CompanionTerminalTransport implements TerminalTransport {
         }
         String hostId = paired.uuid != null ? paired.uuid : uniqueId;
         int companionPort = DeviceAccessFlow.companionPort(context, hostId, cleanHost);
-        Socket socket = openTcpSocket(cleanHost, companionPort);
-        LimelightCryptoProvider keys = PlatformBinding.getCryptoProvider(context);
-        SSLSocket tls = PairedSocketTls.handshake(socket,
-                Collections.singletonList(paired.serverCert), true,
-                keys.getClientCertificate(), keys.getClientPrivateKey());
-        tlsSocket = tls;
-        if (cancelled.get()) {
-            closeQuietly(tls);
-            throw new IOException("Connection cancelled");
-        }
-        String authority = NetHelper.formatAuthorityHost(cleanHost) + ":" + companionPort;
-        OutputStream out = tls.getOutputStream();
-        InputStream in = tls.getInputStream();
-        out.write(CompanionTerminalProtocol.buildUpgradeRequest(sessionId, columns, rows, authority));
-        out.flush();
-        CompanionTerminalProtocol.readUpgradeResponse(in);
-        tls.setSoTimeout(0);
-        wireOut = out;
-    }
 
-    private Socket openTcpSocket(String cleanHost, int companionPort) throws IOException {
-        Network lan = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
+        JSONObject params = new JSONObject();
+        params.put("host", cleanHost);
+        params.put("port", companionPort);
+        params.put("sessionId", sessionId);
+        params.put("cols", columns);
+        params.put("rows", rows);
+        params.put("serverCertDerB64", Base64.encodeToString(paired.serverCert.getEncoded(), Base64.NO_WRAP));
+
         try {
-            return connectSocket(cleanHost, companionPort, lan);
-        } catch (IOException | SecurityException denied) {
-            if (lan == null || cancelled.get()
-                    || (!(denied instanceof SecurityException) && !NetHelper.isNetworkBindingDenied(denied))) {
-                throw denied;
+            JSONObject resp = PiuLinkRustBridge.invoke("companionTermConnect", params);
+            rustConnId = resp.getString("connId");
+        } catch (IOException err) {
+            String msg = err.getMessage();
+            if (msg != null && msg.startsWith("HTTP_")) {
+                int colon = msg.indexOf(':');
+                if (colon > 5) {
+                    try {
+                        int code = Integer.parseInt(msg.substring(5, colon));
+                        throw new CompanionTerminalProtocol.UpgradeRejectedException(code, msg.substring(colon + 1).trim());
+                    } catch (NumberFormatException ignored) { }
+                }
             }
-            NetHelper.noteDirectNetworkBindingDenied(lan);
-            return connectSocket(cleanHost, companionPort, null);
-        }
-    }
-
-    private Socket connectSocket(String cleanHost, int companionPort, Network network) throws IOException {
-        if (cancelled.get()) throw new InterruptedIOException("Connection cancelled");
-        Socket socket = new Socket();
-        rawSocket = socket;
-        try {
-            if (network != null) network.bindSocket(socket);
-            socket.setTcpNoDelay(true);
-            socket.connect(new InetSocketAddress(cleanHost, companionPort), CONNECT_TIMEOUT_MS);
-            socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
-            return socket;
-        } catch (IOException | SecurityException e) {
-            closeQuietly(socket);
-            throw e;
+            throw err;
         }
     }
 
     @Override
     public InputStream openShell(boolean windows) throws Exception {
-        SSLSocket tls = tlsSocket;
-        if (cancelled.get() || tls == null || tls.isClosed()) {
+        final String id = rustConnId;
+        if (cancelled.get() || id == null) {
             throw new IOException("Terminal transport is not connected");
         }
         PipedInputStream pipeIn = new PipedInputStream(PIPE_BUFFER_BYTES);
         PipedOutputStream pipeOut = new PipedOutputStream(pipeIn);
         outputPipe = pipeOut;
 
-        startKeepalive();
-
-        final InputStream wireIn = tls.getInputStream();
-        Thread reader = new Thread(() -> readLoop(wireIn, pipeOut), "companion-term-read");
+        Thread reader = new Thread(() -> pollLoop(id, pipeOut), "companion-term-rust-poll");
         reader.setDaemon(true);
         reader.start();
         return pipeIn;
     }
 
-    private void startKeepalive() {
-        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "companion-term-ping");
-            t.setDaemon(true);
-            return t;
-        });
-        keepalive = scheduler;
-        scheduler.scheduleWithFixedDelay(() -> {
-            if (cancelled.get()) return;
-            try {
-                sendFrame(CompanionTerminalProtocol.FRAME_PING, CompanionTerminalProtocol.EMPTY_PAYLOAD);
-            } catch (IOException ignored) {
-                // Reader thread will notice socket closure and clean up.
-            }
-        }, KEEPALIVE_SECONDS, KEEPALIVE_SECONDS, TimeUnit.SECONDS);
-    }
-
-    private void readLoop(InputStream wireIn, PipedOutputStream pipeOut) {
+    private void pollLoop(String id, PipedOutputStream pipeOut) {
         try {
             while (!cancelled.get()) {
-                CompanionTerminalProtocol.Frame frame = CompanionTerminalProtocol.readFrame(wireIn);
-                if (frame == null) break;
-                switch (frame.type) {
-                    case CompanionTerminalProtocol.FRAME_OUTPUT:
-                        if (frame.payload.length > 0) {
-                            pipeOut.write(frame.payload);
-                            pipeOut.flush();
-                        }
-                        break;
-                    case CompanionTerminalProtocol.FRAME_PING:
-                        try {
-                            sendFrame(CompanionTerminalProtocol.FRAME_PONG, CompanionTerminalProtocol.EMPTY_PAYLOAD);
-                        } catch (IOException ignored) { }
-                        break;
-                    case CompanionTerminalProtocol.FRAME_PONG:
-                        break;
-                    case CompanionTerminalProtocol.FRAME_EXIT:
-                        int code = CompanionTerminalProtocol.decodeExitCode(frame.payload);
-                        exitCode = code;
-                        ended = true;
-                        if (metaListener != null) metaListener.onExit(code);
-                        return;
-                    case CompanionTerminalProtocol.FRAME_META:
-                        try {
-                            String json = new String(frame.payload, StandardCharsets.UTF_8);
-                            CompanionTerminalProtocol.SessionInfo info = CompanionTerminalProtocol.SessionInfo.parse(json);
-                            if (metaListener != null) metaListener.onMeta(info);
-                        } catch (Exception ignored) { }
-                        break;
-                    default:
-                        break;
+                JSONObject p = new JSONObject();
+                p.put("connId", id);
+                JSONObject res = PiuLinkRustBridge.invoke("companionTermPoll", p);
+                String outB64 = res.optString("outputB64", "");
+                if (!outB64.isEmpty()) {
+                    byte[] bytes = Base64.decode(outB64, Base64.DEFAULT);
+                    if (bytes.length > 0) {
+                        pipeOut.write(bytes);
+                        pipeOut.flush();
+                    }
                 }
+                JSONArray metas = res.optJSONArray("metaJsons");
+                if (metas != null && metaListener != null) {
+                    for (int i = 0; i < metas.length(); i++) {
+                        try {
+                            metaListener.onMeta(CompanionTerminalProtocol.SessionInfo.parse(metas.getString(i)));
+                        } catch (Exception ignored) { }
+                    }
+                }
+                if (!res.isNull("exitCode")) {
+                    int code = res.optInt("exitCode", 0);
+                    exitCode = code;
+                    ended = true;
+                    if (metaListener != null) metaListener.onExit(code);
+                    break;
+                }
+                if (res.optBoolean("closed", false)) {
+                    break;
+                }
+                Thread.sleep(outB64.isEmpty() ? 35 : 5);
             }
-        } catch (IOException ignored) {
-            // Normal on detach/cancel or peer disconnect.
+        } catch (Exception ignored) {
+            // Normal on detach/cancel
         } finally {
             closeQuietly(pipeOut);
-            stopKeepalive();
         }
     }
 
     @Override
     public OutputStream captureInput() {
-        return wireOut;
+        return rustConnId != null ? RUST_OUT_MARKER : null;
     }
 
     @Override
     public void send(OutputStream out, String data) throws IOException {
-        if (out == null || data == null || data.isEmpty()) return;
-        sendFrame(CompanionTerminalProtocol.FRAME_INPUT, data.getBytes(StandardCharsets.UTF_8));
+        if (data == null || data.isEmpty()) return;
+        sendBytes(out, data.getBytes(StandardCharsets.UTF_8));
     }
 
     @Override
     public void sendBytes(OutputStream out, byte[] data) throws IOException {
-        if (out == null || data == null || data.length == 0) return;
-        sendFrame(CompanionTerminalProtocol.FRAME_INPUT, data);
+        String id = rustConnId;
+        if (id == null || cancelled.get() || data == null || data.length == 0) return;
+        try {
+            JSONObject p = new JSONObject();
+            p.put("connId", id);
+            p.put("dataB64", Base64.encodeToString(data, Base64.NO_WRAP));
+            PiuLinkRustBridge.invoke("companionTermSend", p);
+        } catch (Exception e) {
+            throw new IOException(e.getMessage(), e);
+        }
     }
 
     @Override
     public void resize(int columns, int rows) {
         this.columns = Math.max(2, Math.min(500, columns));
         this.rows = Math.max(2, Math.min(300, rows));
-        if (wireOut == null || cancelled.get()) return;
+        String id = rustConnId;
+        if (id == null || cancelled.get()) return;
         try {
-            sendFrame(CompanionTerminalProtocol.FRAME_RESIZE,
-                    CompanionTerminalProtocol.encodeResizePayload(this.columns, this.rows));
-        } catch (IOException ignored) { }
+            JSONObject p = new JSONObject();
+            p.put("connId", id);
+            p.put("cols", this.columns);
+            p.put("rows", this.rows);
+            PiuLinkRustBridge.invoke("companionTermResize", p);
+        } catch (Exception ignored) { }
     }
 
     @Override
@@ -254,30 +208,21 @@ public final class CompanionTerminalTransport implements TerminalTransport {
     @Override
     public void cancel() {
         cancelled.set(true);
-        stopKeepalive();
-        closeQuietly(tlsSocket);
-        closeQuietly(rawSocket);
+        String id = rustConnId;
+        rustConnId = null;
+        if (id != null) {
+            try {
+                JSONObject p = new JSONObject();
+                p.put("connId", id);
+                PiuLinkRustBridge.invoke("companionTermClose", p);
+            } catch (Exception ignored) { }
+        }
         closeQuietly(outputPipe);
     }
 
     @Override
     public void close() {
         cancel();
-    }
-
-    private void sendFrame(byte type, byte[] payload) throws IOException {
-        OutputStream out = wireOut;
-        if (out == null || cancelled.get()) throw new IOException("Terminal disconnected");
-        synchronized (writeLock) {
-            if (wireOut == null || cancelled.get()) throw new IOException("Terminal disconnected");
-            CompanionTerminalProtocol.writeFrame(out, type, payload);
-        }
-    }
-
-    private void stopKeepalive() {
-        ScheduledExecutorService scheduler = keepalive;
-        keepalive = null;
-        if (scheduler != null) scheduler.shutdownNow();
     }
 
     private static void closeQuietly(AutoCloseable resource) {

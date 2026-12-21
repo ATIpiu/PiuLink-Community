@@ -93,6 +93,38 @@ impl ClientPaths {
     pub fn host_onboarding_file(&self) -> PathBuf {
         self.data_dir.join("host-onboarding.json")
     }
+
+    pub fn shortcuts_file(&self) -> PathBuf {
+        self.data_dir.join("custom-shortcuts.json")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomShortcut {
+    pub id: String,
+    pub label: String,
+    pub vk: u16,
+    pub modifiers: u8,
+    #[serde(default)]
+    pub key_name: String,
+}
+
+pub fn load_custom_shortcuts(paths: &ClientPaths) -> Vec<CustomShortcut> {
+    let file = paths.shortcuts_file();
+    fs::read_to_string(&file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<CustomShortcut>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_custom_shortcuts(paths: &ClientPaths, shortcuts: &[CustomShortcut]) -> Result<()> {
+    fs::create_dir_all(&paths.data_dir)?;
+    fs::write(
+        paths.shortcuts_file(),
+        serde_json::to_string_pretty(shortcuts)?,
+    )?;
+    Ok(())
 }
 
 /// Evaluates whether this Linux Host launch is a genuine first-time installation.
@@ -173,6 +205,10 @@ pub fn append_client_log(line: &str) {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiPrefs {
@@ -180,6 +216,14 @@ pub struct UiPrefs {
     pub theme: String,
     #[serde(default = "crate::invite::default_rendezvous_servers")]
     pub rendezvous_servers: Vec<String>,
+    #[serde(default = "default_true")]
+    pub smart_super_screen: bool,
+    #[serde(default)]
+    pub privacy_screen: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub capture_system_keys: bool,
 }
 
 impl Default for UiPrefs {
@@ -188,6 +232,10 @@ impl Default for UiPrefs {
             language: "zh-CN".to_string(),
             theme: "light".to_string(),
             rendezvous_servers: crate::invite::default_rendezvous_servers(),
+            smart_super_screen: true,
+            privacy_screen: false,
+            lock_on_disconnect: false,
+            capture_system_keys: true,
         }
     }
 }

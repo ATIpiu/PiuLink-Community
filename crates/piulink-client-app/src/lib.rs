@@ -1,6 +1,7 @@
 //! Cross-platform pure-Rust Client App Core (shared by Windows Client & Android).
 
 pub mod companion;
+pub mod hud;
 pub mod prefs;
 pub mod registry;
 pub mod wol;
@@ -8,6 +9,10 @@ pub mod wol;
 pub use companion::{
     parse_ready_response, CompanionInventory, CompanionReady, DisplayBounds, DisplayInfo,
     DisplayMode, DisplaySelectionRequest, Resolution,
+};
+pub use hud::{
+    append_bounded_log_line, HudMode, HudSnapshot, JointUploadSignal,
+    DEFAULT_GLOBAL_LOG_MAX_BYTES, JOINT_DIAGNOSTICS_UPLOAD_PATH,
 };
 pub use prefs::{AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref};
 pub use registry::{ComputerRecord, ComputerRegistry, ComputerState, PairState};

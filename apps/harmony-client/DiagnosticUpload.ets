@@ -31,11 +31,12 @@ const ALLOWED_CODES = new Set<string>([
   'connect.input', 'connect.stream', 'connect.ended', 'connect.auth', 'connect.frame',
   'connect.applist', 'connect.serverinfo',
   'crash.exception', 'crash.frame', 'crash.native_frame', 'crash.signal',
-  'diag.snapshot', 'diag.start', 'exit.anr', 'exit.crash', 'exit.memory', 'exit.native',
+  'diag.joint_upload', 'diag.snapshot', 'diag.start', 'exit.anr', 'exit.crash', 'exit.memory', 'exit.native',
   'p2p.connected', 'p2p.ice_failed', 'p2p.relay_fallback', 'p2p.stun_failed',
   'pair.completed', 'pair.failed', 'pair.rejected', 'pair.started',
   'stream.decode_failed', 'stream.encode_failed', 'stream.ended', 'stream.error',
-  'stream.first_frame', 'stream.start'
+  'stream.first_frame', 'stream.hud.detailed_log_started', 'stream.hud.detailed_log_stopped',
+  'stream.hud.detailed_stats', 'stream.start'
 ]);
 
 export interface DiagnosticEvent {
@@ -426,5 +427,38 @@ export class DiagnosticUpload {
       throw new Error(res.error || '诊断上传失败');
     }
     return res.receiptId;
+  }
+
+  /**
+   * 联合日志上传：向在线且可通信的被控端主机 Companion 发送轻量信号，
+   * 携带相同的 correlationId 触发主机同步上传诊断日志。
+   */
+  static async triggerJointHostUpload(host: string, port: number, receiptId: string): Promise<boolean> {
+    if (!host || !receiptId) return false;
+    const req = http.createHttp();
+    try {
+      const targetPort = port > 0 && port <= 65535 ? port : 48011;
+      const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      const url = `https://${authority}:${targetPort}/v1/diagnostics/upload`;
+      const payload = JSON.stringify({
+        correlationId: receiptId,
+        clientPlatform: 'harmonyos',
+        clientReportId: receiptId,
+        reason: 'user_diagnostic_upload',
+      });
+      const resp = await req.request(url, {
+        method: http.RequestMethod.POST,
+        header: { 'Content-Type': 'application/json' },
+        extraData: payload,
+        connectTimeout: 3000,
+        readTimeout: 4000,
+      });
+      return resp.responseCode === 200;
+    } catch (e) {
+      Logger.info(TAG, `joint host upload skipped: ${e}`);
+      return false;
+    } finally {
+      req.destroy();
+    }
   }
 }

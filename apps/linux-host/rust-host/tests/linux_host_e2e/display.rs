@@ -1,8 +1,9 @@
 use crate::common::{temp_root, SAMPLE_NIRI_OUTPUTS, SAMPLE_XRANDR};
 use piulink_client_app::DisplaySelectionRequest;
 use piulink_linux_host::display::{
-    build_companion_inventory, parse_niri_outputs_json, parse_xrandr_query,
-    plan_display_selection, select_xrandr_display, DisplayBackend, DisplayRestoreJournal,
+    build_companion_inventory, parse_mutter_display_state, parse_niri_outputs_json,
+    parse_xrandr_query, plan_display_selection, select_xrandr_display, DisplayBackend,
+    DisplayRestoreJournal,
 };
 
 #[test]
@@ -149,4 +150,27 @@ fn niri_disabled_first_output_preserves_primary_and_contiguous_capture_index() {
     assert_eq!(displays[1].connector, "HDMI-A-1");
     assert_eq!(displays[1].capture_index, 1);
     assert!(!displays[1].is_primary);
+}
+
+#[test]
+fn mutter_display_config_parser_extracts_physical_and_virtual_monitors() {
+    let sample = r#"(uint32 1, [(('eDP-1', 'CSO', '0x076d', '0x00000000'), [('2560x1600@59.994', 2560, 1600, 59.994, 1.66, [1.0, 2.0], {'is-current': <true>, 'is-preferred': <true>}), ('1920x1080@59.994', 1920, 1080, 59.994, 1.25, [1.0], {})], {}), (('Virtual-1', 'VKMS', '0x0001', '0x0'), [('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0], {'is-current': <true>})], {})], [], {})"#;
+    let displays = parse_mutter_display_state(sample);
+    assert_eq!(displays.len(), 2);
+    assert_eq!(displays[0].connector, "eDP-1");
+    assert_eq!(displays[0].width, 2560);
+    assert_eq!(displays[0].height, 1600);
+    assert_eq!(displays[0].refresh_rate, 60);
+    assert!(!displays[0].is_virtual);
+    assert!(displays[0].is_primary);
+    assert_eq!(displays[1].connector, "Virtual-1");
+    assert!(displays[1].is_virtual);
+    assert_eq!(displays[1].width, 1920);
+    assert_eq!(displays[1].height, 1080);
+
+    let inv = build_companion_inventory(&displays, None);
+    assert!(inv.supports_virtual_desktop_resize);
+    assert!(inv.supports_session_displays);
+    assert!(inv.exclusive_display);
+    assert!(inv.virtual_resolutions.iter().any(|r| r.width == 1920 && r.height == 1080));
 }

@@ -103,7 +103,8 @@ pub(super) fn authorize_http_route_with_transport(
         | ("POST", "/v1/transfer/download")
         | ("GET", "/v1/lock-state")
         | ("POST", "/piulink/auto-unlock")
-        | ("POST", "/v1/ssh/authorize") => {
+        | ("POST", "/v1/ssh/authorize")
+        | ("POST", "/v1/diagnostics/upload") => {
             if authenticated_tls || (!is_tls && is_paired_or_dev_loopback(peer, false, snapshot)) {
                 Ok(())
             } else {

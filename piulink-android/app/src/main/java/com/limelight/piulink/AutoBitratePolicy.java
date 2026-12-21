@@ -33,17 +33,26 @@ final class AutoBitratePolicy {
 
     static DisplayInventoryClient.Mode physicalMode(String route, int width, int height, int configuredFps,
                                                      boolean automatic, String preference, boolean saveData) {
-        int preferredFps = configuredFps > 0 ? configuredFps : 60;
-        if (!automatic || "local".equals(route) || width <= 0 || height <= 0)
-            return new DisplayInventoryClient.Mode(width, height, preferredFps);
-        boolean saving = "stable".equals(preference) || ("metered".equals(route) && saveData);
-        boolean quality = !saving && "quality".equals(preference);
-        int longEdge = saving ? 1280 : quality ? 2560 : 1920;
-        int shortEdge = saving ? 720 : quality ? 1440 : 1080;
-        double scale = Math.min(1d, Math.min((double) longEdge / Math.max(width, height),
-                (double) shortEdge / Math.min(width, height)));
-        return new DisplayInventoryClient.Mode(Math.max(2, (int)(width * scale) & ~1),
-                Math.max(2, (int)(height * scale) & ~1), quality ? preferredFps : Math.min(preferredFps, 30));
+        try {
+            org.json.JSONObject p = new org.json.JSONObject();
+            p.put("route", route != null ? route : "local");
+            p.put("width", width);
+            p.put("height", height);
+            p.put("fps", configuredFps);
+            p.put("automatic", automatic);
+            p.put("preference", preference != null ? preference : "balanced");
+            p.put("saveData", saveData);
+            org.json.JSONObject res = new org.json.JSONObject(PiuLinkRustBridge.invoke("evalPhysicalMode", p.toString()));
+            if (res.optBoolean("ok", false) && res.optJSONObject("data") != null) {
+                org.json.JSONObject d = res.optJSONObject("data");
+                return new DisplayInventoryClient.Mode(
+                        d.optInt("width", width),
+                        d.optInt("height", height),
+                        d.optInt("fps", configuredFps > 0 ? configuredFps : 60));
+            }
+        } catch (Exception ignored) {
+        }
+        return new DisplayInventoryClient.Mode(width, height, configuredFps > 0 ? configuredFps : 60);
     }
 
 }

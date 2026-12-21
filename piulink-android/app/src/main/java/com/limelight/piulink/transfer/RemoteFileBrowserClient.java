@@ -219,37 +219,38 @@ public final class RemoteFileBrowserClient {
     private static JSONObject requestJson(
             Context context, String host, ComputerDetails computer, String method, String path, JSONObject payload
     ) throws Exception {
-        HttpsURLConnection conn = openCompanionConnection(context, host, computer, method, path, 15000);
-        try {
-            if (payload != null) {
-                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                conn.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream out = conn.getOutputStream()) {
-                    out.write(bytes);
-                }
-            }
-            int code = conn.getResponseCode();
-            if (code == 404) {
-                throw new IOException("电脑端暂不支持远程浏览文件，请更新电脑端 PiuLink Host");
-            }
-            if (code != 200) {
-                throw new IOException("请求失败 (HTTP " + code + ")");
-            }
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            try (InputStream in = conn.getInputStream()) {
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    if (out.size() + n > 4 * 1024 * 1024) throw new IOException("目录响应过大");
-                    out.write(buf, 0, n);
-                }
-            }
-            return new JSONObject(out.toString("UTF-8"));
-        } finally {
-            conn.disconnect();
+        if (computer == null || computer.serverCert == null) {
+            throw new IOException("未找到电脑配对证书");
         }
+        String cleanHost = NetHelper.stripIpv6Zone(host);
+        int companionPort = DeviceAccessFlow.companionPort(context, computer.uuid, cleanHost);
+        JSONObject rpc = new JSONObject();
+        rpc.put("host", cleanHost);
+        rpc.put("port", companionPort);
+        rpc.put("method", method);
+        rpc.put("path", path);
+        rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
+                computer.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+        if (payload != null) {
+            rpc.put("body", payload.toString());
+            rpc.put("contentType", "application/json; charset=utf-8");
+        }
+        String raw = com.limelight.piulink.PiuLinkRustBridge.invoke("companionHttpsRequest", rpc.toString());
+        JSONObject resp = new JSONObject(raw);
+        if (!resp.optBoolean("ok", false)) {
+            throw new IOException(resp.optString("error", "Rust companion request failed"));
+        }
+        JSONObject data = resp.optJSONObject("data");
+        int code = data != null ? data.optInt("status", 0) : 0;
+        if (code == 404) {
+            throw new IOException("电脑端暂不支持远程浏览文件，请更新电脑端 PiuLink Host");
+        }
+        if (code != 200) {
+            throw new IOException("请求失败 (HTTP " + code + ")");
+        }
+        String body = data != null ? data.optString("body", "{}") : "{}";
+        com.limelight.LimeLog.info("RemoteFileBrowserClient." + path + " via Rust: HTTP 200");
+        return new JSONObject(body);
     }
 
     private static HttpsURLConnection openCompanionConnection(

@@ -125,7 +125,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
             let _ = reader.read_exact(&mut drain);
         }
         return write_json_response(
-            reader.into_inner(),
+            &mut reader.into_inner(),
             403,
             &serde_json::json!({"error": "paired_tls_required"}),
         );
@@ -731,12 +731,102 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
         ("POST", "/v1/transfer/download") => {
             handle_transfer_download_route(reader, content_length, paired_tls)
         }
+        ("POST", "/v1/diagnostics/upload") => {
+            handle_joint_diagnostics_upload_route(reader, content_length, paired_tls)
+        }
         _ => write_json_response(
             reader.into_inner(),
             404,
             &serde_json::json!({"error": "not_found"}),
         ),
     }
+}
+
+fn handle_joint_diagnostics_upload_route<S: Read + Write>(
+    mut reader: BufReader<S>,
+    content_length: usize,
+    paired_tls: bool,
+) -> std::io::Result<()> {
+    if !paired_tls {
+        if content_length > 0 && content_length <= MAX_HTTP_BODY_BYTES {
+            let mut drain = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut drain);
+        }
+        return write_json_response(
+            &mut reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "paired_tls_required"}),
+        );
+    }
+    let body = if content_length > 0 && content_length <= 8192 {
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else {
+        Vec::new()
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let correlation_id = parsed
+        .get("correlationId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let client_platform = parsed
+        .get("clientPlatform")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let client_report_id = parsed
+        .get("clientReportId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&correlation_id)
+        .to_string();
+
+    let corr_bg = correlation_id.clone();
+    std::thread::Builder::new()
+        .name("piulink-host-joint-diag".into())
+        .spawn(move || {
+            let now_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let payload = serde_json::json!({
+                "schema": 1,
+                "platform": if cfg!(target_os = "windows") { "windows-host" } else if cfg!(target_os = "macos") { "macos-host" } else { "linux-host" },
+                "version": env!("CARGO_PKG_VERSION"),
+                "description": format!("joint-upload correlation={} client={} clientReport={}", corr_bg, client_platform, client_report_id),
+                "events": [{
+                    "time": now_sec,
+                    "code": "diag.snapshot",
+                    "level": "info",
+                    "detail": format!("joint_upload correlation={} client={} client_report={}", corr_bg, client_platform, client_report_id),
+                }],
+            })
+            .to_string();
+            let cfg = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(10)))
+                .http_status_as_error(false)
+                .build();
+            let agent = ureq::Agent::new_with_config(cfg);
+            let _ = agent
+                .post("https://47.93.41.226:8443/piulink/v1/diagnostics")
+                .header("Content-Type", "application/json")
+                .header("User-Agent", "PiuLink-Host-JointDiag")
+                .send(payload.as_str());
+        })
+        .ok();
+
+    write_json_response(
+        &mut reader.into_inner(),
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "accepted": true,
+            "correlationId": correlation_id,
+            "hostPlatform": if cfg!(target_os = "windows") { "windows-host" } else if cfg!(target_os = "macos") { "macos-host" } else { "linux-host" },
+        }),
+    )
 }
 
 impl CompanionContext {

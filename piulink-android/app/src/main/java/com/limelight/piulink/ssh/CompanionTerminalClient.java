@@ -156,63 +156,42 @@ public final class CompanionTerminalClient {
                                       byte[] body, int connectTimeoutMs, int readTimeoutMs,
                                       int maxResponseBytes) throws IOException {
         String cleanHost = NetHelper.stripIpv6Zone(rawHost);
-        String authority = NetHelper.formatAuthorityHost(cleanHost);
         ComputerDetails paired = resolvePairedComputer(context, cleanHost, uniqueId, knownComputer);
         if (paired == null || paired.serverCert == null) {
             throw new CompanionHttpException(404, "Host not paired for mTLS companion terminal");
         }
         String hostId = paired.uuid != null ? paired.uuid : (knownComputer != null ? knownComputer.uuid : uniqueId);
         int companionPort = DeviceAccessFlow.companionPort(context, hostId, cleanHost);
-        URL url = new URL("https://" + authority + ":" + companionPort + path);
-        Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
-        for (;;) {
-            HttpURLConnection connection = (HttpURLConnection) (network == null
-                    ? url.openConnection()
-                    : network.openConnection(url));
-            boolean writing = false;
-            try {
-                new NvHTTP(new ComputerDetails.AddressTuple(cleanHost, companionPort),
-                        0, "", paired.serverCert, PlatformBinding.getCryptoProvider(context))
-                        .configurePairedCompanion((HttpsURLConnection) connection);
-                connection.setInstanceFollowRedirects(false);
-                connection.setUseCaches(false);
-                connection.setConnectTimeout(connectTimeoutMs);
-                connection.setReadTimeout(readTimeoutMs);
-                connection.setRequestMethod(method);
-                if (body != null) {
-                    connection.setDoOutput(true);
-                    connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                    connection.setFixedLengthStreamingMode(body.length);
-                    try (OutputStream out = connection.getOutputStream()) {
-                        writing = true;
-                        out.write(body);
-                    }
-                }
-                int status = connection.getResponseCode();
-                InputStream stream = (status >= 200 && status < 300)
-                        ? connection.getInputStream()
-                        : connection.getErrorStream();
-                String responseBody;
-                try (InputStream in = stream) {
-                    responseBody = CompanionTerminalProtocol.readBoundedUtf8(in, maxResponseBytes);
-                }
-                if (status < 200 || status >= 300) {
-                    throw new CompanionHttpException(status, responseBody);
-                }
-                return responseBody;
-            } catch (CompanionHttpException httpError) {
-                throw httpError;
-            } catch (Exception error) {
-                if (!writing && network != null && NetHelper.isNetworkBindingDenied(error)) {
-                    NetHelper.noteDirectNetworkBindingDenied(network);
-                    network = null;
-                    continue;
-                }
-                if (error instanceof IOException) throw (IOException) error;
-                throw new IOException(error);
-            } finally {
-                connection.disconnect();
+        try {
+            JSONObject rpc = new JSONObject();
+            rpc.put("host", cleanHost);
+            rpc.put("port", companionPort);
+            rpc.put("method", method);
+            rpc.put("path", path);
+            rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
+                    paired.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+            if (body != null) {
+                rpc.put("body", new String(body, StandardCharsets.UTF_8));
+                rpc.put("contentType", "application/json; charset=utf-8");
             }
+            String raw = com.limelight.piulink.PiuLinkRustBridge.invoke("companionHttpsRequest", rpc.toString());
+            JSONObject resp = new JSONObject(raw);
+            if (!resp.optBoolean("ok", false)) {
+                throw new IOException(resp.optString("error", "Rust companion terminal request failed"));
+            }
+            JSONObject data = resp.optJSONObject("data");
+            int status = data != null ? data.optInt("status", 0) : 0;
+            String responseBody = data != null ? data.optString("body", "") : "";
+            if (status < 200 || status >= 300) {
+                throw new CompanionHttpException(status, responseBody);
+            }
+            return responseBody;
+        } catch (CompanionHttpException httpError) {
+            throw httpError;
+        } catch (IOException ioError) {
+            throw ioError;
+        } catch (Exception e) {
+            throw new IOException(e);
         }
     }
 }

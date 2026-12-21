@@ -20,7 +20,18 @@ public class CacheHelper {
         if (SAFE_COMPONENT.matcher(value).matches()) return value;
         // Host IDs are opaque protocol values, including when loaded from an older database.
         // Keep their cache keys within a single directory entry without conflating different IDs.
-        return "~" + okio.ByteString.encodeUtf8(value).sha256().hex();
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(65);
+            sb.append('~');
+            for (byte b : digest) {
+                sb.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xff));
+            }
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
     }
 
     public static File openPath(boolean createPath, File root, String... path) {

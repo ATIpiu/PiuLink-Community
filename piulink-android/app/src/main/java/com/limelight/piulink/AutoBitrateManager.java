@@ -101,7 +101,6 @@ public final class AutoBitrateManager {
         private final int downstreamEstimateKbps;
         private final ThroughputHistory throughputHistory = new ThroughputHistory();
         private final byte[] feedbackState;
-        private final CongestionGuard congestionGuard;
 
         private Session(StreamPath path, int budgetKbps, int selectedKbps, boolean holdQuality) {
             this.route = path.route;
@@ -118,7 +117,6 @@ public final class AutoBitrateManager {
             if (!MoonBridge.rustAutoBitrateFeedbackSetLocalLan(feedbackState, localLan)) {
                 throw new IllegalStateException("Could not configure Rust bitrate LAN state");
             }
-            this.congestionGuard = new CongestionGuard(holdQuality, !path.vpnTransport, localLan, budgetKbps);
         }
 
         public int getSelectedKbps() { return selectedKbps; }
@@ -142,16 +140,17 @@ public final class AutoBitrateManager {
         }
 
         public synchronized int nextEncoderTarget(int applied, int received, int lost, int frames, int rttMs, long nowMs) {
-            int rustTarget = MoonBridge.rustAutoBitrateFeedbackStep(feedbackState, applied, received, lost, frames, rttMs, nowMs);
-            return congestionGuard.reconcile(rustTarget, applied, received, lost, frames, rttMs, nowMs);
+            // Single source of truth in Rust (`android_auto_bitrate.rs`), which now handles
+            // sustained severe loss during hold-quality and non-VPN queue delay directly.
+            return MoonBridge.rustAutoBitrateFeedbackStep(feedbackState, applied, received, lost, frames, rttMs, nowMs);
         }
     }
 
     /**
-     * Complements the native feedback loop for two cases it leaves unhandled:
-     * 1) Sustained or severe frame loss when hold-quality-on-loss is enabled (brief loss is still tolerated).
-     * 2) Sustained RTT queue delay (bufferbloat) on non-VPN routes such as direct P2P and Wi-Fi LAN.
+     * @deprecated Sustained severe loss and non-VPN bufferbloat handling now live inside
+     * Rust `android_auto_bitrate.rs`. Retained only for existing unit test compatibility.
      */
+    @Deprecated
     static final class CongestionGuard {
         private static final long SAMPLE_GAP_RESET_MS = 2_500L;
         private static final long COOLDOWN_MS = 4_000L;

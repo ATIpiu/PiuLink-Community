@@ -274,7 +274,13 @@ impl State {
         let target = letterbox(viewport, frame.width as i32, frame.height as i32);
         if let (Some(skin), Some(panel)) = (chrome.as_ref(), stats_panel) {
             if let Ok(info) = self.controls.performance.lock() {
-                let lines = info.lines(frame.width, frame.height);
+                let mode = self.controls.hud_mode_value();
+                let lines = if mode.should_log_detailed() {
+                    self.controls.maybe_log_detailed_hud(*info, frame.width, frame.height);
+                    info.lines(frame.width, frame.height)
+                } else {
+                    info.simple_lines(frame.width, frame.height)
+                };
                 if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
                     let _ = hud.update(window, skin, panel, &lines);
                 }
@@ -324,7 +330,14 @@ impl State {
                 let frame = frame.as_ref()?;
                 let info = *self.controls.performance.lock().ok()?;
                 let panel = skin.performance_panel(viewport, toolbar)?;
-                Some((panel, info.lines(frame.width, frame.height)))
+                let mode = self.controls.hud_mode_value();
+                let lines = if mode.should_log_detailed() {
+                    self.controls.maybe_log_detailed_hud(info, frame.width, frame.height);
+                    info.lines(frame.width, frame.height)
+                } else {
+                    info.simple_lines(frame.width, frame.height)
+                };
+                Some((panel, lines))
             })
             .flatten();
         let microphone = self

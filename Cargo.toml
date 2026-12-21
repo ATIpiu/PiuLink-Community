@@ -42,6 +42,8 @@ panic = "abort"
 # Size/JNI-optimized release profile for Android native libraries (libmoonlight-core.so).
 [profile.release-android]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
+lto = true
+codegen-units = 1
 panic = "abort"
 strip = "symbols"

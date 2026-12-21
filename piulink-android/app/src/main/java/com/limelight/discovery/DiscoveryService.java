@@ -3,15 +3,13 @@ package com.limelight.discovery;
 import java.util.List;
 
 import com.limelight.nvstream.mdns.MdnsComputer;
-import com.limelight.nvstream.mdns.JmDNSDiscoveryAgent;
 import com.limelight.nvstream.mdns.MdnsDiscoveryAgent;
 import com.limelight.nvstream.mdns.MdnsDiscoveryListener;
-import com.limelight.nvstream.mdns.NsdManagerDiscoveryAgent;
+import com.limelight.nvstream.mdns.RustMdnsDiscoveryAgent;
 
 import android.app.Service;
 import android.content.Intent;
 import android.os.Binder;
-import android.os.Build;
 import android.os.IBinder;
 
 public class DiscoveryService extends Service {
@@ -53,20 +51,7 @@ public class DiscoveryService extends Service {
             }
         };
 
-        // NsdManager is useful in virtual Android environments where the platform proxies mDNS,
-        // but several physical-device Android 14+ implementations fail to resolve host addresses
-        // consistently. Use the MulticastLock-backed JmDNS path on physical devices so discovery
-        // behaves the same across OS updates and vendor network stacks.
-        boolean virtualAndroid = Build.FINGERPRINT.startsWith("generic") ||
-                Build.FINGERPRINT.contains("emulator") ||
-                Build.MODEL.contains("Android SDK built for") ||
-                Build.MANUFACTURER.equalsIgnoreCase("Microsoft Corporation");
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && virtualAndroid) {
-            discoveryAgent = new NsdManagerDiscoveryAgent(getApplicationContext(), listener);
-        }
-        else {
-            discoveryAgent = new JmDNSDiscoveryAgent(getApplicationContext(), listener);
-        }
+        discoveryAgent = new RustMdnsDiscoveryAgent(getApplicationContext(), listener);
     }
 
     private final DiscoveryBinder binder = new DiscoveryBinder();
@@ -78,10 +63,7 @@ public class DiscoveryService extends Service {
 
     @Override
     public boolean onUnbind(Intent intent) {
-        // Stop any discovery session
         discoveryAgent.stopDiscovery();
-
-        // Unbind the listener
         boundListener = null;
         return false;
     }

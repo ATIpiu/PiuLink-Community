@@ -75,9 +75,88 @@ pub(super) fn render_shell_html(
           <div id="active-sessions-bar" class="pl-card pl-livebar" style="display:none;">
             <div class="pl-row-between">
               <strong data-i18n="activeStreams">运行中的串流窗口</strong>
-              <button id="btn-refresh-sessions" class="p-btn pl-mini-btn" type="button" data-i18n="refresh">刷新</button>
+              <div class="pl-actions">
+                <select id="ctrl-session-select" class="pl-input" style="max-width:220px;padding:4px 8px;font-size:12px;"></select>
+                <button id="btn-refresh-sessions" class="p-btn pl-mini-btn" type="button" data-i18n="refresh">刷新</button>
+              </div>
             </div>
-            <div id="active-sessions-list" class="pl-chips"></div>
+            <div id="active-sessions-list" class="pl-chips" style="margin-top:8px;"></div>
+
+            <div id="stream-control-panel" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:none;">
+              <div class="pl-row-between" style="flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+                <div class="pl-actions" style="flex-wrap:wrap;gap:12px;align-items:center;">
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+                    <input id="ctrl-privacy-screen" type="checkbox" />
+                    <span data-i18n="ctrlPrivacyScreen">隐私屏（隐藏被控端）</span>
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+                    <input id="ctrl-lock-disconnect" type="checkbox" />
+                    <span data-i18n="ctrlLockDisconnect">断开后锁定主机</span>
+                  </label>
+                </div>
+                <div class="pl-actions" style="flex-wrap:wrap;gap:6px;align-items:center;">
+                  <select id="ctrl-bitrate-select" class="pl-input" style="width:120px;padding:4px 8px;font-size:12px;" aria-label="Live Bitrate">
+                    <option value="5000">5 Mbps</option>
+                    <option value="10000">10 Mbps</option>
+                    <option value="15000">15 Mbps</option>
+                    <option value="20000" selected>20 Mbps</option>
+                    <option value="35000">35 Mbps</option>
+                    <option value="50000">50 Mbps</option>
+                    <option value="80000">80 Mbps</option>
+                  </select>
+                  <button id="btn-ctrl-bitrate" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlApplyBitrate">应用码率</button>
+                  <button id="btn-ctrl-mute" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlMute">静音</button>
+                  <button id="btn-ctrl-view-only" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlViewOnly">仅观看</button>
+                  <button id="btn-ctrl-stats" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlStats">HUD</button>
+                  <button id="btn-ctrl-fullscreen" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlFullscreen">全屏</button>
+                  <button id="btn-ctrl-files" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="ctrlInStreamFiles">串流内文件传输</button>
+                  <button id="btn-ctrl-disconnect" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlDisconnect">断开</button>
+                </div>
+              </div>
+
+              <div style="margin-bottom:8px;">
+                <div class="pl-muted" style="font-size:12px;margin-bottom:6px;" data-i18n="ctrlBuiltInShortcuts">快捷组合键</div>
+                <div class="pl-actions" style="flex-wrap:wrap;gap:6px;">
+                  <button class="p-btn pl-mini-btn" type="button" data-chord-cad="1">Ctrl+Alt+Del</button>
+                  <button class="p-btn pl-mini-btn" type="button" data-chord-vk="76" data-chord-mod="8">Win+L</button>
+                  <button class="p-btn pl-mini-btn" type="button" data-chord-vk="9" data-chord-mod="4">Alt+Tab</button>
+                  <button class="p-btn pl-mini-btn" type="button" data-chord-vk="27" data-chord-mod="3">Ctrl+Shift+Esc</button>
+                  <button class="p-btn pl-mini-btn" type="button" data-chord-vk="68" data-chord-mod="8">Win+D</button>
+                </div>
+              </div>
+
+              <div>
+                <div class="pl-muted" style="font-size:12px;margin-bottom:6px;" data-i18n="ctrlCustomShortcuts">自定义快捷键</div>
+                <div id="custom-shortcuts-list" class="pl-chips" style="margin-bottom:8px;"></div>
+                <div class="pl-actions" style="flex-wrap:wrap;gap:6px;align-items:center;">
+                  <label style="font-size:12px;"><input id="sc-mod-ctrl" type="checkbox" /> Ctrl</label>
+                  <label style="font-size:12px;"><input id="sc-mod-alt" type="checkbox" /> Alt</label>
+                  <label style="font-size:12px;"><input id="sc-mod-shift" type="checkbox" /> Shift</label>
+                  <label style="font-size:12px;"><input id="sc-mod-win" type="checkbox" /> Win</label>
+                  <select id="sc-key-vk" class="pl-input" style="width:120px;padding:4px 8px;font-size:12px;" aria-label="Shortcut Key">
+                    <option value="65">A</option><option value="66">B</option><option value="67" selected>C</option><option value="68">D</option>
+                    <option value="69">E</option><option value="70">F</option><option value="71">G</option><option value="72">H</option>
+                    <option value="73">I</option><option value="74">J</option><option value="75">K</option><option value="76">L</option>
+                    <option value="77">M</option><option value="78">N</option><option value="79">O</option><option value="80">P</option>
+                    <option value="81">Q</option><option value="82">R</option><option value="83">S</option><option value="84">T</option>
+                    <option value="85">U</option><option value="86">V</option><option value="87">W</option><option value="88">X</option>
+                    <option value="89">Y</option><option value="90">Z</option>
+                    <option value="48">0</option><option value="49">1</option><option value="50">2</option><option value="51">3</option>
+                    <option value="52">4</option><option value="53">5</option><option value="54">6</option><option value="55">7</option>
+                    <option value="56">8</option><option value="57">9</option>
+                    <option value="112">F1</option><option value="113">F2</option><option value="114">F3</option><option value="115">F4</option>
+                    <option value="116">F5</option><option value="117">F6</option><option value="118">F7</option><option value="119">F8</option>
+                    <option value="120">F9</option><option value="121">F10</option><option value="122">F11</option><option value="123">F12</option>
+                    <option value="9">Tab</option><option value="27">Esc</option><option value="46">Delete</option>
+                    <option value="13">Enter</option><option value="32">Space</option><option value="8">Backspace</option>
+                    <option value="36">Home</option><option value="35">End</option><option value="33">PgUp</option><option value="34">PgDn</option>
+                    <option value="37">Left</option><option value="38">Up</option><option value="39">Right</option><option value="40">Down</option>
+                  </select>
+                  <input id="sc-label" class="pl-input" style="max-width:180px;padding:4px 8px;font-size:12px;" placeholder="自定义名称 (如 复制)" />
+                  <button id="btn-sc-add" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="ctrlAddShortcut">+ 添加快捷键</button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div id="hosts-grid" class="pl-grid"></div>
@@ -107,17 +186,43 @@ pub(super) fn render_shell_html(
           <header class="pl-header">
             <div>
               <h1 data-i18n="filesTitle">文件传输</h1>
-              <p class="pl-muted" data-i18n="filesSub">向已配对主机排队发送文件并追踪 SHA-256 校验与状态</p>
+              <p class="pl-muted" data-i18n="filesSub">通过 Companion mTLS 双向传输文件：上传本地文件、浏览远端目录并下载到本机</p>
             </div>
-            <button id="btn-files-clear" class="p-btn" type="button" data-i18n="clearFinished">清理已完成</button>
+            <div class="pl-actions">
+              <button id="btn-remote-roots" class="p-btn" type="button" data-i18n="browseRemoteBtn">浏览远端目录</button>
+              <button id="btn-files-clear" class="p-btn" type="button" data-i18n="clearFinished">清理已完成</button>
+            </div>
           </header>
+
           <div class="pl-card" style="margin-bottom:16px;">
+            <div class="pl-row-between" style="margin-bottom:10px;">
+              <strong data-i18n="uploadCardTitle">上传本地文件到远端主机 (mTLS)</strong>
+              <span id="file-transfer-status" class="pl-muted" style="font-size:12.5px;"></span>
+            </div>
             <div class="pl-row-gap">
-              <select id="file-target-host" class="pl-input" style="max-width:280px;"></select>
+              <select id="file-target-host" class="pl-input" style="max-width:260px;"></select>
               <input id="file-local-path" class="pl-input" placeholder="/home/user/example.zip" />
-              <button id="btn-file-enqueue" class="p-btn p-primary" type="button" data-i18n="enqueueFile">加入队列</button>
+              <button id="btn-file-upload" class="p-btn p-primary" type="button" data-i18n="uploadFileNow">立即上传</button>
+              <button id="btn-file-enqueue" class="p-btn" type="button" data-i18n="enqueueFile">加入队列</button>
             </div>
           </div>
+
+          <div class="pl-card" style="margin-bottom:16px;">
+            <div class="pl-row-between" style="margin-bottom:10px;">
+              <div>
+                <strong data-i18n="remoteBrowserTitle">远端电脑文件浏览（点击下载到 ~/Downloads/PiuLink/）</strong>
+                <div id="remote-current-path" class="pl-muted" style="font-size:12px;margin-top:2px;">尚未加载远端目录</div>
+              </div>
+              <div class="pl-actions">
+                <button id="btn-remote-up" class="p-btn pl-mini-btn" type="button" disabled data-i18n="remoteParentDir">返回上级</button>
+                <button id="btn-remote-refresh" class="p-btn pl-mini-btn" type="button" data-i18n="refresh">刷新</button>
+              </div>
+            </div>
+            <div id="remote-roots-bar" class="pl-chips" style="margin-bottom:10px;"></div>
+            <div id="remote-files-list" class="pl-list"></div>
+          </div>
+
+          <div class="pl-muted" style="font-size:12.5px;margin-bottom:8px;" data-i18n="transferHistoryTitle">传输记录与队列</div>
           <div id="files-queue-list" class="pl-list"></div>
         </div>
       </section>
@@ -258,6 +363,61 @@ pub(super) fn render_shell_html(
               </div>
             </section>
 
+            <section id="super-screen-prefs-card" class="sec-row">
+              <div class="sec-meta">
+                <h2 data-i18n="superScreenMetaTitle">超级屏与会话操控</h2>
+                <p data-i18n="superScreenMetaHint">对齐 V6.6 桌面端策略：自动匹配远端虚拟屏、隐私防窥屏、断开锁屏与系统快捷键接管。</p>
+              </div>
+              <div class="sec-card">
+                <div class="surface">
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span data-i18n="prefSmartSuperScreen">自动匹配超级屏（虚拟显示器）</span>
+                      <small data-i18n="prefSmartSuperScreenHint">连接支持虚拟屏的主机时，自动切至超级屏匹配本机分辨率与比例</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <label class="pl-switch" aria-label="自动匹配超级屏">
+                        <input id="pref-smart-super-screen" type="checkbox" checked />
+                      </label>
+                    </div>
+                  </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span data-i18n="prefPrivacyScreen">隐私屏（熄灭远端实体显示器）</span>
+                      <small data-i18n="prefPrivacyScreenHint">串流期间要求远端主机仅保留虚拟屏并熄灭实体屏幕防窥</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <label class="pl-switch" aria-label="隐私屏">
+                        <input id="pref-privacy-screen" type="checkbox" />
+                      </label>
+                    </div>
+                  </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span data-i18n="prefLockOnDisconnect">断开串流后自动锁定远端主机</span>
+                      <small data-i18n="prefLockOnDisconnectHint">结束远程桌面会话时自动触发主机锁屏</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <label class="pl-switch" aria-label="断开后锁屏">
+                        <input id="pref-lock-on-disconnect" type="checkbox" />
+                      </label>
+                    </div>
+                  </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span data-i18n="prefCaptureSystemKeys">全屏串流时接管系统快捷键</span>
+                      <small data-i18n="prefCaptureSystemKeysHint">将 Alt+Tab、Super 等系统组合键直接发送给远端主机</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <label class="pl-switch" aria-label="接管系统快捷键">
+                        <input id="pref-capture-system-keys" type="checkbox" checked />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
             <section id="rendezvous-servers-card" class="sec-row">
               <div class="sec-meta">
                 <h2 data-i18n="rendezvousTitle">打洞服务器（支持多个，每行一个，并发优先取最快）</h2>
@@ -280,6 +440,7 @@ pub(super) fn render_shell_html(
       <!-- TAB: LOCAL HOST (Role: 本机被控 -> 被控服务与授权) -->
       <section id="tab-local-host" class="pl-tab">
         <div class="pl-container">
+          <div id="lh-env-strip" class="pl-env-strip" aria-label="Linux 环境就绪状态"></div>
           <div class="sec-list">
             <section class="sec-row">
               <div class="sec-meta">
@@ -311,6 +472,40 @@ pub(super) fn render_shell_html(
                         <button class="p-btn pl-mini-btn" data-lh-mode="niri" type="button">Niri</button>
                         <button class="p-btn pl-mini-btn" data-lh-mode="headless" type="button">Headless</button>
                       </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="lh-virtual-display-card" class="sec-row">
+              <div class="sec-meta">
+                <h2 data-i18n="hostVddTitle">显示与虚拟屏幕（超级屏）</h2>
+                <p data-i18n="hostVddHint">基于 Linux 内核 DRM VKMS 挂载真实虚拟显示器，无物理屏或需要独立超级屏时一键启用。</p>
+              </div>
+              <div class="sec-card">
+                <div class="surface">
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span>Linux 虚拟屏驱动 (VKMS)</span>
+                      <small id="lh-vdd-status">正在检测本机显示器与 VKMS 虚拟屏模块…</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <select id="lh-vdd-res" class="pl-select" aria-label="虚拟屏分辨率">
+                        <option value="1920x1080@60">1920×1080 @ 60Hz</option>
+                        <option value="2560x1440@60">2560×1440 @ 60Hz</option>
+                        <option value="2560x1600@60">2560×1600 @ 60Hz</option>
+                        <option value="3840x2160@60">3840×2160 @ 60Hz</option>
+                        <option value="1920x1080@120">1920×1080 @ 120Hz</option>
+                      </select>
+                      <button id="btn-lh-vdd-create" class="p-btn p-primary pl-mini-btn" type="button">创建虚拟屏</button>
+                      <button id="btn-lh-vdd-remove" class="p-btn pl-mini-btn" type="button">移除虚拟屏</button>
+                    </div>
+                  </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label" style="width:100%;">
+                      <span>当前可用显示器</span>
+                      <div id="lh-displays-list" class="pl-vdd-list" style="margin-top:8px;"></div>
                     </div>
                   </div>
                 </div>

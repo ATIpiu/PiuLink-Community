@@ -351,6 +351,7 @@ mod imp {
     }
 
     unsafe impl Send for NdkVideoDecoder {}
+    unsafe impl Sync for NdkVideoDecoder {}
 
     impl NdkVideoDecoder {
         pub fn new(
@@ -381,13 +382,30 @@ mod imp {
                 (api.format_set_string)(fmt, b"mime\0".as_ptr() as *const c_char, c_mime.as_ptr());
                 (api.format_set_int32)(fmt, b"width\0".as_ptr() as *const c_char, width as c_int);
                 (api.format_set_int32)(fmt, b"height\0".as_ptr() as *const c_char, height as c_int);
+                // Real-time low-latency hardware decode tuning (Android 11+ & Qualcomm/MTK/Exynos VPU)
+                (api.format_set_int32)(fmt, b"low-latency\0".as_ptr() as *const c_char, 1);
+                (api.format_set_int32)(fmt, b"priority\0".as_ptr() as *const c_char, 0);
+                (api.format_set_int32)(fmt, b"operating-rate\0".as_ptr() as *const c_char, 120);
+                let max_input = (width.saturating_mul(height)).max(1024 * 1024);
+                (api.format_set_int32)(fmt, b"max-input-size\0".as_ptr() as *const c_char, max_input);
 
                 let win_ptr = window
                     .as_ref()
                     .map(|w| w.as_ptr())
                     .unwrap_or(ptr::null_mut());
-                let cfg_rc = (api.configure)(codec, fmt, win_ptr, ptr::null_mut(), 0);
+                let mut cfg_rc = (api.configure)(codec, fmt, win_ptr, ptr::null_mut(), 0);
                 let _ = (api.format_delete)(fmt);
+                if cfg_rc != MEDIA_OK {
+                    // Fallback without low-latency / operating-rate for older vendor codecs
+                    let fmt_fb = (api.format_new)();
+                    if !fmt_fb.is_null() {
+                        (api.format_set_string)(fmt_fb, b"mime\0".as_ptr() as *const c_char, c_mime.as_ptr());
+                        (api.format_set_int32)(fmt_fb, b"width\0".as_ptr() as *const c_char, width as c_int);
+                        (api.format_set_int32)(fmt_fb, b"height\0".as_ptr() as *const c_char, height as c_int);
+                        cfg_rc = (api.configure)(codec, fmt_fb, win_ptr, ptr::null_mut(), 0);
+                        let _ = (api.format_delete)(fmt_fb);
+                    }
+                }
                 if cfg_rc != MEDIA_OK {
                     let _ = (api.delete)(codec);
                     return Err(format!("AMediaCodec_configure failed: {cfg_rc}"));
@@ -420,7 +438,7 @@ mod imp {
         }
 
         pub fn queue_nalu(
-            &mut self,
+            &self,
             data: &[u8],
             pts_us: u64,
             flags: u32,
@@ -464,11 +482,13 @@ mod imp {
             }
         }
 
-        pub fn drain_output(&mut self, render: bool, timeout_us: i64) -> usize {
+        pub fn drain_output(&self, render: bool, timeout_us: i64) -> usize {
             let mut count = 0usize;
             let mut info = AMediaCodecBufferInfo::default();
+            let mut wait = timeout_us;
             loop {
-                let idx = unsafe { (self.api.dequeue_output_buffer)(self.codec, &mut info, timeout_us) };
+                let idx = unsafe { (self.api.dequeue_output_buffer)(self.codec, &mut info, wait) };
+                wait = 0; // Only wait on the first poll; drain any additional ready frames immediately.
                 if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
                     || idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
                 {

@@ -43,7 +43,7 @@ python3 /tmp/sign_install_mac.py
 
 ### 方式 B：增量替换 Rust 二进制（日常快速迭代）
 
-如果只修改了 `piulink-mac`、`PiuLinkHost` 或 `piulink-direct`：
+如果只修改了 `piulink-mac`、`PiuLinkStream`、`PiuLinkHost` 或 `piulink-direct`：
 
 ```bash
 cd /Users/wo/Documents/ChatGPT/piulink/piulink-main
@@ -51,6 +51,10 @@ TARGET_DIR="$HOME/Library/Caches/piulink-rust-target"
 
 cargo build --release --locked --target aarch64-apple-darwin \
   --bin piulink-mac --manifest-path engines/rust/apple-app/Cargo.toml \
+  --target-dir "$TARGET_DIR"
+
+cargo build --release --locked --target aarch64-apple-darwin \
+  --bin PiuLinkStream --manifest-path engines/rust/integration/macos-player/Cargo.toml \
   --target-dir "$TARGET_DIR"
 
 cargo build --release --locked --target aarch64-apple-darwin \
@@ -67,6 +71,8 @@ cp -R /Applications/PiuLink.app /tmp/piulink-staged/PiuLink.app
 
 cp "$TARGET_DIR/aarch64-apple-darwin/release/piulink-mac" \
   /tmp/piulink-staged/PiuLink.app/Contents/MacOS/piulink-mac
+cp "$TARGET_DIR/aarch64-apple-darwin/release/PiuLinkStream" \
+  /tmp/piulink-staged/PiuLink.app/Contents/Helpers/PiuLinkStream.app/Contents/MacOS/PiuLinkStream
 cp "$TARGET_DIR/aarch64-apple-darwin/release/PiuLinkHost" \
   /tmp/piulink-staged/PiuLink.app/Contents/Helpers/PiuLinkHost.app/Contents/MacOS/PiuLinkHost
 cp "$TARGET_DIR/aarch64-apple-darwin/release/piulink-direct" \

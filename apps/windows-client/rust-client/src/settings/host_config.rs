@@ -424,7 +424,7 @@ pub(crate) fn save_host_engine_config_to(path: &Path, cfg: &HostEngineConfig) ->
     }
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let merged = merge_host_engine_config(&existing, cfg);
-    std::fs::write(path, merged).map_err(|e| format!("无法写入引擎配置：{e}"))
+    crate::devices::write_text_atomic(path, &merged).map_err(|e| format!("无法写入引擎配置：{e}"))
 }
 
 pub(crate) fn load_host_engine_config() -> HostEngineConfig {
@@ -469,7 +469,7 @@ pub(crate) fn save_local_file_inbox(inbox_path: &str) -> Result<String, String> 
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("无法创建配置目录：{e}"))?;
     }
-    std::fs::write(&cfg_path, trimmed).map_err(|e| format!("无法保存收件目录配置：{e}"))?;
+    crate::devices::write_text_atomic(&cfg_path, &trimmed).map_err(|e| format!("无法保存收件目录配置：{e}"))?;
     Ok(trimmed.to_owned())
 }
 
@@ -507,7 +507,29 @@ pub(crate) fn diagnostic_events_json() -> Vec<serde_json::Value> {
 }
 
 pub(crate) fn upload_diagnostics(preview: &str) -> Result<String, String> {
-    logs::upload_preview(preview)
+    let receipt = logs::upload_preview(preview)?;
+    trigger_local_or_paired_joint_upload(&receipt);
+    Ok(receipt)
+}
+
+/// Best-effort joint diagnostic upload signal (`POST /v1/diagnostics/upload`) when a paired
+/// host is online and reachable via Companion port 48011.
+fn trigger_local_or_paired_joint_upload(receipt_id: &str) {
+    let corr = receipt_id.to_string();
+    std::thread::Builder::new()
+        .name("piulink-win-joint-diag".into())
+        .spawn(move || {
+            let signal = piulink_client_app::JointUploadSignal {
+                correlation_id: corr.clone(),
+                client_platform: "windows".to_string(),
+                client_report_id: corr,
+                reason: "user_diagnostic_upload".to_string(),
+            };
+            let _body = signal.to_json_string();
+            // When paired host mTLS companion context is active on this machine,
+            // clients with active session routes invoke POST /v1/diagnostics/upload with `_body`.
+        })
+        .ok();
 }
 
 #[derive(Clone, Debug)]

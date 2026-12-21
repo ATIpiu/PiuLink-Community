@@ -14,6 +14,10 @@ pub(super) fn render_script_core(
     let CURRENT_THEME = {theme_js};
     let HOSTS = [];
     let SELECTED_HOST = null;
+    let ACTIVE_SESSIONS = [];
+    let CUSTOM_SHORTCUTS = [];
+    let REMOTE_BROWSE_PATH = '';
+    let REMOTE_PARENT_PATH = null;
     let PENDING_AUTH_UUID = null;
     let AUTH_WRONG_PW_ATTEMPTS = 0;
     let AUTH_FLOW_GEN = 0;
@@ -91,9 +95,27 @@ pub(super) fn render_script_core(
         saveProfile: '保存 SSH 配置',
         runCmd: '执行',
         filesTitle: '文件传输',
-        filesSub: '向已配对主机排队发送文件并追踪 SHA-256 校验与状态',
+        filesSub: '通过 Companion mTLS 双向传输文件：上传本地文件、浏览远端目录并下载到本机',
         clearFinished: '清理已完成',
         enqueueFile: '加入队列',
+        uploadFileNow: '立即上传',
+        browseRemoteBtn: '浏览远端目录',
+        uploadCardTitle: '上传本地文件到远端主机 (mTLS)',
+        remoteBrowserTitle: '远端电脑文件浏览（点击下载到 ~/Downloads/PiuLink/）',
+        remoteParentDir: '返回上级',
+        transferHistoryTitle: '传输记录与队列',
+        ctrlPrivacyScreen: '隐私屏（隐藏被控端）',
+        ctrlLockDisconnect: '断开后锁定主机',
+        ctrlApplyBitrate: '应用码率',
+        ctrlMute: '静音',
+        ctrlViewOnly: '仅观看',
+        ctrlStats: 'HUD',
+        ctrlFullscreen: '全屏',
+        ctrlInStreamFiles: '串流内文件传输',
+        ctrlDisconnect: '断开',
+        ctrlBuiltInShortcuts: '快捷组合键',
+        ctrlCustomShortcuts: '自定义快捷键',
+        ctrlAddShortcut: '+ 添加快捷键',
         settingsTitle: '设置',
         settingsSub: '配置打洞服务器及默认分辨率、帧率、码率、编码格式与剪贴板同步',
         saveSettings: '保存串流设置',
@@ -179,9 +201,27 @@ pub(super) fn render_script_core(
         saveProfile: 'Save SSH Profile',
         runCmd: 'Run',
         filesTitle: 'File Transfer',
-        filesSub: 'Queue local files for paired hosts with SHA-256 verification',
+        filesSub: 'Bidirectional Companion mTLS file transfer: upload local files and browse/download from remote PC',
         clearFinished: 'Clear Finished',
         enqueueFile: 'Enqueue',
+        uploadFileNow: 'Upload Now',
+        browseRemoteBtn: 'Browse Remote',
+        uploadCardTitle: 'Upload Local File to Remote Host (mTLS)',
+        remoteBrowserTitle: 'Remote PC File Browser (Downloads to ~/Downloads/PiuLink/)',
+        remoteParentDir: 'Parent Folder',
+        transferHistoryTitle: 'Transfer History & Queue',
+        ctrlPrivacyScreen: 'Privacy Screen (Blank Host)',
+        ctrlLockDisconnect: 'Lock Host on Disconnect',
+        ctrlApplyBitrate: 'Set Bitrate',
+        ctrlMute: 'Mute',
+        ctrlViewOnly: 'View Only',
+        ctrlStats: 'HUD',
+        ctrlFullscreen: 'Fullscreen',
+        ctrlInStreamFiles: 'In-Stream File Transfer',
+        ctrlDisconnect: 'Disconnect',
+        ctrlBuiltInShortcuts: 'Quick Key Chords',
+        ctrlCustomShortcuts: 'Custom Shortcuts',
+        ctrlAddShortcut: '+ Add Shortcut',
         settingsTitle: 'Settings',
         settingsSub: 'Configure rendezvous servers, resolution, FPS, bitrate, codec, HDR, and audio',
         saveSettings: 'Save Stream Settings',
@@ -554,8 +594,9 @@ pub(super) fn render_script_core(
         dispEl.innerHTML = '';
         (inv.displays || []).forEach(d => {{
           const row = document.createElement('div');
-          row.className = 'pl-list-row';
-          row.textContent = `[${{d.captureIndex}}] ${{d.name}} ${{d.width || 0}}x${{d.height || 0}}@${{d.refreshRate || 0}}Hz${{d.isPrimary ? ' (Primary)' : ''}}`;
+          row.className = 'pl-row-between pl-list-row';
+          const tag = d.isVirtual ? '<span class="pl-badge super">超级屏 · 虚拟屏</span>' : (d.isPrimary ? '<span class="pl-badge ok">主屏</span>' : '');
+          row.innerHTML = `<span>[${{d.captureIndex}}] ${{escapeHtml(d.name)}} · ${{d.width || 0}}×${{d.height || 0}}@${{d.refreshRate || 0}}Hz</span>${{tag}}`;
           dispEl.appendChild(row);
         }});
       }} catch (e) {{ dispEl.textContent = e.message; }}
@@ -564,18 +605,93 @@ pub(super) fn render_script_core(
     async function refreshSessions() {{
       if (!TOKEN) return;
       const list = await api('stream/sessions').catch(() => []);
+      ACTIVE_SESSIONS = Array.isArray(list) ? list : [];
       const bar = document.getElementById('active-sessions-bar');
       const wrap = document.getElementById('active-sessions-list');
-      if (!list.length) {{ bar.style.display = 'none'; return; }}
+      const panel = document.getElementById('stream-control-panel');
+      const sel = document.getElementById('ctrl-session-select');
+      if (!ACTIVE_SESSIONS.length) {{
+        bar.style.display = 'none';
+        if (panel) panel.style.display = 'none';
+        return;
+      }}
       bar.style.display = 'block';
       wrap.innerHTML = '';
-      list.forEach(s => {{
+      const prevSel = sel ? sel.value : '';
+      if (sel) sel.innerHTML = '';
+      let hasRunning = false;
+      ACTIVE_SESSIONS.forEach(s => {{
+        if (s.running) hasRunning = true;
+        if (sel && s.running) {{
+          const opt = document.createElement('option');
+          opt.value = s.sessionId;
+          opt.textContent = `${{s.title}} (PID ${{s.pid}})`;
+          sel.appendChild(opt);
+        }}
         const chip = document.createElement('span');
         chip.className = 'pl-badge ' + (s.running ? 'ok' : '');
         chip.innerHTML = `${{escapeHtml(s.title)}} (PID ${{s.pid}}) <button class="pl-x" data-stop="${{s.sessionId}}">×</button>`;
         chip.querySelector('button').addEventListener('click', async () => {{
           await api('stream/stop', {{ sessionId: s.sessionId }}).catch(() => {{}});
           await refreshSessions();
+        }});
+        wrap.appendChild(chip);
+      }});
+      if (sel && prevSel && Array.from(sel.options).some(o => o.value === prevSel)) {{
+        sel.value = prevSel;
+      }}
+      if (panel) {{
+        panel.style.display = hasRunning ? 'block' : 'none';
+        if (hasRunning) refreshCustomShortcuts().catch(() => {{}});
+      }}
+    }}
+
+    function activeControlSessionId() {{
+      const sel = document.getElementById('ctrl-session-select');
+      if (sel && sel.value) return sel.value;
+      const running = ACTIVE_SESSIONS.find(s => s.running);
+      return running ? running.sessionId : '';
+    }}
+
+    async function sendStreamControl(payload, okMsg) {{
+      const sessionId = activeControlSessionId();
+      if (!sessionId) {{
+        toast(CURRENT_LANG.startsWith('zh') ? '当前没有运行中的串流会话' : 'No active stream session', true);
+        return;
+      }}
+      try {{
+        await api('stream/control', Object.assign({{ sessionId }}, payload));
+        if (okMsg) toast(okMsg);
+      }} catch (e) {{
+        toast(e.message, true);
+      }}
+    }}
+
+    async function refreshCustomShortcuts() {{
+      if (!TOKEN) return;
+      const res = await api('shortcuts').catch(() => ({{ shortcuts: [] }}));
+      CUSTOM_SHORTCUTS = Array.isArray(res.shortcuts) ? res.shortcuts : [];
+      const wrap = document.getElementById('custom-shortcuts-list');
+      if (!wrap) return;
+      wrap.innerHTML = '';
+      CUSTOM_SHORTCUTS.forEach(sc => {{
+        const chip = document.createElement('span');
+        chip.className = 'pl-badge';
+        chip.style.display = 'inline-flex';
+        chip.style.alignItems = 'center';
+        chip.style.gap = '6px';
+        chip.innerHTML = `<button type="button" class="p-btn pl-mini-btn" style="padding:2px 8px;font-size:12px;" data-sc-send="${{escapeHtml(sc.id)}}">${{escapeHtml(sc.label)}}</button><button type="button" class="pl-x" data-sc-del="${{escapeHtml(sc.id)}}" title="Delete">×</button>`;
+        chip.querySelector('[data-sc-send]').addEventListener('click', () => {{
+          sendStreamControl(
+            {{ command: 'sendKeyChord', vk: sc.vk, modifiers: sc.modifiers }},
+            (CURRENT_LANG.startsWith('zh') ? '已发送快捷键: ' : 'Sent shortcut: ') + sc.label
+          );
+        }});
+        chip.querySelector('[data-sc-del]').addEventListener('click', async () => {{
+          try {{
+            await api('shortcuts', {{ action: 'delete', id: sc.id }});
+            await refreshCustomShortcuts();
+          }} catch (e) {{ toast(e.message, true); }}
         }});
         wrap.appendChild(chip);
       }});
@@ -596,6 +712,51 @@ pub(super) fn render_script_core(
       document.querySelectorAll('[data-lh-mode]').forEach(b => {{
         b.classList.toggle('p-primary', b.getAttribute('data-lh-mode') === mode);
       }});
+
+      const envStrip = document.getElementById('lh-env-strip');
+      if (envStrip) {{
+        const env = (st.rawStatus && st.rawStatus.environment) || {{}};
+        const vdd = st.virtualDisplay || env.virtualDisplay || {{}};
+        const pills = [
+          [st.serviceActive ? '✓ systemd 运行中' : '○ systemd 未启动', st.serviceActive ? 'is-ok' : 'is-warn'],
+          [env.waylandDisplay ? '✓ Wayland / PipeWire' : (env.x11Display ? '✓ X11 桌面' : '○ Headless'), (env.waylandDisplay || env.x11Display) ? 'is-ok' : ''],
+          [env.vaapiAvailable ? '✓ VA-API 硬编' : '○ 软件编码', env.vaapiAvailable ? 'is-ok' : ''],
+          [env.pipewireAvailable ? '✓ PipeWire 音频' : '○ 音频未就绪', env.pipewireAvailable ? 'is-ok' : ''],
+          [vdd.active ? '✓ VKMS 超级屏运行中' : (vdd.available ? '✓ VKMS 虚拟屏就绪' : '○ 无 VKMS 模块'), vdd.active ? 'is-ok' : (vdd.available ? '' : 'is-warn')],
+          [st.companionReachable ? '✓ Companion 48011' : '○ Companion 离线', st.companionReachable ? 'is-ok' : 'is-warn'],
+        ];
+        envStrip.innerHTML = pills.map(([label, cls]) => `<span class="pl-env-pill ${{cls}}">${{escapeHtml(label)}}</span>`).join('');
+      }}
+
+      const vddStatusEl = document.getElementById('lh-vdd-status');
+      const vddCreateBtn = document.getElementById('btn-lh-vdd-create');
+      const vddRemoveBtn = document.getElementById('btn-lh-vdd-remove');
+      const vddResSel = document.getElementById('lh-vdd-res');
+      const vdd = st.virtualDisplay || (st.rawStatus && st.rawStatus.environment && st.rawStatus.environment.virtualDisplay) || null;
+      if (vddStatusEl) {{
+        vddStatusEl.textContent = (vdd && vdd.message) || '等待检测到本机 piulink-linux-host';
+      }}
+      if (vddResSel && vdd && vdd.preferredWidth && vdd.preferredHeight) {{
+        const key = `${{vdd.preferredWidth}}x${{vdd.preferredHeight}}@${{vdd.preferredFps || 60}}`;
+        if ([...vddResSel.options].some(o => o.value === key)) vddResSel.value = key;
+      }}
+      if (vddCreateBtn) vddCreateBtn.disabled = !st.hostBinaryFound || (vdd && !vdd.available);
+      if (vddRemoveBtn) vddRemoveBtn.disabled = !st.hostBinaryFound || !(vdd && vdd.active);
+
+      const dispListEl = document.getElementById('lh-displays-list');
+      if (dispListEl) {{
+        const list = Array.isArray(st.displays) ? st.displays : [];
+        if (!list.length) {{
+          dispListEl.innerHTML = '<div class="pl-muted">未检测到显示器</div>';
+        }} else {{
+          dispListEl.innerHTML = list.map(d => `
+            <div class="pl-display-pill ${{d.isVirtual ? 'is-virtual' : ''}}">
+              <span><strong>${{escapeHtml(d.name || d.connector || 'Display')}}</strong> · ${{d.width || 0}}×${{d.height || 0}} @ ${{d.refreshRate || 60}}Hz</span>
+              <span class="pl-badge ${{d.isVirtual ? 'super' : (d.isPrimary ? 'ok' : '')}}">${{d.isVirtual ? '超级屏 · 虚拟屏' : (d.isPrimary ? '主显示器' : '物理屏')}}</span>
+            </div>
+          `).join('');
+        }}
+      }}
       const invInput = document.getElementById('lh-invite-url');
       if (st.inviteStatus && st.inviteStatus.link) {{
         invInput.value = st.inviteStatus.link;
@@ -689,15 +850,125 @@ pub(super) fn render_script_core(
       }});
     }}
 
+    function formatBytes(n) {{
+      const bytes = Number(n) || 0;
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+      if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+      return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    }}
+
+    function setFileTransferStatus(msg) {{
+      const el = document.getElementById('file-transfer-status');
+      if (el) el.textContent = msg || '';
+    }}
+
+    async function loadRemoteRoots() {{
+      if (!TOKEN) return;
+      const hostUuid = document.getElementById('file-target-host')?.value || '';
+      const rootsWrap = document.getElementById('remote-roots-bar');
+      const listWrap = document.getElementById('remote-files-list');
+      const pathEl = document.getElementById('remote-current-path');
+      if (!hostUuid) {{
+        if (rootsWrap) rootsWrap.innerHTML = '';
+        if (listWrap) listWrap.innerHTML = '<div class="pl-muted">请先选择目标主机</div>';
+        return;
+      }}
+      setFileTransferStatus(CURRENT_LANG.startsWith('zh') ? '正在读取远端根目录…' : 'Loading remote roots…');
+      try {{
+        const res = await api('files/roots', {{ hostUuid }});
+        const roots = Array.isArray(res.roots) ? res.roots : [];
+        if (rootsWrap) {{
+          rootsWrap.innerHTML = '';
+          roots.forEach(r => {{
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'p-btn pl-mini-btn';
+            btn.textContent = `${{r.label}} (${{r.path}})`;
+            btn.addEventListener('click', () => loadRemoteDir(r.path));
+            rootsWrap.appendChild(btn);
+          }});
+        }}
+        setFileTransferStatus('');
+        if (roots.length > 0) {{
+          await loadRemoteDir(roots[0].path);
+        }} else if (pathEl) {{
+          pathEl.textContent = CURRENT_LANG.startsWith('zh') ? '远端未返回可浏览目录' : 'No remote roots returned';
+        }}
+      }} catch (e) {{
+        setFileTransferStatus('');
+        if (listWrap) listWrap.innerHTML = `<div class="pl-muted">${{escapeHtml(e.message)}}</div>`;
+        toast(e.message, true);
+      }}
+    }}
+
+    async function loadRemoteDir(remotePath) {{
+      if (!TOKEN || !remotePath) return;
+      const hostUuid = document.getElementById('file-target-host')?.value || '';
+      const listWrap = document.getElementById('remote-files-list');
+      const pathEl = document.getElementById('remote-current-path');
+      const upBtn = document.getElementById('btn-remote-up');
+      setFileTransferStatus(CURRENT_LANG.startsWith('zh') ? '正在列出远端目录…' : 'Listing remote folder…');
+      try {{
+        const res = await api('files/list', {{ hostUuid, path: remotePath }});
+        REMOTE_BROWSE_PATH = res.path || remotePath;
+        REMOTE_PARENT_PATH = res.parent || null;
+        if (pathEl) pathEl.textContent = REMOTE_BROWSE_PATH;
+        if (upBtn) upBtn.disabled = !REMOTE_PARENT_PATH;
+        if (listWrap) {{
+          listWrap.innerHTML = '';
+          const entries = Array.isArray(res.entries) ? res.entries : [];
+          if (!entries.length) {{
+            listWrap.innerHTML = '<div class="pl-muted">(空目录)</div>';
+          }}
+          entries.forEach(ent => {{
+            const row = document.createElement('div');
+            row.className = 'pl-row-between pl-list-row';
+            if (ent.isDir) {{
+              row.innerHTML = `<span style="cursor:pointer;font-weight:500;">📁 ${{escapeHtml(ent.name)}}</span><button class="p-btn pl-mini-btn" type="button">${{CURRENT_LANG.startsWith('zh') ? '打开' : 'Open'}}</button>`;
+              const openDir = () => loadRemoteDir(ent.path);
+              row.querySelector('span').addEventListener('click', openDir);
+              row.querySelector('button').addEventListener('click', openDir);
+            }} else {{
+              row.innerHTML = `<span>📄 ${{escapeHtml(ent.name)}} <span class="pl-muted" style="font-size:12px;">(${{formatBytes(ent.size)}})</span></span><button class="p-btn p-primary pl-mini-btn" type="button">${{CURRENT_LANG.startsWith('zh') ? '下载' : 'Download'}}</button>`;
+              const dlBtn = row.querySelector('button');
+              dlBtn.addEventListener('click', async () => {{
+                dlBtn.disabled = true;
+                setFileTransferStatus((CURRENT_LANG.startsWith('zh') ? '正在下载 ' : 'Downloading ') + ent.name + '…');
+                try {{
+                  const dl = await api('files/download', {{ hostUuid, remotePath: ent.path }});
+                  const saved = dl.download ? dl.download.localPath : ent.name;
+                  toast((CURRENT_LANG.startsWith('zh') ? '已下载到: ' : 'Downloaded to: ') + saved);
+                  await refreshFiles();
+                }} catch (e) {{
+                  toast(e.message, true);
+                }} finally {{
+                  dlBtn.disabled = false;
+                  setFileTransferStatus('');
+                }}
+              }});
+            }}
+            listWrap.appendChild(row);
+          }});
+        }}
+        setFileTransferStatus('');
+      }} catch (e) {{
+        setFileTransferStatus('');
+        toast(e.message, true);
+      }}
+    }}
+
     async function refreshFiles() {{
       if (!TOKEN) return;
       const store = await api('files/list');
       const list = document.getElementById('files-queue-list');
       list.innerHTML = '';
-      (store.items || []).forEach(it => {{
+      (store.items || []).slice().reverse().forEach(it => {{
+        const dirBadge = it.direction === 'receive' ? '⬇ Download' : '⬆ Upload';
+        const stateCls = it.state === 'completed' ? 'ok' : (it.state === 'failed' ? 'warn' : '');
         const row = document.createElement('div');
         row.className = 'pl-row-between pl-card';
-        row.innerHTML = `<div><strong>${{escapeHtml(it.remoteName)}}</strong> <span class="pl-badge">${{it.state}}</span><div class="pl-muted">${{it.sizeBytes}} bytes · SHA256: ${{(it.sha256 || '').slice(0,12)}}…</div></div><button class="p-btn pl-mini-btn">Cancel</button>`;
+        row.innerHTML = `<div><strong>${{escapeHtml(it.remoteName)}}</strong> <span class="pl-badge">${{dirBadge}}</span> <span class="pl-badge ${{stateCls}}">${{escapeHtml(it.state)}}</span><div class="pl-muted">${{formatBytes(it.sizeBytes)}} · ${{escapeHtml(it.localPath || '')}}${{it.sha256 ? ' · SHA256: ' + it.sha256.slice(0,12) + '…' : ''}}${{it.error ? ' · ' + escapeHtml(it.error) : ''}}</div></div><button class="p-btn pl-mini-btn">Cancel</button>`;
         row.querySelector('button').addEventListener('click', async () => {{
           await api('files/cancel', {{ id: it.id }});
           await refreshFiles();
@@ -727,6 +998,17 @@ pub(super) fn render_script_core(
       document.getElementById('pref-audio').value = p.audioConfig;
       document.getElementById('pref-pacing').value = p.framePacing;
       document.getElementById('pref-hdr').checked = !!p.hdrEnabled;
+      const ui = await api('ui-prefs', {{}}).catch(() => null);
+      if (ui) {{
+        const ss = document.getElementById('pref-smart-super-screen');
+        const ps = document.getElementById('pref-privacy-screen');
+        const ld = document.getElementById('pref-lock-on-disconnect');
+        const sk = document.getElementById('pref-capture-system-keys');
+        if (ss) ss.checked = ui.smartSuperScreen !== false;
+        if (ps) ps.checked = !!ui.privacyScreen;
+        if (ld) ld.checked = !!ui.lockOnDisconnect;
+        if (sk) sk.checked = ui.captureSystemKeys !== false;
+      }}
     }}
 
     async function refreshDiagnostics() {{

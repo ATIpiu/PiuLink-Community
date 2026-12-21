@@ -609,12 +609,40 @@ public final class MatteHomeController {
                             } else if (serverCert == null) {
                                 error = activity.getString(R.string.pair_fail);
                             } else {
-                                NvHTTP http = new NvHTTP(currentAddr,
-                                        httpsPort, uniqueId, serverCert,
-                                        PlatformBinding.getCryptoProvider(activity));
-                                NetHelper.bindToDirectLocalNetwork(activity, http, currentAddr.address);
-                                List<NvApp> apps = http.getAppList();
-                                items = launcherItems(apps, AppView.readHiddenAppIds(activity, pcUuid));
+                                JSONObject rpcParams = new JSONObject();
+                                rpcParams.put("host", currentAddr.address);
+                                rpcParams.put("httpsPort", httpsPort > 0 ? httpsPort : 47984);
+                                rpcParams.put("serverCertDerB64", android.util.Base64.encodeToString(
+                                        serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+                                String rustRaw = PiuLinkRustBridge.invoke("loadAppsDirect", rpcParams.toString());
+                                JSONObject rustRes = new JSONObject(rustRaw);
+                                if (rustRes.optBoolean("ok", false)) {
+                                    JSONArray rustApps = rustRes.optJSONObject("data") != null
+                                            ? rustRes.optJSONObject("data").optJSONArray("apps")
+                                            : null;
+                                    java.util.ArrayList<NvApp> apps = new java.util.ArrayList<>();
+                                    if (rustApps != null) {
+                                        for (int i = 0; i < rustApps.length(); i++) {
+                                            JSONObject a = rustApps.optJSONObject(i);
+                                            if (a == null) continue;
+                                            apps.add(new NvApp(
+                                                    a.optString("title", ""),
+                                                    a.optInt("id", 0),
+                                                    a.optBoolean("isHdrSupported", false)));
+                                        }
+                                    }
+                                    LimeLog.info("MatteHomeController.loadApps via Rust: " + apps.size() + " apps");
+                                    items = launcherItems(apps, AppView.readHiddenAppIds(activity, pcUuid));
+                                } else {
+                                    String rustErr = rustRes.optString("error", "Rust loadAppsDirect failed");
+                                    LimeLog.warning("Rust loadAppsDirect failed, falling back: " + rustErr);
+                                    NvHTTP http = new NvHTTP(currentAddr,
+                                            httpsPort, uniqueId, serverCert,
+                                            PlatformBinding.getCryptoProvider(activity));
+                                    NetHelper.bindToDirectLocalNetwork(activity, http, currentAddr.address);
+                                    List<NvApp> apps = http.getAppList();
+                                    items = launcherItems(apps, AppView.readHiddenAppIds(activity, pcUuid));
+                                }
                             }
                         } catch (Exception e) {
                             LimeLog.warning("MatteHomeController.loadApps failed: " + e.getMessage());
@@ -771,6 +799,13 @@ public final class MatteHomeController {
                     return;
             }
             editor.apply();
+            try {
+                JSONObject p = new JSONObject();
+                p.put("key", key);
+                p.put("value", val);
+                PiuLinkRustBridge.invoke("setPref", p.toString());
+            } catch (Exception ignored) {
+            }
         }
 
         @JavascriptInterface

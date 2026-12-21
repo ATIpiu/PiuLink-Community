@@ -683,8 +683,41 @@ final class DisplayInventoryClient {
 
     private static JSONObject postSession(Context context, String host, String path, JSONObject request,
                                           int timeout, com.limelight.nvstream.http.NvHTTP paired, String hostId) throws Exception {
-        byte[] body = request.toString().getBytes(StandardCharsets.UTF_8);
         String cleanHost = NetHelper.stripIpv6Zone(host);
+        try {
+            com.limelight.nvstream.http.ComputerDetails comp = pairedComputer(context, hostId, cleanHost);
+            String resolvedHostId = comp != null ? comp.uuid : hostId;
+            int port = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, resolvedHostId, cleanHost);
+            JSONObject rpc = new JSONObject();
+            rpc.put("host", cleanHost);
+            rpc.put("port", port);
+            rpc.put("method", "POST");
+            rpc.put("path", path);
+            rpc.put("body", request.toString());
+            rpc.put("contentType", "application/json; charset=utf-8");
+            if (comp != null && comp.serverCert != null) {
+                rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
+                        comp.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+            }
+            String raw = PiuLinkRustBridge.invoke("companionHttpsRequest", rpc.toString());
+            JSONObject resp = new JSONObject(raw);
+            if (resp.optBoolean("ok", false)) {
+                JSONObject data = resp.optJSONObject("data");
+                if (data != null) {
+                    int status = data.optInt("status", 0);
+                    if (status == 404) throw new SessionError("unsupported");
+                    if (status > 0) {
+                        JSONObject result = new JSONObject(data.optString("body", "{}"));
+                        if (status != 200) throw new SessionError(result.optString("error"));
+                        return result;
+                    }
+                }
+            }
+        } catch (SessionError se) {
+            throw se;
+        } catch (Exception ignored) {
+        }
+        byte[] body = request.toString().getBytes(StandardCharsets.UTF_8);
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
         for (;;) {
             HttpURLConnection connection = openCompanion(context, cleanHost, path, network, paired, hostId);

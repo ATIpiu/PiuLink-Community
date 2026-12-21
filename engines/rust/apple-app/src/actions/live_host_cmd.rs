@@ -43,8 +43,19 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已切换本地鼠标显示。")
             }
             "toggle-hud" => {
-                self.state.live_stream.hud = !self.state.live_stream.hud;
-                DispatchResult::ok(cmd, "已切换性能 HUD。")
+                let next = match self.state.live_stream.hud_mode.as_str() {
+                    "simple" => "detailed",
+                    "detailed" => "off",
+                    _ => if self.state.live_stream.hud { "detailed" } else { "simple" },
+                };
+                self.state.live_stream.hud_mode = next.to_string();
+                self.state.live_stream.hud = next != "off";
+                let msg = match next {
+                    "simple" => "性能 HUD · 简单",
+                    "detailed" => "性能 HUD · 高级（自动记录串流日志）",
+                    _ => "性能 HUD · 已关闭",
+                };
+                DispatchResult::ok(cmd, msg)
             }
             "toggle-compact" => {
                 self.state.live_stream.compact = !self.state.live_stream.compact;

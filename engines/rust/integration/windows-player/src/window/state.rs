@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32},
+        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8},
         mpsc, Arc, Mutex, OnceLock,
     },
     time::Duration,
@@ -130,16 +130,14 @@ pub(super) fn stream_trace_enabled() -> bool {
     stream_trace_flag_path().is_some_and(|p| p.exists())
 }
 
-const STREAM_TRACE_MAX_BYTES: u64 = 10 * 1024 * 1024;
-
-pub(super) fn rotate_stream_trace_if_needed(path: &std::path::Path) {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() >= STREAM_TRACE_MAX_BYTES {
-            let rotated = path.with_extension("jsonl.1");
-            let _ = std::fs::remove_file(&rotated);
-            let _ = std::fs::rename(path, &rotated);
-        }
-    }
+pub(super) fn detailed_hud_log_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("ATIPiu Labs")
+            .join("PiuLink Client")
+            .join("logs")
+            .join("stream-hud.jsonl")
+    })
 }
 
 pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
@@ -149,10 +147,6 @@ pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
     let Some(path) = stream_trace_log_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    rotate_stream_trace_if_needed(&path);
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -161,15 +155,13 @@ pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
         "tsMs": ts_ms,
         "event": event,
         "data": data,
-    });
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(file, "{line}");
-    }
+    })
+    .to_string();
+    let _ = piulink_client_app::append_bounded_log_line(
+        &path,
+        &line,
+        piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+    );
 }
 
 fn load_bool_setting_at(subkey: *const u16, value_name: *const u16) -> bool {
@@ -345,6 +337,8 @@ pub(super) struct Controls {
     pub(super) muted: AtomicBool,
     pub(super) view_only: AtomicBool,
     pub(super) stats: AtomicBool,
+    pub(super) hud_mode: AtomicU8,
+    pub(super) last_hud_log_ms: AtomicU64,
     pub(super) cursor_hidden: AtomicBool,
     pub(super) remote_cursor_shape: AtomicU32,
     pub(super) fps_milli: AtomicI32,
@@ -354,6 +348,53 @@ pub(super) struct Controls {
     pub(super) file_transfer_intent: AtomicBool,
     pub(super) foundation_microphone: bool,
     pub(super) microphone_port: AtomicU16,
+}
+
+impl Controls {
+    pub(super) fn hud_mode_value(&self) -> piulink_client_app::HudMode {
+        match self.hud_mode.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => piulink_client_app::HudMode::Simple,
+            2 => piulink_client_app::HudMode::Detailed,
+            _ => piulink_client_app::HudMode::Off,
+        }
+    }
+
+    pub(super) fn cycle_hud_mode(&self) -> piulink_client_app::HudMode {
+        let next = self.hud_mode_value().next();
+        let code = match next {
+            piulink_client_app::HudMode::Off => 0,
+            piulink_client_app::HudMode::Simple => 1,
+            piulink_client_app::HudMode::Detailed => 2,
+        };
+        self.hud_mode.store(code, std::sync::atomic::Ordering::Relaxed);
+        self.stats
+            .store(next.is_visible(), std::sync::atomic::Ordering::Relaxed);
+        next
+    }
+
+    pub(super) fn maybe_log_detailed_hud(&self, info: Performance, width: u32, height: u32) {
+        if !self.hud_mode_value().should_log_detailed() {
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = self.last_hud_log_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 1000 {
+            return;
+        }
+        self.last_hud_log_ms
+            .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        if let Some(path) = detailed_hud_log_path() {
+            let line = info.detailed_log_jsonl(width, height);
+            let _ = piulink_client_app::append_bounded_log_line(
+                &path,
+                &line,
+                piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+            );
+        }
+    }
 }
 
 impl State {
@@ -394,6 +435,8 @@ pub(super) fn new_state(
         muted: AtomicBool::new(false),
         view_only: AtomicBool::new(false),
         stats: AtomicBool::new(config.show_performance_overlay),
+        hud_mode: AtomicU8::new(if config.show_performance_overlay { 1 } else { 0 }),
+        last_hud_log_ms: AtomicU64::new(0),
         cursor_hidden: AtomicBool::new(false),
         remote_cursor_shape: AtomicU32::new(0),
         fps_milli: AtomicI32::new(0),

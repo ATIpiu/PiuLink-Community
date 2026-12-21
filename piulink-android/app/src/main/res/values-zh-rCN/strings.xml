@@ -631,4 +631,5 @@
     <string name="toast_rendezvous_servers_saved">已保存 %1$d 个打洞服务器。</string>
     <string name="toast_rendezvous_servers_reset">已恢复默认打洞服务器列表。</string>
     <string name="toast_rendezvous_servers_invalid">未识别到有效的 HTTPS 服务器地址，请使用 https://host[:port]/piulink/</string>
+    <string name="stream_osc_reset_done">虚拟手柄布局已恢复默认。</string>
 </resources>
