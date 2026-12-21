@@ -707,17 +707,21 @@ fn verify_offer_signature(offer: &PunchOffer, room: &str) -> bool {
     {
         return false;
     }
-    let extract_ok = Command::new("/usr/bin/openssl")
+    // macOS ships LibreSSL, whose `x509 -pubkey` ignores `-out` and always writes the
+    // PEM to stdout. Capture stdout instead of relying on the output file.
+    let Ok(extracted) = Command::new("/usr/bin/openssl")
         .args(["x509", "-inform", "DER", "-in"])
         .arg(&cert_path)
-        .args(["-pubkey", "-noout", "-out"])
-        .arg(&pub_path)
+        .args(["-pubkey", "-noout"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !extract_ok {
+        .output()
+    else {
+        return false;
+    };
+    if !extracted.status.success()
+        || !extracted.stdout.starts_with(b"-----BEGIN PUBLIC KEY-----")
+        || fs::write(&pub_path, &extracted.stdout).is_err()
+    {
         return false;
     }
     Command::new("/usr/bin/openssl")
@@ -1074,5 +1078,169 @@ en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
         );
         assert_eq!(escape_curl_config_value("bad\ntoken"), None);
         assert_eq!(escape_curl_config_value("bad\rtoken"), None);
+    }
+
+    fn b64_encode(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            out.push(TABLE[b0 >> 2] as char);
+            out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[b2 & 0x3f] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn openssl(args: &[&str], stdin: Option<&[u8]>) -> Option<Vec<u8>> {
+        let mut cmd = Command::new("/usr/bin/openssl");
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        match stdin {
+            Some(data) => child.stdin.take()?.write_all(data).ok()?,
+            None => {
+                drop(child.stdin.take());
+            }
+        }
+        let out = child.wait_with_output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-p2p-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verifies_android_style_rsa_offer_signature() {
+        let dir = temp_dir("offer");
+        let key = dir.join("client.key");
+        let cert_pem = dir.join("client.pem");
+        let cert_der = dir.join("client.der");
+        let key_s = key.to_str().unwrap();
+        let pem_s = cert_pem.to_str().unwrap();
+        let der_s = cert_der.to_str().unwrap();
+        assert!(openssl(
+            &[
+                "req", "-x509", "-newkey", "rsa:2048", "-keyout", key_s, "-out", pem_s,
+                "-days", "2", "-nodes", "-subj", "/CN=android-test",
+            ],
+            None,
+        )
+        .is_some());
+        assert!(openssl(&["x509", "-in", pem_s, "-outform", "DER", "-out", der_s], None)
+            .is_some());
+        let cert_bytes = fs::read(&cert_der).unwrap();
+
+        let room = "a".repeat(64);
+        let id = "a257c67e524846599b6518b3c3dab48a";
+        let time = 1_797_786_498i64;
+        let wrapped = b64_encode(&[0x5a; 256]);
+        let payload = format!("piulink-punch-v2\n{room}\n{id}\n{time}\n{wrapped}");
+        let signature = openssl(
+            &["dgst", "-sha256", "-sign", key_s, "-binary"],
+            Some(payload.as_bytes()),
+        )
+        .unwrap();
+        let cert_b64 = b64_encode(&cert_bytes);
+        let sig_b64 = b64_encode(&signature);
+
+        let offer = PunchOffer {
+            id: id.to_owned(),
+            time,
+            wrapped: wrapped.clone(),
+            cert: cert_b64.clone(),
+            signature: sig_b64.clone(),
+        };
+        assert!(verify_offer_signature(&offer, &room));
+        assert!(!verify_offer_signature(&offer, &"b".repeat(64)));
+        let tampered = PunchOffer {
+            id: id.to_owned(),
+            time: time + 1,
+            wrapped: wrapped.clone(),
+            cert: cert_b64.clone(),
+            signature: sig_b64.clone(),
+        };
+        assert!(!verify_offer_signature(&tampered, &room));
+        let bad_sig = PunchOffer {
+            id: id.to_owned(),
+            time,
+            wrapped,
+            cert: cert_b64,
+            signature: b64_encode(&[0u8; 256]),
+        };
+        assert!(!verify_offer_signature(&bad_sig, &room));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypts_android_oaep_wrapped_offer_secret() {
+        let dir = temp_dir("secret");
+        let host_key = dir.join("host-key.pem");
+        let host_pub = dir.join("host-pub.pem");
+        let host_key_s = host_key.to_str().unwrap();
+        let host_pub_s = host_pub.to_str().unwrap();
+        assert!(openssl(
+            &[
+                "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                "-out", host_key_s,
+            ],
+            None,
+        )
+        .is_some());
+        assert!(openssl(&["pkey", "-in", host_key_s, "-pubout", "-out", host_pub_s], None)
+            .is_some());
+        let secret = [0x42u8; 32];
+        let wrapped = openssl(
+            &[
+                "pkeyutl",
+                "-encrypt",
+                "-pubin",
+                "-inkey",
+                host_pub_s,
+                "-pkeyopt",
+                "rsa_padding_mode:oaep",
+                "-pkeyopt",
+                "rsa_oaep_md:sha256",
+                "-pkeyopt",
+                "rsa_mgf1_md:sha256",
+            ],
+            Some(&secret),
+        )
+        .expect("wrap secret");
+        assert_eq!(
+            decrypt_offer_secret(&dir, &b64_encode(&wrapped)),
+            Some(secret.to_vec())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invite_room_matches_link_digest() {
+        let owner = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let host_id = "d5aed0bf-2153-4431-bd7a-a2dbf7ad4fb7";
+        assert_eq!(
+            compute_invite_room(owner, host_id).as_deref(),
+            Some("04e76a5fcf9e96f80c3a3c36e21a719f3fc4371bee4e3b7c969532ec7aa9f683")
+        );
     }
 }
