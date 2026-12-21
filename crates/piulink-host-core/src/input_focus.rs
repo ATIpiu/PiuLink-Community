@@ -36,8 +36,10 @@ mod platform {
         COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId,
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+        IUIAutomationValuePattern, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_TextPatternId,
+        UIA_ValuePatternId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
@@ -103,7 +105,13 @@ mod platform {
         let Ok(control_type) = element.CurrentControlType() else {
             return false;
         };
-        if control_type != UIA_EditControlTypeId && control_type != UIA_DocumentControlTypeId {
+        let is_text_host = control_type == UIA_GroupControlTypeId
+            || control_type == UIA_PaneControlTypeId
+            || control_type == UIA_CustomControlTypeId;
+        if control_type != UIA_EditControlTypeId
+            && control_type != UIA_DocumentControlTypeId
+            && !is_text_host
+        {
             return false;
         }
         let enabled = element.CurrentIsEnabled().map(BOOL::as_bool).unwrap_or(false);
@@ -117,7 +125,35 @@ mod platform {
         if control_type == UIA_EditControlTypeId {
             return true;
         }
-        value_pattern_read_only(element) == Some(false)
+        if control_type == UIA_DocumentControlTypeId {
+            return value_pattern_read_only(element) == Some(false);
+        }
+        if is_text_host {
+            let class_name = element
+                .CurrentClassName()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let aria_properties = element
+                .CurrentAriaProperties()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            return super::editable_group_surface(
+                &class_name,
+                &aria_properties,
+                has_text_pattern(element),
+            );
+        }
+        false
+    }
+
+    unsafe fn has_text_pattern(element: &IUIAutomationElement) -> bool {
+        let Ok(unknown) = element.GetCurrentPattern(UIA_TextPatternId) else {
+            return false;
+        };
+        let Ok(_pattern): Result<IUIAutomationTextPattern, _> = unknown.cast() else {
+            return false;
+        };
+        true
     }
 
     unsafe fn value_pattern_read_only(element: &IUIAutomationElement) -> Option<bool> {
@@ -125,5 +161,73 @@ mod platform {
         let pattern: IUIAutomationValuePattern = unknown.cast().ok()?;
         let read_only = pattern.CurrentIsReadOnly().ok()?;
         Some(read_only.as_bool())
+    }
+}
+
+/// Rich-text editors such as ProseMirror/tiptap (used by QQ NT and Doubao)
+/// expose their focused contenteditable surface as a UIA Group with TextPattern
+/// instead of an Edit control, and do not expose ValuePattern.
+fn editable_group_surface(
+    class_name: &str,
+    aria_properties: &str,
+    has_text_pattern: bool,
+) -> bool {
+    if !has_text_pattern || aria_property_is(aria_properties, "readonly", "true") {
+        return false;
+    }
+    group_class_is_rich_text_editor(class_name)
+        || aria_property_is(aria_properties, "multiline", "true")
+}
+
+fn aria_property_is(aria_properties: &str, name: &str, value: &str) -> bool {
+    aria_properties.split(';').any(|property| {
+        let Some((key, actual)) = property.split_once('=') else {
+            return false;
+        };
+        key.trim().eq_ignore_ascii_case(name) && actual.trim().eq_ignore_ascii_case(value)
+    })
+}
+
+fn group_class_is_rich_text_editor(class_name: &str) -> bool {
+    let class_name = class_name.to_ascii_lowercase();
+    [
+        "prosemirror",
+        "tiptap",
+        "ql-editor",
+        "ck-editor__editable",
+        "cm-content",
+        "drafteditor",
+    ]
+    .iter()
+    .any(|marker| class_name.contains(marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prosemirror_group_is_editable_text_surface() {
+        assert!(editable_group_surface(
+            "ProseMirror is-empty ExEditor-qq-msg-editor ProseMirror-focused",
+            "expanded=false;multiline=true;multiselectable=false;required=false;hasactions=false",
+            true,
+        ));
+        assert!(editable_group_surface(
+            "tiptap ProseMirror ProseMirror-focused",
+            "multiline=true",
+            true,
+        ));
+    }
+
+    #[test]
+    fn readonly_or_non_text_group_is_not_editable() {
+        assert!(!editable_group_surface(
+            "ProseMirror",
+            "readonly=true;multiline=true",
+            true,
+        ));
+        assert!(!editable_group_surface("ProseMirror", "multiline=true", false));
+        assert!(!editable_group_surface("SomePanel", "expanded=false", true));
     }
 }

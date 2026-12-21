@@ -625,7 +625,6 @@ fn microphone_capability_get_post_and_input_status_return_structured_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[test]
 fn input_status_text_focus_probe_returns_active_boolean() {
     let dir = std::env::temp_dir().join(format!(

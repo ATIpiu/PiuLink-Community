@@ -263,7 +263,6 @@ impl CompanionContext {
         self
     }
 
-
     pub fn with_text_focus_probe<F>(mut self, probe: F) -> Self
     where
         F: Fn() -> bool + Send + Sync + 'static,
@@ -271,6 +270,7 @@ impl CompanionContext {
         self.text_focus_probe = Some(Arc::new(probe));
         self
     }
+
     pub(super) fn resolved_microphone_backends(&self) -> Vec<String> {
         self.microphone_backends
             .clone()
