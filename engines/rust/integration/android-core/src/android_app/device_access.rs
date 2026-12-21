@@ -1,17 +1,21 @@
-//! Pure-Rust PiuLink Device Access challenge-response client (replaces Java `DeviceAccessClient`).
+//! Pure-Rust PiuLink Device Access challenge-response client (replaces Java `DeviceAccessClient`
+//! and `DeviceAccessFlow.discoverKey`).
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 
-use crate::android_app::identity::AndroidIdentity;
+use crate::android_app::identity::{sha256_bytes, AndroidIdentity};
 
 const MAX_MESSAGE: usize = 4096;
+const LEGACY_APPROVAL_CLOSE_THRESHOLD_MS: u128 = 24_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +24,37 @@ pub struct DeviceAccessReply {
     pub launch_permit: Option<String>,
     pub method: String,
     pub host_cert_der_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAccessOpenResult {
+    pub session_id: String,
+    pub unavailable: bool,
+    pub nonce: Option<String>,
+    pub client_cert_sha256: String,
+    pub host_cert_der_b64: Option<String>,
+    pub local_lan_route: bool,
+}
+
+struct ActiveAccessSession {
+    tls: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    peer_cert_der: Vec<u8>,
+}
+
+fn sessions() -> &'static Mutex<HashMap<String, ActiveAccessSession>> {
+    static MAP: OnceLock<Mutex<HashMap<String, ActiveAccessSession>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_session_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("da-{n}")
+}
+
+fn is_hex_64(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
 }
 
 fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
@@ -33,6 +68,34 @@ fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
             .context("invalid hex byte in host key")?;
     }
     Ok(out)
+}
+
+fn encode_hex_upper(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02X}");
+    }
+    s
+}
+
+fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [b0, b1, _, _] = ip.octets();
+    b0 == 10 || (b0 == 172 && (16..=31).contains(&b1)) || (b0 == 192 && b1 == 168)
+}
+
+fn same_private_lan_heuristic(local: IpAddr, peer: IpAddr) -> bool {
+    match (local, peer) {
+        (IpAddr::V4(l), IpAddr::V4(p)) => {
+            if !is_private_ipv4(l) || !is_private_ipv4(p) {
+                return false;
+            }
+            let lo = l.octets();
+            let po = p.octets();
+            lo[0] == po[0] && lo[1] == po[1] && lo[2] == po[2]
+        }
+        _ => false,
+    }
 }
 
 fn read_framed_json<R: Read>(reader: &mut R) -> Result<serde_json::Value> {
@@ -59,29 +122,47 @@ fn write_framed_json<W: Write>(writer: &mut W, val: &serde_json::Value) -> Resul
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn authorize(
+/// Discover the 64-char uppercase hex host public key fingerprint on companion port (byte `2`).
+pub fn discover_key(host: &str, port: u16) -> Result<String> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        bail!("unable to resolve {host}:{port}");
+    }
+    let mut tcp = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(1800))?;
+    tcp.set_read_timeout(Some(Duration::from_millis(1800)))?;
+    tcp.set_write_timeout(Some(Duration::from_millis(1800)))?;
+    tcp.write_all(&[2u8])?;
+    tcp.flush()?;
+    let mut buf = [0u8; 64];
+    tcp.read_exact(&mut buf)?;
+    let key = String::from_utf8(buf.to_vec()).context("non-UTF8 identity response")?;
+    if !is_hex_64(&key) {
+        bail!("Invalid identity response");
+    }
+    Ok(key)
+}
+
+/// Step 1 of DeviceAccess: connect TCP + mTLS, verify pinned host key, read server challenge nonce.
+pub fn open_session(
     host: &str,
     port: u16,
     host_key_hex: &str,
     identity: &AndroidIdentity,
-    device_pub_key_b64: &str,
-    signature_b64: &str,
-    device_name: &str,
-    password: &str,
-    invitation_b64: Option<&str>,
-    ask_owner: bool,
-    direct_address: bool,
-) -> Result<DeviceAccessReply> {
+) -> Result<DeviceAccessOpenResult> {
     let expected_pin = decode_hex_32(host_key_hex)?;
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         bail!("unable to resolve {host}:{port}");
     }
-    let mut tcp = TcpStream::connect_timeout(&addrs[0], Duration::from_secs(6))?;
+    let mut tcp = TcpStream::connect_timeout(&addrs[0], Duration::from_secs(4))?;
     tcp.set_read_timeout(Some(Duration::from_secs(8)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
     tcp.set_nodelay(true)?;
+
+    let local_lan_route = match (tcp.local_addr(), tcp.peer_addr()) {
+        (Ok(l), Ok(p)) => same_private_lan_heuristic(l.ip(), p.ip()),
+        _ => false,
+    };
 
     // Protocol selector byte 1 = DeviceAccess mTLS
     tcp.write_all(&[1u8])?;
@@ -102,33 +183,78 @@ pub fn authorize(
         .map(|c| c.as_ref().to_vec())
         .ok_or_else(|| anyhow::anyhow!("missing peer certificate"))?;
 
-    // Verify SHA-256 of peer cert or SPKI matches host_key_hex
-    let cert_sha = crate::android_app::identity::sha256_bytes(&peer_cert_der);
+    let cert_sha = sha256_bytes(&peer_cert_der);
     let spki_matches = x509_parser::parse_x509_certificate(&peer_cert_der)
         .ok()
-        .map(|(_, cert)| {
-            crate::android_app::identity::sha256_bytes(cert.public_key().raw) == expected_pin
-        })
+        .map(|(_, cert)| sha256_bytes(cert.public_key().raw) == expected_pin)
         .unwrap_or(false);
     if cert_sha != expected_pin && !spki_matches {
         bail!("host public key pin mismatch");
     }
 
-    if challenge.get("nonce").and_then(|v| v.as_str()).is_none() {
-        return Ok(DeviceAccessReply {
-            status: "Unavailable".into(),
-            launch_permit: None,
-            method: String::new(),
-            host_cert_der_b64: None,
-        });
-    }
+    let client_cert_sha256 = encode_hex_upper(&sha256_bytes(&identity.cert_der));
+    let host_cert_der_b64 = Some(base64::engine::general_purpose::STANDARD.encode(&peer_cert_der));
+
+    let nonce = match challenge.get("nonce").and_then(|v| v.as_str()) {
+        Some(n) if is_hex_64(n) => n.to_string(),
+        None => {
+            return Ok(DeviceAccessOpenResult {
+                session_id: String::new(),
+                unavailable: true,
+                nonce: None,
+                client_cert_sha256,
+                host_cert_der_b64,
+                local_lan_route,
+            });
+        }
+        Some(_) => bail!("Invalid device access challenge"),
+    };
+
+    let session_id = next_session_id();
+    sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            session_id.clone(),
+            ActiveAccessSession { tls, peer_cert_der },
+        );
+
+    Ok(DeviceAccessOpenResult {
+        session_id,
+        unavailable: false,
+        nonce: Some(nonce),
+        client_cert_sha256,
+        host_cert_der_b64,
+        local_lan_route,
+    })
+}
+
+/// Step 2 of DeviceAccess: write signed proof JSON and read host authorization reply.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_session(
+    session_id: &str,
+    device_pub_key_b64: &str,
+    signature_b64: &str,
+    device_name: &str,
+    password: Option<&str>,
+    invitation_b64: Option<&str>,
+    ask_owner: bool,
+    direct_address: bool,
+) -> Result<DeviceAccessReply> {
+    let mut session = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id)
+        .ok_or_else(|| anyhow::anyhow!("device access session not found or cancelled"))?;
 
     let mut proof = serde_json::json!({
         "key": device_pub_key_b64,
         "signature": signature_b64,
         "name": device_name,
-        "password": password,
     });
+    if let Some(pwd) = password {
+        proof["password"] = serde_json::Value::String(pwd.to_string());
+    }
     if let Some(inv) = invitation_b64.filter(|s| !s.is_empty()) {
         proof["invitation"] = serde_json::Value::String(inv.to_string());
     }
@@ -138,12 +264,32 @@ pub fn authorize(
     if direct_address {
         proof["directAddress"] = serde_json::Value::Bool(true);
     }
-    write_framed_json(&mut tls, &proof)?;
+    write_framed_json(&mut session.tls, &proof)?;
 
     if ask_owner {
-        let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(75)));
+        let _ = session.tls.sock.set_read_timeout(None);
     }
-    let reply = read_framed_json(&mut tls)?;
+    let wait_started = Instant::now();
+    let reply = match read_framed_json(&mut session.tls) {
+        Ok(val) => val,
+        Err(err) => {
+            if !ask_owner {
+                return Err(err);
+            }
+            let expired = wait_started.elapsed().as_millis() >= LEGACY_APPROVAL_CLOSE_THRESHOLD_MS;
+            return Ok(DeviceAccessReply {
+                status: if expired {
+                    "ApprovalTimedOut".into()
+                } else {
+                    "ApprovalInterrupted".into()
+                },
+                launch_permit: None,
+                method: String::new(),
+                host_cert_der_b64: None,
+            });
+        }
+    };
+
     let status = reply
         .get("status")
         .and_then(|v| v.as_str())
@@ -153,13 +299,20 @@ pub fn authorize(
         .get("launchPermit")
         .and_then(|v| v.as_str())
         .map(String::from);
+    if status == "Authorized" {
+        if !launch_permit.as_deref().map(is_hex_64).unwrap_or(false) {
+            bail!("Invalid device access reply");
+        }
+    } else if launch_permit.is_some() {
+        bail!("Invalid device access reply");
+    }
     let method = reply
         .get("method")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     let host_cert_der_b64 = Some(
-        base64::engine::general_purpose::STANDARD.encode(&peer_cert_der),
+        base64::engine::general_purpose::STANDARD.encode(&session.peer_cert_der),
     );
 
     Ok(DeviceAccessReply {
@@ -168,4 +321,50 @@ pub fn authorize(
         method,
         host_cert_der_b64,
     })
+}
+
+pub fn cancel_session(session_id: &str) {
+    if let Some(session) = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id)
+    {
+        let _ = session.tls.sock.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Single-shot helper (kept for backwards compatibility with callers that pre-sign).
+#[allow(clippy::too_many_arguments)]
+pub fn authorize(
+    host: &str,
+    port: u16,
+    host_key_hex: &str,
+    identity: &AndroidIdentity,
+    device_pub_key_b64: &str,
+    signature_b64: &str,
+    device_name: &str,
+    password: &str,
+    invitation_b64: Option<&str>,
+    ask_owner: bool,
+    direct_address: bool,
+) -> Result<DeviceAccessReply> {
+    let opened = open_session(host, port, host_key_hex, identity)?;
+    if opened.unavailable {
+        return Ok(DeviceAccessReply {
+            status: "Unavailable".into(),
+            launch_permit: None,
+            method: String::new(),
+            host_cert_der_b64: None,
+        });
+    }
+    finish_session(
+        &opened.session_id,
+        device_pub_key_b64,
+        signature_b64,
+        device_name,
+        if password.is_empty() { None } else { Some(password) },
+        invitation_b64,
+        ask_owner,
+        direct_address,
+    )
 }

@@ -8,9 +8,11 @@ pub mod device_access;
 pub mod discovery;
 pub mod gamestream;
 pub mod identity;
+pub mod microphone;
 pub mod policies;
 pub mod ssh;
 pub mod storage;
+pub mod transfer;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -174,6 +176,122 @@ impl AndroidAppEngine {
                     direct,
                 )?;
                 Ok(serde_json::to_value(reply)?)
+            }
+
+            "deviceAccessDiscoverKey" => {
+                let host = req_str(params, "host")?;
+                let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(48011) as u16;
+                let key = device_access::discover_key(host, port)?;
+                Ok(json!({ "hostKey": key }))
+            }
+
+            "deviceAccessOpen" => {
+                let host = req_str(params, "host")?;
+                let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(48011) as u16;
+                let host_key = req_str(params, "hostKey")?;
+                let opened = device_access::open_session(host, port, host_key, &self.identity)?;
+                Ok(serde_json::to_value(opened)?)
+            }
+
+            "deviceAccessFinish" => {
+                let session_id = req_str(params, "sessionId")?;
+                let pub_key = req_str(params, "devicePubKeyB64")?;
+                let sig = req_str(params, "signatureB64")?;
+                let device_name = params
+                    .get("deviceName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("PiuLink Android");
+                let password = params.get("password").and_then(|v| v.as_str());
+                let invitation = params.get("invitationB64").and_then(|v| v.as_str());
+                let ask_owner = params
+                    .get("askOwner")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let direct = params
+                    .get("directAddress")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let reply = device_access::finish_session(
+                    session_id,
+                    pub_key,
+                    sig,
+                    device_name,
+                    password,
+                    invitation,
+                    ask_owner,
+                    direct,
+                )?;
+                Ok(serde_json::to_value(reply)?)
+            }
+
+            "deviceAccessCancel" => {
+                let session_id = req_str(params, "sessionId")?;
+                device_access::cancel_session(session_id);
+                Ok(json!({ "ok": true }))
+            }
+
+            "transferSendFile" => {
+                let host = req_str(params, "host")?;
+                let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(48012) as u16;
+                let cert_b64 = req_str(params, "serverCertDerB64")?;
+                let cert_der = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    cert_b64,
+                )?;
+                let device_id = req_str(params, "deviceId")?;
+                let token = req_str(params, "token")?;
+                let filename = req_str(params, "filename")?;
+                let local_path = req_str(params, "localPath")?;
+                let sent = transfer::send_file(
+                    host,
+                    port,
+                    &cert_der,
+                    &self.identity,
+                    device_id,
+                    token,
+                    filename,
+                    local_path,
+                )?;
+                Ok(json!({ "bytesSent": sent }))
+            }
+
+            "micStart" => {
+                let host = req_str(params, "host")?.to_string();
+                let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(48011) as u16;
+                let session_uuid = req_str(params, "session")?.to_string();
+                let cert_b64 = req_str(params, "serverCertDerB64")?;
+                let cert_der = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    cert_b64,
+                )?;
+                let backend = params
+                    .get("requestedBackend")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let id = microphone::start_session(
+                    host,
+                    port,
+                    session_uuid,
+                    cert_der,
+                    self.identity.clone(),
+                    backend,
+                );
+                Ok(json!({ "sessionId": id }))
+            }
+
+            "micPoll" => {
+                let id = req_str(params, "sessionId")?;
+                match microphone::poll_session(id) {
+                    Some(st) => Ok(serde_json::to_value(st)?),
+                    None => Ok(json!({ "state": "stopped", "stopReason": "connection_lost" })),
+                }
+            }
+
+            "micStop" => {
+                let id = req_str(params, "sessionId")?;
+                microphone::stop_session(id);
+                Ok(json!({ "ok": true }))
             }
 
             "getMatteThemeCss" => Ok(json!({

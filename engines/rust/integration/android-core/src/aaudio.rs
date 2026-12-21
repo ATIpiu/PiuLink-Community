@@ -26,6 +26,9 @@ mod imp {
     const AAUDIO_OK: i32 = 0;
     const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
     const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
+    const AAUDIO_DIRECTION_INPUT: i32 = 1;
+    const AAUDIO_INPUT_PRESET_GENERIC: i32 = 1;
+    const AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION: i32 = 7;
     #[allow(dead_code)]
     const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
     const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
@@ -44,6 +47,7 @@ mod imp {
     type FnDeleteBuilder = unsafe extern "C" fn(*mut AAudioStreamBuilder) -> i32;
     type FnStreamControl = unsafe extern "C" fn(*mut AAudioStream) -> i32;
     type FnStreamWrite = unsafe extern "C" fn(*mut AAudioStream, *const c_void, i32, i64) -> i32;
+    type FnStreamRead = unsafe extern "C" fn(*mut AAudioStream, *mut c_void, i32, i64) -> i32;
     type FnStreamGetInt = unsafe extern "C" fn(*mut AAudioStream) -> i32;
     type FnStreamSetInt = unsafe extern "C" fn(*mut AAudioStream, i32) -> i32;
 
@@ -55,12 +59,14 @@ mod imp {
         set_format: FnSetInt,
         set_sample_rate: FnSetInt,
         set_channel_count: FnSetInt,
+        set_input_preset: Option<FnSetInt>,
         set_buffer_capacity_in_frames: Option<FnSetInt>,
         open_stream: FnOpenStream,
         delete_builder: FnDeleteBuilder,
         request_start: FnStreamControl,
         request_stop: FnStreamControl,
         write: FnStreamWrite,
+        read: Option<FnStreamRead>,
         close: FnStreamControl,
         get_sample_rate: FnStreamGetInt,
         get_channel_count: FnStreamGetInt,
@@ -129,6 +135,10 @@ mod imp {
                     set_format: load_sym(handle, b"AAudioStreamBuilder_setFormat\0", &mut loaded)?,
                     set_sample_rate: load_sym(handle, b"AAudioStreamBuilder_setSampleRate\0", &mut loaded)?,
                     set_channel_count: load_sym(handle, b"AAudioStreamBuilder_setChannelCount\0", &mut loaded)?,
+                    set_input_preset: load_optional_sym(
+                        handle,
+                        b"AAudioStreamBuilder_setInputPreset\0",
+                    ),
                     set_buffer_capacity_in_frames: load_optional_sym(
                         handle,
                         b"AAudioStreamBuilder_setBufferCapacityInFrames\0",
@@ -138,6 +148,7 @@ mod imp {
                     request_start: load_sym(handle, b"AAudioStream_requestStart\0", &mut loaded)?,
                     request_stop: load_sym(handle, b"AAudioStream_requestStop\0", &mut loaded)?,
                     write: load_sym(handle, b"AAudioStream_write\0", &mut loaded)?,
+                    read: load_optional_sym(handle, b"AAudioStream_read\0"),
                     close: load_sym(handle, b"AAudioStream_close\0", &mut loaded)?,
                     get_sample_rate: load_sym(handle, b"AAudioStream_getSampleRate\0", &mut loaded)?,
                     get_channel_count: load_sym(handle, b"AAudioStream_getChannelCount\0", &mut loaded)?,
@@ -424,6 +435,124 @@ mod imp {
             self.close_stream();
         }
     }
+
+    pub struct AAudioInput {
+        api: &'static AAudioApi,
+        stream: *mut AAudioStream,
+        started: bool,
+    }
+
+    unsafe impl Send for AAudioInput {}
+
+    impl AAudioInput {
+        pub fn open(sample_rate: i32, channel_count: i32) -> Result<Self, String> {
+            let (api_opt, caps) = init_api();
+            let api = api_opt.as_ref().ok_or_else(|| {
+                caps.error
+                    .clone()
+                    .unwrap_or_else(|| "AAudio unavailable".to_string())
+            })?;
+            if api.read.is_none() {
+                return Err("AAudioStream_read symbol unavailable".into());
+            }
+            for preset in [
+                AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION,
+                AAUDIO_INPUT_PRESET_GENERIC,
+            ] {
+                if let Ok(stream) = Self::open_with_preset(api, sample_rate, channel_count, preset)
+                {
+                    return Ok(Self {
+                        api,
+                        stream,
+                        started: false,
+                    });
+                }
+            }
+            Err("AAudio input stream failed to open".into())
+        }
+
+        fn open_with_preset(
+            api: &'static AAudioApi,
+            sample_rate: i32,
+            channel_count: i32,
+            preset: i32,
+        ) -> Result<*mut AAudioStream, String> {
+            unsafe {
+                let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
+                let rc = (api.create_stream_builder)(&mut builder);
+                if rc != AAUDIO_OK || builder.is_null() {
+                    return Err(format!("AAudio_createStreamBuilder failed: {rc}"));
+                }
+                (api.set_direction)(builder, AAUDIO_DIRECTION_INPUT);
+                (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
+                (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+                (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
+                (api.set_sample_rate)(builder, sample_rate);
+                (api.set_channel_count)(builder, channel_count);
+                if let Some(set_preset) = api.set_input_preset {
+                    set_preset(builder, preset);
+                }
+                let mut stream: *mut AAudioStream = ptr::null_mut();
+                let open_rc = (api.open_stream)(builder, &mut stream);
+                let _ = (api.delete_builder)(builder);
+                if open_rc != AAUDIO_OK || stream.is_null() {
+                    return Err(format!("AAudio input openStream failed: {open_rc}"));
+                }
+                Ok(stream)
+            }
+        }
+
+        pub fn start(&mut self) -> Result<(), String> {
+            if self.stream.is_null() {
+                return Err("AAudio input stream closed".into());
+            }
+            let rc = unsafe { (self.api.request_start)(self.stream) };
+            if rc != AAUDIO_OK {
+                return Err(format!("AAudio input start failed: {rc}"));
+            }
+            self.started = true;
+            Ok(())
+        }
+
+        pub fn read(&mut self, buf: &mut [i16], timeout_ns: i64) -> Result<usize, i32> {
+            if self.stream.is_null() {
+                return Err(-1);
+            }
+            let read_fn = self.api.read.ok_or(-1)?;
+            let rc = unsafe {
+                read_fn(
+                    self.stream,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as i32,
+                    timeout_ns,
+                )
+            };
+            if rc < 0 {
+                Err(rc)
+            } else {
+                Ok(rc as usize)
+            }
+        }
+
+        pub fn stop(&mut self) {
+            if !self.stream.is_null() {
+                unsafe {
+                    if self.started {
+                        let _ = (self.api.request_stop)(self.stream);
+                        self.started = false;
+                    }
+                    let _ = (self.api.close)(self.stream);
+                }
+                self.stream = ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for AAudioInput {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -456,6 +585,21 @@ mod imp {
     impl AudioSink for AAudioSink {
         fn play_sample(&mut self, _pcm: &[i16]) {}
     }
+
+    pub struct AAudioInput;
+
+    impl AAudioInput {
+        pub fn open(_sample_rate: i32, _channel_count: i32) -> Result<Self, String> {
+            Err("AAudio is only available on Android".into())
+        }
+        pub fn start(&mut self) -> Result<(), String> {
+            Err("AAudio is only available on Android".into())
+        }
+        pub fn read(&mut self, _buf: &mut [i16], _timeout_ns: i64) -> Result<usize, i32> {
+            Err(-1)
+        }
+        pub fn stop(&mut self) {}
+    }
 }
 
-pub use imp::{probe_aaudio, AAudioSink};
+pub use imp::{probe_aaudio, AAudioInput, AAudioSink};
