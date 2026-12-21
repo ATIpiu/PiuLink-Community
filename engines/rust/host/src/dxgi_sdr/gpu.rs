@@ -504,7 +504,10 @@ impl Converter {
                     ctx.CopyResource(staging, &plane.target);
                 }
             }
-            ctx.ClearState();
+            // Unbind RTV/SRV instead of a full ClearState() so NVENC can safely
+            // read the target surface without flushing the entire D3D11 pipeline state.
+            ctx.OMSetRenderTargets(None, None);
+            ctx.PSSetShaderResources(0, Some(&[None]));
         }
     }
 }

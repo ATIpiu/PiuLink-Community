@@ -178,11 +178,12 @@ fn run() -> Result<()> {
         || {
             capture_topology::ensure_current(&current_output.factory)?;
             if let Some(mode) = wgc_mode {
-                Ok(capture::Source::Graphics(wgc::Capture::open(
+                Ok(capture::Source::Graphics(wgc::Capture::open_with_interval(
                     &current_output.adapter,
                     current_output.desc.Monitor,
                     mode.captures_linear(),
                     current_cursor,
+                    Some(period * 85 / 100),
                 )?))
             } else {
                 let mut source = capture::Source::Duplication(capture::Desktop::open(

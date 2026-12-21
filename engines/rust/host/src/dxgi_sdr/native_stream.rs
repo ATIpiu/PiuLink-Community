@@ -255,6 +255,7 @@ impl LocalCapture {
         method: &str,
         output: &crate::capture_topology::CaptureOutput,
         cursor_visible: bool,
+        min_update_interval: Option<Duration>,
     ) -> Result<Self> {
         let wgc_mode = WgcMode::from_method(method);
         let apartment = wgc_mode.is_some()
@@ -262,11 +263,12 @@ impl LocalCapture {
             .transpose()?;
         let display = crate::display_power::DisplayAwake::acquire();
         let mut source = if let Some(mode) = wgc_mode {
-            Source::Graphics(wgc::Capture::open(
+            Source::Graphics(wgc::Capture::open_with_interval(
                 &output.adapter,
                 output.desc.Monitor,
                 mode.captures_linear(),
                 cursor_visible,
+                min_update_interval,
             )?)
         } else {
             ensure!(matches!(method, "scrgb-pq" | "scrgb" | "ddx"), "unsupported native capture method");
@@ -353,7 +355,7 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
     let (mut capture, frame) = super::capture::open_with_first(
         || {
             crate::capture_topology::ensure_current(&output.factory)?;
-            LocalCapture::open(method, &output, current_cursor)
+            LocalCapture::open(method, &output, current_cursor, None)
         },
         |capture, start| capture.source.first_frame(output.desc.Monitor, start),
     )?;
@@ -564,7 +566,11 @@ impl LocalDuplicationRecovery {
 }
 
 impl Input {
-    fn open(method: &str, output: &crate::capture_topology::CaptureOutput) -> Result<Self> {
+    fn open(
+        method: &str,
+        output: &crate::capture_topology::CaptureOutput,
+        min_update_interval: Option<Duration>,
+    ) -> Result<Self> {
         if let Some(token) = std::env::var_os("PIULINK_CAPTURE_FEED") {
             let token = token.to_str().context("invalid shared capture token")?;
             let (pid, handles) = token.split_once(' ').context("invalid shared capture token")?;
@@ -577,7 +583,7 @@ impl Input {
             return Ok(Self::Shared(Reader::open(&output.adapter, pid.parse()?, handles)?));
         }
         Ok(Self::Local(LocalCapture::open(
-            method, output, super::capture::initial_cursor_visibility(),
+            method, output, super::capture::initial_cursor_visibility(), min_update_interval,
         )?))
     }
 
@@ -734,10 +740,14 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         (initial_bounds.bottom - initial_bounds.top) as u32,
         rotation,
     );
+    let period = Duration::from_nanos(
+        1_000_000_000 * u64::from(settings.denominator) / u64::from(settings.numerator),
+    );
+    let min_interval = period * 85 / 100;
     let (input, first_frame) = super::capture::open_with_first(
         || {
             crate::capture_topology::ensure_current(&output.factory)?;
-            Input::open(source, &output)
+            Input::open(source, &output, Some(min_interval))
         },
         |input, start| input.first_frame(output.desc.Monitor, start),
     )?;
@@ -852,10 +862,6 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         }
         Input::Shared(reader) => StreamInput::Shared(reader),
     };
-    let period = Duration::from_nanos(
-        1_000_000_000 * u64::from(settings.denominator) / u64::from(settings.numerator),
-    );
-    let min_interval = period * 85 / 100;
     let mut due = Instant::now();
     // Back-to-back IDRs can exhaust the encoder's low-latency bitrate budget.
     // Keep recovery pending until any IDR is emitted, allowing about 80 ms between IDRs.
