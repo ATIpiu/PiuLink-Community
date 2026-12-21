@@ -897,7 +897,7 @@ def main():
                 "            bottomBarSwitch.on = [self isStreamBottomBarEnabled];\n"
                 "            bottomBarSwitch.accessibilityIdentifier = @\"piulink.stream.bottom-bar\";\n"
                 "            [bottomBarSwitch addTarget:self action:@selector(changeStreamBottomBar:) forControlEvents:UIControlEventValueChanged];\n"
-                "            UIStackView *bottomBarRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Bottom Shortcut Bar\", @\"搴曢儴蹇嵎鏍廫")], bottomBarSwitch]];\n"
+                "            UIStackView *bottomBarRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Bottom Shortcut Bar\", @\"底部快捷栏\")], bottomBarSwitch]];\n"
                 "            bottomBarRow.alignment = UIStackViewAlignmentCenter;\n"
                 "            bottomBarRow.spacing = 8;\n"
                 "            [leftCol addArrangedSubview:bottomBarRow];\n"

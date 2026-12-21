@@ -1030,15 +1030,19 @@ struct StreamPage {
         this.stopDetailedHudLogging();
         return;
       }
-      const s = this.viewModel.overlayState;
+      const s = this.viewModel.performanceStats;
       Logger.info('StreamHud', JSON.stringify({
         event: 'stream.hud.detailed_stats',
         platform: 'harmonyos',
         ts_ms: Date.now(),
         fps: s?.fps ?? 0,
-        rtt_ms: s?.rttMs ?? 0,
-        bitrate_kbps: s?.bitrateKbps ?? 0,
-        packet_loss_pct: s?.packetLossPercent ?? 0,
+        rendered_fps: s?.renderedFps ?? 0,
+        host_encode_ms: s?.hostLatency ?? 0,
+        decode_ms: s?.latency ?? 0,
+        rtt_ms: s?.networkLatency ?? 0,
+        bitrate_kbps: s?.bitrate ?? 0,
+        packet_loss_pct: s?.packetLoss ?? 0,
+        dropped_frames: s?.droppedFrames ?? 0,
       }));
     }, 1000);
   }
@@ -2134,7 +2138,6 @@ struct StreamPage {
         AppStorage.setOrCreate('piulink_hud_mode', next);
         this.viewModel.showOverlay = next !== 'off';
         if (this.viewModel.overlayState?.config) {
-          this.viewModel.overlayState.config.compact = next === 'simple';
           this.viewModel.overlayState.configVersion++;
         }
         if (next === 'detailed') {
@@ -4498,7 +4501,7 @@ struct StreamPage {
         .translate({ y: '-50%' })
         .onClick(() => {
           this.resetFloatingHandleIdleTimer();
-          this.showMenu();
+          this.showStreamMenu();
         })
       }
 
