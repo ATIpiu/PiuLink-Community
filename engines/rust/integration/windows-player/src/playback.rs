@@ -122,6 +122,10 @@ pub trait PlaybackHooks {
         false
     }
 
+    fn gpu_frames_ready(&self) -> bool {
+        false
+    }
+
     fn hdr_frame(&mut self, _frame: P010Frame) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -284,6 +288,7 @@ pub fn play(
         let decode_us_total = Arc::new(AtomicU64::new(0));
         let decode_frame_count = Arc::new(AtomicU32::new(0));
         let last_decoded_ms = Arc::new(AtomicU64::new(NO_DECODED_FRAME_MS));
+        let gpu_zero_copy = Arc::new(AtomicBool::new(hooks.gpu_frames_ready()));
         let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeUnit>(DECODE_QUEUE_CAPACITY);
 
         // Dedicated video decoder thread so synchronous D3D11 Map(READ) never stalls
@@ -295,6 +300,7 @@ pub fn play(
         let dec_us_total = Arc::clone(&decode_us_total);
         let dec_frame_count = Arc::clone(&decode_frame_count);
         let dec_last_ms = Arc::clone(&last_decoded_ms);
+        let dec_gpu_zero_copy = Arc::clone(&gpu_zero_copy);
         scope.spawn(move || {
             let run = || -> io::Result<()> {
                 let mut decoder = SessionDecoder::open(profile, request, true).map_err(|error| {
@@ -322,6 +328,7 @@ pub fn play(
                     } else if wait_idr {
                         continue;
                     }
+                    decoder.set_zero_copy(dec_gpu_zero_copy.load(Ordering::Acquire));
                     let decode_started = Instant::now();
                     let decoded = match decoder.push(&unit.bytes, unit.timestamp) {
                         Ok(decoded) => {
@@ -604,6 +611,7 @@ pub fn play(
         let mut pending_video_event: Option<VideoEvent> = None;
         while !stopped.load(Ordering::Acquire) {
             hooks.service_presentation()?;
+            gpu_zero_copy.store(hooks.gpu_frames_ready(), Ordering::Release);
             audio_muted.store(hooks.muted(), Ordering::Relaxed);
             if !control.service(|kind, payload| {
                 if hdr && kind == HDR_STATUS {
@@ -971,6 +979,14 @@ impl SessionDecoder {
             Self::Sdr(decoder) => decoder.uses_d3d11(),
             Self::Hdr(decoder) => decoder.uses_d3d11(),
             Self::Yuv444(decoder) => decoder.uses_d3d11(),
+        }
+    }
+
+    fn set_zero_copy(&mut self, enabled: bool) {
+        match self {
+            Self::Sdr(decoder) => decoder.set_zero_copy(enabled),
+            Self::Hdr(decoder) => decoder.set_zero_copy(enabled),
+            Self::Yuv444(_) => {}
         }
     }
 

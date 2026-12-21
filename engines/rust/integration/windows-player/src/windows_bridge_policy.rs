@@ -73,7 +73,7 @@ fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
         }
         b"setContentAdaptive" if value == 0 || value == 1 => (2, value as i32),
         b"displayModeResult"
-            if has_version && (matches!(value, -1 | 0) || (15..=240).contains(&value)) =>
+            if has_version && (matches!(value, -1 | 0) || (15..=480).contains(&value)) =>
         {
             (3, value as i32)
         }

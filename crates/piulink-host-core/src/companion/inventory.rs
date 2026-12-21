@@ -29,7 +29,7 @@ pub(super) fn curated_virtual_resolutions() -> Vec<CompanionResolution> {
 }
 
 pub(super) fn curated_virtual_refresh_rates() -> Vec<u32> {
-    vec![30, 60, 90, 120, 144, 165, 240]
+    vec![30, 60, 90, 120, 144, 165, 240, 360, 480]
 }
 
 pub(super) fn curated_virtual_modes() -> Vec<CompanionDisplayMode> {

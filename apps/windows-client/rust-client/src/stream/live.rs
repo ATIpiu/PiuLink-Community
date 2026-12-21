@@ -98,7 +98,7 @@ impl<'a> Coordinator<'a> {
         }
         let code = match result {
             Ok(fps) => fps
-                .filter(|fps| (15..=240).contains(fps))
+                .filter(|fps| (15..=480).contains(fps))
                 .map_or(-1, i32::from),
             Err(_) => 0,
         };

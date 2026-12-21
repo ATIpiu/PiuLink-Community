@@ -1,4 +1,4 @@
-use crate::{D3dPresenter, VideoColor};
+use crate::{D3dPresenter, GpuFrame, VideoColor};
 use std::{
     io,
     ptr::{null, null_mut},
@@ -43,6 +43,7 @@ impl FrameBytes for BytesSlice {
 #[derive(Clone)]
 struct PendingFrame {
     bytes: Arc<dyn FrameBytes>,
+    gpu: Option<GpuFrame>,
     source: (u32, u32),
     serial: u64,
 }
@@ -84,6 +85,31 @@ impl VideoSurfaceHandle {
         }
         state.pending = Some(PendingFrame {
             bytes,
+            gpu: None,
+            source,
+            serial,
+        });
+        state.request_seq = state.request_seq.wrapping_add(1);
+        self.shared.wake.notify_one();
+    }
+
+    pub fn submit_gpu_frame(
+        &self,
+        gpu: GpuFrame,
+        fallback_bytes: Arc<dyn FrameBytes>,
+        source: (u32, u32),
+        serial: u64,
+    ) {
+        if self.shared.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        if state.stopped {
+            return;
+        }
+        state.pending = Some(PendingFrame {
+            bytes: fallback_bytes,
+            gpu: Some(gpu),
             source,
             serial,
         });
@@ -296,6 +322,7 @@ impl VideoSurface {
         let size = dimensions(region)?;
         let frame = PendingFrame {
             bytes: Arc::new(BytesSlice(bytes.to_vec())),
+            gpu: None,
             source,
             serial: 0,
         };
@@ -438,7 +465,22 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         if monitor_changed {
             let _ = presenter.configure_color_space();
         }
-        match presenter.present_with_vsync(frame.bytes.as_bytes(), frame.source, target_size, vsync)
+        let present_result = if let Some(gpu) = frame.gpu.as_ref() {
+            let gpu_res = presenter.present_gpu_with_vsync(gpu, target_size, vsync);
+            if gpu_res.is_ok() {
+                gpu_res
+            } else {
+                let bytes = frame.bytes.as_bytes();
+                if !bytes.is_empty() {
+                    presenter.present_with_vsync(bytes, frame.source, target_size, vsync)
+                } else {
+                    gpu_res
+                }
+            }
+        } else {
+            presenter.present_with_vsync(frame.bytes.as_bytes(), frame.source, target_size, vsync)
+        };
+        match present_result
         {
             Ok(blit_duration) => {
                 if let Some(cb) = on_presented {

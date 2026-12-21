@@ -1,4 +1,4 @@
-use crate::d3d_video::hardware_device;
+use crate::d3d_video::{clear_shared_device_if, hardware_device, GpuFrame};
 use std::{
     ptr,
     sync::Mutex,
@@ -9,7 +9,10 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, E_INVALIDARG, E_UNEXPECTED, HANDLE, HWND},
         Graphics::{
-            Direct3D::{Fxc::D3DCompile, ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST},
+            Direct3D::{
+                Fxc::D3DCompile, ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D_SRV_DIMENSION_TEXTURE2D,
+            },
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
@@ -241,6 +244,98 @@ impl D3dPresenter {
         self.present_with_vsync(data, source, target, true).map(|_| ())
     }
 
+    /// Present a decoded GPU-resident NV12/P010 texture directly without CPU readback or upload.
+    pub fn present_gpu_with_vsync(
+        &mut self,
+        frame: &GpuFrame,
+        target: (u32, u32),
+        vsync: bool,
+    ) -> Result<Duration> {
+        validate_size(target)?;
+        if self.inner.is_none() {
+            unsafe {
+                self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
+            }
+            self.applied_hdr_metadata = None;
+            self.configure_color_space()?;
+        }
+        self.sync_hdr_metadata();
+        match self.present_gpu_inner(frame, target, vsync) {
+            Ok(blit_duration) => Ok(blit_duration),
+            Err(err) if is_device_lost(err.code()) => {
+                if let Some(old) = self.inner.take() {
+                    clear_shared_device_if(&old.renderer.device);
+                }
+                unsafe {
+                    self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
+                }
+                self.applied_hdr_metadata = None;
+                self.configure_color_space()?;
+                self.sync_hdr_metadata();
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn present_gpu_inner(
+        &mut self,
+        frame: &GpuFrame,
+        target: (u32, u32),
+        vsync: bool,
+    ) -> Result<Duration> {
+        let needs_color_space = {
+            let inner = self
+                .inner
+                .as_mut()
+                .ok_or_else(|| Error::from(E_UNEXPECTED))?;
+            if frame.device_raw() != inner.renderer.device.as_raw() as usize {
+                return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
+            }
+            unsafe {
+                if target != inner.size {
+                    inner.renderer.clear_rtv_cache();
+                    inner.chain.ResizeBuffers(
+                        0,
+                        target.0,
+                        target.1,
+                        DXGI_FORMAT_UNKNOWN,
+                        if inner.allow_tearing {
+                            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                        } else {
+                            DXGI_SWAP_CHAIN_FLAG(0)
+                        },
+                    )?;
+                    inner.size = target;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if needs_color_space {
+            self.configure_color_space()?;
+        }
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| Error::from(E_UNEXPECTED))?;
+        unsafe {
+            let present_flags = if !vsync && inner.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            measure_blit_excluding_present(
+                || {
+                    let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
+                    inner.renderer.blit_gpu(frame, target, &back_buffer)
+                },
+                || inner.chain.Present(u32::from(vsync), present_flags).ok(),
+            )
+        }
+    }
+
     /// Upload and blit the frame, then present. Returns the duration spent on
     /// texture upload and shader blit ONLY (excluding `IDXGISwapChain::Present`
     /// VSync wait) so `render_ms` telemetry reflects GPU blit cost rather than
@@ -264,9 +359,11 @@ impl D3dPresenter {
         match self.present_inner(data, source, target, vsync) {
             Ok(blit_duration) => Ok(blit_duration),
             Err(err) if is_device_lost(err.code()) => {
+                if let Some(old) = self.inner.take() {
+                    clear_shared_device_if(&old.renderer.device);
+                }
                 unsafe {
                     // Drop the old swap chain before creating a replacement on the same HWND.
-                    self.inner = None;
                     self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
                 }
                 self.applied_hdr_metadata = None;
@@ -565,6 +662,13 @@ unsafe fn shader_bytes(blob: &ID3DBlob) -> &[u8] {
     std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())
 }
 
+struct GpuSrvEntry {
+    texture_raw: usize,
+    _texture: ID3D11Texture2D,
+    y_srv: ID3D11ShaderResourceView,
+    uv_srv: ID3D11ShaderResourceView,
+}
+
 struct VideoProcessor {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -573,6 +677,7 @@ struct VideoProcessor {
     sampler: ID3D11SamplerState,
     color: VideoColor,
     inputs: Option<InputTextures>,
+    gpu_srvs: Vec<GpuSrvEntry>,
     cached_rtv: Option<(usize, ID3D11RenderTargetView)>,
 }
 
@@ -626,12 +731,124 @@ impl VideoProcessor {
             sampler,
             color,
             inputs: None,
+            gpu_srvs: Vec::new(),
             cached_rtv: None,
         })
     }
 
     fn clear_rtv_cache(&mut self) {
         self.cached_rtv = None;
+    }
+
+    unsafe fn gpu_srvs_for(
+        &mut self,
+        frame: &GpuFrame,
+    ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
+        let raw = frame.texture().as_raw() as usize;
+        if let Some(entry) = self.gpu_srvs.iter().find(|e| e.texture_raw == raw) {
+            return Ok((entry.y_srv.clone(), entry.uv_srv.clone()));
+        }
+        let (y_fmt, uv_fmt) = match frame.format() {
+            DXGI_FORMAT_NV12 => (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM),
+            DXGI_FORMAT_P010 => (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM),
+            _ => return Err(Error::from(DXGI_ERROR_UNSUPPORTED)),
+        };
+        let mut y_srv = None;
+        self.device.CreateShaderResourceView(
+            frame.texture(),
+            Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: y_fmt,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            }),
+            Some(&mut y_srv),
+        )?;
+        let y_srv = y_srv.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+        let mut uv_srv = None;
+        self.device.CreateShaderResourceView(
+            frame.texture(),
+            Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: uv_fmt,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            }),
+            Some(&mut uv_srv),
+        )?;
+        let uv_srv = uv_srv.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+        if self.gpu_srvs.len() >= 8 {
+            self.gpu_srvs.remove(0);
+        }
+        self.gpu_srvs.push(GpuSrvEntry {
+            texture_raw: raw,
+            _texture: frame.texture().clone(),
+            y_srv: y_srv.clone(),
+            uv_srv: uv_srv.clone(),
+        });
+        Ok((y_srv, uv_srv))
+    }
+
+    unsafe fn blit_gpu(
+        &mut self,
+        frame: &GpuFrame,
+        target: (u32, u32),
+        destination: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let (y_srv, uv_srv) = self.gpu_srvs_for(frame)?;
+        self.draw_planes(y_srv, Some(uv_srv), target, destination)
+    }
+
+    unsafe fn draw_planes(
+        &mut self,
+        y_srv: ID3D11ShaderResourceView,
+        uv_srv: Option<ID3D11ShaderResourceView>,
+        target: (u32, u32),
+        destination: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let key = destination.as_raw() as usize;
+        let rtv = match &self.cached_rtv {
+            Some((cached_key, cached_rtv)) if *cached_key == key => cached_rtv.clone(),
+            _ => {
+                let mut rtv = None;
+                self.device
+                    .CreateRenderTargetView(destination, None, Some(&mut rtv))?;
+                let rtv = rtv.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+                self.cached_rtv = Some((key, rtv.clone()));
+                rtv
+            }
+        };
+
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: target.0 as f32,
+            Height: target.1 as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let srvs = [Some(y_srv), uv_srv];
+        self.context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        self.context.RSSetViewports(Some(&[viewport]));
+        self.context
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        self.context.VSSetShader(&self.vs, None);
+        self.context.PSSetShader(&self.ps, None);
+        self.context
+            .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        self.context.PSSetShaderResources(0, Some(&srvs));
+        self.context.Draw(3, 0);
+        self.context.PSSetShaderResources(0, Some(&[None, None]));
+        self.context.OMSetRenderTargets(None, None);
+        Ok(())
     }
 
     unsafe fn blit(
@@ -676,45 +893,12 @@ impl VideoProcessor {
             )?;
         }
 
-        let key = destination.as_raw() as usize;
-        let rtv = match &self.cached_rtv {
-            Some((cached_key, cached_rtv)) if *cached_key == key => cached_rtv.clone(),
-            _ => {
-                let mut rtv = None;
-                self.device
-                    .CreateRenderTargetView(destination, None, Some(&mut rtv))?;
-                let rtv = rtv.ok_or_else(|| Error::from(E_UNEXPECTED))?;
-                // The RTV holds a strong COM reference to `destination`, so `key` cannot be reused while cached.
-                self.cached_rtv = Some((key, rtv.clone()));
-                rtv
-            }
-        };
-
-        let viewport = D3D11_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: target.0 as f32,
-            Height: target.1 as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        let srvs = [
-            Some(active.y_srv.clone()),
+        self.draw_planes(
+            active.y_srv.clone(),
             active.uv.as_ref().map(|(_, srv)| srv.clone()),
-        ];
-        self.context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
-        self.context.RSSetViewports(Some(&[viewport]));
-        self.context
-            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        self.context.VSSetShader(&self.vs, None);
-        self.context.PSSetShader(&self.ps, None);
-        self.context
-            .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-        self.context.PSSetShaderResources(0, Some(&srvs));
-        self.context.Draw(3, 0);
-        self.context.PSSetShaderResources(0, Some(&[None, None]));
-        self.context.OMSetRenderTargets(None, None);
-        Ok(())
+            target,
+            destination,
+        )
     }
 
     unsafe fn create_inputs(&self, source: (u32, u32)) -> Result<InputTextures> {

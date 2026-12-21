@@ -141,7 +141,7 @@ impl<T: Send + 'static> FramePacer<T> {
     }
 
     pub fn set_fps(&self, fps: u16) {
-        self.shared.fps.store(fps.clamp(15, 240), Ordering::Relaxed);
+        self.shared.fps.store(fps.clamp(15, 480), Ordering::Relaxed);
         self.shared.wake.notify_one();
     }
 
@@ -177,12 +177,12 @@ impl Schedule {
     fn new(fps: u16) -> Self {
         Self {
             reference: None,
-            tolerance: Duration::from_secs_f64(2.0 / f64::from(fps.clamp(15, 240))),
+            tolerance: Duration::from_secs_f64(2.0 / f64::from(fps.clamp(15, 480))),
         }
     }
 
     fn set_fps(&mut self, fps: u16) {
-        self.tolerance = Duration::from_secs_f64(2.0 / f64::from(fps.clamp(15, 240)));
+        self.tolerance = Duration::from_secs_f64(2.0 / f64::from(fps.clamp(15, 480)));
         self.reference = None;
     }
 

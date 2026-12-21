@@ -11,8 +11,8 @@ use crate::{
     virtual_pad::VirtualPadInput,
 };
 use piulink_windows_player::{
-    BitrateController, BitrateSample, Input, Nv12Frame, P010Frame, Packed444Frame, PlaybackHooks,
-    StartupPhase, VideoProfile,
+    BitrateController, BitrateSample, GpuFrame, Input, Nv12Frame, P010Frame, Packed444Frame,
+    PlaybackHooks, StartupPhase, VideoProfile,
 };
 use std::{
     io,
@@ -93,11 +93,20 @@ impl PlaybackHooks for Hooks {
         Ok(())
     }
 
+    fn gpu_frames_ready(&self) -> bool {
+        self.gpu_surface
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|h| !h.is_failed()))
+            .unwrap_or(false)
+    }
+
     fn frame(&mut self, frame: Nv12Frame) -> io::Result<()> {
         self.publish_frame(
             frame.width,
             frame.height,
             frame.bytes,
+            frame.gpu_frame,
             frame.timestamp,
             PictureFormat::Nv12,
         )
@@ -116,6 +125,7 @@ impl PlaybackHooks for Hooks {
             frame.width,
             frame.height,
             frame.bytes,
+            None,
             frame.timestamp,
             PictureFormat::Chroma444(frame.format),
         )
@@ -126,6 +136,7 @@ impl PlaybackHooks for Hooks {
             frame.width,
             frame.height,
             frame.bytes,
+            frame.gpu_frame,
             frame.timestamp,
             PictureFormat::P010,
         )
@@ -332,6 +343,7 @@ impl Hooks {
         width: u32,
         height: u32,
         bytes: Vec<u8>,
+        gpu_frame: Option<GpuFrame>,
         timestamp: Option<i64>,
         format: PictureFormat,
     ) -> io::Result<()> {
@@ -340,6 +352,7 @@ impl Hooks {
             width,
             height,
             bytes,
+            gpu_frame,
             serial: self.sequence,
             format,
             bitmap: OnceLock::new(),
