@@ -171,7 +171,7 @@ impl LiveTerminalSession {
         let session = self.clone();
         let backend = self.backend.clone();
         let name = format!("term-read-{}", self.short_id);
-        let _ = std::thread::Builder::new().name(name).spawn(move || {
+        let spawned = std::thread::Builder::new().name(name).spawn(move || {
             match backend.as_ref() {
                 TerminalBackend::LocalConPty {
                     conpty,
@@ -232,6 +232,11 @@ impl LiveTerminalSession {
                 }
             }
         });
+        if spawned.is_err() {
+            // Without a reader thread the session would never produce output
+            // nor transition to exited; surface the spawn failure as an exit.
+            self.on_backend_exited(-1);
+        }
     }
 
     fn on_pid_updated(&self, pid: u32) {

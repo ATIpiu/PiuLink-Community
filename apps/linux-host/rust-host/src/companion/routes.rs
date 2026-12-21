@@ -443,7 +443,11 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                 }
                             }
                             if conflict {
-                                let resp = serde_json::json!({ "error": "stream_active" });
+                                let resp = serde_json::json!({
+                                    "error": "stream_active",
+                                    "retrySamePermit": true,
+                                    "detail": "display lease is held by another session",
+                                });
                                 write_http_json(
                                     stream,
                                     409,
@@ -668,7 +672,179 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 }
             }
         }
-        ("POST", "/v1/displays/input-status") => {
+        ("GET", "/v1/transfer/roots") => {
+            super::files::handle_roots(stream)?;
+        }
+        ("POST", "/v1/transfer/list") => {
+            super::files::handle_list(stream, &body)?;
+        }
+        ("POST", "/v1/transfer/download") => {
+            super::files::handle_download(stream, &body)?;
+        }
+        ("GET", "/v1/displays/clipboard") => {
+            match super::clipboard::read_text() {
+                Ok((text, sequence)) => {
+                    let resp = serde_json::json!({
+                        "text": text,
+                        "sequence": sequence,
+                    });
+                    write_http_json(
+                        stream,
+                        200,
+                        "OK",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+                Err(code) => {
+                    let resp = serde_json::json!({ "error": code });
+                    write_http_json(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("POST", "/v1/displays/clipboard") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            match parsed.as_ref().ok().and_then(|v| v.get("text").and_then(|t| t.as_str())) {
+                Some(text) => match super::clipboard::write_text(text) {
+                    Ok(sequence) => {
+                        let resp = serde_json::json!({
+                            "status": "ok",
+                            "sequence": sequence,
+                        });
+                        write_http_json(
+                            stream,
+                            200,
+                            "OK",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    }
+                    Err(code) => {
+                        let status = if code == "clipboard_too_large" { 413 } else { 503 };
+                        let reason = if code == "clipboard_too_large" {
+                            "Payload Too Large"
+                        } else {
+                            "Service Unavailable"
+                        };
+                        let resp = serde_json::json!({ "error": code });
+                        write_http_json(
+                            stream,
+                            status,
+                            reason,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    }
+                },
+                None => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("GET", "/v1/displays/microphone") | ("POST", "/v1/displays/microphone") => {
+            let requested = if method == "POST" {
+                serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("backend").and_then(|b| b.as_str()).map(|s| s.trim().to_ascii_lowercase()))
+            } else {
+                None
+            };
+            if let Some(ref b) = requested {
+                if !matches!(b.as_str(), "auto" | "pipewire" | "pulse" | "pulseaudio") {
+                    let resp = serde_json::json!({
+                        "error": "unsupported_microphone_backend",
+                        "requested": b,
+                    });
+                    return write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+            }
+            let active = requested.unwrap_or_else(|| "auto".to_string());
+            let resp = serde_json::json!({
+                "available": true,
+                "backend": active,
+                "supportedBackends": ["auto", "pipewire", "pulseaudio"],
+            });
+            write_http_json(
+                stream,
+                200,
+                "OK",
+                &serde_json::to_vec(&resp).unwrap(),
+            )?;
+        }
+        ("POST", "/v1/displays/session") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            match parsed {
+                Ok(val) => {
+                    let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+                    match action {
+                        "status" | "inventory" => {
+                            let fresh = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                            let inv = build_companion_inventory(&fresh, snapshot.selected_display_id.as_deref());
+                            let resp = serde_json::json!({
+                                "status": "ok",
+                                "inventory": inv,
+                            });
+                            write_http_json(
+                                stream,
+                                200,
+                                "OK",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        }
+                        "virtualCreate" => {
+                            let width = val.get("width").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(1920);
+                            let height = val.get("height").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(1080);
+                            let fps = val.get("fps").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(60);
+                            match create_virtual_display(width, height, fps) {
+                                Ok(status) => {
+                                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                                    write_http_json(stream, 200, "OK", &serde_json::to_vec(&status).unwrap())?;
+                                }
+                                Err(err) => {
+                                    let resp = serde_json::json!({ "error": err.to_string() });
+                                    write_http_json(stream, 500, "Internal Server Error", &serde_json::to_vec(&resp).unwrap())?;
+                                }
+                            }
+                        }
+                        "virtualRemove" => match remove_virtual_display() {
+                            Ok(status) => {
+                                let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                                write_http_json(stream, 200, "OK", &serde_json::to_vec(&status).unwrap())?;
+                            }
+                            Err(err) => {
+                                let resp = serde_json::json!({ "error": err.to_string() });
+                                write_http_json(stream, 500, "Internal Server Error", &serde_json::to_vec(&resp).unwrap())?;
+                            }
+                        },
+                        other => {
+                            let resp = serde_json::json!({
+                                "error": "unsupported_session_action",
+                                "action": other,
+                            });
+                            write_http_json(stream, 400, "Bad Request", &serde_json::to_vec(&resp).unwrap())?;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(stream, 400, "Bad Request", &serde_json::to_vec(&resp).unwrap())?;
+                }
+            }
+        }
+        ("GET", "/v1/displays/input-status") | ("POST", "/v1/displays/input-status") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(&body);
             match parsed {
                 Ok(val)
@@ -756,16 +932,19 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 .map(|v| v.trim())
                 .filter(|v| !v.is_empty())
             {
-                let resp = serde_json::json!({
-                    "error": "unsupported_microphone_backend",
-                    "requested": backend,
-                });
-                return write_http_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    &serde_json::to_vec(&resp).unwrap(),
-                );
+                let lowered = backend.to_ascii_lowercase();
+                if !matches!(lowered.as_str(), "auto" | "pipewire" | "pulse" | "pulseaudio") {
+                    let resp = serde_json::json!({
+                        "error": "unsupported_microphone_backend",
+                        "requested": backend,
+                    });
+                    return write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
             }
             let Some(_slot) = LinuxMicrophoneSlotGuard::try_acquire() else {
                 let resp = serde_json::json!({ "error": "microphone_busy" });
@@ -925,6 +1104,9 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                     )?;
                 }
             }
+        }
+        ("GET", p) | ("POST", p) | ("DELETE", p) if p.starts_with("/v1/terminal") => {
+            super::terminal::handle_terminal_http(stream, method, p, &body)?;
         }
         _ => {
             let resp = serde_json::json!({ "error": "not_found" });

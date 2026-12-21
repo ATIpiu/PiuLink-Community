@@ -516,6 +516,46 @@ fn can_open_x11_display(display_name: &str) -> bool {
     true
 }
 
+fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
+    use std::sync::OnceLock;
+    static DETECTED: OnceLock<(String, String)> = OnceLock::new();
+    let (h264, hevc) = DETECTED.get_or_init(|| {
+        let mut h264 = "libx264".to_string();
+        let mut hevc = "libx265".to_string();
+        let output = match Command::new(ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+            _ => return (h264, hevc),
+        };
+        let has_nvidia = Path::new("/dev/nvidia0").exists();
+        let has_vaapi = Path::new("/dev/dri/renderD128").exists();
+        if has_nvidia && output.contains(" h264_nvenc ") {
+            h264 = "h264_nvenc".into();
+        } else if has_vaapi && output.contains(" h264_vaapi ") {
+            h264 = "h264_vaapi".into();
+        } else if has_vaapi && output.contains(" h264_qsv ") {
+            h264 = "h264_qsv".into();
+        }
+        if has_nvidia && output.contains(" hevc_nvenc ") {
+            hevc = "hevc_nvenc".into();
+        } else if has_vaapi && output.contains(" hevc_vaapi ") {
+            hevc = "hevc_vaapi".into();
+        } else if has_vaapi && output.contains(" hevc_qsv ") {
+            hevc = "hevc_qsv".into();
+        }
+        eprintln!("[piulink-linux] auto-selected ffmpeg encoders: h264={h264}, hevc={hevc}");
+        (h264, hevc)
+    });
+    match codec {
+        VideoCodec::H264 => h264.clone(),
+        VideoCodec::Hevc => hevc.clone(),
+    }
+}
+
 fn build_gstreamer_args(
     req: &VideoCaptureRequest,
     use_testsrc: bool,
@@ -533,10 +573,16 @@ fn build_gstreamer_args(
             "is-live=true".into(),
             "pattern=smpte".into(),
         ]);
+    } else if env::var("PIULINK_CAPTURE_SOURCE")
+        .map(|v| v.eq_ignore_ascii_case("pipewire"))
+        .unwrap_or(false)
+    {
+        args.extend(["pipewiresrc".into(), "do-timestamp=true".into()]);
     } else {
+        let use_damage = matches!(env::var("PIULINK_XIMAGESRC_DAMAGE").as_deref(), Ok("1"));
         args.extend([
             "ximagesrc".into(),
-            "use-damage=false".into(),
+            format!("use-damage={}", if use_damage { "true" } else { "false" }),
             format!("show-pointer={}", if draw_mouse { "true" } else { "false" }),
         ]);
     }
@@ -558,7 +604,15 @@ fn build_gstreamer_args(
 
     match req.codec {
         VideoCodec::Hevc => {
-            if preferred_enc.contains("vaapi") || preferred_enc == "vah265enc" {
+            if preferred_enc.contains("nvenc") || preferred_enc == "nvh265enc" {
+                args.extend([
+                    "nvh265enc".into(),
+                    "preset=low-latency-hq".into(),
+                    "zerolatency=true".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("gop-size={gop}"),
+                ]);
+            } else if preferred_enc.contains("vaapi") || preferred_enc == "vah265enc" {
                 args.extend([
                     "vah265enc".into(),
                     format!("bitrate={bitrate}"),
@@ -583,7 +637,15 @@ fn build_gstreamer_args(
             ]);
         }
         VideoCodec::H264 => {
-            if preferred_enc.contains("vaapi") || preferred_enc == "vah264enc" {
+            if preferred_enc.contains("nvenc") || preferred_enc == "nvh264enc" {
+                args.extend([
+                    "nvh264enc".into(),
+                    "preset=low-latency-hq".into(),
+                    "zerolatency=true".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("gop-size={gop}"),
+                ]);
+            } else if preferred_enc.contains("vaapi") || preferred_enc == "vah264enc" {
                 args.extend([
                     "vah264enc".into(),
                     format!("bitrate={bitrate}"),
@@ -709,19 +771,19 @@ impl HostPlatformBackend for LinuxHostBackend {
         let (encoder, muxer) = match req.codec {
             VideoCodec::Hevc => {
                 let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
-                    preferred_enc.as_str()
+                    preferred_enc.clone()
                 } else {
-                    "libx265"
+                    detect_ffmpeg_hw_encoder(&ffmpeg, VideoCodec::Hevc)
                 };
-                (enc.to_owned(), "hevc")
+                (enc, "hevc")
             }
             VideoCodec::H264 => {
                 let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
-                    preferred_enc.as_str()
+                    preferred_enc.clone()
                 } else {
-                    "libx264"
+                    detect_ffmpeg_hw_encoder(&ffmpeg, VideoCodec::H264)
                 };
-                (enc.to_owned(), "h264")
+                (enc, "h264")
             }
         };
 

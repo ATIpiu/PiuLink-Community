@@ -14,6 +14,35 @@ mod repository;
 pub(crate) mod routes;
 pub(crate) mod unlock_store;
 
+/// Atomic text write (tmp + sync_all + rename): a crash must not leave a
+/// half-written config behind. Mirrors devices/repository.rs persistence.
+pub(crate) fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "config".into());
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut file, body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
 pub(crate) use network::{is_local_approval_route, magic_packet, DirectInviteError, Invite};
 use repository::Repository;
 
@@ -77,7 +106,7 @@ pub(crate) fn save_rendezvous_servers(servers: &[String]) -> Result<Vec<String>,
     }
     let body = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| format!("无法序列化打洞服务器列表：{e}"))?;
-    fs::write(&path, body).map_err(|e| format!("无法保存打洞服务器列表：{e}"))?;
+    write_text_atomic(&path, &body).map_err(|e| format!("无法保存打洞服务器列表：{e}"))?;
     if let Ok(mut auth) = piulink_host_core::access_authority::DeviceAccessAuthority::open_default()
     {
         let _ = auth.set_rendezvous_servers(sanitized.clone());
@@ -122,7 +151,7 @@ pub(crate) fn save_default_stream_settings(settings: &StreamSettings) -> Result<
     }
     let body = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("无法序列化默认串流设置：{e}"))?;
-    fs::write(&path, body).map_err(|e| format!("无法保存默认串流设置：{e}"))
+    write_text_atomic(&path, &body).map_err(|e| format!("无法保存默认串流设置：{e}"))
 }
 
 pub(crate) fn profile_has_saved_settings(profile_id: Uuid) -> bool {
@@ -214,7 +243,7 @@ pub(crate) fn set_custom_port(port: Option<u16>) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|_| "无法创建配置目录。".to_owned())?;
         }
-        fs::write(&path, format!("{p}\n")).map_err(|_| "无法保存自定义端口。".to_owned())?;
+        write_text_atomic(&path, &format!("{p}\n")).map_err(|_| "无法保存自定义端口。".to_owned())?;
         CUSTOM_PORT_CACHE.store(p, Ordering::Release);
     } else {
         if path.exists() {

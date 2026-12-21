@@ -435,7 +435,7 @@ unsafe fn extract_frame(
     Some(DecodedFrame {
         width,
         height,
-        bgrx: bgrx.clone(),
+        bgrx: std::mem::take(bgrx),
     })
 }
 

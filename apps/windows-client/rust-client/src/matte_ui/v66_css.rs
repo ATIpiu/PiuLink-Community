@@ -1736,4 +1736,22 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
         font-size: 13px;
     }
 }
+
+/* Invisible edge/corner resize handles for frameless WebView2 window */
+#piulink-demo .p-resize-edge {
+    position: fixed;
+    z-index: 9999;
+    background: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+}
+#piulink-demo .p-resize-n  { top: 0; left: 10px; right: 10px; height: 4px; cursor: ns-resize; }
+#piulink-demo .p-resize-s  { bottom: 0; left: 10px; right: 10px; height: 4px; cursor: ns-resize; }
+#piulink-demo .p-resize-w  { left: 0; top: 10px; bottom: 10px; width: 4px; cursor: ew-resize; }
+#piulink-demo .p-resize-e  { right: 0; top: 10px; bottom: 10px; width: 4px; cursor: ew-resize; }
+#piulink-demo .p-resize-nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+#piulink-demo .p-resize-ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+#piulink-demo .p-resize-sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+#piulink-demo .p-resize-se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
 "#;

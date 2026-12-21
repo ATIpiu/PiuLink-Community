@@ -387,7 +387,11 @@ pub fn trigger_unlock(
             let _secret = secret;
             if let Ok(plan) = plan_loginctl_unlock(&target_session) {
                 let arg_refs: Vec<&str> = plan.args.iter().map(String::as_str).collect();
-                let _ = run_short_command(&plan.program, &arg_refs, Duration::from_secs(3));
+                if run_short_command(&plan.program, &arg_refs, Duration::from_secs(3)).is_none() {
+                    eprintln!(
+                        "[piulink-linux-host] auto-unlock loginctl did not unlock session {target_session}; password re-auth requires stream-host sd-bus/GDM UserVerifier"
+                    );
+                }
             }
             if let Ok(mut guard) = ctrl_ref.lock() {
                 guard.finish_attempt();

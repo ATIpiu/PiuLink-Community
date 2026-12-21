@@ -65,6 +65,13 @@ pub(super) fn authorize_http_route_with_transport(
     path: &str,
     snapshot: &CompanionServerConfig,
 ) -> std::result::Result<(), (u16, &'static str, &'static str)> {
+    if path.starts_with("/v1/terminal") {
+        return if authenticated_tls || (!is_tls && is_paired_or_dev_loopback(peer, false, snapshot)) {
+            Ok(())
+        } else {
+            Err((403, "Forbidden", "paired_tls_required"))
+        };
+    }
     match (method, path) {
         ("GET", "/v1/ssh") => {
             if authenticated_tls || (!is_tls && is_local(peer)) {
@@ -83,9 +90,17 @@ pub(super) fn authorize_http_route_with_transport(
         ("GET", "/v1/displays")
         | ("POST", "/v1/displays/select")
         | ("POST", "/v1/displays/lease")
+        | ("POST", "/v1/displays/session")
         | ("POST", "/v1/displays/input-status")
+        | ("GET", "/v1/displays/microphone")
+        | ("POST", "/v1/displays/microphone")
+        | ("GET", "/v1/displays/clipboard")
+        | ("POST", "/v1/displays/clipboard")
         | ("GET", "/v1/microphone")
         | ("POST", "/v1/transfer/pair")
+        | ("GET", "/v1/transfer/roots")
+        | ("POST", "/v1/transfer/list")
+        | ("POST", "/v1/transfer/download")
         | ("GET", "/v1/lock-state")
         | ("POST", "/piulink/auto-unlock")
         | ("POST", "/v1/ssh/authorize") => {

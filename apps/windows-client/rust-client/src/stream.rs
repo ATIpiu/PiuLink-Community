@@ -549,6 +549,12 @@ fn playback(
         .startup(&mut pipe, cancel, request.on_progress)
         .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.frame", format!("startup_frame: {err}")))?;
     if matches!(startup, StartOutcome::Interrupted) {
+        let last_err = session.last_error();
+        let detail = match last_err.as_deref() {
+            Some(err) => format!("startup_interrupted: {err}"),
+            None => "startup_interrupted".into(),
+        };
+        log_session_failure(cancel, &session_id, started, "connect.frame", detail);
         return if request.auto_reconnect {
             Ok(PlaybackEnd::Interrupted(recovery()))
         } else {
@@ -591,6 +597,12 @@ fn playback(
             match session.poll() {
                 Ok(Some(exit)) if exit.success() => break Ok(PlaybackEnd::Closed),
                 Ok(Some(exit)) if request.auto_reconnect && exit.code() == Some(10) => {
+                    let last_err = session.last_error();
+                    let detail = match last_err.as_deref() {
+                        Some(err) => format!("player_interrupted: {exit} ({err})"),
+                        None => format!("player_interrupted: {exit}"),
+                    };
+                    log_session_failure(cancel, &session_id, started, "connect.ended", detail);
                     break Ok(PlaybackEnd::Interrupted(recovery()));
                 }
                 Ok(Some(exit)) => {
@@ -601,6 +613,9 @@ fn playback(
                     };
                     log_session_failure(cancel, &session_id, started, "connect.ended", detail);
                     break Err(match last_err {
+                        Some(ref err) if err.contains("0xC00D5212") || err.contains("未找到合适的转换") => {
+                            format!("当前电脑缺少所选视频编码（HEVC/AV1）的系统解码器，请在设置中切换为 H.264 后重试。（{err}）")
+                        }
                         Some(err) => format!("播放器异常退出（{exit}：{err}）。"),
                         None => format!("播放器异常退出（{exit}）。"),
                     });
