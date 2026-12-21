@@ -269,6 +269,13 @@ fn run_mic_loop(
         }
     }
 
+    if let Some(req_b) = requested_backend.filter(|s| !s.is_empty()) {
+        if backend.as_deref() != Some(req_b) {
+            set_stopped("rejected_503", format!("backend mismatch: wanted {req_b}, got {backend:?}"));
+            return;
+        }
+    }
+
     if !upgraded || !connection_upgrade || device_name.as_deref().unwrap_or("").is_empty() {
         set_stopped("connection_lost", "incomplete microphone upgrade".into());
         return;
@@ -313,6 +320,20 @@ fn run_mic_loop(
                 }
             }
             Ok(_) => {}
+            Err(-899) => {
+                // AAUDIO_ERROR_DISCONNECTED (e.g. Bluetooth/USB mic route change): reopen cleanly
+                input.stop();
+                match AAudioInput::open(SAMPLE_RATE, 1).and_then(|mut ni| {
+                    ni.start()?;
+                    Ok(ni)
+                }) {
+                    Ok(ni) => input = ni,
+                    Err(e) => {
+                        set_stopped("capture_failed", format!("AAudio reopen failed: {e}"));
+                        break;
+                    }
+                }
+            }
             Err(rc) => {
                 set_stopped("capture_failed", format!("AAudio read error: {rc}"));
                 break;
