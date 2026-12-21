@@ -214,7 +214,8 @@ impl VirtualDeviceManager {
         let mic_has_package = self.has_mic_package();
         let vdd_installed = vdd_info.installed;
         let vdd_enabled = vdd_info.installed && vdd_info.enabled;
-        let mic_ready = !probed.mic_devices.is_empty();
+        let wasapi_mic_ready = crate::microphone::has_wasapi_virtual_microphone();
+        let mic_ready = !probed.mic_devices.is_empty() || wasapi_mic_ready;
         let speaker_ready = !probed.speaker_devices.is_empty();
 
         let vdd_devices = if vdd_info.installed {
@@ -232,8 +233,10 @@ impl VirtualDeviceManager {
         } else {
             "Not installed".to_string()
         };
-        let mic_status = if mic_ready {
+        let mic_status = if !probed.mic_devices.is_empty() {
             format!("Ready ({})", probed.mic_devices.join(", "))
+        } else if wasapi_mic_ready {
+            "Ready (WASAPI Virtual Mic)".to_string()
         } else if mic_has_package {
             "Package ready (not installed)".to_string()
         } else {
