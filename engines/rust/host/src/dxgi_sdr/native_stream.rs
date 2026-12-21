@@ -743,7 +743,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     let period = Duration::from_nanos(
         1_000_000_000 * u64::from(settings.denominator) / u64::from(settings.numerator),
     );
-    let min_interval = period * 85 / 100;
+    let min_interval = period * 98 / 100;
     let (input, first_frame) = super::capture::open_with_first(
         || {
             crate::capture_topology::ensure_current(&output.factory)?;
@@ -1096,7 +1096,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                 let earliest = last_encode_at + min_interval;
                 if now < earliest {
                     timer.wait_until(earliest)?;
-                    due = Instant::now();
+                    due = earliest;
                 } else {
                     due = now;
                 }

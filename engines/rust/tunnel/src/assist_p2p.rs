@@ -79,14 +79,28 @@ impl Drop for AssistP2pHandle {
     }
 }
 
+fn physical_ipv4_candidates() -> Vec<crate::net_iface::V4IfaceAddr> {
+    crate::net_iface::enumerate_physical_interfaces()
+        .ipv4
+        .into_iter()
+        .filter(|iface| crate::net_iface::usable(IpAddr::V4(iface.ip)))
+        .collect()
+}
+
 fn gather_local_ipv4s() -> Vec<Ipv4Addr> {
-    let mut ips = Vec::new();
+    let mut ips: Vec<Ipv4Addr> = physical_ipv4_candidates()
+        .into_iter()
+        .map(|iface| iface.ip)
+        .collect();
+    if !ips.is_empty() {
+        return ips;
+    }
     for target in ["47.93.41.226:8443", "223.5.5.5:53", "1.1.1.1:53"] {
         if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
             if sock.connect(target).is_ok() {
                 if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
                     let ip = *v4.ip();
-                    if !ip.is_loopback() && !ip.is_unspecified() && !ips.contains(&ip) {
+                    if crate::net_iface::usable(IpAddr::V4(ip)) && !ips.contains(&ip) {
                         ips.push(ip);
                     }
                 }
@@ -94,6 +108,26 @@ fn gather_local_ipv4s() -> Vec<Ipv4Addr> {
         }
     }
     ips
+}
+
+async fn bind_physical_udp_socket() -> std::io::Result<UdpSocket> {
+    for iface in physical_ipv4_candidates() {
+        let bind_addr = SocketAddr::new(IpAddr::V4(iface.ip), 0);
+        if let Ok(std_sock) = StdUdpSocket::bind(bind_addr) {
+            crate::net_iface::disable_udp_connreset(&std_sock);
+            #[cfg(windows)]
+            crate::net_iface::set_windows_unicast_if_v4(&std_sock, iface.if_index);
+            if std_sock.set_nonblocking(true).is_ok() {
+                if let Ok(sock) = UdpSocket::from_std(std_sock) {
+                    return Ok(sock);
+                }
+            }
+        }
+    }
+    let std_sock = StdUdpSocket::bind("0.0.0.0:0")?;
+    crate::net_iface::disable_udp_connreset(&std_sock);
+    std_sock.set_nonblocking(true)?;
+    UdpSocket::from_std(std_sock)
 }
 
 async fn stun_probe_udp(sock: &UdpSocket, server: SocketAddr, timeout: Duration) -> Option<SocketAddr> {
@@ -262,7 +296,7 @@ pub fn start_host_session(
                 return;
             };
             rt.block_on(async move {
-                let sock = match UdpSocket::bind("0.0.0.0:0").await {
+                let sock = match bind_physical_udp_socket().await {
                     Ok(s) => Arc::new(s),
                     Err(e) => {
                         let _ = offer_tx.send(Err(format!("bind UDP failed: {e}")));
@@ -333,7 +367,7 @@ pub fn start_source_session(
                 return;
             };
             rt.block_on(async move {
-                let sock = match UdpSocket::bind("0.0.0.0:0").await {
+                let sock = match bind_physical_udp_socket().await {
                     Ok(s) => Arc::new(s),
                     Err(e) => {
                         on_offer(Err(format!("bind UDP failed: {e}")));

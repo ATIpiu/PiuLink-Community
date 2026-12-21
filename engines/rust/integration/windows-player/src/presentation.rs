@@ -7,7 +7,7 @@ use std::{
 use windows::{
     core::{s, Error, Interface, Result, PCSTR},
     Win32::{
-        Foundation::{E_INVALIDARG, E_UNEXPECTED, HWND},
+        Foundation::{CloseHandle, E_INVALIDARG, E_UNEXPECTED, HANDLE, HWND},
         Graphics::{
             Direct3D::{Fxc::D3DCompile, ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST},
             Direct3D11::*,
@@ -192,6 +192,25 @@ struct PresenterInner {
     renderer: VideoProcessor,
     size: (u32, u32),
     allow_tearing: bool,
+    frame_latency_waitable: HANDLE,
+}
+
+impl Drop for PresenterInner {
+    fn drop(&mut self) {
+        if !self.frame_latency_waitable.is_invalid() && !self.frame_latency_waitable.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.frame_latency_waitable);
+            }
+        }
+    }
+}
+
+fn swap_chain_flags(allow_tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    if allow_tearing {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flags)
 }
 
 impl D3dPresenter {
@@ -279,11 +298,7 @@ impl D3dPresenter {
                         target.0,
                         target.1,
                         DXGI_FORMAT_UNKNOWN,
-                        if inner.allow_tearing {
-                            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-                        } else {
-                            DXGI_SWAP_CHAIN_FLAG(0)
-                        },
+                        swap_chain_flags(inner.allow_tearing),
                     )?;
                     inner.size = target;
                     true
@@ -300,6 +315,15 @@ impl D3dPresenter {
             .as_mut()
             .ok_or_else(|| Error::from(E_UNEXPECTED))?;
         unsafe {
+            if !inner.frame_latency_waitable.is_invalid()
+                && !inner.frame_latency_waitable.0.is_null()
+            {
+                let _ = windows_sys::Win32::System::Threading::WaitForSingleObjectEx(
+                    inner.frame_latency_waitable.0,
+                    16,
+                    0,
+                );
+            }
             let present_flags = if !vsync && inner.allow_tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
@@ -399,15 +423,11 @@ impl PresenterInner {
                         Quality: 0,
                     },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
+                    BufferCount: 3,
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                    Flags: if allow_tearing {
-                        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
-                    } else {
-                        0
-                    },
+                    Flags: swap_chain_flags(allow_tearing).0 as u32,
                     ..Default::default()
                 },
                 None,
@@ -415,11 +435,14 @@ impl PresenterInner {
             )?
             .cast()?;
         factory.MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER)?;
+        let _ = chain.SetMaximumFrameLatency(1);
+        let frame_latency_waitable = chain.GetFrameLatencyWaitableObject();
         Ok(Self {
             chain,
             renderer,
             size,
             allow_tearing,
+            frame_latency_waitable,
         })
     }
 }

@@ -9,6 +9,52 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl HighResTimer {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+        };
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn wait(&self, duration: Duration) {
+        use windows_sys::Win32::System::Threading::{
+            SetWaitableTimer, WaitForSingleObject, INFINITE,
+        };
+        let ticks = (duration.as_nanos() / 100).max(1) as i64;
+        unsafe {
+            if SetWaitableTimer(self.0, &-ticks, 0, None, std::ptr::null(), 0) != 0 {
+                let _ = WaitForSingleObject(self.0, INFINITE);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 const MAX_PENDING: usize = 4;
 
 pub struct FramePacer<T> {
@@ -43,6 +89,8 @@ impl<T: Send + 'static> FramePacer<T> {
             .spawn(move || {
                 let mut current_fps = fps;
                 let mut schedule = Schedule::new(current_fps);
+                #[cfg(windows)]
+                let high_res = HighResTimer::open();
                 let mut state = inbox.state.lock().unwrap();
                 loop {
                     if state.stopped {
@@ -60,7 +108,16 @@ impl<T: Send + 'static> FramePacer<T> {
                     let now = Instant::now();
                     let (deadline, late) = schedule.deadline(*timestamp, now);
                     if deadline > now {
-                        state = inbox.wake.wait_timeout(state, deadline - now).unwrap().0;
+                        let wait = deadline - now;
+                        #[cfg(windows)]
+                        if let Some(ref timer) = high_res {
+                            let slice = wait.min(Duration::from_millis(4));
+                            drop(state);
+                            timer.wait(slice);
+                            state = inbox.state.lock().unwrap();
+                            continue;
+                        }
+                        state = inbox.wake.wait_timeout(state, wait).unwrap().0;
                         continue;
                     }
                     if late && state.frames.len() > 1 {

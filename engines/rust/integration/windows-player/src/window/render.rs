@@ -443,7 +443,7 @@ impl State {
                         .bitmap
                         .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
                         .draw(dc, target));
-            if presenting && painted && frame.serial != self.presented.replace(frame.serial) {
+            if !on_gpu && presenting && painted && frame.serial != self.presented.replace(frame.serial) {
                 self.controls.first_presented.store(true, Ordering::Release);
                 if let Ok(mut render) = self.controls.render_measurement.lock() {
                     render.0 = render.0.saturating_add(1);
