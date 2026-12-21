@@ -96,24 +96,20 @@ public final class DeviceAccessFlow {
     }
 
     public static String discoverKey(Context context, String address, int port) throws IOException {
-        Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(address));
-        try { return discoverAt(address, port, network); }
-        catch (IOException error) {
-            if (network == null || !NetHelper.isNetworkBindingDenied(error)) throw error;
-            return discoverAt(address, port, null);
-        }
-    }
-
-    private static String discoverAt(String address, int port, Network network) throws IOException {
-        try (Socket socket = network == null ? new Socket() : network.getSocketFactory().createSocket()) {
-            socket.connect(new InetSocketAddress(address, port), 1500);
-            socket.setSoTimeout(1800);
-            socket.getOutputStream().write(2);
-            byte[] bytes = new byte[64];
-            new java.io.DataInputStream(socket.getInputStream()).readFully(bytes);
-            String key = new String(bytes, java.nio.charset.StandardCharsets.US_ASCII);
-            if (!key.matches("[A-F0-9]{64}")) throw new IOException("Invalid identity response");
-            return key;
+        try {
+            org.json.JSONObject params = new org.json.JSONObject();
+            params.put("host", NetHelper.stripIpv6Zone(address));
+            params.put("port", port);
+            org.json.JSONObject data = com.limelight.piulink.PiuLinkRustBridge.invoke("deviceAccessDiscoverKey", params);
+            String key = data.optString("hostKey", "");
+            if (key.matches("[A-F0-9]{64}")) {
+                return key;
+            }
+            throw new IOException("Invalid identity response");
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e.getMessage(), e);
         }
     }
 
@@ -232,45 +228,66 @@ public final class DeviceAccessFlow {
             String password, byte[] invitation, boolean askOwner, boolean directAddress,
             android.os.CancellationSignal cancellation, boolean allowImplicitLocalApproval) throws Exception {
         DeviceAccessKey identity = DeviceAccessKey.openOrCreate(context);
-        Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(address));
-        try {
-            return authorizeAt(context, address, port, pin, password, invitation, identity, network, askOwner, directAddress, cancellation, allowImplicitLocalApproval);
-        } catch (Exception error) {
-            if (network == null || cancellation != null && cancellation.isCanceled() || !NetHelper.isNetworkBindingDenied(error)) throw error;
-            NetHelper.noteDirectNetworkBindingDenied(network);
-            return authorizeAt(context, address, port, pin, password, invitation, identity, null, askOwner, directAddress, cancellation, allowImplicitLocalApproval);
+        String cleanHost = NetHelper.stripIpv6Zone(address);
+        org.json.JSONObject openParams = new org.json.JSONObject();
+        openParams.put("host", cleanHost);
+        openParams.put("port", port);
+        openParams.put("hostKey", pin);
+        org.json.JSONObject opened = com.limelight.piulink.PiuLinkRustBridge.invoke("deviceAccessOpen", openParams);
+        if (opened.optBoolean("unavailable", false)) {
+            if (cancellation != null && cancellation.isCanceled()) throw new InterruptedException();
+            throw new AuthRequired("Unavailable");
         }
-    }
+        final String sessionId = opened.getString("sessionId");
+        if (cancellation != null) {
+            cancellation.setOnCancelListener(() -> {
+                try {
+                    org.json.JSONObject cp = new org.json.JSONObject();
+                    cp.put("sessionId", sessionId);
+                    com.limelight.piulink.PiuLinkRustBridge.invoke("deviceAccessCancel", cp);
+                } catch (Exception ignored) { }
+            });
+        }
+        try {
+            if (opened.optBoolean("localLanRoute", false)) {
+                if (invitation == null) directAddress = true;
+                if (allowImplicitLocalApproval) {
+                    askOwner |= password == null;
+                }
+            }
+            String nonce = opened.getString("nonce");
+            String clientCertSha256 = opened.getString("clientCertSha256");
+            byte[] signature = identity.signChallenge(pin, nonce, clientCertSha256);
 
-    private static DeviceAccessClient.Result authorizeAt(Context context, String address, int port, String pin,
-                                                         String password, byte[] invitation, DeviceAccessKey identity,
-                                                         Network network, boolean askOwner, boolean directAddress,
-                                                         android.os.CancellationSignal cancellation,
-                                                         boolean allowImplicitLocalApproval) throws Exception {
-        try (Socket socket = network == null ? new Socket() : network.getSocketFactory().createSocket()) {
-            if (cancellation != null) {
-                cancellation.setOnCancelListener(() -> {
-                    try { socket.close(); } catch (IOException ignored) { }
-                });
+            org.json.JSONObject finishParams = new org.json.JSONObject();
+            finishParams.put("sessionId", sessionId);
+            finishParams.put("devicePubKeyB64", android.util.Base64.encodeToString(identity.getPublicKey(), android.util.Base64.NO_WRAP));
+            finishParams.put("signatureB64", android.util.Base64.encodeToString(signature, android.util.Base64.NO_WRAP));
+            finishParams.put("deviceName", android.os.Build.MODEL);
+            if (password != null) finishParams.put("password", password);
+            if (invitation != null) finishParams.put("invitationB64", android.util.Base64.encodeToString(invitation, android.util.Base64.NO_WRAP));
+            finishParams.put("askOwner", askOwner);
+            finishParams.put("directAddress", directAddress);
+
+            org.json.JSONObject reply = com.limelight.piulink.PiuLinkRustBridge.invoke("deviceAccessFinish", finishParams);
+            String status = reply.optString("status", "Unavailable");
+            String permit = reply.isNull("launchPermit") ? null : reply.optString("launchPermit", null);
+            String method = reply.optString("method", "");
+            java.security.cert.X509Certificate hostCert = null;
+            String certB64 = reply.optString("hostCertDerB64", "");
+            if (!certB64.isEmpty()) {
+                byte[] certDer = android.util.Base64.decode(certB64, android.util.Base64.DEFAULT);
+                hostCert = (java.security.cert.X509Certificate) java.security.cert.CertificateFactory
+                        .getInstance("X.509").generateCertificate(new java.io.ByteArrayInputStream(certDer));
             }
-            try {
-                socket.connect(new InetSocketAddress(address, port), 3000);
-                if (localApprovalRoute(socket)) {
-                    if (invitation == null) directAddress = true;
-                    if (allowImplicitLocalApproval) {
-                        askOwner |= password == null;
-                    }
-                }
-                DeviceAccessClient.Result result = DeviceAccessClient.authorize(socket, pin, PlatformBinding.getCryptoProvider(context),
-                        identity, android.os.Build.MODEL, password, invitation, askOwner, directAddress);
-                if (!"Authorized".equals(result.status)) {
-                    if (cancellation != null && cancellation.isCanceled()) throw new InterruptedException();
-                    throw new AuthRequired(result.status);
-                }
-                return result;
-            } finally {
-                if (cancellation != null) cancellation.setOnCancelListener(null);
+            DeviceAccessClient.Result result = DeviceAccessClient.Result.fromRust(status, permit, hostCert, method);
+            if (!"Authorized".equals(result.status)) {
+                if (cancellation != null && cancellation.isCanceled()) throw new InterruptedException();
+                throw new AuthRequired(result.status);
             }
+            return result;
+        } finally {
+            if (cancellation != null) cancellation.setOnCancelListener(null);
         }
     }
 

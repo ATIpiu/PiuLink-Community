@@ -242,6 +242,23 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private int lastConnectionStatus = MoonBridge.CONN_STATUS_OKAY;
     private TextView touchModeMenuButton, touchpadSpeedMenuButton;
     private TextView performanceOverlayView;
+    private static final int HUD_MODE_OFF = 0;
+    private static final int HUD_MODE_SIMPLE = 1;
+    private static final int HUD_MODE_DETAILED = 2;
+    private int hudMode = HUD_MODE_OFF;
+    private final android.os.Handler hudRefreshHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean hudTickerRunning;
+    private final Runnable hudTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!hudTickerRunning || isFinishing() || isDestroyed() || hudMode == HUD_MODE_OFF) {
+                hudTickerRunning = false;
+                return;
+            }
+            refreshRustHudNow(true);
+            hudRefreshHandler.postDelayed(this, 1000L);
+        }
+    };
     private ScrollView shortcutRail;
     private GridLayout shortcutRailItems;
     private View shortcutRailHandle;
@@ -779,9 +796,24 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             }
         }
 
-        // Check if the user has enabled performance stats overlay
-        if (prefConfig.enablePerfOverlay) {
+        // Restore 3-state HUD mode (off / simple / detailed)
+        String savedHudMode = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                .getString("hud_mode", null);
+        if ("detailed".equals(savedHudMode)) {
+            hudMode = HUD_MODE_DETAILED;
+        } else if ("simple".equals(savedHudMode)) {
+            hudMode = HUD_MODE_SIMPLE;
+        } else if ("off".equals(savedHudMode)) {
+            hudMode = HUD_MODE_OFF;
+        } else {
+            hudMode = prefConfig.enablePerfOverlay ? HUD_MODE_SIMPLE : HUD_MODE_OFF;
+        }
+        prefConfig.enablePerfOverlay = hudMode != HUD_MODE_OFF;
+        performanceOverlayView.setClickable(true);
+        performanceOverlayView.setOnClickListener(v -> cyclePerformanceOverlayMode());
+        if (hudMode != HUD_MODE_OFF) {
             performanceOverlayView.setVisibility(View.VISIBLE);
+            startHudTicker();
         }
 
         decoderRenderer = new MediaCodecDecoderRenderer(
@@ -1601,6 +1633,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     protected void onDestroy() {
+        stopHudTicker();
+        if (hudMode == HUD_MODE_DETAILED) {
+            LimeLog.infoEvent("stream.hud.detailed_log_stopped", "stream-hud",
+                    "串流结束，停止记录串流详细日志", null, null);
+        }
         dismissTvReconnect();
         cancelActiveTouches();
         if (streamView != null) streamView.removeCallbacks(panFrame);
@@ -4156,7 +4193,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         (byte) (KeyboardPacket.MODIFIER_CTRL | KeyboardPacket.MODIFIER_SHIFT));
                 break;
             case com.limelight.piulink.StreamRightDockConfig.FN_STATS:
-                setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay);
+                cyclePerformanceOverlayMode();
                 break;
             case com.limelight.piulink.StreamRightDockConfig.FN_MIC:
                 clickMicrophone();
@@ -4698,8 +4735,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         LinearLayout connection = streamMenuPage(StreamMenuTab.CONNECTION);
         LinearLayout networkCard = createStreamBentoSection(connection, R.string.stream_section_network);
-        performanceMenuButton = addStreamBentoSwitch(networkCard, R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
-        performanceMenuButton.setOnClickListener(v -> setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
+        performanceMenuButton = addStreamBentoRow(networkCard, R.drawable.ic_stream_stats,
+                R.string.title_enable_perf_overlay, false, v -> cyclePerformanceOverlayMode());
         android.widget.Switch warnings = addStreamBentoSwitch(networkCard, R.string.stream_network_warnings, !prefConfig.disableWarnings);
         warnings.setOnCheckedChangeListener((button, enabled) -> {
             prefConfig.disableWarnings = !enabled;
@@ -4820,7 +4857,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             quickSwitchCapture(0, 0);
         });
         streamQuickPerfTile = createStreamQuickTile(R.drawable.ic_stream_stats, R.string.stream_quick_tile_perf, view ->
-                setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
+                cyclePerformanceOverlayMode());
         streamQuickTouchTile = createStreamQuickTile(R.drawable.ic_settings_touch,
                 prefConfig.touchscreenTrackpad ? R.string.stream_quick_tile_touch_trackpad : R.string.stream_quick_tile_touch_direct,
                 view -> setTouchMode(!prefConfig.touchscreenTrackpad));
@@ -6000,13 +6037,99 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         showStreamToast(getString(enabled ? R.string.stream_toast_cursor_on : R.string.stream_toast_cursor_off));
     }
 
+    private String hudModeKey(int mode) {
+        if (mode == HUD_MODE_DETAILED) return "detailed";
+        if (mode == HUD_MODE_SIMPLE) return "simple";
+        return "off";
+    }
+
+    private String hudModeLabel(int mode) {
+        if (mode == HUD_MODE_DETAILED) return "高级（自动记录日志）";
+        if (mode == HUD_MODE_SIMPLE) return "简单";
+        return "已关闭";
+    }
+
+    private void cyclePerformanceOverlayMode() {
+        int next = (hudMode + 1) % 3;
+        setHudMode(next);
+    }
+
     private void setPerformanceOverlayEnabled(boolean enabled) {
-        prefConfig.enablePerfOverlay = enabled;
+        setHudMode(enabled ? HUD_MODE_SIMPLE : HUD_MODE_OFF);
+    }
+
+    private void setHudMode(int newMode) {
+        int prevMode = hudMode;
+        hudMode = newMode;
+        boolean visible = hudMode != HUD_MODE_OFF;
+        prefConfig.enablePerfOverlay = visible;
         android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                .putBoolean("checkbox_enable_perf_overlay", enabled).apply();
-        performanceOverlayView.setVisibility(enabled ? View.VISIBLE : View.GONE);
+                .putBoolean("checkbox_enable_perf_overlay", visible)
+                .putString("hud_mode", hudModeKey(hudMode))
+                .apply();
+        performanceOverlayView.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (prevMode != HUD_MODE_DETAILED && hudMode == HUD_MODE_DETAILED) {
+            LimeLog.infoEvent("stream.hud.detailed_log_started", "stream-hud",
+                    "高级 HUD 已开启，自动开始记录串流详细日志", null, null);
+        } else if (prevMode == HUD_MODE_DETAILED && hudMode != HUD_MODE_DETAILED) {
+            LimeLog.infoEvent("stream.hud.detailed_log_stopped", "stream-hud",
+                    "高级 HUD 已关闭，停止记录串流详细日志", null, null);
+        }
+        if (visible) {
+            refreshRustHudNow(false);
+            startHudTicker();
+        } else {
+            stopHudTicker();
+        }
         updateStreamMenuSettingStates();
-        showStreamToast(getString(enabled ? R.string.stream_toast_perf_on : R.string.stream_toast_perf_off));
+        showStreamToast("性能浮层 · " + hudModeLabel(hudMode));
+    }
+
+    private void startHudTicker() {
+        if (hudTickerRunning) return;
+        hudTickerRunning = true;
+        hudRefreshHandler.removeCallbacks(hudTicker);
+        hudRefreshHandler.postDelayed(hudTicker, 1000L);
+    }
+
+    private void stopHudTicker() {
+        hudTickerRunning = false;
+        hudRefreshHandler.removeCallbacks(hudTicker);
+    }
+
+    private void refreshRustHudNow(boolean allowLog) {
+        if (performanceOverlayView == null || hudMode == HUD_MODE_OFF) return;
+        long packedRtt = com.limelight.nvstream.jni.MoonBridge.getEstimatedRttInfo();
+        int rttMs = packedRtt >= 0 ? (int) (packedRtt >> 32) : 0;
+        int rttVarMs = packedRtt >= 0 ? (int) (packedRtt & 0xffffffffL) : 0;
+        int targetKbps = conn != null && conn.supportsPiuLinkControl() && conn.getAppliedLiveBitrate() > 0
+                ? conn.getAppliedLiveBitrate() : prefConfig.bitrate;
+        String route = inviteRouteStatus != null ? inviteRouteStatus.trim() : "";
+        String extra = "";
+        if (hudMode == HUD_MODE_DETAILED) {
+            String mouseStats = mouseInputStats.takeSummary(android.os.SystemClock.uptimeMillis());
+            String touchStats = touchInputStats.takeSummary(android.os.SystemClock.uptimeMillis())
+                    .replace("Mouse input:", "Touch input:");
+            StringBuilder sb = new StringBuilder();
+            if (!mouseStats.isEmpty()) sb.append(mouseStats);
+            if (!touchStats.isEmpty()) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(touchStats);
+            }
+            extra = sb.toString();
+        }
+        String formatted = com.limelight.piulink.PiuLinkRustBridge.nativeFormatHud(
+                hudModeKey(hudMode), rttMs, rttVarMs, targetKbps, route, extra);
+        if (formatted != null && !formatted.isEmpty()) {
+            performanceOverlayView.setText(formatted);
+        }
+        if (allowLog && hudMode == HUD_MODE_DETAILED && connected && !streamPageStopped) {
+            String logLine = com.limelight.piulink.PiuLinkRustBridge.nativeFormatHudLogLine(
+                    rttMs, rttVarMs, targetKbps, route);
+            if (logLine != null && !logLine.isEmpty()) {
+                LimeLog.infoEvent("stream.hud.detailed_stats", "stream-hud", logLine, null, null);
+            }
+        }
     }
 
     private void setPipEnabled(boolean enabled) {
@@ -6044,10 +6167,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             else updateBooleanMenuButton(virtualKeysMenuButton,
                     R.string.menu_virtual_keys, virtualKeyOverlay.isEnabled());
         }
-        if (performanceMenuButton instanceof android.widget.Switch)
-            ((android.widget.Switch)performanceMenuButton).setChecked(prefConfig.enablePerfOverlay);
-        else updateBooleanMenuButton(performanceMenuButton,
-                R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
+        if (performanceMenuButton != null) {
+            String perfLabel = getString(R.string.title_enable_perf_overlay) + " · " + hudModeLabel(hudMode);
+            performanceMenuButton.setText(perfLabel);
+            performanceMenuButton.setContentDescription(perfLabel);
+        }
         updateBooleanMenuButton(pipMenuButton,
                 R.string.menu_auto_pip, prefConfig.enablePip);
         updateStreamQuickTiles();
@@ -8383,9 +8507,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void onPerfUpdate(final String text) {
+        if (com.limelight.piulink.PiuLinkRustBridge.nativeIsNdkVideoActive()) {
+            return;
+        }
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (hudMode == HUD_MODE_OFF) return;
+                if (hudMode == HUD_MODE_SIMPLE) {
+                    refreshRustHudNow(false);
+                    return;
+                }
                 String mouseStats = mouseInputStats.takeSummary(android.os.SystemClock.uptimeMillis());
                 String touchStats = touchInputStats.takeSummary(android.os.SystemClock.uptimeMillis())
                         .replace("Mouse input:", "Touch input:");

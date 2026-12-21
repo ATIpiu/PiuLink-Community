@@ -654,5 +654,6 @@
     <string name="toast_rendezvous_servers_saved">Saved %1$d rendezvous server(s).</string>
     <string name="toast_rendezvous_servers_reset">Restored default rendezvous servers.</string>
     <string name="toast_rendezvous_servers_invalid">No valid HTTPS server URLs found. Use https://host[:port]/piulink/</string>
+    <string name="stream_osc_reset_done">On-screen controller layout reset to default.</string>
 </resources>
 

@@ -30,6 +30,8 @@ public final class FileTransferClient implements AutoCloseable {
     private static final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "PiuLink transfer timeout"); thread.setDaemon(true); return thread;
     });
+    private static final long PAIR_REFRESH_LOG_THROTTLE_MS = 300_000L;
+    private static final ConcurrentHashMap<String, Long> lastPairRefreshFailureLogMs = new ConcurrentHashMap<>();
     private static volatile long lastPairingRefreshMs;
     private final Context context;
     private final String host;
@@ -80,18 +82,32 @@ public final class FileTransferClient implements AutoCloseable {
                                 client.pair(false, tokenForComputer(application, computer), computer);
                             }
                         } catch (Exception error) {
-                            LimeLog.infoEvent("transfer.android.pair_refresh_failed", "file-transfer",
-                                    "file receiver address refresh skipped: " + error.getClass().getSimpleName(),
-                                    null, LimeLog.fields("host_identity_known", true));
+                            String hostKey = computer.uuid != null ? computer.uuid : "unknown";
+                            if (shouldLogPairRefreshFailure(hostKey, android.os.SystemClock.elapsedRealtime())) {
+                                LimeLog.infoEvent("transfer.android.pair_refresh_failed", "file-transfer",
+                                        "file receiver address refresh skipped: " + error.getClass().getSimpleName(),
+                                        null, LimeLog.fields("host_identity_known", true));
+                            }
                         }
                     }
                 } finally { database.close(); }
             } catch (Exception error) {
-                LimeLog.infoEvent("transfer.android.pair_refresh_failed", "file-transfer",
-                        "file receiver address refresh skipped: " + error.getClass().getSimpleName(),
-                        null, null);
+                if (shouldLogPairRefreshFailure("__db__", android.os.SystemClock.elapsedRealtime())) {
+                    LimeLog.infoEvent("transfer.android.pair_refresh_failed", "file-transfer",
+                            "file receiver address refresh skipped: " + error.getClass().getSimpleName(),
+                            null, null);
+                }
             } finally { pairingRefreshRunning.set(false); }
         });
+    }
+
+    private static boolean shouldLogPairRefreshFailure(String key, long nowMs) {
+        Long previous = lastPairRefreshFailureLogMs.get(key);
+        if (previous != null && nowMs >= previous && nowMs - previous < PAIR_REFRESH_LOG_THROTTLE_MS) {
+            return false;
+        }
+        lastPairRefreshFailureLogMs.put(key, nowMs);
+        return true;
     }
 
     private static String tokenForComputer(Context context, ComputerDetails computer) {
@@ -172,70 +188,49 @@ public final class FileTransferClient implements AutoCloseable {
                             fingerprint(deviceId) + "/" + (token == null ? "none" : fingerprint(token)), operationId,
                     LimeLog.fields("device_fingerprint", fingerprint(deviceId), "token_fingerprint", token == null ? "none" : fingerprint(token)));
             String cleanHost = NetHelper.stripIpv6Zone(host);
-            String address = NetHelper.formatAuthorityHost(cleanHost);
             int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, computer.uuid, cleanHost);
-            URL url = new URL("https://" + address + ":" + companionPort + "/v1/transfer/pair");
-            Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
-            for (;;) {
-                HttpsURLConnection connection = (HttpsURLConnection)(network == null ? url.openConnection() : network.openConnection(url));
-                activePairing = connection;
-                boolean writing = false;
+            ensureOpen();
+            JSONObject json = new JSONObject().put("deviceId", deviceId).put("deviceName", Build.MANUFACTURER + " " + Build.MODEL)
+                    .put("refreshOnly", !allowApproval).put("transport", "tls-v2");
+            if (token != null) json.put("token", token);
+
+            JSONObject rustParams = new JSONObject();
+            rustParams.put("host", cleanHost);
+            rustParams.put("port", companionPort);
+            rustParams.put("method", "POST");
+            rustParams.put("path", "/v1/transfer/pair");
+            rustParams.put("body", json.toString());
+            rustParams.put("contentType", "application/json; charset=utf-8");
+            rustParams.put("serverCertDerB64", android.util.Base64.encodeToString(
+                    computer.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+
+            JSONObject rustResp = com.limelight.piulink.PiuLinkRustBridge.invoke("companionHttpsRequest", rustParams);
+            int code = rustResp.optInt("status", 0);
+            String respBody = rustResp.optString("body", "");
+            if (code == 403) {
+                String reason = "unknown";
                 try {
-                    ensureOpen();
-                    new NvHTTP(new ComputerDetails.AddressTuple(cleanHost, companionPort), 0, "",
-                            computer.serverCert, PlatformBinding.getCryptoProvider(context))
-                            .configurePairedCompanion(connection);
-                    connection.setInstanceFollowRedirects(false);
-                    connection.setConnectTimeout(7000); connection.setReadTimeout(allowApproval ? 120000 : 10000);
-                    connection.setRequestMethod("POST"); connection.setDoOutput(true);
-                    connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                    JSONObject json = new JSONObject().put("deviceId", deviceId).put("deviceName", Build.MANUFACTURER + " " + Build.MODEL)
-                            .put("refreshOnly", !allowApproval).put("transport", "tls-v2");
-                    if (token != null) json.put("token", token);
-                    byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8); connection.setFixedLengthStreamingMode(bytes.length);
-                    try (OutputStream output = connection.getOutputStream()) { writing = true; output.write(bytes); }
-                    int code = connection.getResponseCode();
-                    if (code == 403) {
-                        String reason = "unknown";
-                        try (InputStream error = connection.getErrorStream()) {
-                            if (error != null) {
-                                byte[] body = new byte[512];
-                                int count = error.read(body);
-                                if (count > 0) reason = new JSONObject(new String(body, 0, count, StandardCharsets.UTF_8))
-                                        .optString("error", "unknown");
-                            }
-                        } catch (Exception parseError) {
-                            com.limelight.LimeLog.warning("FileTransferClient failed to parse 403 error body: " + parseError.getMessage());
-                        }
-                        throw new PairingRejectedException(reason);
-                    }
-                    if (code != 200) throw new IOException("电脑文件传输服务不可用 (HTTP " + code + ")");
-                    ByteArrayOutputStream response = new ByteArrayOutputStream();
-                    try (InputStream input = connection.getInputStream()) {
-                        byte[] buffer = new byte[1024]; int count;
-                        while ((count = input.read(buffer)) != -1) { if (response.size()+count > 8192) throw new IOException("响应过大"); response.write(buffer,0,count); }
-                    }
-                    JSONObject result = new JSONObject(response.toString("UTF-8"));
-                    if (!"tls-v2".equals(result.optString("transport")))
-                        throw new IOException("请更新电脑上的 PiuLink Host，以使用加密文件传输");
-                    pairedComputer = computer;
-                    String issued = result.getString("token"); int receivedPort = result.getInt("port");
-                    int tokenBytes = issued.getBytes(StandardCharsets.UTF_8).length;
-                    if (tokenBytes < 32 || tokenBytes > 128 || receivedPort < 1 || receivedPort > 65535) throw new IOException("电脑返回了无效的传输参数");
-                    ensureOpen();
-                    if (!context.getSharedPreferences("file_transfer", 0).edit()
-                            .putString("host:" + computer.uuid + ":token", issued).remove(host + ":token").remove(host + ":port").commit()) throw new IOException("无法保存电脑授权");
-                    token = issued; port = receivedPort;
-                    LimeLog.infoEvent("transfer.android.pair_completed", "file-transfer", "file transfer pairing completed", operationId, LimeLog.fields("port", receivedPort, "elapsed_ms", android.os.SystemClock.elapsedRealtime() - started));
-                    // A refresh is called BY this service. Do not recursively start it again.
-                    if (allowApproval) FileReceiveService.start(context);
-                    break;
-                } catch (Exception error) {
-                    if (writing || cancelled || network == null || !NetHelper.isNetworkBindingDenied(error)) throw error;
-                    NetHelper.noteDirectNetworkBindingDenied(network);
-                    network = null;
-                } finally { activePairing = null; connection.disconnect(); }
+                    if (!respBody.isEmpty()) reason = new JSONObject(respBody).optString("error", "unknown");
+                } catch (Exception parseError) {
+                    com.limelight.LimeLog.warning("FileTransferClient failed to parse 403 error body: " + parseError.getMessage());
+                }
+                throw new PairingRejectedException(reason);
             }
+            if (code != 200) throw new IOException("电脑文件传输服务不可用 (HTTP " + code + ")");
+            JSONObject result = new JSONObject(respBody);
+            if (!"tls-v2".equals(result.optString("transport")))
+                throw new IOException("请更新电脑上的 PiuLink Host，以使用加密文件传输");
+            pairedComputer = computer;
+            String issued = result.getString("token"); int receivedPort = result.getInt("port");
+            int tokenBytes = issued.getBytes(StandardCharsets.UTF_8).length;
+            if (tokenBytes < 32 || tokenBytes > 128 || receivedPort < 1 || receivedPort > 65535) throw new IOException("电脑返回了无效的传输参数");
+            ensureOpen();
+            if (!context.getSharedPreferences("file_transfer", 0).edit()
+                    .putString("host:" + computer.uuid + ":token", issued).remove(host + ":token").remove(host + ":port").commit()) throw new IOException("无法保存电脑授权");
+            token = issued; port = receivedPort;
+            LimeLog.infoEvent("transfer.android.pair_completed", "file-transfer", "file transfer pairing completed", operationId, LimeLog.fields("port", receivedPort, "elapsed_ms", android.os.SystemClock.elapsedRealtime() - started));
+            // A refresh is called BY this service. Do not recursively start it again.
+            if (allowApproval) FileReceiveService.start(context);
         }
     }
 

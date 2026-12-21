@@ -16,6 +16,21 @@ public final class PiuLinkRustBridge {
     private static volatile boolean libraryLoaded = false;
     private static volatile String lastProbeJson = null;
     private static volatile String lastSelfTestJson = null;
+    private static volatile Runnable ndkFirstFrameListener = null;
+
+    public static void setNdkFirstFrameListener(Runnable listener) {
+        ndkFirstFrameListener = listener;
+        if (listener != null && libraryLoaded && nativeGetNdkDecodedFrames() > 0) {
+            listener.run();
+        }
+    }
+
+    public static void onNdkFirstFrameRendered() {
+        Runnable listener = ndkFirstFrameListener;
+        if (listener != null) {
+            listener.run();
+        }
+    }
 
     static {
         try {
@@ -36,6 +51,9 @@ public final class PiuLinkRustBridge {
         try {
             File filesDir = context != null ? context.getFilesDir() : null;
             String dataDir = filesDir != null ? filesDir.getAbsolutePath() : "";
+            String appInitJson = nativeInitApp(dataDir);
+            Log.i(TAG, "Rust AndroidAppEngine init: " + appInitJson);
+            LimeLog.info("PiuLinkRustBridge appInit: " + appInitJson);
             String probeJson = nativeProbeCapabilities(dataDir);
             lastProbeJson = probeJson;
             Log.i(TAG, "Rust core capability probe: " + probeJson);
@@ -66,6 +84,36 @@ public final class PiuLinkRustBridge {
         }
     }
 
+    public static String invoke(String method, String paramsJson) {
+        if (!libraryLoaded) {
+            return "{\"ok\":false,\"error\":\"moonlight-core not loaded\"}";
+        }
+        try {
+            return nativeInvoke(method, paramsJson != null ? paramsJson : "{}");
+        } catch (Throwable t) {
+            Log.e(TAG, "Rust invoke failed: " + method, t);
+            return "{\"ok\":false,\"error\":\"invoke exception\"}";
+        }
+    }
+
+    public static org.json.JSONObject invoke(String method, org.json.JSONObject params) throws java.io.IOException {
+        String raw = invoke(method, params != null ? params.toString() : "{}");
+        try {
+            org.json.JSONObject env = new org.json.JSONObject(raw);
+            if (!env.optBoolean("ok", false)) {
+                throw new java.io.IOException(env.optString("error", "Rust invoke failed: " + method));
+            }
+            org.json.JSONObject data = env.optJSONObject("data");
+            return data != null ? data : new org.json.JSONObject();
+        } catch (org.json.JSONException e) {
+            throw new java.io.IOException("Invalid Rust JSON response for " + method + ": " + e.getMessage(), e);
+        }
+    }
+
+    public static native String nativeInitApp(String dataDir);
+
+    public static native String nativeInvoke(String method, String paramsJson);
+
     public static native String nativeProbeCapabilities(String dataDir);
 
     public static native String nativeRunSelfTest(String dataDir);
@@ -73,6 +121,62 @@ public final class PiuLinkRustBridge {
     public static native boolean nativeSetAAudioEnabled(boolean enabled);
 
     public static native boolean nativeIsAAudioEnabled();
+
+    public static native boolean nativeAttachStreamSurface(Object surface);
+
+    public static native void nativeDetachStreamSurface();
+
+    public static native boolean nativeSetNdkVideoEnabled(boolean enabled);
+
+    public static native boolean nativeIsNdkVideoActive();
+
+    public static native long nativeGetNdkDecodedFrames();
+
+    public static native short nativeTranslateKeyCode(int keycode);
+
+    public static native int nativeClassifyTouchpadTap(
+            int actionIndex,
+            int maximumPointerCount,
+            int pointerCountBeforeUp,
+            boolean gestureWasCancelled,
+            boolean gestureMoved,
+            boolean gestureDragged,
+            boolean gestureScrolled,
+            boolean withinTapBounds,
+            long elapsedMs,
+            long tapTimeoutMs);
+
+    public static native int nativeRelativeMouseUpdate(int deviceId, float dx, float dy);
+
+    public static native void nativeRelativeMouseReset();
+
+    public static native boolean nativeHeldKeysPress(int device, int source, short key, byte modifier);
+
+    public static native boolean nativeHeldKeysRelease(int device, int source, short key);
+
+    public static native boolean nativeHeldKeysContains(short key);
+
+    public static native byte nativeHeldKeysModifiers();
+
+    public static native void nativeHeldKeysClear();
+
+    public static native String nativeFormatHud(
+            String mode,
+            int rttMs,
+            int rttVarMs,
+            int targetKbps,
+            String route,
+            String extra);
+
+    public static native String nativeFormatHudLogLine(
+            int rttMs,
+            int rttVarMs,
+            int targetKbps,
+            String route);
+
+    public static boolean isLibraryLoaded() {
+        return libraryLoaded;
+    }
 
     public static native String nativeListComputers();
 
