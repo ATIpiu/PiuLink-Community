@@ -448,8 +448,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             if last_hud_log.elapsed() >= Duration::from_secs(1) {
                                 last_hud_log = Instant::now();
                                 let snap = piulink_client_app::HudSnapshot {
-                                    width: frame.width,
-                                    height: frame.height,
+                                    width: frame.width as u32,
+                                    height: frame.height as u32,
                                     codec: cfg.codec.clone(),
                                     decoder_backend: "Linux Native".to_string(),
                                     audio_backend: "PulseAudio/ALSA".to_string(),
@@ -496,8 +496,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             if last_hud_log.elapsed() >= Duration::from_secs(1) {
                                 last_hud_log = Instant::now();
                                 let snap = piulink_client_app::HudSnapshot {
-                                    width: frame.width,
-                                    height: frame.height,
+                                    width: frame.width as u32,
+                                    height: frame.height as u32,
                                     codec: cfg.codec.clone(),
                                     decoder_backend: "Linux Native".to_string(),
                                     audio_backend: "PulseAudio/ALSA".to_string(),
