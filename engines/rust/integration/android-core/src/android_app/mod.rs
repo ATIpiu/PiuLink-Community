@@ -8,6 +8,7 @@ pub mod device_access;
 pub mod discovery;
 pub mod gamestream;
 pub mod identity;
+pub mod input;
 pub mod microphone;
 pub mod policies;
 pub mod ssh;

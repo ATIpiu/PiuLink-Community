@@ -604,3 +604,148 @@ pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeGetNdk
 ) -> jni::sys::jlong {
     bridge::get_ndk_decoded_frames() as jni::sys::jlong
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeTranslateKeyCode(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    keycode: jint,
+) -> jni::sys::jshort {
+    crate::android_app::input::translate_android_keycode(keycode) as jni::sys::jshort
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeClassifyTouchpadTap(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    action_index: jint,
+    maximum_pointer_count: jint,
+    pointer_count_before_up: jint,
+    gesture_was_cancelled: jboolean,
+    gesture_moved: jboolean,
+    gesture_dragged: jboolean,
+    gesture_scrolled: jboolean,
+    within_tap_bounds: jboolean,
+    elapsed_ms: jni::sys::jlong,
+    tap_timeout_ms: jni::sys::jlong,
+) -> jint {
+    match crate::android_app::input::classify_touchpad_tap(
+        action_index,
+        maximum_pointer_count,
+        pointer_count_before_up,
+        gesture_was_cancelled == JNI_TRUE,
+        gesture_moved == JNI_TRUE,
+        gesture_dragged == JNI_TRUE,
+        gesture_scrolled == JNI_TRUE,
+        within_tap_bounds == JNI_TRUE,
+        elapsed_ms,
+        tap_timeout_ms,
+    ) {
+        crate::android_app::input::TapButton::None => 0,
+        crate::android_app::input::TapButton::Left => 1,
+        crate::android_app::input::TapButton::Right => 2,
+    }
+}
+
+static RELATIVE_MOUSE_STATE: OnceLock<Mutex<crate::android_app::input::RelativeMouseMotion>> =
+    OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeRelativeMouseUpdate(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    device_id: jint,
+    dx: jni::sys::jfloat,
+    dy: jni::sys::jfloat,
+) -> jint {
+    let mut guard = RELATIVE_MOUSE_STATE
+        .get_or_init(|| Mutex::new(crate::android_app::input::RelativeMouseMotion::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (x, y) = guard.update(device_id, dx, dy);
+    (((x as u16) as u32) << 16 | ((y as u16) as u32)) as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeRelativeMouseReset(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) {
+    if let Some(m) = RELATIVE_MOUSE_STATE.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+}
+
+static HELD_KEYS_STATE: OnceLock<Mutex<crate::android_app::input::HeldRemoteKeys>> =
+    OnceLock::new();
+
+fn held_keys() -> &'static Mutex<crate::android_app::input::HeldRemoteKeys> {
+    HELD_KEYS_STATE.get_or_init(|| Mutex::new(crate::android_app::input::HeldRemoteKeys::default()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeHeldKeysPress(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    device: jint,
+    source: jint,
+    key: jni::sys::jshort,
+    modifier: jni::sys::jbyte,
+) -> jboolean {
+    let first = held_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .press(device, source, key, modifier);
+    if first { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeHeldKeysRelease(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    device: jint,
+    source: jint,
+    key: jni::sys::jshort,
+) -> jboolean {
+    let last = held_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .release(device, source, key);
+    if last { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeHeldKeysContains(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    key: jni::sys::jshort,
+) -> jboolean {
+    let has = held_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key);
+    if has { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeHeldKeysModifiers(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) -> jni::sys::jbyte {
+    held_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .modifiers()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeHeldKeysClear(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) {
+    held_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
