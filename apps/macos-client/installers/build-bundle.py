@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import platform
 import plistlib
@@ -41,7 +42,30 @@ MACHO_MAGIC = {
 
 
 def run(*args):
-    subprocess.run(args, check=True)
+    env = os.environ.copy()
+    # Keep Rust/C/ObjC deployment target aligned with LSMinimumSystemVersion (12.0)
+    # so x86_64 builds don't default to 10.12 (which breaks CoreMedia -> @rpath/libswiftCoreMedia.dylib)
+    # and Objective-C files don't inherit a newer host SDK minos.
+    env.setdefault("MACOSX_DEPLOYMENT_TARGET", "12.0")
+    subprocess.run(args, check=True, env=env)
+
+
+def verify_bundle_macho_deps(bundle_path):
+    """Fail if any Mach-O inside the app bundle references an unresolved @rpath or non-system dylib."""
+    for item in sorted(bundle_path.rglob("*")):
+        if not item.is_file() or item.is_symlink() or not is_macho(item):
+            continue
+        deps = subprocess.check_output(["otool", "-L", str(item)], text=True).splitlines()[1:]
+        for line in deps:
+            dep = line.strip().split(" ", 1)[0]
+            if not dep:
+                continue
+            if dep.startswith("@rpath/"):
+                rpaths = subprocess.check_output(["otool", "-l", str(item)], text=True)
+                if "LC_RPATH" not in rpaths:
+                    raise RuntimeError(f"Unresolved @rpath dependency in {item}: {dep}")
+            elif not dep.startswith(("/System/", "/usr/lib/", "@executable_path/", "@loader_path/")):
+                raise RuntimeError(f"Non-system dependency in {item}: {dep}")
 
 
 _NO_TIMESTAMP = False
@@ -649,6 +673,7 @@ def main():
                            gamepad_profile, args.preview_virtual_displays, opus_archive, hardened_runtime=hardened_runtime)
             bundle_opts = ["--entitlements", app_entitlements] if app_entitlements is not None else []
             sign(bundle, args.sign_identity, *bundle_opts, hardened_runtime=hardened_runtime)
+            verify_bundle_macho_deps(bundle)
             run("codesign", "--verify", "--deep", "--strict", bundle)
             temporary_archive = stage / archive.name
             run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", bundle, temporary_archive)

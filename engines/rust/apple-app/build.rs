@@ -8,6 +8,7 @@ fn main() {
             .file("native/macos_shell.m")
             .include(".")
             .flag("-fobjc-arc")
+            .flag("-mmacosx-version-min=12.0")
             .flag("-Wall")
             .flag("-Wextra")
             .flag("-Werror")
