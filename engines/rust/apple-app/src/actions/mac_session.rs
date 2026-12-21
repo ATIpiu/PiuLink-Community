@@ -667,7 +667,7 @@ impl AppleAppController {
                 res.ssh_url = Some(url);
                 res
             }
-            "transfer" | "transfer-folder" | "host-send-files" => {
+            "transfer" | "transfer-folder" | "host-send-files" | "send-file" => {
                 self.state.menu = None;
                 let _path = payload.get("path").and_then(Value::as_str).unwrap_or("");
                 let _is_dir = action == "transfer-folder"
@@ -909,9 +909,15 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已上传文件到远程主机。")
             }
             // --- Live Stream Commands (`live-cmd` / `live-command` / `live-apply-mode`) ---
-            "live-apply-mode" => {
+            "live-apply-mode" | "set-mode" | "select-mode" => {
                 let spec = payload.get("mode").and_then(Value::as_str).unwrap_or("");
-                let Some((w, h, fps)) = Self::parse_live_mode(spec) else {
+                let parsed = Self::parse_live_mode(spec).or_else(|| {
+                    let w = payload.get("width").and_then(Value::as_u64)? as u32;
+                    let h = payload.get("height").and_then(Value::as_u64)? as u32;
+                    let fps = payload.get("fps").and_then(Value::as_u64).unwrap_or(60) as u32;
+                    Self::parse_live_mode(&format!("{w}x{h}@{fps}"))
+                });
+                let Some((w, h, fps)) = parsed else {
                     self.state.form_error = Some("画面分辨率或帧率格式无效。".into());
                     return Some(DispatchResult::err(action, "画面分辨率或帧率格式无效。"));
                 };
