@@ -45,7 +45,6 @@ pub(crate) use host_config::{
     record_event_detail, save_host_engine_config,
     save_local_file_inbox, upload_diagnostics, HostEngineConfig, PreparedUpdate, UpdateRelease,
 };
-pub(crate) use logs::{current_log_level, set_log_level};
 pub(crate) use profile::edit_profile;
 pub(crate) use routes::edit_routes;
 pub(crate) use skill_export::{export_skill_zip, pick_skill_save_path};
