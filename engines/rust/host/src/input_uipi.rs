@@ -96,6 +96,10 @@ pub struct UipiBlockInfo {
 
 impl UipiBlockInfo {
     pub fn format_diagnostic(&self, blocked_count: u64) -> String {
+        self.format_diagnostic_with_broker(blocked_count, false)
+    }
+
+    pub fn format_diagnostic_with_broker(&self, blocked_count: u64, broker_configured: bool) -> String {
         let target_desc = match self.target_probe {
             TargetPrivilegeProbe::Resolved(priv_info) => {
                 if priv_info.ui_access {
@@ -115,13 +119,23 @@ impl UipiBlockInfo {
             TargetPrivilegeProbe::AccessDenied => "elevated/protected (access denied)".to_owned(),
             TargetPrivilegeProbe::Unavailable => "unavailable".to_owned(),
         };
-        format!(
-            "Input: UIPI blocked input to elevated {} window (pid={}, integrity={}); run PiuLink Host as a Windows service (SYSTEM) or elevated process to control elevated windows (uipi_blocked_count={})",
-            self.source.as_str(),
-            self.target_pid,
-            target_desc,
-            blocked_count
-        )
+        if broker_configured {
+            format!(
+                "Input: routing input via SYSTEM broker for elevated {} window (pid={}, integrity={}, uipi_routed_count={})",
+                self.source.as_str(),
+                self.target_pid,
+                target_desc,
+                blocked_count
+            )
+        } else {
+            format!(
+                "Input: UIPI blocked input to elevated {} window (pid={}, integrity={}); run PiuLink Host as a Windows service (SYSTEM) or elevated process to control elevated windows (uipi_blocked_count={})",
+                self.source.as_str(),
+                self.target_pid,
+                target_desc,
+                blocked_count
+            )
+        }
     }
 }
 
@@ -397,6 +411,17 @@ impl UipiDiagnosticTracker {
     /// Records a UIPI-blocked event and returns a diagnostic log line if the
     /// rate-limit interval has elapsed.
     pub fn record_blocked(&mut self, now: Instant, info: UipiBlockInfo) -> Option<String> {
+        self.record_blocked_with_broker(now, info, false)
+    }
+
+    /// Records a UIPI-blocked event with awareness of whether the SYSTEM broker
+    /// is available to transparently deliver the input.
+    pub fn record_blocked_with_broker(
+        &mut self,
+        now: Instant,
+        info: UipiBlockInfo,
+        broker_configured: bool,
+    ) -> Option<String> {
         self.blocked_count = self.blocked_count.saturating_add(1);
         self.currently_blocked = true;
         self.last_block = Some(info);
@@ -405,7 +430,7 @@ impl UipiDiagnosticTracker {
             .map_or(true, |prev| now.saturating_duration_since(prev) >= self.report_interval);
         if should_report {
             self.last_reported = Some(now);
-            Some(info.format_diagnostic(self.blocked_count))
+            Some(info.format_diagnostic_with_broker(self.blocked_count, broker_configured))
         } else {
             None
         }

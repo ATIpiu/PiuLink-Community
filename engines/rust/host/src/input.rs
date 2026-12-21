@@ -1039,8 +1039,12 @@ impl SessionInput {
         if self.desktop.is_secure() {
             return false;
         }
+        let broker_configured = crate::secure_input_client::configured();
         if let Some(block) = self.uipi_probe.check_cursor_point() {
-            if let Some(message) = self.uipi_diagnostics.record_blocked(now, block) {
+            if let Some(message) =
+                self.uipi_diagnostics
+                    .record_blocked_with_broker(now, block, broker_configured)
+            {
                 eprintln!("{message}");
             }
             true
@@ -1048,6 +1052,25 @@ impl SessionInput {
             self.uipi_diagnostics.record_allowed();
             false
         }
+    }
+
+    fn prefer_broker_for_uipi(
+        secure_desktop: bool,
+        broker_configured: bool,
+        uipi_blocked: bool,
+    ) -> bool {
+        secure_desktop || (broker_configured && uipi_blocked)
+    }
+
+    fn should_prefer_broker(&mut self, now: Instant) -> bool {
+        if self.desktop.is_secure() {
+            return true;
+        }
+        if !crate::secure_input_client::configured() {
+            return false;
+        }
+        let uipi_blocked = self.probe_uipi_on_non_secure(now);
+        Self::prefer_broker_for_uipi(false, true, uipi_blocked)
     }
 
     pub fn new(settings: Settings) -> Self {
@@ -1076,7 +1099,7 @@ impl SessionInput {
     }
     pub fn poll_keyboard(&mut self) -> Result<()> {
         self.sync_worker_failures();
-        let prefer_broker = self.desktop.is_secure();
+        let prefer_broker = self.should_prefer_broker(Instant::now());
         let inject_fn = self.injector();
         let result = with_broker_preference(prefer_broker, || {
             if self.unicode_pacer.has_pending() {
@@ -1093,7 +1116,7 @@ impl SessionInput {
     }
     pub fn poll_mouse(&mut self) -> Result<bool> {
         self.sync_worker_failures();
-        let prefer_broker = self.desktop.is_secure();
+        let prefer_broker = self.should_prefer_broker(Instant::now());
         let inject_fn = self.injector();
         let result = with_broker_preference(prefer_broker, || {
             if self.unicode_pacer.has_pending() {
@@ -1202,7 +1225,7 @@ impl SessionInput {
         self.sync_worker_failures();
         if self.needs_recovery {
             self.desktop.follow_input();
-            let prefer_broker = self.desktop.is_secure();
+            let prefer_broker = self.should_prefer_broker(Instant::now());
             let releases = with_broker_preference(prefer_broker, || self.release_held_input());
             if !self.input_result(releases)? {
                 return Ok(false);
@@ -1212,7 +1235,7 @@ impl SessionInput {
         if !self.poll_mouse()? {
             return Ok(false);
         }
-        let prefer_broker = self.desktop.is_secure();
+        let prefer_broker = self.should_prefer_broker(Instant::now());
         let mut result = with_broker_preference(prefer_broker, || self.input(body));
         if matches!(&result, Err(error) if error.is::<InputRejected>()) {
             let status = self.desktop.sync_now();
@@ -1220,11 +1243,11 @@ impl SessionInput {
                 status,
                 thread_desktop::SyncStatus::Switched | thread_desktop::SyncStatus::AccessDenied
             ) {
-                let retry_broker = self.desktop.is_secure();
+                let retry_broker = self.should_prefer_broker(Instant::now());
                 result = with_broker_preference(retry_broker, || self.input(body));
             }
         }
-        if result.is_ok() {
+        if result.is_ok() && !crate::secure_input_client::configured() {
             let _ = self.probe_uipi_on_non_secure(Instant::now());
         }
         self.input_result(result)
@@ -1308,7 +1331,7 @@ impl SessionInput {
             return Ok(());
         }
         let short = |i| i32::from(i16::from_be_bytes([body[i], body[i + 1]]));
-        let prefer_broker = self.desktop.is_secure();
+        let prefer_broker = PREFER_SECURE_BROKER.get();
         let inject_fn = self.injector();
         match magic {
             3 | 4 => {
@@ -1436,7 +1459,7 @@ impl SessionInput {
                 }
             }
             0x17 => {
-                let prefer_scancode = prefer_broker || is_password_focus();
+                let prefer_scancode = self.desktop.is_secure() || is_password_focus();
                 self.unicode_pacer
                     .dispatch(&body[8..], prefer_scancode, prefer_broker, inject_fn)?;
             }
@@ -1514,7 +1537,11 @@ impl Drop for SessionInput {
     fn drop(&mut self) {
         self.unicode_pacer.cancel_pending();
         self.unicode_pacer.worker.take();
-        let prefer_broker = self.desktop.is_secure();
+        let prefer_broker = Self::prefer_broker_for_uipi(
+            self.desktop.is_secure(),
+            crate::secure_input_client::configured(),
+            self.uipi_diagnostics.is_blocked(),
+        );
         let inject_fn = self.injector();
         with_broker_preference(prefer_broker, || {
             if self.secure_touch_id.take().is_some() {
@@ -1833,6 +1860,18 @@ mod tests {
         let mut input = SessionInput::default();
         input.desktop.secure_desktop = true;
         assert!(!input.probe_uipi_on_non_secure(Instant::now()));
+    }
+
+    #[test]
+    fn uipi_broker_preference_routes_elevated_windows_when_configured() {
+        // Secure desktop always prefers the SYSTEM broker.
+        assert!(SessionInput::prefer_broker_for_uipi(true, false, false));
+        assert!(SessionInput::prefer_broker_for_uipi(true, true, false));
+        // Non-secure desktop routes via broker only when UIPI is detected and broker is configured.
+        assert!(!SessionInput::prefer_broker_for_uipi(false, false, false));
+        assert!(!SessionInput::prefer_broker_for_uipi(false, false, true));
+        assert!(!SessionInput::prefer_broker_for_uipi(false, true, false));
+        assert!(SessionInput::prefer_broker_for_uipi(false, true, true));
     }
 
     #[test]
