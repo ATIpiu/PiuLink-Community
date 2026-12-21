@@ -142,6 +142,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private final com.limelight.piulink.HeldRemoteKeys keyOwners = new com.limelight.piulink.HeldRemoteKeys();
     private static final int BOTTOM_KEYS = Integer.MIN_VALUE, RAIL_KEYS = Integer.MIN_VALUE + 1;
     private VirtualController virtualController;
+    private boolean keyboardInterceptorWarningShown;
 
     private PreferenceConfiguration prefConfig;
     private int initialPrefWidth;
@@ -1694,8 +1695,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamPageStopped = false;
         stopBackgroundStreamService();
 
-        if (prefConfig.keyboardInterceptor && !KeyInterceptorService.isServiceRunning) {
-            Toast.makeText(this, "Warning: Keyboard Interceptor is enabled in settings, but the Accessibility Service is not running. Please toggle it off/on in system Accessibility Settings.", Toast.LENGTH_LONG).show();
+        if (prefConfig.keyboardInterceptor && !KeyInterceptorService.isServiceRunning && !keyboardInterceptorWarningShown) {
+            keyboardInterceptorWarningShown = true;
+            Toast.makeText(this, "键盘拦截已开启，但系统无障碍服务未运行，请在系统无障碍设置中重新开启。", Toast.LENGTH_SHORT).show();
         }
 
         // Enable key filtering when stream begins
@@ -3766,6 +3768,40 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         gameLookAccumY = 0f;
     }
 
+    private void setVirtualGamepadEnabled(boolean enabled) {
+        prefConfig.onscreenController = enabled;
+        android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                .edit()
+                .putBoolean("checkbox_show_onscreen_controls", enabled)
+                .apply();
+        if (enabled) {
+            if (virtualController == null && streamView != null && streamView.getParent() instanceof FrameLayout) {
+                virtualController = new VirtualController(controllerHandler,
+                        (FrameLayout) streamView.getParent(),
+                        this);
+                virtualController.setRightStickMouseLook(prefConfig.oscRightStickMouseLook);
+                virtualController.setMouseLookListener((dx, dy) -> {
+                    if (conn != null) {
+                        conn.sendMouseMove(dx, dy);
+                    }
+                });
+            }
+            if (virtualController != null) {
+                int barHeight = (bottomShortcutBar != null && bottomShortcutBar.getVisibility() == View.VISIBLE)
+                        ? bottomShortcutBar.getHeight() : 0;
+                virtualController.setBottomSafeClearance(barHeight);
+                virtualController.refreshLayout();
+                virtualController.show();
+            }
+            showStreamToast("虚拟手柄 · 已开启");
+        } else {
+            if (virtualController != null) {
+                virtualController.hide();
+            }
+            showStreamToast("虚拟手柄 · 已关闭");
+        }
+    }
+
     private void setGameLookMode(boolean enabled) {
         if (this.gameLookMode == enabled) return;
         this.gameLookMode = enabled;
@@ -4575,9 +4611,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             gameLookMenuButton.setOnClickListener(v -> setGameLookMode(!gameLookMode));
             refreshTouchModeLabel();
         }
-        if (virtualController != null) {
+        if (UiHelper.isTouchscreenClient(this)) {
             LinearLayout oscCard = createStreamBentoSection(streamInputLeftCol, R.string.stream_section_osc_gamepad);
+            android.widget.Switch oscSwitch = addStreamBentoSwitch(oscCard, R.string.stream_section_osc_gamepad,
+                    prefConfig.onscreenController && virtualController != null);
+            oscSwitch.setOnCheckedChangeListener((button, enabled) -> setVirtualGamepadEnabled(enabled));
             addStreamBentoRow(oscCard, R.drawable.ic_settings, R.string.stream_osc_edit_layout, false, view -> {
+                if (!prefConfig.onscreenController || virtualController == null) {
+                    setVirtualGamepadEnabled(true);
+                    oscSwitch.setChecked(true);
+                }
                 setStreamMenuOpen(false, false);
                 if (virtualController != null) {
                     virtualController.startEditingLayout();
@@ -4587,6 +4630,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 setStreamMenuOpen(false, false);
                 if (virtualController != null) {
                     virtualController.resetLayout();
+                } else {
+                    com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader.resetProfile(this);
+                    showStreamToast("已重置虚拟手柄位置");
                 }
             });
         }
@@ -4642,8 +4688,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         micButton.setOnClickListener(v -> { clickMicrophone(); updateMicControls(); });
         input.removeView(micDetail);
         micDetail.setTextSize(12.5f);
-        micDetail.setPaddingRelative(dpToPixels(14), 0, dpToPixels(14), dpToPixels(10));
+        micDetail.setSingleLine(false);
+        micDetail.setMaxLines(2);
+        micDetail.setPaddingRelative(dpToPixels(14), dpToPixels(2), dpToPixels(14), dpToPixels(14));
         voiceCard.addView(micDetail);
+        if (voiceCard.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            ((LinearLayout.LayoutParams) voiceCard.getLayoutParams()).bottomMargin = dpToPixels(20);
+        }
 
         LinearLayout connection = streamMenuPage(StreamMenuTab.CONNECTION);
         LinearLayout networkCard = createStreamBentoSection(connection, R.string.stream_section_network);
