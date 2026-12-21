@@ -588,38 +588,90 @@ pub(super) fn launch_birthday_side(
             let mut tx = 40_000u64;
             let pace_start = tokio::time::Instant::now();
             let mut paced_pkts = 0u64;
-            // Initial wave: TTL=6 warmup then 2 normal pings per (sock, dst) with smooth pacing (~2000 pps)
-            for (_, sock) in &hard_entries {
-                let _ = sock.set_ttl_v4(6);
-                let warm = PunchFrame {
-                    kind: FrameKind::Ping,
-                    stage: 2,
-                    flags: 1,
-                    tx_id: tx,
-                    cand_id: 0,
-                    send_ts_ms: started.elapsed().as_millis() as u32,
-                };
-                tx += 1;
-                let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
-                let _ = sock.set_ttl_v4(64);
+            // Initial wave: TTL=6 warmup then normal pings per (sock, dst) with smooth pacing (~2000 pps).
+            // When targeting a sequential SymEasy peer (target_addrs.len() > 1), invert the loop order
+            // so all sockets cover predicted port k=0, then k=1, k=2, ... in lock-step with SymEasy's
+            // sequential outbound port allocation instead of letting socket #0 monopolize the first 100ms.
+            if remote_easy && target_addrs.len() > 1 {
+                for (_, sock) in &hard_entries {
+                    let _ = sock.set_ttl_v4(6);
+                    let warm = PunchFrame {
+                        kind: FrameKind::Ping,
+                        stage: 2,
+                        flags: 1,
+                        tx_id: tx,
+                        cand_id: 0,
+                        send_ts_ms: started.elapsed().as_millis() as u32,
+                    };
+                    tx += 1;
+                    let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
+                    let _ = sock.set_ttl_v4(64);
+                    paced_pkts += 1;
+                    if paced_pkts % 4 == 0 {
+                        let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                        let now = tokio::time::Instant::now();
+                        if target_t > now {
+                            tokio::time::sleep_until(target_t).await;
+                        }
+                    }
+                }
                 for &dst in &target_addrs {
-                    for _ in 0..pkts_per_dst {
-                        let real = PunchFrame {
-                            kind: FrameKind::Ping,
-                            stage: 2,
-                            flags: 0,
-                            tx_id: tx,
-                            cand_id: 0,
-                            send_ts_ms: started.elapsed().as_millis() as u32,
-                        };
-                        tx += 1;
-                        let _ = sock.send_to(&real.encode(&crypto), dst).await;
-                        paced_pkts += 1;
-                        if paced_pkts % 4 == 0 {
-                            let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
-                            let now = tokio::time::Instant::now();
-                            if target_t > now {
-                                tokio::time::sleep_until(target_t).await;
+                    for (_, sock) in &hard_entries {
+                        for _ in 0..pkts_per_dst {
+                            let real = PunchFrame {
+                                kind: FrameKind::Ping,
+                                stage: 2,
+                                flags: 0,
+                                tx_id: tx,
+                                cand_id: 0,
+                                send_ts_ms: started.elapsed().as_millis() as u32,
+                            };
+                            tx += 1;
+                            let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                            paced_pkts += 1;
+                            if paced_pkts % 4 == 0 {
+                                let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                                let now = tokio::time::Instant::now();
+                                if target_t > now {
+                                    tokio::time::sleep_until(target_t).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (_, sock) in &hard_entries {
+                    let _ = sock.set_ttl_v4(6);
+                    let warm = PunchFrame {
+                        kind: FrameKind::Ping,
+                        stage: 2,
+                        flags: 1,
+                        tx_id: tx,
+                        cand_id: 0,
+                        send_ts_ms: started.elapsed().as_millis() as u32,
+                    };
+                    tx += 1;
+                    let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
+                    let _ = sock.set_ttl_v4(64);
+                    for &dst in &target_addrs {
+                        for _ in 0..pkts_per_dst {
+                            let real = PunchFrame {
+                                kind: FrameKind::Ping,
+                                stage: 2,
+                                flags: 0,
+                                tx_id: tx,
+                                cand_id: 0,
+                                send_ts_ms: started.elapsed().as_millis() as u32,
+                            };
+                            tx += 1;
+                            let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                            paced_pkts += 1;
+                            if paced_pkts % 4 == 0 {
+                                let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                                let now = tokio::time::Instant::now();
+                                if target_t > now {
+                                    tokio::time::sleep_until(target_t).await;
+                                }
                             }
                         }
                     }
@@ -710,8 +762,20 @@ pub(super) fn launch_birthday_side(
             }
         }
         let crypto = crypto.clone();
-        // Smooth 2-pass pacing: Pass 1 sends 1 pkt/port at 2 ports/ms (2000 ports/sec <= 2000 pps)
-        // for 2x faster initial port discovery, followed by Pass 2 for loss tolerance.
+        // Smooth 2-pass pacing:
+        // - Normal (Cone -> SymHard): Pass 1 sends 1 pkt/port at 2 ports/ms (2000 pps) for fast discovery.
+        // - SymEasy -> SymHard (local_easy && remote_sym): each outbound probe advances our own SymEasy
+        //   NAT port by +delta, so pace 1 probe per ~(spray_sockets / 2) ms to stay in lock-step behind
+        //   SymHard's per-port socket fanout wave instead of burning past the predicted window in 100ms.
+        let sym_easy_lockstep_ms: Option<u64> = if local_easy && remote_sym {
+            Some(if is_sim {
+                2
+            } else {
+                (spray_sockets as u64 / 2).clamp(24, 60)
+            })
+        } else {
+            None
+        };
         tasks.push(tokio::spawn(async move {
             if start_after_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
@@ -732,7 +796,13 @@ pub(super) fn launch_birthday_side(
                     tx += 1;
                     let _ = sock.send_to(&frame.encode(&crypto), dst).await;
                     wave_idx += 1;
-                    if wave_idx % 2048 == 0 {
+                    if let Some(step_ms) = sym_easy_lockstep_ms {
+                        let target_t = pace_start + Duration::from_millis((wave_idx as u64) * step_ms);
+                        let now = tokio::time::Instant::now();
+                        if target_t > now {
+                            tokio::time::sleep_until(target_t).await;
+                        }
+                    } else if wave_idx % 2048 == 0 {
                         tokio::time::sleep(Duration::from_millis(if is_sim { 30 } else { 100 }))
                             .await;
                         pace_start = tokio::time::Instant::now();
@@ -934,7 +1004,7 @@ pub(super) fn build_hard_target_addrs(
     if remote_nat.v4_kind.is_easy_sym() {
         let anchor = target.port() as i32;
         let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 64);
-        let count = 192i32;
+        let count = 256i32;
         let mut addrs = Vec::with_capacity(count as usize);
         for k in 0..count {
             let p = match remote_nat.v4_kind {

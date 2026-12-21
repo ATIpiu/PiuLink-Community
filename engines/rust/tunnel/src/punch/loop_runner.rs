@@ -587,7 +587,7 @@ tokio::task::yield_now().await;
                         stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage2_wait_ms);
                     } else {
                         let peer_start_after = if !probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
-                            120u64
+                            if factory.is_simulated() { 120u64 } else { 280u64 }
                         } else {
                             15u64
                         };
