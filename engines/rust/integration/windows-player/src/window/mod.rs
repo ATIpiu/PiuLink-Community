@@ -87,7 +87,11 @@ fn show_picture(
     if let Some(handle) = gpu_ready {
         let source = (picture.width, picture.height);
         let serial = picture.serial;
-        handle.submit_frame(picture, source, serial);
+        if let Some(gpu) = picture.gpu_frame.clone() {
+            handle.submit_gpu_frame(gpu, picture, source, serial);
+        } else {
+            handle.submit_frame(picture, source, serial);
+        }
         if !controls.first_presented.load(Ordering::Acquire) {
             unsafe {
                 PostMessageW(window as HWND, NEW_FRAME, 0, 0);

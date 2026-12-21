@@ -210,11 +210,21 @@ impl State {
                 .prepare(area, overlays, self.enable_vsync, moved)
                 .is_ok();
             if prepared && (newly_created || self.presented.get() != picture.serial) {
-                surface.handle().submit_frame(
-                    Arc::clone(picture) as Arc<dyn piulink_windows_player::FrameBytes>,
-                    (picture.width, picture.height),
-                    picture.serial,
-                );
+                let fallback = Arc::clone(picture) as Arc<dyn piulink_windows_player::FrameBytes>;
+                if let Some(gpu) = picture.gpu_frame.clone() {
+                    surface.handle().submit_gpu_frame(
+                        gpu,
+                        fallback,
+                        (picture.width, picture.height),
+                        picture.serial,
+                    );
+                } else {
+                    surface.handle().submit_frame(
+                        fallback,
+                        (picture.width, picture.height),
+                        picture.serial,
+                    );
+                }
             }
             prepared
         });

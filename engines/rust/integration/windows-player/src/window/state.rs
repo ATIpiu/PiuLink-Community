@@ -15,7 +15,7 @@ use crate::{
     virtual_pad::VirtualPad,
 };
 use piulink_windows_player::{
-    FrameBytes, Input, Packed444Format, VideoColor, VideoSurface, VideoSurfaceHandle,
+    FrameBytes, GpuFrame, Input, Packed444Format, VideoColor, VideoSurface, VideoSurfaceHandle,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -229,6 +229,7 @@ pub(super) struct Picture {
     pub(super) height: u32,
     pub(super) serial: u64,
     pub(super) bytes: Vec<u8>,
+    pub(super) gpu_frame: Option<GpuFrame>,
     pub(super) format: PictureFormat,
     pub(super) bitmap: OnceLock<Bitmap>,
 }
