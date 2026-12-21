@@ -4,6 +4,7 @@
 //! GameStream HTTP/mTLS, pairing / device access, app list, WOL, and unified
 //! JSON-RPC dispatch for the thin Android shell.
 
+pub mod companion_term;
 pub mod device_access;
 pub mod discovery;
 pub mod gamestream;
@@ -292,6 +293,59 @@ impl AndroidAppEngine {
             "micStop" => {
                 let id = req_str(params, "sessionId")?;
                 microphone::stop_session(id);
+                Ok(json!({ "ok": true }))
+            }
+
+            "companionTermConnect" => {
+                let host = req_str(params, "host")?;
+                let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(48011) as u16;
+                let session_id = req_str(params, "sessionId")?;
+                let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
+                let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
+                let cert_b64 = req_str(params, "serverCertDerB64")?;
+                let cert_der = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    cert_b64,
+                )?;
+                let conn_id = companion_term::connect(
+                    host,
+                    port,
+                    session_id,
+                    cols,
+                    rows,
+                    &cert_der,
+                    &self.identity,
+                )?;
+                Ok(json!({ "connId": conn_id }))
+            }
+
+            "companionTermSend" => {
+                let conn_id = req_str(params, "connId")?;
+                let data_b64 = req_str(params, "dataB64")?;
+                let bytes = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    data_b64,
+                )?;
+                companion_term::send_input(conn_id, bytes)?;
+                Ok(json!({ "ok": true }))
+            }
+
+            "companionTermResize" => {
+                let conn_id = req_str(params, "connId")?;
+                let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
+                let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
+                companion_term::resize(conn_id, cols, rows)?;
+                Ok(json!({ "ok": true }))
+            }
+
+            "companionTermPoll" => {
+                let conn_id = req_str(params, "connId")?;
+                Ok(serde_json::to_value(companion_term::poll(conn_id))?)
+            }
+
+            "companionTermClose" => {
+                let conn_id = req_str(params, "connId")?;
+                companion_term::close(conn_id);
                 Ok(json!({ "ok": true }))
             }
 
