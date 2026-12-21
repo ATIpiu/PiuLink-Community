@@ -136,12 +136,12 @@
     "mapSha256": "20bde9e997c433958cba42e8ea79868e64dff3c1d381419420b349366b1c1965"
   },
   "linux-suite": {
-    "version": "0.2.12",
-    "tag": "linux-suite-0.2.12",
-    "name": "piulink-suite_0.2.12_amd64.deb",
-    "bytes": 3177124,
-    "sha256": "50f7315d3bb0c28b947f48c07ed62606e57910ce43ceeaa454af9b1c95c4ccbc",
-    "mapSha256": "6de7e04191dae386714f338a58a9535d846f5d0dd2cf9a876c2611a56a135f62"
+    "version": "0.2.13",
+    "tag": "linux-suite-0.2.13",
+    "name": "piulink-suite_0.2.13_amd64.deb",
+    "bytes": 3283720,
+    "sha256": "7f2c565e284442c7d5edd68a1f7c6e9d96d413dc3410e27788b87664e1fd8b2e",
+    "mapSha256": "9e9866be1d738991b55ec6268dc67ea87ee92220b8da5808efe79a7efdb6d851"
   },
   "win-assist": {
     "version": "0.1.0",
