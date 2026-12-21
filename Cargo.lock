@@ -3853,17 +3853,27 @@ name = "moonlight-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "getifs",
  "jni",
  "libc",
  "piulink-client-app",
  "piulink-client-core",
  "piulink-client-engine",
+ "piulink-matte-ui",
  "piulink-tunnel",
  "piulink-wire",
+ "rand 0.8.8",
+ "roxmltree",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2 0.6.5",
+ "ureq",
+ "uuid",
+ "x509-parser 0.18.1",
  "zeroize",
 ]
 

@@ -339,6 +339,164 @@ impl AndroidAppEngine {
                 }))
             }
 
+            "publicHttpsRequest" => {
+                let url = req_str(params, "url")?;
+                let http_method = params
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET");
+                let body_str = params.get("body").and_then(|v| v.as_str());
+                let content_type = params
+                    .get("contentType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("application/json");
+                let timeout_ms = params
+                    .get("timeoutMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(7000)
+                    .clamp(1000, 30000);
+                let follow_redirects = params
+                    .get("followRedirects")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let cfg = ureq::Agent::config_builder()
+                    .timeout_global(Some(Duration::from_millis(timeout_ms)))
+                    .max_redirects(if follow_redirects { 5 } else { 0 })
+                    .http_status_as_error(false)
+                    .build();
+                let agent = ureq::Agent::new_with_config(cfg);
+
+                let mut resp = if http_method.eq_ignore_ascii_case("POST") {
+                    agent
+                        .post(url)
+                        .header("Content-Type", content_type)
+                        .header("User-Agent", "PiuLink-Android-Rust")
+                        .send(body_str.unwrap_or(""))
+                        .map_err(|e| anyhow::anyhow!("public POST failed: {e}"))?
+                } else {
+                    agent
+                        .get(url)
+                        .header("Cache-Control", "no-cache")
+                        .header("User-Agent", "PiuLink-Android-Rust")
+                        .call()
+                        .map_err(|e| anyhow::anyhow!("public GET failed: {e}"))?
+                };
+                let status = resp.status().as_u16();
+                let date_header = resp
+                    .headers()
+                    .get("Date")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let body = resp
+                    .body_mut()
+                    .read_to_string()
+                    .unwrap_or_default();
+                Ok(json!({
+                    "status": status,
+                    "dateHeader": date_header,
+                    "body": body,
+                }))
+            }
+
+            "rawGameStreamBytes" => {
+                let scheme = params
+                    .get("scheme")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("https");
+                let host = req_str(params, "host")?;
+                let port = params
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(if scheme == "https" { 48984 } else { 48989 }) as u16;
+                let path = req_str(params, "path")?;
+                let server_cert = params
+                    .get("serverCertDerB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|b64| {
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
+                    });
+                let result = if scheme.eq_ignore_ascii_case("https") {
+                    gamestream::https_request(
+                        host,
+                        port,
+                        "GET",
+                        path,
+                        None,
+                        None,
+                        &self.identity,
+                        server_cert.as_deref(),
+                    )
+                    .map(|(st, body, _)| (st, body))
+                } else {
+                    gamestream::http_get(host, port, path)
+                };
+                match result {
+                    Ok((status, body)) => Ok(json!({
+                        "status": status,
+                        "bodyB64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &body),
+                    })),
+                    Err(e) => Ok(json!({
+                        "status": 0,
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+
+            "rawGameStreamRequest" => {
+                let scheme = params
+                    .get("scheme")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("http");
+                let host = req_str(params, "host")?;
+                let port = params
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(if scheme == "https" { 48984 } else { 48989 }) as u16;
+                let path = req_str(params, "path")?;
+                let server_cert = params
+                    .get("serverCertDerB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|b64| {
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
+                    });
+
+                let result = if scheme.eq_ignore_ascii_case("https") {
+                    gamestream::https_request(
+                        host,
+                        port,
+                        "GET",
+                        path,
+                        None,
+                        None,
+                        &self.identity,
+                        server_cert.as_deref(),
+                    )
+                    .map(|(st, body, _)| (st, body))
+                } else {
+                    gamestream::http_get(host, port, path)
+                };
+
+                match result {
+                    Ok((status, body)) => Ok(json!({
+                        "status": status,
+                        "body": String::from_utf8_lossy(&body),
+                    })),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let cert_mismatch = msg.contains("certificate fingerprint mismatch");
+                        Ok(json!({
+                            "status": 0,
+                            "error": msg,
+                            "certMismatch": cert_mismatch,
+                        }))
+                    }
+                }
+            }
+
             "companionHttpsRequest" => {
                 let host = req_str(params, "host")?;
                 let port = params
