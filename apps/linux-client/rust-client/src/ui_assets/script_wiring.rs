@@ -210,7 +210,13 @@ pub(super) fn render_script_wiring() -> String {
     }};
     if (resPresetEl) {{
       resPresetEl.addEventListener('change', () => {{
-        if (resPresetEl.value !== 'custom') {{
+        if (resPresetEl.value === 'match_client') {{
+          const dpr = Math.max(1, Number(window.devicePixelRatio || 1));
+          const sw = Math.max(320, Math.min(8192, Math.floor((window.screen.width * dpr) / 2) * 2));
+          const sh = Math.max(240, Math.min(8192, Math.floor((window.screen.height * dpr) / 2) * 2));
+          if (prefWEl) prefWEl.value = String(sw);
+          if (prefHEl) prefHEl.value = String(sh);
+        }} else if (resPresetEl.value !== 'custom') {{
           const [w, h] = resPresetEl.value.split('x');
           if (prefWEl) prefWEl.value = w;
           if (prefHEl) prefHEl.value = h;

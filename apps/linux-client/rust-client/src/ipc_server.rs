@@ -470,6 +470,43 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 "alive": alive,
             }))
         }
+        "hosts/rename" => {
+            let uuid = body["uuid"]
+                .as_str()
+                .or_else(|| body["id"].as_str())
+                .unwrap_or("")
+                .trim();
+            let name = body["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let remark = body["remark"].as_str().map(str::trim);
+            if uuid.is_empty() {
+                return Err(anyhow::anyhow!("missing host uuid"));
+            }
+            if name.is_none() && remark.is_none() {
+                return Err(anyhow::anyhow!("name or remark must be provided"));
+            }
+            let mut reg = load_registry(&state.paths)?;
+            let Some(entry) = reg.get_by_uuid_mut(uuid) else {
+                return Err(anyhow::anyhow!("host not found: {uuid}"));
+            };
+            if let Some(new_name) = name {
+                entry.name = new_name.chars().take(64).collect();
+            }
+            if let Some(new_remark) = remark {
+                entry.remark = if new_remark.is_empty() {
+                    None
+                } else {
+                    Some(new_remark.chars().take(64).collect())
+                };
+            }
+            let updated_name = entry.name.clone();
+            let updated_remark = entry.remark.clone();
+            save_registry(&state.paths, &reg)?;
+            Ok(json!({
+                "uuid": uuid,
+                "name": updated_name,
+                "remark": updated_remark,
+            }))
+        }
         "hosts/remove" => {
             let uuid = body["uuid"].as_str().unwrap_or("");
             let uuid_lower = uuid.to_ascii_lowercase();

@@ -251,6 +251,10 @@ pub(super) fn render_device_routes_modal(mut state: Signal<MatteUiState>) -> Ele
                     let rid = route.id;
                     let pid_act = profile_id.clone();
                     let pid_del = profile_id.clone();
+                    let pid_ren = profile_id.clone();
+                    let rename_active = state.read().route_rename_id == Some(rid);
+                    let rename_val = state.read().route_rename_label.clone();
+                    let initial_label = route.label.clone();
                     let kind = match route.kind {
                         RouteKind::Direct => "直连",
                         RouteKind::Invite => "邀请",
@@ -271,8 +275,56 @@ pub(super) fn render_device_routes_modal(mut state: Signal<MatteUiState>) -> Ele
                                     }
                                 }
                                 small { "{desc}" }
+                                if rename_active {
+                                    div { class: "p-inline-actions", style: "margin-top: 6px;",
+                                        input {
+                                            class: "p-field",
+                                            style: "width: 180px;",
+                                            placeholder: "输入新的线路名称",
+                                            value: "{rename_val}",
+                                            oninput: move |e| state.write().route_rename_label = e.value(),
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-primary",
+                                            disabled: route_busy,
+                                            onclick: move |_| {
+                                                let pid = pid_ren.clone();
+                                                let next_label = state.read().route_rename_label.trim().to_string();
+                                                spawn_route_op(state, move |cancel| {
+                                                    let next = routes::rename(&pid, rid, &next_label, cancel)?;
+                                                    Ok(RouteOpResult::Renamed { routes: next })
+                                                });
+                                            },
+                                            "保存"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary",
+                                            onclick: move |_| {
+                                                let mut s = state.write();
+                                                s.route_rename_id = None;
+                                                s.route_rename_label.clear();
+                                            },
+                                            "取消"
+                                        }
+                                    }
+                                }
                             }
                             div { class: "p-inline-actions",
+                                if !rename_active {
+                                    button {
+                                        r#type: "button",
+                                        class: "p-btn p-secondary",
+                                        disabled: route_busy,
+                                        onclick: move |_| {
+                                            let mut s = state.write();
+                                            s.route_rename_id = Some(rid);
+                                            s.route_rename_label = initial_label.clone();
+                                        },
+                                        "重命名"
+                                    }
+                                }
                                 if !route.active {
                                     button {
                                         r#type: "button",
@@ -397,10 +449,13 @@ pub(super) fn render_edit_device_modal(mut state: Signal<MatteUiState>) -> Eleme
                 onclick: move |_| {
                     let (name, addr) = {
                         let st = state.read();
-                        (st.edit_name_input.trim().to_string(), st.edit_addr_input.trim().to_string())
+                        (
+                            st.edit_name_input.trim().to_string(),
+                            st.edit_addr_input.trim().to_string(),
+                        )
                     };
-                    if name.is_empty() || addr.is_empty() {
-                        state.write().edit_error = "请填写名称和地址。".to_string();
+                    if name.is_empty() {
+                        state.write().edit_error = "请填写设备名称。".to_string();
                         return;
                     }
                     spawn_action(state, Action::Edit(target.clone(), name, addr), "正在保存设备修改…");

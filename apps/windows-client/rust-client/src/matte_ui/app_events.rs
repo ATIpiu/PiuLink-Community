@@ -488,6 +488,12 @@ pub(super) fn handle_ui_event(
                                         s.route_add_label.clear();
                                         "已添加备用线路".to_string()
                                     }
+                                    Ok(RouteOpResult::Renamed { routes }) => {
+                                        s.device_routes = routes;
+                                        s.route_rename_id = None;
+                                        s.route_rename_label.clear();
+                                        "线路名称已更新".to_string()
+                                    }
                                     Ok(RouteOpResult::FixedChanged { fixed }) => {
                                         s.device_routes_fixed = fixed;
                                         "线路模式已更新".to_string()

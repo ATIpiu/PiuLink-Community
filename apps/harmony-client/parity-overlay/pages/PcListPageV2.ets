@@ -800,7 +800,7 @@ struct PcListPageV2 {
                 onQuickStream: () => this.actions!.handleQuickStream(computer)
               })
             }
-          }, (computer: ObservableComputer) => computer.uuid)
+          }, (computer: ObservableComputer) => `${computer.uuid}:${this.remarkVersion}`)
         }
         .columnsTemplate(this.getGridColumns() === 3 ? '1fr 1fr 1fr' : '1fr 1fr')
         .columnsGap(AppSpacing.Medium)
@@ -830,7 +830,7 @@ struct PcListPageV2 {
                 onQuickStream: () => this.actions!.handleQuickStream(computer)
               })
             }
-          }, (computer: ObservableComputer) => computer.uuid)
+          }, (computer: ObservableComputer) => `${computer.uuid}:${this.remarkVersion}`)
         }
         .width('100%')
         .padding({ left: AppSpacing.Large, right: AppSpacing.Large })

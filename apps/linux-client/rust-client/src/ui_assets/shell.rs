@@ -166,6 +166,7 @@ pub(super) fn render_shell_html(
                     </div>
                     <div class="pl-srow-widget">
                       <select id="pref-res-preset" class="pl-select" aria-label="Resolution preset">
+                        <option value="match_client">跟随主控端（填满屏幕）</option>
                         <option value="custom">自定义</option>
                         <option value="1280x720">1280×720</option>
                         <option value="1920x1080">1920×1080</option>

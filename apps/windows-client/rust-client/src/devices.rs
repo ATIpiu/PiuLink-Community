@@ -722,9 +722,6 @@ pub(crate) fn edit(
             .map_err(|_| repository::MISSING.to_owned())?;
         let name = validate_name(name)?;
         let raw_address = address.trim();
-        if network::is_self_host_address(raw_address) {
-            return Err("不能连接本机作为远程主机。".into());
-        }
         Repository::local()?.mutate(cancelled, |profiles| {
             edit_profile(profiles, id, name, raw_address).map(Reply::Saved)
         })
@@ -746,34 +743,34 @@ fn edit_profile(
         .position(|profile| profile.id() == Some(id))
         .ok_or(repository::MISSING)?;
     let previous = profiles[index].device()?;
-    let previous_address = Endpoint::parse_persisted(&previous.address)?;
-    let endpoint = if raw_address
-        .trim()
-        .eq_ignore_ascii_case(previous.address.trim())
-    {
-        Endpoint::parse_persisted(&previous.address)?
+    let is_invite = profiles[index]
+        .string("inviteLink")
+        .is_some_and(|value| !value.trim().is_empty());
+    let address_unchanged = raw_address.is_empty() && is_invite
+        || raw_address.eq_ignore_ascii_case(previous.address.trim());
+    let (address, address_changed, host_changed) = if address_unchanged {
+        (previous.address.clone(), false, false)
     } else {
-        Endpoint::parse(raw_address)?
+        if network::is_self_host_address(raw_address) {
+            return Err("不能连接本机作为远程主机。".into());
+        }
+        let previous_address = Endpoint::parse_persisted(&previous.address)?;
+        let endpoint = Endpoint::parse(raw_address)?;
+        let next_address = endpoint.moonlight_target();
+        let changed = !previous_address
+            .moonlight_target()
+            .eq_ignore_ascii_case(&next_address);
+        let h_changed = !previous_address.host.eq_ignore_ascii_case(&endpoint.host);
+        (next_address, changed, h_changed)
     };
-    let address = endpoint.moonlight_target();
-    let address_changed = !previous_address
-        .moonlight_target()
-        .eq_ignore_ascii_case(&address);
     if address_changed {
-        if profiles[index]
-            .string("inviteLink")
-            .is_some_and(|value| !value.trim().is_empty())
-        {
+        if is_invite {
             return Err("邀请设备的地址由 PiuLink 更新。可在此修改设备名称。".into());
         }
         ensure_address_available(profiles, &address, Some(id))?;
         routes::record_address_edit(&mut profiles[index], &address)?;
     }
-    profiles[index].edit(
-        name,
-        &address,
-        !previous_address.host.eq_ignore_ascii_case(&endpoint.host),
-    );
+    profiles[index].edit(name, &address, host_changed);
     profiles[index].device()
 }
 
