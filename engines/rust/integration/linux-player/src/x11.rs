@@ -4,6 +4,7 @@ use crate::keymap::{
     PlayerHotkey, X11ButtonAction, BUTTON_ACTION_PRESS, BUTTON_ACTION_RELEASE, KEY_ACTION_DOWN,
     KEY_ACTION_UP,
 };
+use crate::yuv::{compute_video_viewport, normalize_pointer_to_viewport, VideoViewportRect};
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::ptr::{null, null_mut};
@@ -332,6 +333,8 @@ pub enum WindowEvent {
         y: i16,
         ref_w: i16,
         ref_h: i16,
+        win_x: i32,
+        win_y: i32,
     },
     MouseRelative {
         dx: i16,
@@ -354,6 +357,8 @@ pub struct X11Window {
     net_wm_state_fullscreen: c_ulong,
     width: usize,
     height: usize,
+    video_width: usize,
+    video_height: usize,
     fullscreen: bool,
     relative_mouse: bool,
     pointer_grabbed: bool,
@@ -451,6 +456,8 @@ impl X11Window {
             net_wm_state_fullscreen,
             width: w,
             height: h,
+            video_width: w,
+            video_height: h,
             fullscreen: false,
             relative_mouse: !desktop_mouse_mode,
             pointer_grabbed: false,
@@ -464,6 +471,17 @@ impl X11Window {
 
     pub fn size(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    pub fn set_video_size(&mut self, width: usize, height: usize) {
+        if width > 0 && height > 0 {
+            self.video_width = width;
+            self.video_height = height;
+        }
+    }
+
+    pub fn video_viewport(&self) -> VideoViewportRect {
+        compute_video_viewport(self.video_width, self.video_height, self.width, self.height)
     }
 
     pub fn is_fullscreen(&self) -> bool {
@@ -707,11 +725,19 @@ impl X11Window {
                             self.warp_to_center();
                         }
                     } else {
-                        let ref_w = self.width.min(i16::MAX as usize) as i16;
-                        let ref_h = self.height.min(i16::MAX as usize) as i16;
-                        let x = me.x.clamp(0, i32::from(ref_w).saturating_sub(1)) as i16;
-                        let y = me.y.clamp(0, i32::from(ref_h).saturating_sub(1)) as i16;
-                        out.push(WindowEvent::MouseAbsolute { x, y, ref_w, ref_h });
+                        let (x, y, ref_w, ref_h) = normalize_pointer_to_viewport(
+                            me.x,
+                            me.y,
+                            self.video_viewport(),
+                        );
+                        out.push(WindowEvent::MouseAbsolute {
+                            x,
+                            y,
+                            ref_w,
+                            ref_h,
+                            win_x: me.x,
+                            win_y: me.y,
+                        });
                     }
                 }
                 _ => {}

@@ -676,9 +676,11 @@ fn run_audio_stream(
                         std::ptr::null_mut()
                     };
 
+                    const MAX_CONSECUTIVE_PA_READ_ERRORS: u32 = 5;
                     let mut pa_handle = open_monitor();
                     let mut backoff = Duration::from_millis(500);
                     let mut next_retry = Instant::now() + backoff;
+                    let mut consecutive_read_errors: u32 = 0;
                     let mut buf = vec![0i16; pcm_len];
 
                     while !stop_flag.load(Ordering::Acquire) {
@@ -696,6 +698,7 @@ fn run_audio_stream(
                                 continue;
                             }
                             backoff = Duration::from_millis(500);
+                            consecutive_read_errors = 0;
                         }
 
                         let mut pa_err: c_int = 0;
@@ -708,6 +711,12 @@ fn run_audio_stream(
                             )
                         };
                         if rc < 0 {
+                            consecutive_read_errors = consecutive_read_errors.saturating_add(1);
+                            if consecutive_read_errors < MAX_CONSECUTIVE_PA_READ_ERRORS {
+                                std::thread::sleep(Duration::from_millis(10));
+                                continue;
+                            }
+                            consecutive_read_errors = 0;
                             unsafe {
                                 pa_free(pa_handle);
                             }
@@ -716,6 +725,7 @@ fn run_audio_stream(
                             next_retry = Instant::now() + backoff;
                             continue;
                         }
+                        consecutive_read_errors = 0;
                         if tx.send(buf.clone()).is_err() {
                             break;
                         }

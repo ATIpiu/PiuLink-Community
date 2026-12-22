@@ -765,6 +765,130 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
     }
 }
 
+fn sanitize_diag_token(raw: &str, fallback: &str) -> String {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    if sanitized.is_empty() {
+        fallback.to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn component_state_label(state: crate::models::ComponentState) -> &'static str {
+    match state {
+        crate::models::ComponentState::Ready => "ready",
+        crate::models::ComponentState::Missing => "missing",
+        crate::models::ComponentState::Stopped => "stopped",
+        crate::models::ComponentState::NeedsAttention => "needs_attention",
+        crate::models::ComponentState::Unknown => "unknown",
+    }
+}
+
+fn gpu_vendor_label(vendor: crate::models::GpuVendor) -> &'static str {
+    match vendor {
+        crate::models::GpuVendor::Nvidia => "nvidia",
+        crate::models::GpuVendor::Amd => "amd",
+        crate::models::GpuVendor::Intel => "intel",
+        crate::models::GpuVendor::Unknown => "unknown",
+    }
+}
+
+fn build_joint_diagnostics_payload(
+    now_sec: u64,
+    host_platform: &str,
+    correlation_id: &str,
+    client_platform: &str,
+    client_report_id: &str,
+    snapshot: &crate::models::HostSnapshot,
+) -> serde_json::Value {
+    let corr = sanitize_diag_token(correlation_id, "");
+    let client = sanitize_diag_token(client_platform, "unknown");
+    let report = sanitize_diag_token(client_report_id, &corr);
+    let arch = sanitize_diag_token(&snapshot.architecture, "unknown");
+    let engine_state = component_state_label(snapshot.sunshine.state);
+    let endpoint_state = snapshot
+        .sunshine_endpoint
+        .as_ref()
+        .map(|c| component_state_label(c.state))
+        .unwrap_or("unknown");
+    let display_state = snapshot
+        .display
+        .as_ref()
+        .map(|c| component_state_label(c.state))
+        .unwrap_or("unknown");
+    let display_code = snapshot
+        .display
+        .as_ref()
+        .and_then(|c| c.code.as_deref())
+        .map(|code| sanitize_diag_token(code, "none"))
+        .unwrap_or_else(|| "none".to_string());
+    let tailscale_state = component_state_label(snapshot.tailscale.state);
+    let firewall_state = snapshot
+        .firewall
+        .as_ref()
+        .map(|c| component_state_label(c.state))
+        .unwrap_or("unknown");
+    let gpu_vendors: Vec<&'static str> = snapshot
+        .gpus
+        .iter()
+        .map(|g| gpu_vendor_label(g.vendor))
+        .collect();
+    let gpu_vendors_str = if gpu_vendors.is_empty() {
+        "none".to_string()
+    } else {
+        gpu_vendors.join(",")
+    };
+    let health_level = if snapshot.sunshine.is_ready()
+        && snapshot
+            .display
+            .as_ref()
+            .map_or(true, crate::models::ComponentHealth::is_ready)
+    {
+        "info"
+    } else {
+        "warn"
+    };
+
+    serde_json::json!({
+        "schema": 1,
+        "platform": host_platform,
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": format!("joint-upload correlation={} client={} clientReport={}", corr, client, report),
+        "events": [
+            {
+                "time": now_sec,
+                "code": "diag.snapshot",
+                "level": "info",
+                "detail": format!("joint_upload correlation={} client={} client_report={}", corr, client, report),
+            },
+            {
+                "time": now_sec,
+                "code": "host.health",
+                "level": health_level,
+                "detail": format!(
+                    "arch={} engine={} endpoint={} display={} display_code={} tailscale={} firewall={} gpu_count={} gpu_vendors={} has_lan={} has_overlay={}",
+                    arch,
+                    engine_state,
+                    endpoint_state,
+                    display_state,
+                    display_code,
+                    tailscale_state,
+                    firewall_state,
+                    snapshot.gpus.len(),
+                    gpu_vendors_str,
+                    !snapshot.lan_addresses.is_empty(),
+                    snapshot.overlay_ready()
+                ),
+            },
+        ],
+    })
+}
+
 fn handle_joint_diagnostics_upload_route<S: Read + Write>(
     mut reader: BufReader<S>,
     content_length: usize,
@@ -789,23 +913,35 @@ fn handle_joint_diagnostics_upload_route<S: Read + Write>(
         Vec::new()
     };
     let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    let correlation_id = parsed
-        .get("correlationId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let client_platform = parsed
-        .get("clientPlatform")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let client_report_id = parsed
-        .get("clientReportId")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&correlation_id)
-        .to_string();
+    let correlation_id = sanitize_diag_token(
+        parsed
+            .get("correlationId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        "",
+    );
+    let client_platform = sanitize_diag_token(
+        parsed
+            .get("clientPlatform")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown"),
+        "unknown",
+    );
+    let client_report_id = sanitize_diag_token(
+        parsed
+            .get("clientReportId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&correlation_id),
+        &correlation_id,
+    );
 
+    let host_platform = if cfg!(target_os = "windows") {
+        "windows-host"
+    } else if cfg!(target_os = "macos") {
+        "macos-host"
+    } else {
+        "linux-host"
+    };
     let corr_bg = correlation_id.clone();
     std::thread::Builder::new()
         .name("piulink-host-joint-diag".into())
@@ -814,18 +950,15 @@ fn handle_joint_diagnostics_upload_route<S: Read + Write>(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let payload = serde_json::json!({
-                "schema": 1,
-                "platform": if cfg!(target_os = "windows") { "windows-host" } else if cfg!(target_os = "macos") { "macos-host" } else { "linux-host" },
-                "version": env!("CARGO_PKG_VERSION"),
-                "description": format!("joint-upload correlation={} client={} clientReport={}", corr_bg, client_platform, client_report_id),
-                "events": [{
-                    "time": now_sec,
-                    "code": "diag.snapshot",
-                    "level": "info",
-                    "detail": format!("joint_upload correlation={} client={} client_report={}", corr_bg, client_platform, client_report_id),
-                }],
-            })
+            let snapshot = crate::diagnostics::HostDiagnosticsService::default().check();
+            let payload = build_joint_diagnostics_payload(
+                now_sec,
+                host_platform,
+                &corr_bg,
+                &client_platform,
+                &client_report_id,
+                &snapshot,
+            )
             .to_string();
             let cfg = ureq::Agent::config_builder()
                 .timeout_global(Some(std::time::Duration::from_secs(10)))
@@ -847,9 +980,100 @@ fn handle_joint_diagnostics_upload_route<S: Read + Write>(
             "ok": true,
             "accepted": true,
             "correlationId": correlation_id,
-            "hostPlatform": if cfg!(target_os = "windows") { "windows-host" } else if cfg!(target_os = "macos") { "macos-host" } else { "linux-host" },
+            "hostPlatform": host_platform,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ComponentHealth, ComponentState, GpuInfo, HostSnapshot};
+
+    #[test]
+    fn sanitize_diag_token_enforces_allowlist_and_length() {
+        assert_eq!(sanitize_diag_token("  req_01.a-Z  ", "fb"), "req_01.a-Z");
+        assert_eq!(
+            sanitize_diag_token("id/1?token=secret\r\nX: y", "fb"),
+            "id1tokensecretXy"
+        );
+        assert_eq!(sanitize_diag_token("   ///  ", "unknown"), "unknown");
+        let long = "a".repeat(120);
+        assert_eq!(sanitize_diag_token(&long, "fb").len(), 64);
+    }
+
+    #[test]
+    fn build_joint_diagnostics_payload_sanitizes_and_omits_secrets() {
+        let snapshot = HostSnapshot {
+            checked_at: "2026-01-01T00:00:00Z".to_string(),
+            device_name: "SECRET-USER-PC".to_string(),
+            windows_version: "windows (x86_64)".to_string(),
+            architecture: "x86_64".to_string(),
+            gpus: vec![GpuInfo::classify("NVIDIA GeForce RTX 4090")],
+            tailscale: ComponentHealth::new("Tailscale", ComponentState::Stopped, "down", None),
+            sunshine: ComponentHealth::new(
+                "Streaming Engine",
+                ComponentState::Ready,
+                "running",
+                Some("Config: C:\\Users\\secret\\piulink.conf".to_string()),
+            ),
+            tailscale_ip: Some("100.64.1.2".to_string()),
+            sunshine_endpoint: Some(ComponentHealth::new(
+                "HTTP Discovery",
+                ComponentState::Ready,
+                "ok",
+                None,
+            )),
+            firewall: Some(ComponentHealth::new(
+                "Firewall",
+                ComponentState::Ready,
+                "ok",
+                None,
+            )),
+            display: Some(
+                ComponentHealth::new(
+                    "Display",
+                    ComponentState::NeedsAttention,
+                    "no display",
+                    None,
+                )
+                .with_code("DISPLAY_NOT_READY"),
+            ),
+            lan_addresses: vec!["192.168.1.55".to_string()],
+        };
+
+        let payload = build_joint_diagnostics_payload(
+            1700000000,
+            "windows-host",
+            "corr-1\nBearer secret",
+            "win/client",
+            "rep 99",
+            &snapshot,
+        );
+        let serialized = payload.to_string();
+
+        assert!(payload["description"]
+            .as_str()
+            .unwrap()
+            .contains("correlation=corr-1Bearersecret"));
+        let events = payload["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["code"], "host.health");
+        assert_eq!(events[1]["level"], "warn");
+        let detail = events[1]["detail"].as_str().unwrap();
+        assert!(detail.contains("engine=ready"));
+        assert!(detail.contains("display=needs_attention"));
+        assert!(detail.contains("display_code=DISPLAY_NOT_READY"));
+        assert!(detail.contains("tailscale=stopped"));
+        assert!(detail.contains("gpu_count=1"));
+        assert!(detail.contains("gpu_vendors=nvidia"));
+        assert!(detail.contains("has_lan=true"));
+        assert!(!serialized.contains("SECRET-USER-PC"));
+        assert!(!serialized.contains("192.168.1.55"));
+        assert!(!serialized.contains("100.64.1.2"));
+        assert!(!serialized.contains("C:\\Users\\secret"));
+        assert!(!serialized.contains("RTX 4090"));
+    }
 }
 
 impl CompanionContext {

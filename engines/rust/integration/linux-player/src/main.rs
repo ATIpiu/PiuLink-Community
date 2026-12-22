@@ -525,13 +525,20 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::send_mouse_button(action, button);
                         }
                     }
-                    WindowEvent::MouseAbsolute { x, y, ref_w, ref_h } => {
+                    WindowEvent::MouseAbsolute {
+                        x,
+                        y,
+                        ref_w,
+                        ref_h,
+                        win_x,
+                        win_y,
+                    } => {
                         let (win_w, win_h) = win.size();
                         bar_hovered = is_in_floating_bar_hot_zone(
                             win_w,
                             win_h,
-                            i32::from(x),
-                            i32::from(y),
+                            win_x,
+                            win_y,
                             show_bar,
                             is_fs,
                             show_guide,
@@ -540,8 +547,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         hovered_action = hit_test_floating_bar(
                             win_w,
                             win_h,
-                            i32::from(x),
-                            i32::from(y),
+                            win_x,
+                            win_y,
                             is_fs,
                             active_bar,
                             show_guide,
@@ -574,13 +581,14 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
         // Present latest decoded video frame
         let mut presented = false;
-        if let (Some(ref win), Some(ref rx)) = (&window, &frame_rx) {
+        if let (Some(ref mut win), Some(ref rx)) = (&mut window, &frame_rx) {
             let mut latest: Option<DecodedFrame> = None;
             while let Ok(f) = rx.try_recv() {
                 latest = Some(f);
             }
             if let Some(mut frame) = latest {
                 presented = true;
+                win.set_video_size(frame.width, frame.height);
                 let (win_w, win_h) = win.size();
                 if frame.width == win_w && frame.height == win_h {
                     if hud_mode.is_visible() {

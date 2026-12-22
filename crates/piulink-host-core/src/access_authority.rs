@@ -516,6 +516,9 @@ impl DeviceAccessAuthority {
         self.state.password_salt = Some(salt);
         self.state.password_hash = Some(hash);
         self.session_password = Some(new_pwd);
+        for dev in &mut self.state.devices {
+            dev.trusted = false;
+        }
         self.persist()
     }
 
@@ -536,6 +539,9 @@ impl DeviceAccessAuthority {
         self.state.password_salt = Some(salt);
         self.state.password_hash = Some(hash);
         self.session_password = Some(new_pwd);
+        for dev in &mut self.state.devices {
+            dev.trusted = false;
+        }
         self.persist()
     }
 
@@ -1567,6 +1573,41 @@ mod tests {
         let named = state_after["root"]["named_devices"].as_array().unwrap();
         assert_eq!(named.len(), 1);
         assert_eq!(named[0]["uuid"], "dev-b");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn password_change_revokes_trusted_devices() {
+        let is_trusted = |auth: &DeviceAccessAuthority, fp: &str| {
+            auth.devices().iter().any(|d| d.fingerprint == fp && d.trusted)
+        };
+        let path = temp_path("pwd-revoke-trust");
+        let dir = path.parent().unwrap();
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+        auth.set_password(None, "InitialPass99").unwrap();
+
+        let fp_a = "A".repeat(64);
+        let fp_b = "B".repeat(64);
+        auth.register_device(&fp_a, "Device A", true).unwrap();
+        auth.register_device(&fp_b, "Device B", false).unwrap();
+        assert!(is_trusted(&auth, &fp_a));
+        assert!(!is_trusted(&auth, &fp_b));
+
+        // Changing password via set_password revokes previously trusted devices.
+        auth.set_password(Some("InitialPass99"), "RotatedPass99").unwrap();
+        assert!(!is_trusted(&auth, &fp_a));
+        assert!(!is_trusted(&auth, &fp_b));
+        let reloaded = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert!(!is_trusted(&reloaded, &fp_a));
+
+        // Re-trusting and resetting via set_password_local also revokes trust.
+        auth.trust_device(&fp_a, true).unwrap();
+        assert!(is_trusted(&auth, &fp_a));
+        auth.set_password_local("LocalResetPass99").unwrap();
+        assert!(!is_trusted(&auth, &fp_a));
+        let reloaded2 = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert!(!is_trusted(&reloaded2, &fp_a));
 
         let _ = fs::remove_dir_all(dir);
     }

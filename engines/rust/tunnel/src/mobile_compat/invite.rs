@@ -355,19 +355,19 @@ pub fn start_invite(
             ordered.push(candidate);
         }
     }
+    let mut id_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut id_bytes);
+    let request_id = hex_lower(&id_bytes);
+    let wrapped = host_pub
+        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
+        .map_err(|_| "encrypt session key failed".to_string())?;
+    let wrapped_b64 = STANDARD.encode(&wrapped);
     let mut best_open_err: Option<(u8, String)> = None;
     let mut open_hit = None;
     for candidate in ordered {
         let mut local_clock = server_clock;
         for clock_attempt in 0..2 {
-            let mut id_bytes = [0u8; 16];
-            OsRng.fill_bytes(&mut id_bytes);
-            let wrapped = host_pub
-                .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
-                .map_err(|_| "encrypt session key failed".to_string())?;
-            let request_id = hex_lower(&id_bytes);
             let now = anchored_unix_secs(local_clock)?;
-            let wrapped_b64 = STANDARD.encode(&wrapped);
             let digest = Sha256::digest(
                 format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
             );
@@ -391,7 +391,7 @@ pub fn start_invite(
                 .send(offer.as_slice())
             {
                 Ok(resp) if resp.status().is_success() => {
-                    open_hit = Some((candidate.clone(), request_id, resp));
+                    open_hit = Some((candidate.clone(), request_id.clone(), resp));
                     break;
                 }
                 Ok(resp) => {

@@ -176,6 +176,64 @@ pub fn yuv420p10le_to_bgrx(
     }
 }
 
+/// Rendered video rectangle inside a destination window after aspect-preserving fit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VideoViewportRect {
+    pub off_x: usize,
+    pub off_y: usize,
+    pub fit_w: usize,
+    pub fit_h: usize,
+}
+
+/// Computes the aspect-preserving fitted video rectangle `(off_x, off_y, fit_w, fit_h)`
+/// for placing a `src_w x src_h` frame inside a `dst_w x dst_h` window.
+pub fn compute_video_viewport(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> VideoViewportRect {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return VideoViewportRect {
+            off_x: 0,
+            off_y: 0,
+            fit_w: dst_w,
+            fit_h: dst_h,
+        };
+    }
+    let (fit_w, fit_h) = if src_w.saturating_mul(dst_h) >= dst_w.saturating_mul(src_h) {
+        let fh = (dst_w.saturating_mul(src_h) / src_w).max(1);
+        (dst_w, fh.min(dst_h))
+    } else {
+        let fw = (dst_h.saturating_mul(src_w) / src_h).max(1);
+        (fw.min(dst_w), dst_h)
+    };
+    VideoViewportRect {
+        off_x: (dst_w - fit_w) / 2,
+        off_y: (dst_h - fit_h) / 2,
+        fit_w,
+        fit_h,
+    }
+}
+
+/// Normalizes a window-space pointer coordinate against the actual rendered video rect,
+/// subtracting letterbox/pillarbox offsets and clamping to `[0, fit_w - 1] x [0, fit_h - 1]`.
+pub fn normalize_pointer_to_viewport(
+    win_x: i32,
+    win_y: i32,
+    viewport: VideoViewportRect,
+) -> (i16, i16, i16, i16) {
+    let ref_w = viewport.fit_w.clamp(1, i16::MAX as usize) as i16;
+    let ref_h = viewport.fit_h.clamp(1, i16::MAX as usize) as i16;
+    let x = win_x
+        .saturating_sub(viewport.off_x as i32)
+        .clamp(0, i32::from(ref_w).saturating_sub(1)) as i16;
+    let y = win_y
+        .saturating_sub(viewport.off_y as i32)
+        .clamp(0, i32::from(ref_h).saturating_sub(1)) as i16;
+    (x, y, ref_w, ref_h)
+}
+
 /// Fast nearest-neighbor BGRX32 scaler for window resize / aspect-preserving fit.
 pub fn scale_bgrx_nearest(
     src: &[u8],
@@ -196,15 +254,11 @@ pub fn scale_bgrx_nearest(
     }
     out.fill(0);
     out.resize(dst_w * dst_h * 4, 0);
-    let (fit_w, fit_h) = if src_w * dst_h >= dst_w * src_h {
-        let fh = (dst_w * src_h / src_w).max(1);
-        (dst_w, fh.min(dst_h))
-    } else {
-        let fw = (dst_h * src_w / src_h).max(1);
-        (fw.min(dst_w), dst_h)
-    };
-    let off_x = (dst_w - fit_w) / 2;
-    let off_y = (dst_h - fit_h) / 2;
+    let vp = compute_video_viewport(src_w, src_h, dst_w, dst_h);
+    let fit_w = vp.fit_w;
+    let fit_h = vp.fit_h;
+    let off_x = vp.off_x;
+    let off_y = vp.off_y;
     for dy in 0..fit_h {
         let sy = dy * src_h / fit_h;
         let src_row = &src[sy * src_w * 4..(sy + 1) * src_w * 4];
@@ -843,5 +897,57 @@ mod tests {
             Some(FloatingBarAction::ToggleFullscreen),
         );
         assert!(buf.iter().any(|&b| b > 0));
+    }
+
+    #[test]
+    fn normalizes_pointer_with_letterbox_and_pillarbox_offsets() {
+        // 16:9 stream (1920x1080) inside 16:10 window (1920x1200) -> 60px top/bottom letterbox
+        let letterbox = compute_video_viewport(1920, 1080, 1920, 1200);
+        assert_eq!(
+            letterbox,
+            VideoViewportRect {
+                off_x: 0,
+                off_y: 60,
+                fit_w: 1920,
+                fit_h: 1080,
+            }
+        );
+        // Click in top black bar clamps to y=0
+        assert_eq!(
+            normalize_pointer_to_viewport(960, 10, letterbox),
+            (960, 0, 1920, 1080)
+        );
+        // Click at top-left of rendered video maps to (0, 0)
+        assert_eq!(
+            normalize_pointer_to_viewport(0, 60, letterbox),
+            (0, 0, 1920, 1080)
+        );
+        // Click at center of window maps to center of video
+        assert_eq!(
+            normalize_pointer_to_viewport(960, 600, letterbox),
+            (960, 540, 1920, 1080)
+        );
+
+        // 16:9 stream (1920x1080) inside ultrawide 21:9 window (2560x1080) -> 320px left/right pillarbox
+        let pillarbox = compute_video_viewport(1920, 1080, 2560, 1080);
+        assert_eq!(
+            pillarbox,
+            VideoViewportRect {
+                off_x: 320,
+                off_y: 0,
+                fit_w: 1920,
+                fit_h: 1080,
+            }
+        );
+        // Click inside left black bar clamps to x=0
+        assert_eq!(
+            normalize_pointer_to_viewport(100, 540, pillarbox),
+            (0, 540, 1920, 1080)
+        );
+        // Click at right edge of rendered video maps to (1919, 540)
+        assert_eq!(
+            normalize_pointer_to_viewport(2239, 540, pillarbox),
+            (1919, 540, 1920, 1080)
+        );
     }
 }
