@@ -283,6 +283,11 @@ pub(super) fn is_virtual_display_descriptor(adapter: &str, monitor: &str, device
         "spacedesk",
         "sudoscreen",
         "gameviewer",
+        "microsoft remote display",
+        "rdpudd",
+        "microsoft basic display",
+        "basic display adapter",
+        "基本显示适配器",
     ]
     .iter()
     .any(|kw| combined.contains(kw))
@@ -476,4 +481,36 @@ fn enumerate_windows_displays() -> Vec<CompanionDisplay> {
     }
 
     displays
+}
+
+#[cfg(test)]
+mod virtual_display_descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn remote_and_basic_display_adapters_are_not_treated_as_physical() {
+        assert!(is_virtual_display_descriptor(
+            "Microsoft Remote Display Adapter",
+            "Generic Non-PnP Monitor",
+            "RDPUDD\\0000"
+        ));
+        assert!(is_virtual_display_descriptor(
+            "Microsoft 基本显示适配器",
+            "",
+            ""
+        ));
+        assert!(is_virtual_display_descriptor(
+            "Microsoft Basic Display Adapter",
+            "",
+            ""
+        ));
+        assert!(!is_virtual_display_descriptor(
+            "NVIDIA GeForce RTX 3060 Ti",
+            "Generic PnP Monitor",
+            "MONITOR\\DELA123"
+        ));
+        assert!(!is_host_display_ready(false, false));
+        assert!(is_host_display_ready(false, true));
+        assert!(is_host_display_ready(true, false));
+    }
 }
