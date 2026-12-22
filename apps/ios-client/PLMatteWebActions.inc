@@ -105,6 +105,7 @@
         @"saveMeteredData": @(saveMeteredData),
         @"disableWarnings": @(disableWarnings),
         @"perfOverlay": @(prefs.statsOverlay),
+        @"hudMode": ([defaults stringForKey:@"PiuLink.HudMode"] ?: (prefs.statsOverlay ? @"simple" : @"off")),
         @"theme": theme,
         @"transparent": @(!PLMatteSolid()),
         @"reducedMotion": @(PLMatteReducedMotion()),
@@ -262,7 +263,15 @@
     else if ([key isEqualToString:@"checkbox_enable_sops"]) prefs.optimizeGames = flag;
     else if ([key isEqualToString:@"checkbox_enable_hdr"]) prefs.enableHdr = flag;
     else if ([key isEqualToString:@"checkbox_frame_pacing"]) prefs.useFramePacing = flag;
-    else if ([key isEqualToString:@"checkbox_enable_perf_overlay"]) prefs.statsOverlay = flag;
+    else if ([key isEqualToString:@"checkbox_enable_perf_overlay"]) {
+        prefs.statsOverlay = flag;
+        [defaults setObject:(flag ? @"simple" : @"off") forKey:@"PiuLink.HudMode"];
+    } else if ([key isEqualToString:@"list_hud_mode"]) {
+        NSString *mode = ([stringValue isEqualToString:@"detailed"] || [stringValue isEqualToString:@"simple"])
+            ? stringValue : @"off";
+        [defaults setObject:mode forKey:@"PiuLink.HudMode"];
+        prefs.statsOverlay = ![mode isEqualToString:@"off"];
+    }
     else return;
 
     [data saveSettingsWithBitrate:prefs.bitrate.integerValue framerate:prefs.framerate.integerValue

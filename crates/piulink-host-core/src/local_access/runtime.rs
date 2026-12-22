@@ -273,19 +273,34 @@ impl HostRuntimeState {
         );
 
         let host_port = self.config.get_configured_http_port();
-        let (stream_service_running, stream_service_state, stream_port_listening) =
+        let (stream_service_running, stream_service_state, stream_port_listening, stream_engine_issue) =
             if self.allow_shell_launch {
                 let snap = crate::service_control::guardian_check();
-                let port_listening = crate::service_control::is_loopback_port_listening(host_port);
+                let expected_host_id = self.config.read_host_unique_id();
+                let probe = crate::service_control::probe_local_stream_engine(
+                    host_port,
+                    expected_host_id.as_deref(),
+                );
+                let issue = probe.conflict_detail.or_else(|| {
+                    if snap.installed
+                        && snap.state == crate::service_control::ServiceRunState::Running
+                        && !probe.verified
+                        && !probe.worker_process_running
+                    {
+                        Some("串流引擎进程 piulink-stream-host.exe 未启动".to_string())
+                    } else {
+                        None
+                    }
+                });
                 if snap.installed {
                     let running = snap.state == crate::service_control::ServiceRunState::Running;
                     let label = format!("{:?}", snap.state);
-                    (running, Some(label), port_listening)
+                    (running, Some(label), probe.verified, issue)
                 } else {
-                    (false, Some("NotInstalled".to_string()), port_listening)
+                    (false, Some("NotInstalled".to_string()), probe.verified, issue)
                 }
             } else {
-                (true, None, true)
+                (true, None, true, None)
             };
         let service_stopped = !stream_service_running
             && stream_service_state.as_deref() == Some("Stopped");
@@ -341,6 +356,7 @@ impl HostRuntimeState {
             stream_service_running,
             stream_service_state,
             stream_port_listening,
+            stream_engine_issue,
             service_stopped,
             active_stream_count: self.active_stream_count,
             companion_listening: self.companion_listening,

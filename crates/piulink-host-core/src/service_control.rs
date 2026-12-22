@@ -170,13 +170,244 @@ pub fn set_service_start_type_with_fallback(service_name: &str, auto: bool) -> R
     }
 }
 
-/// Evaluates whether the PiuLink streaming service is healthy or needs attention.
+/// Evaluates whether the PiuLink streaming service (`PiuLinkRustStream`) is installed and running.
+/// Never falls back to `SunshineService` so standalone Sunshine installations cannot mask a missing
+/// or stopped PiuLink service.
 pub fn guardian_check() -> ServiceStatusSnapshot {
-    let rust_svc = query_service_status(RUST_STREAM_SERVICE_NAME);
-    if rust_svc.installed {
-        return rust_svc;
+    query_service_status(RUST_STREAM_SERVICE_NAME)
+}
+
+/// Returns `true` when a standalone third-party `SunshineService` (whose `ImagePath` does not point
+/// into `PiuLink Host`) is registered in the Windows Service Control Manager.
+pub fn is_external_sunshine_service_installed() -> bool {
+    #[cfg(windows)]
+    {
+        read_service_image_path(LEGACY_SUNSHINE_SERVICE_NAME)
+            .is_some_and(|path| is_external_sunshine_image_path(&path))
     }
-    query_service_status(LEGACY_SUNSHINE_SERVICE_NAME)
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_external_sunshine_image_path(image_path: &str) -> bool {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.contains("piulink host") && !lower.contains("piulink-stream-service")
+}
+
+/// Verified health probe result for the local PiuLink streaming engine (`piulink-stream-host.exe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEngineProbe {
+    /// True ONLY when `127.0.0.1:<port>` responds to `GET /serverinfo` with HTTP 200
+    /// and proves it is this PiuLink host (not Sunshine, another app, or a hung socket).
+    pub verified: bool,
+    /// True when a raw TCP handshake to `127.0.0.1:<port>` succeeded.
+    pub tcp_open: bool,
+    /// True when at least one `piulink-stream-host.exe` process is currently running.
+    pub worker_process_running: bool,
+    /// PID of the process listening on `port`, if determinable.
+    pub listener_pid: Option<u32>,
+    /// Executable name of the process listening on `port`, if determinable.
+    pub listener_process: Option<String>,
+    /// Human-readable diagnostic detail when the port is occupied by another process,
+    /// unresponsive, or belongs to a non-matching host.
+    pub conflict_detail: Option<String>,
+}
+
+/// Performs an end-to-end verification of the local PiuLink streaming engine on `127.0.0.1:<port>`:
+/// 1. Checks process table for `piulink-stream-host.exe` and identifies the TCP listener owner PID.
+/// 2. Connects to `127.0.0.1:<port>` and issues `GET /serverinfo`.
+/// 3. Verifies HTTP 200, PiuLink markers (`<piulink_control>1</piulink_control>`), and optional `uniqueid`.
+pub fn probe_local_stream_engine(port: u16, expected_host_id: Option<&str>) -> LocalEngineProbe {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    if port == 0 {
+        return LocalEngineProbe {
+            verified: false,
+            tcp_open: false,
+            worker_process_running: false,
+            listener_pid: None,
+            listener_process: None,
+            conflict_detail: None,
+        };
+    }
+
+    #[cfg(windows)]
+    let (worker_process_running, listener_pid, listener_process) = {
+        let proc_map = snapshot_process_map();
+        let worker_running = proc_map
+            .values()
+            .any(|name| name.eq_ignore_ascii_case("piulink-stream-host.exe"));
+        let pid = find_tcp_listener_pid(port);
+        let owner = pid.and_then(|p| proc_map.get(&p).cloned());
+        (worker_running, pid, owner)
+    };
+    #[cfg(not(windows))]
+    let (worker_process_running, listener_pid, listener_process): (bool, Option<u32>, Option<String>) =
+        (true, None, None);
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(220)) {
+        Ok(s) => s,
+        Err(_) => {
+            return LocalEngineProbe {
+                verified: false,
+                tcp_open: false,
+                worker_process_running,
+                listener_pid,
+                listener_process,
+                conflict_detail: None,
+            };
+        }
+    };
+
+    // If we know the exact process holding this listening port and it is NOT PiuLink, report immediately.
+    if let Some(ref owner) = listener_process {
+        if !is_piulink_engine_process_name(owner) {
+            let detail = match listener_pid {
+                Some(pid) => format!("端口 {port} 正被 {owner} (PID {pid}) 占用"),
+                None => format!("端口 {port} 正被 {owner} 占用"),
+            };
+            return LocalEngineProbe {
+                verified: false,
+                tcp_open: true,
+                worker_process_running,
+                listener_pid,
+                listener_process,
+                conflict_detail: Some(detail),
+            };
+        }
+    }
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "GET /serverinfo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return LocalEngineProbe {
+            verified: false,
+            tcp_open: true,
+            worker_process_running,
+            listener_pid,
+            listener_process,
+            conflict_detail: Some(format!("端口 {port} 虽已监听但写入探活请求失败")),
+        };
+    }
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    while buf.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(7).any(|w| w == b"</root>") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let resp = String::from_utf8_lossy(&buf);
+    match verify_piulink_serverinfo_response(&resp, expected_host_id, port) {
+        Ok(()) => {
+            #[cfg(windows)]
+            if listener_process.is_none() && !worker_process_running {
+                return LocalEngineProbe {
+                    verified: false,
+                    tcp_open: true,
+                    worker_process_running: false,
+                    listener_pid,
+                    listener_process,
+                    conflict_detail: Some("未检测到 piulink-stream-host.exe 进程运行".to_string()),
+                };
+            }
+            LocalEngineProbe {
+                verified: true,
+                tcp_open: true,
+                worker_process_running,
+                listener_pid,
+                listener_process,
+                conflict_detail: None,
+            }
+        }
+        Err(reason) => {
+            let detail = match (&listener_process, listener_pid) {
+                (Some(owner), Some(pid)) => format!("{reason}（监听进程：{owner}，PID {pid}）"),
+                (Some(owner), None) => format!("{reason}（监听进程：{owner}）"),
+                _ => reason,
+            };
+            LocalEngineProbe {
+                verified: false,
+                tcp_open: true,
+                worker_process_running,
+                listener_pid,
+                listener_process,
+                conflict_detail: Some(detail),
+            }
+        }
+    }
+}
+
+fn is_piulink_engine_process_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("piulink-stream-host.exe")
+        || name.eq_ignore_ascii_case("piulink.engine.exe")
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim())
+}
+
+fn verify_piulink_serverinfo_response(
+    resp: &str,
+    expected_host_id: Option<&str>,
+    port: u16,
+) -> std::result::Result<(), String> {
+    let Some(status_line) = resp.lines().next() else {
+        return Err(format!("端口 {port} 虽已监听但串流引擎无响应"));
+    };
+    let mut parts = status_line.split_whitespace();
+    let proto_ok = parts
+        .next()
+        .is_some_and(|p| p == "HTTP/1.0" || p == "HTTP/1.1");
+    let status_ok = parts.next() == Some("200");
+    if !(proto_ok && status_ok) {
+        return Err(format!("端口 {port} 返回非正常 HTTP 状态（非 PiuLink 引擎或已异常）"));
+    }
+
+    let is_piulink_marker = resp.contains("<piulink_control>1</piulink_control>")
+        || resp.contains("<PiuLinkDeviceAccess>");
+    if !is_piulink_marker {
+        if resp.contains("<root") && resp.contains("<uniqueid>") {
+            return Err(format!(
+                "端口 {port} 响应来自 Sunshine 或其他兼容服务，而非 PiuLink 串流引擎"
+            ));
+        }
+        return Err(format!("端口 {port} 被其他 HTTP 服务占用，非 PiuLink 串流引擎"));
+    }
+
+    if let Some(expected) = expected_host_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(actual) = extract_xml_tag(resp, "uniqueid") {
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "端口 {port} 响应的主机标识与本机配置不一致（可能存在旧残留进程）"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks whether a local TCP listener is accepting connections on `127.0.0.1:<port>`.
@@ -771,6 +1002,180 @@ fn stop_windows_service(service_name: &str) -> Result<ServiceStatusSnapshot> {
     Ok(query_windows_service_status(service_name))
 }
 
+#[cfg(windows)]
+fn read_service_image_path(service_name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let subkey = to_wide_null(&format!(
+        r"SYSTEM\CurrentControlSet\Services\{service_name}"
+    ));
+    let val_name = to_wide_null("ImagePath");
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != 0
+        {
+            return None;
+        }
+        let mut reg_type: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if rc != 0 || size < 2 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf: Vec<u16> = vec![0; (size as usize + 1) / 2];
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+#[cfg(windows)]
+fn snapshot_process_map() -> std::collections::HashMap<u32, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut map = std::collections::HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return map;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if !name.is_empty() {
+                    map.insert(entry.th32ProcessID, name);
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+#[cfg(windows)]
+fn find_tcp_listener_pid(port: u16) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    // Check IPv4 listeners first.
+    unsafe {
+        let mut size: u32 = 0;
+        let rc = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if rc == ERROR_INSUFFICIENT_BUFFER && size > 0 {
+            let mut buf = vec![0u8; size as usize];
+            if GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut size,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            ) == NO_ERROR
+            {
+                let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                let count = table.dwNumEntries as usize;
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                for row in rows {
+                    let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                    if local_port == port && row.dwOwningPid != 0 {
+                        return Some(row.dwOwningPid);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to IPv6 / dual-stack listeners.
+    unsafe {
+        let mut size: u32 = 0;
+        let rc = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if rc == ERROR_INSUFFICIENT_BUFFER && size > 0 {
+            let mut buf = vec![0u8; size as usize];
+            if GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut size,
+                0,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            ) == NO_ERROR
+            {
+                let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                let count = table.dwNumEntries as usize;
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                for row in rows {
+                    let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                    if local_port == port && row.dwOwningPid != 0 {
+                        return Some(row.dwOwningPid);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,5 +1269,39 @@ mod tests {
         assert_eq!(res, 42);
         assert!(!killed);
         assert!(!waited);
+    }
+
+    #[test]
+    fn verify_serverinfo_accepts_piulink_and_rejects_sunshine_or_mismatch() {
+        let piulink_ok = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n\
+            <root status_code=\"200\"><hostname>PC</hostname><uniqueid>abc-123</uniqueid>\
+            <PiuLinkDeviceAccess>1</PiuLinkDeviceAccess><piulink_control>1</piulink_control></root>";
+        assert!(verify_piulink_serverinfo_response(piulink_ok, Some("ABC-123"), 48989).is_ok());
+        assert!(verify_piulink_serverinfo_response(piulink_ok, None, 48989).is_ok());
+
+        // Mismatched host uniqueid (stale/residual process) must fail.
+        let mismatch = verify_piulink_serverinfo_response(piulink_ok, Some("other-id"), 48989);
+        assert!(mismatch.is_err());
+
+        // Standalone Sunshine response lacks <piulink_control>1</piulink_control> and must fail.
+        let sunshine_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n\
+            <root status_code=\"200\"><hostname>PC</hostname><uniqueid>sun-999</uniqueid>\
+            <state>SUNSHINE_SERVER_FREE</state></root>";
+        let sun_err = verify_piulink_serverinfo_response(sunshine_resp, None, 47989).unwrap_err();
+        assert!(sun_err.contains("Sunshine"));
+
+        // Empty / hung response must fail.
+        assert!(verify_piulink_serverinfo_response("", None, 48989).is_err());
+    }
+
+    #[test]
+    fn external_sunshine_image_path_distinguishes_piulink_from_standalone_sunshine() {
+        assert!(is_external_sunshine_image_path(
+            r#""C:\Program Files\Sunshine\tools\sunshinesvc.exe""#
+        ));
+        assert!(!is_external_sunshine_image_path(
+            r#""C:\Program Files\ATIPiu Labs\PiuLink Host\engine\tools\sunshinesvc.exe""#
+        ));
+        assert!(!is_external_sunshine_image_path(""));
     }
 }

@@ -6,7 +6,7 @@ use crate::models::{ComponentHealth, ComponentState, GpuInfo, HostSnapshot};
 use crate::tailscale;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -55,19 +55,25 @@ impl HostDiagnosticsService {
         let (tailscale_health, tailscale_ip) = probe_tailscale();
 
         let ports = self.config.derived_ports();
-        let endpoint_ready = TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], ports.http)),
-            Duration::from_millis(250),
-        )
-        .is_ok();
+        let expected_host_id = self.config.read_host_unique_id();
+        let engine_probe = crate::service_control::probe_local_stream_engine(
+            ports.http,
+            expected_host_id.as_deref(),
+        );
+        let endpoint_ready = engine_probe.verified;
         let svc_snap = crate::service_control::guardian_check();
         let svc_running =
             svc_snap.installed && svc_snap.state == crate::service_control::ServiceRunState::Running;
         let engine_ready = endpoint_ready && svc_running;
         let engine_summary = if engine_ready {
             format!(
-                "Service {} running and listening on port {}",
+                "Service {} running and verified PiuLink engine on port {}",
                 svc_snap.service_name, ports.http
+            )
+        } else if let Some(ref conflict) = engine_probe.conflict_detail {
+            format!(
+                "Port {} conflict or unresponsive engine: {} (service {} is {:?})",
+                ports.http, conflict, svc_snap.service_name, svc_snap.state
             )
         } else if !svc_snap.installed {
             format!(
@@ -75,9 +81,9 @@ impl HostDiagnosticsService {
                 svc_snap.service_name,
                 ports.http,
                 if endpoint_ready {
-                    "listening"
+                    "verified"
                 } else {
-                    "not listening"
+                    "not ready"
                 }
             )
         } else if !svc_running {
@@ -85,9 +91,14 @@ impl HostDiagnosticsService {
                 "Windows service {} is {:?} (port {} not ready)",
                 svc_snap.service_name, svc_snap.state, ports.http
             )
+        } else if !engine_probe.worker_process_running {
+            format!(
+                "Windows service {} is Running, but piulink-stream-host.exe is not running (port {} not listening)",
+                svc_snap.service_name, ports.http
+            )
         } else {
             format!(
-                "Windows service {} is Running, but loopback port {} is not listening",
+                "Windows service {} is Running, but loopback port {} is not responding as PiuLink",
                 svc_snap.service_name, ports.http
             )
         };
@@ -96,6 +107,8 @@ impl HostDiagnosticsService {
             "Streaming Engine",
             if engine_ready {
                 ComponentState::Ready
+            } else if engine_probe.conflict_detail.is_some() {
+                ComponentState::NeedsAttention
             } else {
                 ComponentState::Stopped
             },
@@ -107,11 +120,15 @@ impl HostDiagnosticsService {
             "HTTP Discovery",
             if endpoint_ready {
                 ComponentState::Ready
+            } else if engine_probe.conflict_detail.is_some() {
+                ComponentState::NeedsAttention
             } else {
                 ComponentState::Stopped
             },
             if endpoint_ready {
-                format!("TCP {} reachable", ports.http)
+                format!("TCP {} verified (PiuLink /serverinfo OK)", ports.http)
+            } else if let Some(ref conflict) = engine_probe.conflict_detail {
+                conflict.clone()
             } else {
                 format!("TCP {} unreachable", ports.http)
             },
@@ -871,7 +888,7 @@ fn is_http_200_response(resp: &str) -> bool {
 }
 
 fn find_streaming_engine_binary() -> Option<std::path::PathBuf> {
-    let candidates = ["piulink-stream-host.exe", "PiuLink.Engine.exe", "sunshine.exe"];
+    let candidates = ["piulink-stream-host.exe", "PiuLink.Engine.exe"];
     let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1032,7 +1049,7 @@ fn evaluate_firewall_health(summary: &FirewallProbeSummary, has_companion_exe: b
     ComponentHealth::new(
         "Windows Firewall",
         ComponentState::Ready,
-        format!("{} enabled PiuLink/Sunshine inbound rule(s)", all_allows.len()),
+        format!("{} enabled PiuLink inbound rule(s)", all_allows.len()),
         Some(all_allows.join(", ")),
     )
     .with_code("FIREWALL_OK")

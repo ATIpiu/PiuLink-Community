@@ -459,7 +459,11 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
         } else if host.service_stopped {
             format!("串流服务已停止 · :{host_port_display}")
         } else if svc_running_port_down {
-            format!("服务运行中但端口 :{host_port_display} 未监听")
+            if let Some(ref issue) = host.stream_engine_issue {
+                issue.clone()
+            } else {
+                format!("服务运行中但端口 :{host_port_display} 未监听")
+            }
         } else if !host.display_ready {
             "无物理屏且未装虚拟屏幕".to_string()
         } else {

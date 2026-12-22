@@ -4,7 +4,8 @@ use super::{
     layout::target_rect_for_dpi_change,
     start_wait_animation,
     state::{HotkeyAction, State},
-    FINISH_FOR_RECONNECT, MOUSE_LEAVE, NEW_FRAME, SESSION_ENDED, SPINNER, STARTUP_PHASE,
+    FINISH_FOR_RECONNECT, GUIDE_HIDE, MOUSE_LEAVE, NEW_FRAME, SESSION_ENDED, SPINNER,
+    STARTUP_PHASE,
 };
 use crate::{
     chrome::{self, Button, Chrome},
@@ -195,6 +196,8 @@ unsafe fn wndproc_inner(
                 }
                 if state.fullscreen_on_ready.replace(false) {
                     state.toggle_fullscreen(window);
+                } else {
+                    state.show_entry_guide(window);
                 }
                 if let Some(pad) = state.virtual_pad.borrow().as_ref() {
                     pad.set_enabled(true);
@@ -234,6 +237,26 @@ unsafe fn wndproc_inner(
             state.stop.store(true, Ordering::Release);
             DestroyWindow(window);
         }
+        WM_TIMER if wparam == GUIDE_HIDE => {
+            KillTimer(window, GUIDE_HIDE);
+            state.show_guide.set(false);
+            if state.windowed.get().is_some() {
+                let mut pt = POINT::default();
+                let hovering = GetCursorPos(&mut pt) != 0
+                    && ScreenToClient(window, &mut pt) != 0
+                    && state.chrome.borrow().as_ref().is_some_and(|chrome| {
+                        chrome.fullscreen_hover(
+                            client_area(window),
+                            (pt.x, pt.y),
+                            state.show_toolbar.get(),
+                        )
+                    });
+                if !hovering {
+                    state.show_toolbar.set(false);
+                }
+            }
+            InvalidateRect(window, null(), 0);
+        }
         SESSION_ENDED if wparam == 1 && state.auto_reconnect => {
             if state.menu_open.get() {
                 EndMenu();
@@ -266,6 +289,8 @@ unsafe fn wndproc_inner(
                 EndMenu();
             }
             KillTimer(window, SPINNER);
+            KillTimer(window, GUIDE_HIDE);
+            state.show_guide.set(false);
             state.playing.set(false);
             if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
                 hud.hide();
@@ -338,7 +363,9 @@ unsafe fn wndproc_inner(
             state.mouse.set(None);
             let hover_changed = state.hovered.get() != Button::Maximize
                 && state.hovered.replace(Button::None) != Button::None;
-            if hover_changed | state.show_toolbar.replace(false) {
+            let keep_toolbar = state.show_guide.get() && state.windowed.get().is_some();
+            let toolbar_changed = !keep_toolbar && state.show_toolbar.replace(false);
+            if hover_changed || toolbar_changed {
                 InvalidateRect(window, null(), 0);
             }
         }
@@ -507,9 +534,14 @@ unsafe fn wndproc_inner(
             track_mouse_leave(window, 0);
             let toolbar = state.playing.get()
                 && state.windowed.get().is_some()
-                && state.chrome.borrow().as_ref().is_some_and(|chrome| {
-                    chrome.fullscreen_hover(client_area(window), point, state.show_toolbar.get())
-                });
+                && (state.show_guide.get()
+                    || state.chrome.borrow().as_ref().is_some_and(|chrome| {
+                        chrome.fullscreen_hover(
+                            client_area(window),
+                            point,
+                            state.show_toolbar.get(),
+                        )
+                    }));
             let toolbar_changed = state.show_toolbar.replace(toolbar) != toolbar;
             let hover = state.local_button(window, point);
             if state.hovered.replace(hover) != hover || toolbar_changed {

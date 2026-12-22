@@ -143,7 +143,7 @@ pub struct VideoSurface {
     worker: Option<JoinHandle<()>>,
     viewport: RECT,
     visible: bool,
-    clip: Option<([i32; 2], [Option<[i32; 4]>; 3])>,
+    clip: Option<([i32; 2], [Option<[i32; 4]>; 4])>,
 }
 
 impl VideoSurface {
@@ -262,7 +262,7 @@ impl VideoSurface {
     pub fn prepare(
         &mut self,
         region: RECT,
-        overlays: [Option<RECT>; 3],
+        overlays: [Option<RECT>; 4],
         vsync: bool,
         monitor_changed: bool,
     ) -> io::Result<()> {
@@ -318,7 +318,7 @@ impl VideoSurface {
         region: RECT,
         vsync: bool,
     ) -> io::Result<()> {
-        self.prepare(region, [None; 3], vsync, false)?;
+        self.prepare(region, [None; 4], vsync, false)?;
         let size = dimensions(region)?;
         let frame = PendingFrame {
             bytes: Arc::new(BytesSlice(bytes.to_vec())),
@@ -369,7 +369,7 @@ impl VideoSurface {
     }
 
     /// Leave areas occupied by the parent's control and statistics overlays visible.
-    pub fn clip_overlays(&mut self, area: RECT, overlays: [Option<RECT>; 3]) -> io::Result<()> {
+    pub fn clip_overlays(&mut self, area: RECT, overlays: [Option<RECT>; 4]) -> io::Result<()> {
         let (width, height) = dimensions(area)?;
         let cuts = overlays.map(|overlay| {
             let mut clipped = RECT::default();
@@ -383,11 +383,11 @@ impl VideoSurface {
             })
         });
         let next = ([width as i32, height as i32], cuts);
-        if self.clip == Some(next) || (self.clip.is_none() && cuts == [None; 3]) {
+        if self.clip == Some(next) || (self.clip.is_none() && cuts == [None; 4]) {
             return Ok(());
         }
         unsafe {
-            if cuts == [None; 3] {
+            if cuts == [None; 4] {
                 if SetWindowRgn(self.window, null_mut(), 1) == 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -617,6 +617,7 @@ mod tests {
                             right: 195,
                             bottom: 130,
                         }),
+                        None,
                     ],
                 )
                 .unwrap();
@@ -628,7 +629,7 @@ mod tests {
             assert_eq!(PtInRegion(shape, 130, 90), 0);
             assert_ne!(PtInRegion(shape, 70, 20), 0);
             DeleteObject(shape);
-            surface.clip_overlays(region, [None; 3]).unwrap();
+            surface.clip_overlays(region, [None; 4]).unwrap();
             assert!(surface.visible);
             surface.hide();
             assert!(!surface.visible);

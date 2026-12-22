@@ -13,9 +13,9 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::GetDpiForSystem,
         WindowsAndMessaging::{
-            GetWindowPlacement, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-            SystemParametersInfoW, GWL_STYLE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WS_CLIPCHILDREN,
+            GetWindowPlacement, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
+            SetWindowPos, SystemParametersInfoW, GWL_STYLE, SPI_GETWORKAREA, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WS_CLIPCHILDREN,
             WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         },
     },
@@ -100,11 +100,28 @@ impl State {
         Some(previous.was_fullscreen)
     }
 
+    pub(super) unsafe fn show_entry_guide(&self, window: HWND) {
+        self.show_guide.set(true);
+        if self.windowed.get().is_some() {
+            self.show_toolbar.set(true);
+        }
+        SetTimer(window, super::GUIDE_HIDE, super::GUIDE_DURATION_MS, None);
+        InvalidateRect(window, null(), 0);
+    }
+
+    pub(super) unsafe fn dismiss_guide(&self, window: HWND) {
+        KillTimer(window, super::GUIDE_HIDE);
+        let changed = self.show_guide.replace(false);
+        if changed {
+            InvalidateRect(window, null(), 0);
+        }
+    }
+
     pub(super) unsafe fn toggle_fullscreen(&self, window: HWND) {
         self.restore_compact(window);
         self.release(window);
         self.show_toolbar.set(false);
-        if let Some(placement) = self.windowed.take() {
+        let entered_fullscreen = if let Some(placement) = self.windowed.take() {
             Chrome::set_fullscreen(window, false);
             SetWindowLongPtrW(
                 window,
@@ -121,6 +138,7 @@ impl State {
                 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
             );
+            false
         } else {
             let mut placement = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -154,6 +172,12 @@ impl State {
                 rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_FRAMECHANGED,
             );
+            true
+        };
+        if entered_fullscreen {
+            self.show_entry_guide(window);
+        } else {
+            self.dismiss_guide(window);
         }
         self.update_system_keys(window);
         self.update_pointer_lock(window);

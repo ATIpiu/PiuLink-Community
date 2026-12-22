@@ -76,6 +76,21 @@ fn print_help() {
     );
 }
 
+fn format_simple_hud_text(
+    bridge: &MacPlatformBridge,
+    cfg: &PlayerConfig,
+    fps: f64,
+    mbps: f64,
+    rtt_ms: i32,
+) -> String {
+    let (w, h) = bridge.dimensions();
+    let codec = bridge.codec_short();
+    format!(
+        "{codec} · {w}×{h} · {fps:.0}/{} FPS · {mbps:.1} Mbps · RTT {rtt_ms} ms",
+        cfg.fps
+    )
+}
+
 fn format_hud_text(
     bridge: &MacPlatformBridge,
     cfg: &PlayerConfig,
@@ -275,7 +290,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
 
     let started = Instant::now();
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-    let mut show_stats = cfg.show_performance_overlay;
+    let mut hud_mode: u8 = if cfg.show_performance_overlay { 1 } else { 0 };
     let mut view_only = false;
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
@@ -392,19 +407,23 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                 match hk {
                                     PlayerHotkey::Quit => quit = true,
                                     PlayerHotkey::ToggleStats => {
-                                        show_stats = !show_stats;
-                                        if show_stats {
-                                            let hud = format_hud_text(
-                                                &bridge,
-                                                &cfg,
-                                                measured_fps,
-                                                measured_mbps,
-                                                current_rtt_ms(),
-                                                win.is_mouse_captured(),
-                                            );
-                                            win.set_hud(Some(&hud));
-                                        } else {
-                                            win.set_hud(None);
+                                        hud_mode = (hud_mode + 1) % 3;
+                                        let rtt = current_rtt_ms();
+                                        match hud_mode {
+                                            1 => {
+                                                let hud = format_simple_hud_text(&bridge, &cfg, measured_fps, measured_mbps, rtt);
+                                                win.set_hud(Some(&hud));
+                                                win.show_toast("性能浮层 · 简洁模式（再按切详细）", 2.0);
+                                            }
+                                            2 => {
+                                                let hud = format_hud_text(&bridge, &cfg, measured_fps, measured_mbps, rtt, win.is_mouse_captured());
+                                                win.set_hud(Some(&hud));
+                                                win.show_toast("性能浮层 · 详细模式（全链路延迟）", 2.2);
+                                            }
+                                            _ => {
+                                                win.set_hud(None);
+                                                win.show_toast("性能浮层 · 已关闭", 1.8);
+                                            }
                                         }
                                     }
                                     PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
@@ -413,6 +432,9 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                         let hide = !win.is_mouse_captured();
                                         let _ = session::send_piulink_control(2, if hide { 1 } else { 0 });
                                         host_cursor_hidden_sent = hide;
+                                        if hide {
+                                            win.show_toast("已切换桌面直达鼠标", 2.0);
+                                        }
                                     }
                                 }
                                 continue;
@@ -466,28 +488,41 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             host_cursor_hidden_sent = hide;
                         }
                         TOOLBAR_HUD => {
-                            show_stats = !show_stats;
-                            if show_stats {
-                                let hud = format_hud_text(
-                                    &bridge,
-                                    &cfg,
-                                    measured_fps,
-                                    measured_mbps,
-                                    current_rtt_ms(),
-                                    win.is_mouse_captured(),
-                                );
-                                win.set_hud(Some(&hud));
-                            } else {
-                                win.set_hud(None);
+                            hud_mode = (hud_mode + 1) % 3;
+                            let rtt = current_rtt_ms();
+                            match hud_mode {
+                                1 => {
+                                    let hud = format_simple_hud_text(&bridge, &cfg, measured_fps, measured_mbps, rtt);
+                                    win.set_hud(Some(&hud));
+                                    win.show_toast("性能浮层 · 简洁模式（再按切详细）", 2.0);
+                                }
+                                2 => {
+                                    let hud = format_hud_text(&bridge, &cfg, measured_fps, measured_mbps, rtt, win.is_mouse_captured());
+                                    win.set_hud(Some(&hud));
+                                    win.show_toast("性能浮层 · 详细模式（全链路延迟）", 2.2);
+                                }
+                                _ => {
+                                    win.set_hud(None);
+                                    win.show_toast("性能浮层 · 已关闭", 1.8);
+                                }
                             }
                         }
                         TOOLBAR_IDR => {
                             session::request_idr();
+                            win.show_toast("已请求刷新关键帧", 1.6);
                         }
                         TOOLBAR_DISCONNECT => quit = true,
                         TOOLBAR_VIEW_ONLY => {
                             view_only = !view_only;
                             win.set_view_only(view_only);
+                            win.show_toast(
+                                if view_only {
+                                    "只看模式 · 已开启（键鼠已暂停转发）"
+                                } else {
+                                    "只看模式 · 已关闭"
+                                },
+                                2.2,
+                            );
                             let (bw, bh) = bridge.dimensions();
                             let w = if bw > 0 { bw as u32 } else { cfg.width };
                             let h = if bh > 0 { bh as u32 } else { cfg.height };
@@ -579,7 +614,10 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                 let w = if bw > 0 { bw as u32 } else { cfg.width };
                 let h = if bh > 0 { bh as u32 } else { cfg.height };
                 win.set_toolbar_status(&format_toolbar_status(w, h, cfg.fps, view_only));
-                if show_stats {
+                if hud_mode == 1 {
+                    let hud = format_simple_hud_text(&bridge, &cfg, measured_fps, measured_mbps, current_rtt_ms());
+                    win.set_hud(Some(&hud));
+                } else if hud_mode == 2 {
                     let hud = format_hud_text(
                         &bridge,
                         &cfg,

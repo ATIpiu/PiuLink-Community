@@ -180,6 +180,38 @@ impl HostConfig {
         DerivedPorts::from_http(self.get_configured_http_port())
     }
 
+    /// Reads the host's configured `uniqueid` from `<root_dir>/state.json` if present.
+    pub fn read_host_unique_id(&self) -> Option<String> {
+        let state_path = self.root_dir.join("state.json");
+        let bytes = fs::read(&state_path).ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let id = val
+            .get("root")
+            .and_then(|r| r.get("uniqueid"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| val.get("uniqueid").and_then(serde_json::Value::as_str))?;
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Migrates a legacy `port = 47989` setting in `host.conf` to `DEFAULT_HTTP_PORT` (48989)
+    /// when standalone Sunshine is present on the machine, avoiding port collisions.
+    /// Returns `Ok(true)` if the file was updated.
+    pub fn migrate_legacy_sunshine_port_if_needed(&self) -> Result<bool> {
+        if self.get_configured_http_port() != LEGACY_HTTP_PORT {
+            return Ok(false);
+        }
+        if !crate::service_control::is_external_sunshine_service_installed() {
+            return Ok(false);
+        }
+        self.set_configured_http_port(Some(DEFAULT_HTTP_PORT))?;
+        Ok(true)
+    }
+
     pub fn load_preferences(&self) -> HostPreferences {
         let path = self.preferences_path();
         let Ok(bytes) = fs::read(&path) else {

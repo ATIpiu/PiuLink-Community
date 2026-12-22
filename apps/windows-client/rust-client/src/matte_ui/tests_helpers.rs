@@ -75,6 +75,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
             stream_service_running: true,
             stream_service_state: Some("Running".to_string()),
             stream_port_listening: true,
+            stream_engine_issue: None,
             host_daemon_connected: true,
             enabled: true,
             link: Some(Zeroizing::new("https://atipiu.org:8443/piulink/join#test-token".into())),

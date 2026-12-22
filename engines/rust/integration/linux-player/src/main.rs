@@ -9,11 +9,14 @@ use piulink_linux_player::{
     ffmpeg::{probe_ffmpeg, DecodedFrame},
     ipc::{IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{
-        encode_moonlight_key, PlayerHotkey, KEY_ACTION_DOWN, KEY_ACTION_UP, KEY_PREFIX,
-        MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT,
+        encode_moonlight_key, PlayerHotkey, BUTTON_ACTION_PRESS, BUTTON_LEFT, KEY_ACTION_DOWN,
+        KEY_ACTION_UP, KEY_PREFIX, MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT,
     },
     x11::{probe_x11, WindowEvent, X11Window},
-    yuv::{draw_stats_banner, scale_bgrx_nearest},
+    yuv::{
+        draw_floating_bar_overlay, draw_stats_banner, draw_toast_pill, hit_test_floating_bar,
+        is_in_floating_bar_hot_zone, scale_bgrx_nearest, FloatingBarAction,
+    },
 };
 use serde::Serialize;
 use std::process::ExitCode;
@@ -72,9 +75,9 @@ fn print_help() {
            -h, --help                 Show this help\n\
          \n\
          Hotkeys (GUI mode):\n\
+           F11 / Ctrl+Alt+Shift+F     Toggle fullscreen\n\
            Ctrl+Alt+Shift+Q           Quit stream\n\
            Ctrl+Alt+Shift+S           Toggle stats HUD overlay\n\
-           Ctrl+Alt+Shift+F           Toggle fullscreen\n\
            Ctrl+Alt+Shift+Z           Toggle relative mouse capture"
     );
 }
@@ -292,6 +295,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut first_frame_sent = false;
     let mut last_ipc_tick = Instant::now();
     let mut exit_code = ExitCode::SUCCESS;
+    let mut guide_until: Option<Instant> = Some(Instant::now() + Duration::from_secs(6));
+    let mut active_toast: Option<(String, Instant)> = None;
+    let mut bar_hovered = false;
+    let mut hovered_action: Option<FloatingBarAction> = None;
+    let mut local_press_consumed = false;
 
     loop {
         // Check remote/engine termination
@@ -337,13 +345,35 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     IpcCommand::ToggleViewOnly => {
                         view_only = !view_only;
+                        active_toast = Some((
+                            if view_only {
+                                "VIEW-ONLY: ON (INPUT PAUSED)".to_string()
+                            } else {
+                                "VIEW-ONLY: OFF".to_string()
+                            },
+                            Instant::now() + Duration::from_millis(2200),
+                        ));
                     }
                     IpcCommand::ToggleStats => {
                         hud_mode = hud_mode.next();
+                        let label = match hud_mode {
+                            piulink_client_app::HudMode::Off => "HUD: OFF",
+                            piulink_client_app::HudMode::Simple => "HUD: SIMPLE",
+                            piulink_client_app::HudMode::Detailed => "HUD: DETAIL (LOGGING ON)",
+                        };
+                        active_toast = Some((
+                            label.to_string(),
+                            Instant::now() + Duration::from_millis(2200),
+                        ));
                     }
                     IpcCommand::ToggleFullscreen => {
                         if let Some(ref mut win) = window {
                             win.toggle_fullscreen();
+                            guide_until = if win.is_fullscreen() {
+                                Some(Instant::now() + Duration::from_secs(6))
+                            } else {
+                                None
+                            };
                         }
                     }
                     IpcCommand::Stop => stop_requested = true,
@@ -380,15 +410,51 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         // Handle X11 window events
         if let Some(ref mut win) = window {
             let mut quit = false;
+            let now_ev = Instant::now();
+            if guide_until.is_some_and(|until| now_ev >= until) {
+                guide_until = None;
+            }
             for ev in win.poll_events() {
+                let show_guide = guide_until.is_some();
+                let is_fs = win.is_fullscreen();
+                let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
                 match ev {
                     WindowEvent::CloseRequested => quit = true,
                     WindowEvent::Resized { .. } => {}
                     WindowEvent::Hotkey(hk) => match hk {
                         PlayerHotkey::Quit => quit = true,
-                        PlayerHotkey::ToggleStats => hud_mode = hud_mode.next(),
-                        PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
-                        PlayerHotkey::ToggleMouseCapture => win.toggle_mouse_capture(),
+                        PlayerHotkey::ToggleStats => {
+                            hud_mode = hud_mode.next();
+                            let label = match hud_mode {
+                                piulink_client_app::HudMode::Off => "HUD: OFF",
+                                piulink_client_app::HudMode::Simple => "HUD: SIMPLE",
+                                piulink_client_app::HudMode::Detailed => "HUD: DETAIL (LOGGING ON)",
+                            };
+                            active_toast = Some((
+                                label.to_string(),
+                                Instant::now() + Duration::from_millis(2200),
+                            ));
+                        }
+                        PlayerHotkey::ToggleFullscreen => {
+                            win.toggle_fullscreen();
+                            guide_until = if win.is_fullscreen() {
+                                Some(Instant::now() + Duration::from_secs(6))
+                            } else {
+                                None
+                            };
+                        }
+                        PlayerHotkey::ToggleMouseCapture => {
+                            win.toggle_mouse_capture();
+                            let label = if win.is_pointer_grabbed() {
+                                "MOUSE LOCKED | CTRL+ALT+SHIFT+Z TO RELEASE"
+                            } else {
+                                "DESKTOP MOUSE MODE"
+                            };
+                            active_toast = Some((
+                                label.to_string(),
+                                Instant::now() + Duration::from_millis(2600),
+                            ));
+                        }
                     },
                     WindowEvent::Key {
                         vk_moonlight,
@@ -399,13 +465,73 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
                         }
                     }
-                    WindowEvent::MouseButton { button, action } => {
+                    WindowEvent::MouseButton { button, action, x, y } => {
+                        let (win_w, win_h) = win.size();
+                        if button == BUTTON_LEFT && action == BUTTON_ACTION_PRESS {
+                            if let Some(act) = hit_test_floating_bar(
+                                win_w, win_h, x, y, is_fs, show_bar, show_guide,
+                            ) {
+                                local_press_consumed = true;
+                                match act {
+                                    FloatingBarAction::ToggleFullscreen => {
+                                        win.toggle_fullscreen();
+                                        guide_until = if win.is_fullscreen() {
+                                            Some(Instant::now() + Duration::from_secs(6))
+                                        } else {
+                                            None
+                                        };
+                                    }
+                                    FloatingBarAction::ToggleHud => {
+                                        hud_mode = hud_mode.next();
+                                        let label = match hud_mode {
+                                            piulink_client_app::HudMode::Off => "HUD: OFF",
+                                            piulink_client_app::HudMode::Simple => "HUD: SIMPLE",
+                                            piulink_client_app::HudMode::Detailed => "HUD: DETAIL (LOGGING ON)",
+                                        };
+                                        active_toast = Some((
+                                            label.to_string(),
+                                            Instant::now() + Duration::from_millis(2200),
+                                        ));
+                                    }
+                                    FloatingBarAction::Disconnect => {
+                                        quit = true;
+                                    }
+                                    FloatingBarAction::DismissGuide => {
+                                        guide_until = None;
+                                    }
+                                }
+                                continue;
+                            }
+                        } else if button == BUTTON_LEFT && local_press_consumed {
+                            local_press_consumed = false;
+                            continue;
+                        }
                         if !view_only {
                             session::send_mouse_button(action, button);
                         }
                     }
                     WindowEvent::MouseAbsolute { x, y, ref_w, ref_h } => {
-                        if !view_only {
+                        let (win_w, win_h) = win.size();
+                        bar_hovered = is_in_floating_bar_hot_zone(
+                            win_w,
+                            win_h,
+                            i32::from(x),
+                            i32::from(y),
+                            show_bar,
+                            is_fs,
+                            show_guide,
+                        );
+                        let active_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
+                        hovered_action = hit_test_floating_bar(
+                            win_w,
+                            win_h,
+                            i32::from(x),
+                            i32::from(y),
+                            is_fs,
+                            active_bar,
+                            show_guide,
+                        );
+                        if !view_only && !bar_hovered {
                             session::send_mouse_position(x, y, ref_w, ref_h);
                         }
                     }
@@ -480,6 +606,24 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         };
                         draw_stats_banner(&mut frame.bgrx, frame.width, frame.height, &hud);
                     }
+                    let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
+                    let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
+                    draw_floating_bar_overlay(
+                        &mut frame.bgrx,
+                        frame.width,
+                        frame.height,
+                        win.is_fullscreen(),
+                        show_bar,
+                        show_guide,
+                        hovered_action,
+                    );
+                    if let Some((ref msg, until)) = active_toast {
+                        if Instant::now() < until {
+                            draw_toast_pill(&mut frame.bgrx, frame.width, frame.height, msg);
+                        } else {
+                            active_toast = None;
+                        }
+                    }
                     win.present_bgrx(&frame.bgrx, frame.width, frame.height);
                 } else {
                     scale_bgrx_nearest(
@@ -527,6 +671,24 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             )
                         };
                         draw_stats_banner(&mut scaled_buf, win_w, win_h, &hud);
+                    }
+                    let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
+                    let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
+                    draw_floating_bar_overlay(
+                        &mut scaled_buf,
+                        win_w,
+                        win_h,
+                        win.is_fullscreen(),
+                        show_bar,
+                        show_guide,
+                        hovered_action,
+                    );
+                    if let Some((ref msg, until)) = active_toast {
+                        if Instant::now() < until {
+                            draw_toast_pill(&mut scaled_buf, win_w, win_h, msg);
+                        } else {
+                            active_toast = None;
+                        }
                     }
                     win.present_bgrx(&scaled_buf, win_w, win_h);
                 }

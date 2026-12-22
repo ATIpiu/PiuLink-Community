@@ -941,6 +941,16 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                     });
                     write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
                 }
+                Ok(val)
+                    if val.get("action").and_then(|v| v.as_str()) == Some("textFocus") =>
+                {
+                    // When the Linux screen is locked (GDM/SDDM/LightDM/swaylock/hyprlock),
+                    // desktop accessibility probes cannot read the greeter password field;
+                    // report textFocus active so mobile/tablet clients open the soft keyboard.
+                    let active = probe_lock_state(lock_probe);
+                    let resp = serde_json::json!({ "active": active });
+                    write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                }
                 Ok(_) => {
                     let resp = serde_json::json!({ "error": "feature_unavailable" });
                     write_http_json(

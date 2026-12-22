@@ -159,6 +159,8 @@ pub struct WireState {
     pub stream_service_state: Option<String>,
     #[serde(default = "default_true")]
     pub stream_port_listening: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_engine_issue: Option<String>,
     #[serde(default)]
     pub service_stopped: bool,
     pub active_stream_count: u32,

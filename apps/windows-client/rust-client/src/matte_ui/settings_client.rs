@@ -69,6 +69,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let host_svc_running = s.local_host.stream_service_running;
     let host_svc_state = s.local_host.stream_service_state.clone();
     let host_port_listening = s.local_host.stream_port_listening;
+    let host_engine_issue = s.local_host.stream_engine_issue.clone();
     let host_daemon_connected = s.local_host.host_daemon_connected;
     let host_companion_listening = s.local_host.companion_listening;
     let host_display_ready = s.local_host.display_ready;
@@ -86,11 +87,12 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let host_busy = s.local_host_busy;
     let svc_not_installed = host_svc_state.as_deref() == Some("NotInstalled");
     let svc_running_port_down = host_svc_running && !host_port_listening;
-    // MttVDD can crash and leave its device node disabled (Code 22) while the
-    // PiuLinkRustStream service and port stay healthy. Treat that as a self-check
-    // issue so Super Screen / virtual-display failures are surfaced and recoverable.
-    let vdd_unavailable = host_installed && host_vdd_installed && !host_vdd_enabled;
-    let diag_has_issue = (host_installed && (!host_ready || !host_daemon_connected || vdd_unavailable))
+    let vdd_disabled_installed = host_installed && host_vdd_installed && !host_vdd_enabled;
+    // Having MttVDD installed-but-disabled is normal when Super Screen is off or the
+    // user manually disabled the virtual display. Only treat it as a self-check error
+    // when display capture itself is not ready (e.g. headless host with no physical display).
+    let vdd_blocking_issue = vdd_disabled_installed && !host_display_ready;
+    let diag_has_issue = (host_installed && (!host_ready || !host_daemon_connected || vdd_blocking_issue))
         || !client_error.is_empty()
         || !host_error.is_empty();
     let diag_banner_cls = if diag_has_issue { "p-banner is-warning" } else { "p-banner is-success" };
@@ -100,13 +102,17 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     } else if host_installed && host_service_stopped {
         format!("异常：Windows 串流服务 PiuLinkRustStream 当前为「已停止」状态（常见于系统重启或版本更新后未自动拉起），请点击下方「一键启动服务」。")
     } else if host_installed && svc_running_port_down {
-        format!("异常：PiuLinkRustStream 服务虽在运行，但串流引擎未监听本机端口 {host_port_display}（可能启动异常或端口被占用），请点击「重启串流服务」或查看被控端日志。")
+        if let Some(ref issue) = host_engine_issue {
+            format!("异常：{issue}（服务 PiuLinkRustStream 运行中），请点击「重启串流服务」或在网络设置中更换端口。")
+        } else {
+            format!("异常：PiuLinkRustStream 服务虽在运行，但串流引擎未监听本机端口 {host_port_display}（可能启动异常或端口被占用），请点击「重启串流服务」或查看被控端日志。")
+        }
+    } else if vdd_blocking_issue {
+        format!(
+            "异常：未检测到可用物理显示器，且虚拟显示驱动当前未启用（状态：{host_vdd_status}），无法采集桌面画面。请点击下方「启用/重建虚拟显示」，或查看被控端日志。"
+        )
     } else if host_installed && !host_display_ready {
         "异常：未检测到物理显示器且未安装虚拟屏幕驱动（MttVDD），无法采集桌面画面。".to_string()
-    } else if vdd_unavailable {
-        format!(
-            "异常：虚拟显示驱动已安装但当前未启用或已停止工作（状态：{host_vdd_status}）。常见于驱动崩溃后被 Windows 禁用，超级屏与附加虚拟屏将不可用；请点击下方「重建虚拟显示」，或查看被控端日志。"
-        )
     } else if host_installed && !host_ready {
         format!(
             "异常：本机被控端串流服务未就绪（SCM 状态：{}，端口 {host_port_display}），请重启服务或查看被控端日志。",
@@ -140,7 +146,9 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let diag_port_text = if !host_installed {
         "不适用".to_string()
     } else if host_port_listening {
-        format!("127.0.0.1:{host_port_display} 监听正常")
+        format!("127.0.0.1:{host_port_display} 引擎已核验")
+    } else if let Some(ref issue) = host_engine_issue {
+        issue.clone()
     } else {
         format!("127.0.0.1:{host_port_display} 未监听")
     };
@@ -167,7 +175,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     } else if host_vdd_enabled {
         format!("已启用（{host_vdd_status}）")
     } else {
-        format!("异常：已安装但未启用（{host_vdd_status}）")
+        format!("已安装但未启用（按需启用 / 若超级屏异常可点击下方重建；{host_vdd_status}）")
     };
     let diag_enabled_text = if host_enabled { "已开启" } else { "未开启" };
     drop(s);
@@ -327,15 +335,15 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                 "启动宿主守护"
                                             }
                                         }
-                                        if vdd_unavailable {
+                                        if vdd_disabled_installed {
                                             button {
                                                 r#type: "button",
-                                                class: "p-btn p-primary v6-sm",
+                                                class: if vdd_blocking_issue { "p-btn p-primary v6-sm" } else { "p-btn p-secondary v6-sm" },
                                                 disabled: host_busy,
                                                 onclick: move |_| {
                                                     spawn_host_action(state, "createVdd", "已尝试重建/启用虚拟显示驱动");
                                                 },
-                                                "重建虚拟显示"
+                                                "启用/重建虚拟显示"
                                             }
                                         }
                                         if host_installed {

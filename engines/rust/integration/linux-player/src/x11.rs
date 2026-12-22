@@ -323,6 +323,8 @@ pub enum WindowEvent {
     MouseButton {
         button: i8,
         action: i8,
+        x: i32,
+        y: i32,
     },
     MouseAbsolute {
         x: i16,
@@ -461,6 +463,14 @@ impl X11Window {
 
     pub fn size(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    pub fn is_pointer_grabbed(&self) -> bool {
+        self.pointer_grabbed
     }
 
     pub fn set_title(&self, title: &str) {
@@ -666,6 +676,8 @@ impl X11Window {
                                 } else {
                                     BUTTON_ACTION_RELEASE
                                 },
+                                x: be.x,
+                                y: be.y,
                             }),
                             X11ButtonAction::ScrollVertical(delta) if ev_type == BUTTON_PRESS => {
                                 out.push(WindowEvent::ScrollVertical(delta));

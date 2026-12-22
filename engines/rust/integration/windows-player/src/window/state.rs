@@ -346,6 +346,7 @@ pub(super) struct State {
     pub(super) controls: Arc<Controls>,
     pub(super) chrome: RefCell<Option<std::rc::Rc<Chrome>>>,
     pub(super) show_toolbar: Cell<bool>,
+    pub(super) show_guide: Cell<bool>,
     pub(super) hovered: Cell<Button>,
     pub(super) pressed: Cell<Button>,
     pub(super) phase: Cell<WaitPhase>,
@@ -417,7 +418,13 @@ impl Controls {
             piulink_client_app::HudMode::Simple => 1,
             piulink_client_app::HudMode::Detailed => 2,
         };
-        self.hud_mode.store(code, std::sync::atomic::Ordering::Relaxed);
+        self.set_hud_mode(code)
+    }
+
+    pub(super) fn set_hud_mode(&self, code: u8) -> piulink_client_app::HudMode {
+        let clamped = code.min(2);
+        self.hud_mode.store(clamped, std::sync::atomic::Ordering::Relaxed);
+        let next = self.hud_mode_value();
         self.stats
             .store(next.is_visible(), std::sync::atomic::Ordering::Relaxed);
         next
@@ -526,6 +533,7 @@ pub(super) fn new_state(
         controls,
         chrome: RefCell::new(None),
         show_toolbar: Cell::new(false),
+        show_guide: Cell::new(false),
         hovered: Cell::new(Button::None),
         pressed: Cell::new(Button::None),
         phase: Cell::new(WaitPhase::Preparing),

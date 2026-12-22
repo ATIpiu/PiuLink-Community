@@ -325,7 +325,11 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                             } else if host.service_stopped {
                                 span { "串流服务已停止 (PiuLinkRustStream) · :{port_now}" }
                             } else if host.stream_service_running && !host.stream_port_listening {
-                                span { "服务运行中但引擎未监听 :{port_now}" }
+                                if let Some(ref issue) = host.stream_engine_issue {
+                                    span { "{issue}" }
+                                } else {
+                                    span { "服务运行中但引擎未监听 :{port_now}" }
+                                }
                             } else if !host.display_ready {
                                 span { "未就绪（无物理屏且未装虚拟屏幕） · :{port_now}" }
                             } else {

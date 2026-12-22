@@ -247,6 +247,7 @@ pub(super) struct State {
     pub stream_service_running: bool,
     pub stream_service_state: Option<String>,
     pub stream_port_listening: bool,
+    pub stream_engine_issue: Option<String>,
     pub host_daemon_connected: bool,
     pub enabled: bool,
     pub link: Option<Zeroizing<String>>,
@@ -401,6 +402,8 @@ struct WireState {
     stream_service_state: Option<String>,
     #[serde(default, rename = "streamPortListening")]
     stream_port_listening: Option<bool>,
+    #[serde(default, rename = "streamEngineIssue")]
+    stream_engine_issue: Option<String>,
     #[serde(default, rename = "activeStreamCount")]
     active_stream_count: u32,
     #[serde(default, rename = "companionListening")]
@@ -486,6 +489,7 @@ fn decode(response: &[u8]) -> Result<State, String> {
         stream_service_running,
         stream_service_state: state.stream_service_state,
         stream_port_listening,
+        stream_engine_issue: state.stream_engine_issue,
         host_daemon_connected: true,
         enabled: state.enabled,
         link: state.link.map(Zeroizing::new),

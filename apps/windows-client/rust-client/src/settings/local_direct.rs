@@ -314,10 +314,23 @@ fn build_state() -> State {
     let cfg = HostConfig::default();
     let host_port = cfg.get_configured_http_port();
     let host_prefs = cfg.load_preferences();
-    let stream_port_listening = is_stream_host_listening(host_port);
+    let expected_host_id = cfg.read_host_unique_id();
+    let engine_probe = piulink_host_core::service_control::probe_local_stream_engine(
+        host_port,
+        expected_host_id.as_deref(),
+    );
+    let stream_port_listening = engine_probe.verified;
     let svc_snap = piulink_host_core::service_control::guardian_check();
     let stream_service_running = svc_snap.installed
         && svc_snap.state == piulink_host_core::service_control::ServiceRunState::Running;
+    let stream_engine_issue = engine_probe.conflict_detail.or_else(|| {
+        if stream_service_running && !engine_probe.verified && !engine_probe.worker_process_running
+        {
+            Some("串流引擎进程 piulink-stream-host.exe 未启动".to_string())
+        } else {
+            None
+        }
+    });
     let stream_service_state = Some(if svc_snap.installed {
         format!("{:?}", svc_snap.state)
     } else {
@@ -348,6 +361,7 @@ fn build_state() -> State {
         stream_service_running,
         stream_service_state,
         stream_port_listening,
+        stream_engine_issue,
         host_daemon_connected: false,
         public_enabled: host_prefs.public_enabled,
         host_port,

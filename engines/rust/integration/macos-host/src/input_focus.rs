@@ -599,6 +599,10 @@ pub(super) fn viewport(display: u32, include_caret: bool) -> Option<Viewport> {
 }
 
 pub(super) fn text_focus_at_pointer(display: u32) -> Option<bool> {
+    if crate::session::display_power::screen_locked() {
+        eprintln!("PiuLink textFocus: active=true (screen locked)");
+        return Some(true);
+    }
     let bounds = display_bounds(display)?;
     let position = pointer()?;
     if normalize(bounds, position).is_none() {

@@ -269,6 +269,10 @@ struct StreamPage {
   @State xComponentOffsetX: number = 0;  // 画面水平偏移 (vp)
   @State xComponentOffsetY: number = 0;  // 画面垂直偏移 (vp)
   @State showKeyboardPanel: boolean = false;  // 系统键盘输入面板
+  @State showEntryGuide: boolean = false;     // 首次串流轻量引导胶囊
+  private entryGuideTimer: number = -1;
+  private textFocusProbeTimer: number = -1;
+  private textFocusProbing: boolean = false;
   /** IME bar 锁定状态：锁定后点击串流画面不会收起 IME / IME bar */
   @State imePanelLocked: boolean = false;
   @State keyboardHeight: number = 0;  // IME 键盘高度 (vp)
@@ -1221,6 +1225,68 @@ struct StreamPage {
     return enable;
   }
 
+  private maybeShowEntryGuide(): void {
+    PreferencesUtil.get('piulink.stream.entryGuideSeen.v1', false).then((seen) => {
+      if (seen || !this.viewModel.isConnected) return;
+      PreferencesUtil.put('piulink.stream.entryGuideSeen.v1', true).catch(() => {});
+      this.showEntryGuide = true;
+      if (this.entryGuideTimer !== -1) {
+        clearTimeout(this.entryGuideTimer);
+      }
+      this.entryGuideTimer = setTimeout(() => {
+        this.entryGuideTimer = -1;
+        this.showEntryGuide = false;
+      }, 6500);
+    }).catch(() => {});
+  }
+
+  private dismissEntryGuide(): void {
+    if (this.entryGuideTimer !== -1) {
+      clearTimeout(this.entryGuideTimer);
+      this.entryGuideTimer = -1;
+    }
+    this.showEntryGuide = false;
+  }
+
+  private scheduleAutoTextFocusProbe(): void {
+    if (!this.viewModel.isConnected || this.showKeyboardPanel || this.showVirtualKeyboard || this.gameLookMode) {
+      return;
+    }
+    if (this.textFocusProbeTimer !== -1) {
+      clearTimeout(this.textFocusProbeTimer);
+    }
+    this.textFocusProbeTimer = setTimeout(() => {
+      this.textFocusProbeTimer = -1;
+      void this.probeRemoteTextFocus();
+    }, 180);
+  }
+
+  private async probeRemoteTextFocus(): Promise<void> {
+    if (this.textFocusProbing || !this.viewModel.isConnected || this.showKeyboardPanel || this.showVirtualKeyboard) {
+      return;
+    }
+    const target = this.getCompanionTarget();
+    const sessionId = this.getActiveSessionId();
+    if (!target || !sessionId) return;
+    this.textFocusProbing = true;
+    try {
+      const resp = await HostCompanionService.queryInputStatus(
+        target.host,
+        target.companionPort,
+        sessionId,
+        'textFocus',
+        target.serverCert
+      );
+      if (resp && resp['active'] === true && this.viewModel.isConnected && !this.showKeyboardPanel) {
+        this.imeManager.show();
+      }
+    } catch (_err) {
+      // ignore transient probe errors
+    } finally {
+      this.textFocusProbing = false;
+    }
+  }
+
   /**
    * 获取当前串流主机的 Companion 连接信息
    */
@@ -2152,6 +2218,12 @@ struct StreamPage {
         this.viewModel.touchMode = this.viewModel.touchMode === TouchMode.TRACKPAD
           ? TouchMode.DIRECT
           : TouchMode.TRACKPAD;
+        ToastQueue.show({
+          message: this.viewModel.touchMode === TouchMode.TRACKPAD
+            ? '已切换触控板模式 · 单指移动 / 双指右键与滚动'
+            : '已切换直触模式 · 点哪按哪 / 长按右键',
+          duration: 1800
+        });
         break;
       case 'game_look':
         this.setGameLookMode(!this.gameLookMode, true);
@@ -4261,6 +4333,10 @@ struct StreamPage {
             }
             if (this.handleSystemTouchGesture(event)) return;
             this.handleTouchAfterSystemGesture(event);
+            if (event.type === TouchType.Up && event.touches.length <= 1) {
+              this.maybeShowEntryGuide();
+              this.scheduleAutoTextFocusProbe();
+            }
           })
           .onMouse((event: MouseEvent) => {
             // 物理鼠标事件处理 → 委托给输入处理器
@@ -4474,6 +4550,35 @@ struct StreamPage {
             ToastQueue.show({ message: '摇杆布局已保存', duration: 1500 });
           }
         })
+      }
+
+      // 首次进入串流轻量引导胶囊
+      if (this.viewModel.isConnected && this.showEntryGuide && !this.showKeyboardPanel) {
+        Row({ space: 10 }) {
+          Text('点左侧悬浮球打开菜单/退出 · 右侧快捷栏呼出键盘 · 点输入框自动弹键盘')
+            .fontSize(12)
+            .fontColor('#F1F5F9')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Button('知道了')
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#0F1C22')
+            .backgroundColor('#8EC5D0')
+            .height(24)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(12)
+            .onClick(() => {
+              this.dismissEntryGuide();
+            })
+        }
+        .padding({ left: 14, right: 8, top: 6, bottom: 6 })
+        .backgroundColor('#E616222B')
+        .backdropBlur(20)
+        .border({ width: 1, color: '#558EC5D0' })
+        .borderRadius(18)
+        .position({ top: 14, left: '50%' })
+        .translate({ x: '-50%' })
       }
 
       // 左侧悬浮菜单球（支持闲置半透明与菜单隐藏开关）

@@ -339,6 +339,7 @@ PerformanceOverlayView performanceOverlayView;
     private float gameLookAccumY;
     private static final float GAME_LOOK_SENSITIVITY = 1.6f;
     private TextView performanceMenuButton;
+    private com.limelight.piulink.StreamHudSegmentedPicker hudSegmentedPicker;
     private TextView pipMenuButton;
     private TextView backgroundDurationMenuButton;
     boolean streamMenuOpen;
@@ -4676,8 +4677,9 @@ PerformanceOverlayView performanceOverlayView;
 
         LinearLayout connection = streamMenuPage(StreamMenuTab.CONNECTION);
         LinearLayout networkCard = createStreamBentoSection(connection, R.string.stream_section_network);
-        performanceMenuButton = addStreamBentoRow(networkCard, R.drawable.ic_stream_stats,
-                R.string.title_enable_perf_overlay, false, v -> cyclePerformanceOverlayMode());
+        hudSegmentedPicker = new com.limelight.piulink.StreamHudSegmentedPicker(
+                this, networkCard, hudMode, this::setHudMode);
+        performanceMenuButton = null;
         android.widget.Switch warnings = addStreamBentoSwitch(networkCard, R.string.stream_network_warnings, !prefConfig.disableWarnings);
         warnings.setOnCheckedChangeListener((button, enabled) -> {
             prefConfig.disableWarnings = !enabled;
@@ -5724,6 +5726,9 @@ private String hudModeKey(int mode) {
                 ((android.widget.Switch)virtualKeysMenuButton).setChecked(virtualKeyOverlay.isEnabled());
             else updateBooleanMenuButton(virtualKeysMenuButton,
                     R.string.menu_virtual_keys, virtualKeyOverlay.isEnabled());
+        }
+        if (hudSegmentedPicker != null) {
+            hudSegmentedPicker.syncSelection(hudMode);
         }
         if (performanceMenuButton != null) {
             String perfLabel = getString(R.string.title_enable_perf_overlay) + " · " + hudModeLabel(hudMode);
@@ -7060,6 +7065,8 @@ private String hudModeKey(int mode) {
                         connection + "\n" + getString(R.string.device_connection_warning), false);
 
                 if (television) TvLastSession.connected(Game.this, getIntent());
+                else com.limelight.piulink.StreamEntryGuideOverlay.showIfFirstTime(
+                        Game.this, prefConfig != null && prefConfig.touchscreenTrackpad);
                 hostMicrophoneSupported = null;
                 microphoneStatusChecked = false;
                 updateInputHints();

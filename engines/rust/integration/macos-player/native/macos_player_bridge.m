@@ -81,16 +81,24 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) NSButton *shortcutBtn;
 @property (nonatomic, strong) NSButton *hudBtn;
 @property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSVisualEffectView *guideView;
+@property (nonatomic, strong) NSTextField *guideLabel;
+@property (nonatomic, strong) NSButton *guideDismissBtn;
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL pinned;
 @property (nonatomic, assign) BOOL showingHint;
+@property (nonatomic, assign) BOOL showingGuide;
 @property (nonatomic, assign) uint64_t hintGeneration;
+@property (nonatomic, assign) uint64_t guideGeneration;
 @property (nonatomic, assign) CFAbsoluteTime keepExpandedUntil;
 - (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated;
 - (void)layoutInBounds:(NSRect)bounds;
 - (void)setExpanded:(BOOL)expanded animated:(BOOL)animated;
 - (void)expandTemporarily:(NSTimeInterval)seconds;
 - (void)showCaptureHint:(NSString *)text duration:(NSTimeInterval)seconds;
+- (void)showEntryGuide:(BOOL)fullscreen duration:(NSTimeInterval)seconds;
+- (void)showToast:(NSString *)text duration:(NSTimeInterval)seconds;
+- (void)dismissGuide;
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds;
 - (void)syncLabels;
 - (void)setStatusText:(NSString *)text;
@@ -212,6 +220,7 @@ static void pl_layout_hud(PLPlayerView *view) {
     self.owner->fullscreen = true;
     if (self.owner->view.barController) {
         [self.owner->view.barController syncLabels];
+        [self.owner->view.barController showEntryGuide:YES duration:6.0];
         [self.owner->view.barController layoutInBounds:self.owner->view.bounds];
     }
 }
@@ -221,6 +230,7 @@ static void pl_layout_hud(PLPlayerView *view) {
     if (!self.owner) return;
     self.owner->fullscreen = false;
     if (self.owner->view.barController) {
+        [self.owner->view.barController dismissGuide];
         [self.owner->view.barController syncLabels];
         [self.owner->view.barController layoutInBounds:self.owner->view.bounds];
     }
@@ -445,6 +455,49 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     [actions addArrangedSubview:idrBtn];
     [actions addArrangedSubview:discBtn];
     [root addArrangedSubview:actions];
+
+    // Floating onboarding / fullscreen-exit guide pill displayed below the bar on entry & fullscreen
+    NSVisualEffectView *guide = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 460, 32)];
+    guide.material = NSVisualEffectMaterialHUDWindow;
+    guide.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    guide.state = NSVisualEffectStateActive;
+    guide.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    guide.wantsLayer = YES;
+    guide.layer.cornerRadius = 15.0;
+    guide.layer.borderWidth = 1.0;
+    guide.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.22] CGColor];
+    guide.layer.backgroundColor = [[NSColor colorWithRed:0.08 green:0.10 blue:0.13 alpha:0.84] CGColor];
+    guide.layer.masksToBounds = YES;
+    guide.hidden = YES;
+    _guideView = guide;
+
+    NSStackView *guideStack = [[NSStackView alloc] initWithFrame:guide.bounds];
+    guideStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    guideStack.alignment = NSLayoutAttributeCenterY;
+    guideStack.spacing = 10.0;
+    guideStack.edgeInsets = NSEdgeInsetsMake(4, 14, 4, 8);
+    guideStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [guide addSubview:guideStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [guideStack.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor],
+        [guideStack.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor],
+        [guideStack.topAnchor constraintEqualToAnchor:guide.topAnchor],
+        [guideStack.bottomAnchor constraintEqualToAnchor:guide.bottomAnchor],
+    ]];
+
+    NSTextField *guideLabel = [NSTextField labelWithString:@""];
+    guideLabel.textColor = [NSColor colorWithWhite:0.96 alpha:1.0];
+    guideLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    guideLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    guideLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _guideLabel = guideLabel;
+
+    NSButton *dismissBtn = pl_make_pill_button(@"知道了", self, @selector(onDismissGuide:), NO);
+    _guideDismissBtn = dismissBtn;
+
+    [guideStack addArrangedSubview:guideLabel];
+    [guideStack addArrangedSubview:dismissBtn];
+
     [self syncLabels];
     return self;
 }
@@ -459,9 +512,14 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     if (!_owner) return;
     NSString *fsTitle = _owner->fullscreen ? @"退出全屏" : @"全屏";
     _fullscreenBtn.attributedTitle = [[NSAttributedString alloc] initWithString:fsTitle attributes:@{
-        NSForegroundColorAttributeName: [NSColor whiteColor],
-        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: _owner->fullscreen
+            ? [NSColor colorWithRed:0.06 green:0.11 blue:0.13 alpha:1.0]
+            : [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:_owner->fullscreen ? NSFontWeightSemibold : NSFontWeightMedium],
     }];
+    _fullscreenBtn.layer.backgroundColor = _owner->fullscreen
+        ? [[NSColor colorWithRed:0.56 green:0.77 blue:0.82 alpha:0.96] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
     NSString *mTitle = _owner->mouse_captured ? @"锁定鼠标" : @"桌面鼠标";
     _mouseBtn.attributedTitle = [[NSAttributedString alloc] initWithString:mTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -506,6 +564,16 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     _hintLabel.hidden = !showHint;
     _handlePill.hidden = (showFull || showHint);
 
+    CGFloat guideMaxW = bounds.size.width > 40.0 ? bounds.size.width - 24.0 : 480.0;
+    CGFloat guideW = fmin(_owner && _owner->fullscreen ? 496.0 : 420.0, guideMaxW);
+    CGFloat guideH = 32.0;
+    CGFloat guideX = floor((bounds.size.width - guideW) * 0.5);
+    CGFloat guideY = y - guideH - 8.0;
+    if (guideX < 8.0) guideX = 8.0;
+    if (guideY < 8.0) guideY = 8.0;
+    NSRect guideFrame = NSMakeRect(guideX, guideY, guideW, guideH);
+    _guideView.hidden = !_showingGuide;
+
     if (animated) {
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
             ctx.duration = 0.16;
@@ -513,11 +581,17 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
             self.barView.animator.frame = targetFrame;
             self.barView.animator.alphaValue = targetAlpha;
             self.barView.layer.cornerRadius = targetRadius;
+            if (self.showingGuide) {
+                self.guideView.animator.frame = guideFrame;
+                self.guideView.animator.alphaValue = 0.96;
+            }
         } completionHandler:nil];
     } else {
         _barView.frame = targetFrame;
         _barView.alphaValue = targetAlpha;
         _barView.layer.cornerRadius = targetRadius;
+        _guideView.frame = guideFrame;
+        _guideView.alphaValue = _showingGuide ? 0.96 : 0.0;
     }
 }
 
@@ -562,6 +636,70 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     });
 }
 
+- (void)showEntryGuide:(BOOL)fullscreen duration:(NSTimeInterval)seconds {
+    if (_guideLabel) {
+        _guideLabel.stringValue = fullscreen
+            ? @"全屏模式 · 移至顶部居中呼出控制栏 · ⌃⌥⇧F 退出全屏 · ⌃⌥⇧Q 断开"
+            : @"顶部居中悬浮栏可切换全屏与快捷键 · 全屏后按 ⌃⌥⇧F 退出";
+    }
+    _showingGuide = YES;
+    uint64_t gen = ++_guideGeneration;
+    if (_owner && !_owner->mouse_captured) {
+        [self expandTemporarily:seconds];
+    } else if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+    }
+    __weak PLStreamBarController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        PLStreamBarController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.guideGeneration != gen) return;
+        strongSelf.showingGuide = NO;
+        if (strongSelf.owner && strongSelf.owner->view) {
+            [strongSelf layoutInBounds:strongSelf.owner->view.bounds animated:YES];
+        }
+    });
+}
+
+- (void)showToast:(NSString *)text duration:(NSTimeInterval)seconds {
+    if (!text || text.length == 0) return;
+    if (_guideLabel) {
+        _guideLabel.stringValue = text;
+    }
+    _showingGuide = YES;
+    uint64_t gen = ++_guideGeneration;
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+    }
+    __weak PLStreamBarController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        PLStreamBarController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.guideGeneration != gen) return;
+        strongSelf.showingGuide = NO;
+        if (strongSelf.owner && strongSelf.owner->view) {
+            [strongSelf layoutInBounds:strongSelf.owner->view.bounds animated:YES];
+        }
+    });
+}
+
+- (void)dismissGuide {
+    _guideGeneration++;
+    if (!_showingGuide) return;
+    _showingGuide = NO;
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+        if (_owner->window) {
+            [_owner->window makeFirstResponder:_owner->view];
+        }
+    }
+}
+
+- (void)onDismissGuide:(id)sender {
+    (void)sender;
+    [self dismissGuide];
+}
+
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds {
     if (_pinned) {
         if (!_expanded) [self setExpanded:YES animated:YES];
@@ -578,7 +716,8 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         }
     } else {
         NSRect hotZone = NSInsetRect(_barView.frame, -14.0, -14.0);
-        if (NSPointInRect(loc, hotZone)) {
+        BOOL inGuide = _showingGuide && NSPointInRect(loc, NSInsetRect(_guideView.frame, -8.0, -8.0));
+        if (NSPointInRect(loc, hotZone) || inGuide) {
             _keepExpandedUntil = 0;
         } else if (CFAbsoluteTimeGetCurrent() >= _keepExpandedUntil) {
             [self setExpanded:NO animated:YES];
@@ -808,8 +947,10 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
         NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
         if (self.barController) {
             [self.barController updateForMousePoint:loc inBounds:self.bounds];
-            if (self.barController.barView &&
-                NSPointInRect(loc, self.barController.barView.frame)) {
+            if ((self.barController.barView &&
+                 NSPointInRect(loc, self.barController.barView.frame)) ||
+                (self.barController.showingGuide && self.barController.guideView &&
+                 NSPointInRect(loc, self.barController.guideView.frame))) {
                 [[NSCursor arrowCursor] set];
                 return;
             }
@@ -837,9 +978,14 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
 - (void)otherMouseDragged:(NSEvent *)event { [self emitMouseMove:event]; }
 
 - (BOOL)isEventInToolbar:(NSEvent *)event {
-    if (self.mouseCaptured || !self.barController || !self.barController.barView) return NO;
+    if (self.mouseCaptured || !self.barController) return NO;
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
-    return NSPointInRect(loc, self.barController.barView.frame);
+    if (self.barController.barView && NSPointInRect(loc, self.barController.barView.frame)) {
+        return YES;
+    }
+    return self.barController.showingGuide &&
+           self.barController.guideView &&
+           NSPointInRect(loc, self.barController.guideView.frame);
 }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -956,6 +1102,7 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         PLStreamBarController *barCtrl = [[PLStreamBarController alloc] initWithOwner:h icon:appIcon];
         view.barController = barCtrl;
         [view addSubview:barCtrl.barView];
+        [view addSubview:barCtrl.guideView];
         [barCtrl layoutInBounds:view.bounds];
 
         PLWindowDelegate *del = [[PLWindowDelegate alloc] init];
@@ -974,6 +1121,8 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
             CGAssociateMouseAndMouseCursorPosition(false);
             [NSCursor hide];
             [barCtrl showCaptureHint:@"已锁定鼠标 · 轻按 ⌃⌥ 释放并打开设置" duration:3.2];
+        } else if (!fullscreen) {
+            [barCtrl showEntryGuide:NO duration:6.0];
         }
         if (keep_awake) {
             IOReturn rc = IOPMAssertionCreateWithName(
@@ -1105,6 +1254,20 @@ void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [bar syncLabels];
         });
+    }
+}
+
+void pl_window_show_toast(PLWindowHandle *h, const char *text_utf8, double duration_secs) {
+    if (!h || !text_utf8 || !h->view || !h->view.barController) return;
+    @autoreleasepool {
+        NSString *msg = [NSString stringWithUTF8String:text_utf8];
+        if (msg) {
+            PLStreamBarController *bar = h->view.barController;
+            NSTimeInterval dur = duration_secs > 0.2 ? duration_secs : 2.2;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [bar showToast:msg duration:dur];
+            });
+        }
     }
 }
 

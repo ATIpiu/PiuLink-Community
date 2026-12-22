@@ -490,6 +490,33 @@ fn lock_state_auto_unlock_transfer_pair_input_status_and_clash_filter() {
     assert!(r7.starts_with("HTTP/1.1 200 OK"), "r7={r7}");
     assert!(r7.contains("\"supported\":"), "r7={r7}");
 
+    // POST /v1/displays/input-status textFocus -> follows lock screen state
+    locked_flag.store(true, Ordering::Release);
+    let tf_body = r#"{"action":"textFocus"}"#;
+    let r_tf_locked = send_req(
+        server.local_addr(),
+        &format!(
+            "POST /v1/displays/input-status HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            tf_body.len(),
+            tf_body
+        ),
+    );
+    assert!(r_tf_locked.starts_with("HTTP/1.1 200 OK"), "r_tf_locked={r_tf_locked}");
+    assert!(r_tf_locked.contains("\"active\":true"), "r_tf_locked={r_tf_locked}");
+
+    locked_flag.store(false, Ordering::Release);
+    let r_tf_unlocked = send_req(
+        server.local_addr(),
+        &format!(
+            "POST /v1/displays/input-status HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            tf_body.len(),
+            tf_body
+        ),
+    );
+    assert!(r_tf_unlocked.starts_with("HTTP/1.1 200 OK"), "r_tf_unlocked={r_tf_unlocked}");
+    assert!(r_tf_unlocked.contains("\"active\":false"), "r_tf_unlocked={r_tf_unlocked}");
+    locked_flag.store(true, Ordering::Release);
+
     let unknown_in = r#"{"action":"other"}"#;
     let r8 = send_req(
         server.local_addr(),

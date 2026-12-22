@@ -120,6 +120,7 @@ mod ffi {
         pub fn pl_window_toggle_fullscreen(win: *mut c_void);
         pub fn pl_window_toggle_mouse_capture(win: *mut c_void);
         pub fn pl_window_set_view_only(win: *mut c_void, view_only: bool);
+        pub fn pl_window_show_toast(win: *mut c_void, text_utf8: *const c_char, duration_secs: f64);
         pub fn pl_window_set_status(win: *mut c_void, text_utf8: *const c_char);
         pub fn pl_window_destroy(win: *mut c_void);
 
@@ -286,6 +287,25 @@ impl NativeWindow {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = view_only;
+        }
+    }
+
+    pub fn show_toast(&self, text: &str, duration_secs: f64) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(c) = CString::new(text) {
+                unsafe {
+                    ffi::pl_window_show_toast(
+                        self.raw as *mut std::ffi::c_void,
+                        c.as_ptr(),
+                        duration_secs,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (text, duration_secs);
         }
     }
 

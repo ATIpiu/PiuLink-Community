@@ -281,7 +281,7 @@ function openModal(kind) {''', 1)
         </div>
         <div class="p-flat-card p-flat-card-link">
           <button class="p-list-item" type="button" onclick="openModal('ios_advanced_video')">
-            <span><strong>进阶画质与监控（HDR · 色彩范围 · HUD）</strong><small>${s.hdr ? 'HDR 已开' : 'HDR 关'} · 色彩 ${s.colorRange === 'full' ? '完整' : s.colorRange === 'limited' ? '受限' : '自动'} · ${s.perfOverlay ? 'HUD 已开' : 'HUD 关'}</small></span>
+            <span><strong>进阶画质与监控（HDR · 色彩范围 · HUD）</strong><small>${s.hdr ? 'HDR 已开' : 'HDR 关'} · 色彩 ${s.colorRange === 'full' ? '完整' : s.colorRange === 'limited' ? '受限' : '自动'} · ${s.hudMode === 'detailed' ? 'HUD 详细·日志' : (s.hudMode === 'simple' || s.perfOverlay) ? 'HUD 简洁' : 'HUD 关'}</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>` : ''}
@@ -466,11 +466,20 @@ function openModal(kind) {''', 1)
           </div>
         </div>
         <div class="p-flat-card">
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>启用性能信息浮层 (HUD)</div><div class="p-setting-sub">左上角实时显示分辨率、FPS、丢帧与 RTT</div></div>
-            <input class="p-switch" type="checkbox" aria-label="启用性能信息浮层" ${s.perfOverlay ? 'checked' : ''} onchange="setPref('checkbox_enable_perf_overlay', this.checked)">
+          <div class="p-flat-card-label">性能信息浮层 (HUD)</div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px;">
+            ${[
+              ['off', '关闭', '纯净画面', '<div style="height:26px;border-radius:6px;background:rgba(14,21,27,.85);border:1px solid rgba(255,255,255,.12);display:flex;align-items:center;justify-content:center;margin-bottom:6px;"><span style="width:18px;height:2px;border-radius:2px;background:rgba(184,203,217,.35);"></span></div>'],
+              ['simple', '简洁', 'FPS · 延迟', '<div style="height:26px;border-radius:6px;background:rgba(14,21,27,.85);border:1px solid rgba(255,255,255,.12);padding:4px;margin-bottom:6px;"><span style="display:block;width:62%;height:5px;border-radius:3px;background:#8EC5D0;"></span></div>'],
+              ['detailed', '详细 · REC', '全链路+日志', '<div style="height:26px;border-radius:6px;background:rgba(14,21,27,.85);border:1px solid rgba(255,255,255,.12);padding:4px;position:relative;margin-bottom:6px;"><span style="display:block;width:54%;height:3px;border-radius:2px;background:#4ADE80;margin-bottom:3px;"></span><span style="display:block;width:44%;height:2px;border-radius:2px;background:#8EC5D0;margin-bottom:2px;"></span><span style="display:block;width:36%;height:2px;border-radius:2px;background:#8EC5D0;"></span><span style="position:absolute;top:4px;right:4px;width:5px;height:5px;border-radius:50%;background:#F87171;"></span></div>'],
+            ].map(([val, lbl, sub, preview]) => {
+              const curHud = s.hudMode || (s.perfOverlay ? 'simple' : 'off');
+              const active = curHud === val;
+              return `<button type="button" onclick="setPref('list_hud_mode','${val}')" style="text-align:center;padding:8px 6px;border-radius:12px;border:1px solid ${active ? '#8EC5D0' : 'rgba(255,255,255,.12)'};background:${active ? 'rgba(142,197,208,.16)' : 'rgba(255,255,255,.04)'};color:inherit;cursor:pointer;">${preview}<div style="font-size:12px;font-weight:600;color:${active ? '#8EC5D0' : 'inherit'};">${lbl}</div><div style="font-size:10.5px;opacity:.7;margin-top:2px;">${sub}</div></button>`;
+            }).join('')}
           </div>
-          <div class="p-setting-row">
+          <div class="p-setting-sub" style="margin-top:8px;">${(s.hudMode || (s.perfOverlay ? 'simple' : 'off')) === 'detailed' ? '● 展示编解码/渲染全耗时，并自动每秒写入诊断日志' : (s.hudMode || (s.perfOverlay ? 'simple' : 'off')) === 'simple' ? '左上角显示 1 行核心帧率、延迟与码率' : '隐藏性能浮层，远端画面零遮挡'}</div>
+          <div class="p-setting-row" style="margin-top:8px;">
             <div class="p-setting-copy"><div>禁用连接波动提示</div><div class="p-setting-sub">隐藏串流中弱网波动时的状态横幅</div></div>
             <input class="p-switch" type="checkbox" aria-label="禁用连接波动提示" ${s.disableWarnings ? 'checked' : ''} onchange="setPref('checkbox_disable_warnings', this.checked)">
           </div>
@@ -491,6 +500,10 @@ function openModal(kind) {''', 1)
         <button class="p-flat-back-btn" aria-label="返回设置" type="button" onclick="state.iosSettingsTab='input'; openModal('settings');">← <span>快捷键栏与外置键盘</span></button>
       </div>
       <div class="p-modal-body p-flat-settings-body">
+        <div class="p-flat-card">
+          <div class="p-flat-card-label">串流操作速览</div>
+          <div class="p-setting-sub" style="line-height:1.6;">• 串流中轻点悬浮控制球可切换画质、呼出键盘或断开连接<br>• 点击远端输入框与锁屏密码框会自动弹出系统键盘<br>• iPad 外接键盘时，⌘ 键已自动映射为远端 Win 键</div>
+        </div>
         <div class="p-flat-card">
           <div class="p-flat-card-label">悬浮快捷键栏位置 · 默认避让任务栏</div>
           ${pillRow([['bottom_lifted','底部抬升'],['top_dock','顶部吸附'],['off','关闭']], curMode, 'setIosShortcutMode')}

@@ -134,6 +134,109 @@ pub(crate) fn release_leased_owned_vdd(owned_vdd: Option<&owned_vdd_client::Clie
 }
 
 const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
+const LEGACY_INSTALLED_HTTP_PORT: u16 = 47989;
+
+fn is_external_sunshine_image_path(image_path: &str) -> bool {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.contains("piulink host") && !lower.contains("piulink-stream-service")
+}
+
+fn is_external_sunshine_service_installed() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = r"SYSTEM\CurrentControlSet\Services\SunshineService"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = "ImagePath"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != 0
+        {
+            return false;
+        }
+        let mut reg_type: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if rc != 0 || size < 2 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+            RegCloseKey(hkey);
+            return false;
+        }
+        let mut buf: Vec<u16> = vec![0; (size as usize + 1) / 2];
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 {
+            return false;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let path = String::from_utf16_lossy(&buf[..end]);
+        is_external_sunshine_image_path(&path)
+    }
+}
+
+pub(crate) fn rewrite_host_conf_port_text(existing: &str, new_port: u16) -> String {
+    let mut lines: Vec<String> = existing
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                return true;
+            }
+            match trimmed.split_once('=') {
+                Some((k, _)) => !k.trim().eq_ignore_ascii_case("port"),
+                None => true,
+            }
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    lines.push(format!("port = {new_port}"));
+    format!("{}\n", lines.join("\n"))
+}
+
+fn migrate_host_conf_port(profile: &std::path::Path, new_port: u16) -> std::io::Result<()> {
+    let path = profile.join("host.conf");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let updated = rewrite_host_conf_port_text(&existing, new_port);
+    let tmp = profile.join(format!("host.conf.migrate-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, updated.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        // On Windows rename fails if destination exists; fall back to direct write + cleanup.
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&path, updated.as_bytes()).map_err(|_| err)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn is_valid_configured_port(port: u16) -> bool {
     if !(1024..=65514).contains(&port) {
@@ -354,7 +457,22 @@ pub(crate) fn run() -> Result<()> {
         if !stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
             spawn_companion_host_watchdog(watchdog_stop);
         }
-        let port = configured_installed_port(&profile);
+        let mut port = configured_installed_port(&profile);
+        if port == LEGACY_INSTALLED_HTTP_PORT && is_external_sunshine_service_installed() {
+            match migrate_host_conf_port(&profile, DEFAULT_INSTALLED_HTTP_PORT) {
+                Ok(()) => {
+                    eprintln!(
+                        "PiuLink Rust Host: detected standalone SunshineService while host.conf used legacy port {LEGACY_INSTALLED_HTTP_PORT}; migrated to {DEFAULT_INSTALLED_HTTP_PORT}."
+                    );
+                    port = DEFAULT_INSTALLED_HTTP_PORT;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "PiuLink Rust Host: failed to migrate legacy port {LEGACY_INSTALLED_HTTP_PORT} to {DEFAULT_INSTALLED_HTTP_PORT}: {err}"
+                    );
+                }
+            }
+        }
         (
             profile,
             port,
@@ -403,8 +521,35 @@ pub(crate) fn run() -> Result<()> {
         Some(bind) => bind,
         None => catalog.configured_bind()?,
     };
-    let http = bind.tcp(port)?;
-    let https = bind.tcp(port - 5)?;
+    let mut port = port;
+    let (http, https) = match (bind.tcp(port), bind.tcp(port - 5)) {
+        (Ok(http), Ok(https)) => (http, https),
+        (http_res, https_res)
+            if installed
+                && port == LEGACY_INSTALLED_HTTP_PORT
+                && (http_res
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+                    || https_res
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)) =>
+        {
+            drop(http_res);
+            drop(https_res);
+            if let Err(err) = migrate_host_conf_port(&profile, DEFAULT_INSTALLED_HTTP_PORT) {
+                eprintln!(
+                    "PiuLink Rust Host: failed to persist port migration {LEGACY_INSTALLED_HTTP_PORT} -> {DEFAULT_INSTALLED_HTTP_PORT}: {err}"
+                );
+            } else {
+                eprintln!(
+                    "PiuLink Rust Host: legacy port {LEGACY_INSTALLED_HTTP_PORT} is already in use (likely by Sunshine); migrated host.conf to {DEFAULT_INSTALLED_HTTP_PORT}."
+                );
+            }
+            port = DEFAULT_INSTALLED_HTTP_PORT;
+            (bind.tcp(port)?, bind.tcp(port - 5)?)
+        }
+        (http_res, https_res) => (http_res?, https_res?),
+    };
     let management = gated
         .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
         .transpose()?;

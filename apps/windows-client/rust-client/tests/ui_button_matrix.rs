@@ -139,7 +139,7 @@ fn cli_help_hosts_probe_diagnose_wake_and_invalid_args_matrix() {
     assert_eq!(serde_json::from_slice::<Value>(&hosts_json.stdout).unwrap(), json!([]));
 
     // 3. Save -> Configure -> List -> Remove round-trip
-    let saved = env.run(&["save-host", "OfficePC", "--target-stdin", "--json"], Some(b"127.0.0.1\r\n"));
+    let saved = env.run(&["save-host", "OfficePC", "--target-stdin", "--json"], Some(b"192.0.2.10\r\n"));
     assert_eq!(saved.status.code(), Some(0));
     let saved_json: Value = serde_json::from_slice(&saved.stdout).unwrap();
     let id = saved_json["id"].as_str().unwrap().to_string();

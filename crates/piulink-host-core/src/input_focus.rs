@@ -57,7 +57,95 @@ mod platform {
     }
 
     pub(super) fn text_focus_active() -> bool {
+        if lock_screen_or_secure_desktop_active() {
+            return true;
+        }
         caret_visible() || uia_editable_focus()
+    }
+
+    /// Detects the Windows lock screen / pre-login screen (`LogonUI.exe` on `Winlogon`).
+    ///
+    /// On the lock screen, `GetForegroundWindow()` and `IUIAutomation::GetFocusedElement()`
+    /// run on the caller's desktop (`Default` or Session 0) and cannot see the `Winlogon`
+    /// secure desktop, so they always return false. When the active console session is
+    /// locked (or at the pre-login screen) or the input desktop is `Winlogon`, tapping
+    /// the screen should open the client soft keyboard so the user can enter their
+    /// PIN or password.
+    fn lock_screen_or_secure_desktop_active() -> bool {
+        if active_console_session_locked() {
+            return true;
+        }
+        unsafe {
+            use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
+            use windows_sys::Win32::System::StationsAndDesktops::{
+                CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS,
+                UOI_NAME,
+            };
+            let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if hdesk.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut bytes = 0u32;
+            GetUserObjectInformationW(hdesk, UOI_NAME, std::ptr::null_mut(), 0, &mut bytes);
+            let mut is_secure = false;
+            if bytes > 0 {
+                let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+                if GetUserObjectInformationW(
+                    hdesk,
+                    UOI_NAME,
+                    buf.as_mut_ptr().cast(),
+                    bytes,
+                    &mut bytes,
+                ) != 0
+                {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    let name = String::from_utf16_lossy(&buf[..len]);
+                    is_secure = super::is_secure_desktop_name(&name);
+                }
+            }
+            CloseDesktop(hdesk);
+            is_secure
+        }
+    }
+
+    fn active_console_session_locked() -> bool {
+        unsafe {
+            use windows_sys::Win32::System::RemoteDesktop::{
+                WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW,
+                WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+            };
+            let console_id = WTSGetActiveConsoleSessionId();
+            let session_id = if console_id == u32::MAX {
+                WTS_CURRENT_SESSION
+            } else {
+                console_id
+            };
+            let mut buffer = std::ptr::null_mut();
+            let mut bytes = 0u32;
+            if WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                session_id,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            ) == 0
+                || buffer.is_null()
+            {
+                return false;
+            }
+            let locked = if (bytes as usize) >= std::mem::size_of::<WTSINFOEXW>() {
+                let info = &*(buffer as *const WTSINFOEXW);
+                info.Level == 1
+                    && super::classify_session_lock_state(
+                        info.Data.WTSInfoExLevel1.SessionState,
+                        info.Data.WTSInfoExLevel1.SessionFlags,
+                    )
+            } else {
+                false
+            };
+            WTSFreeMemory(buffer.cast());
+            locked
+        }
     }
 
     /// Fast path covering native Win32 edit controls and apps that create a
@@ -128,6 +216,10 @@ mod platform {
         if !enabled || !focusable {
             return false;
         }
+        let is_password = element
+            .CurrentIsPassword()
+            .map(BOOL::as_bool)
+            .unwrap_or(false);
         let aria_properties = element
             .CurrentAriaProperties()
             .map(|value| value.to_string())
@@ -151,6 +243,7 @@ mod platform {
             kind,
             enabled,
             focusable,
+            is_password,
             value_read_only,
             &class_name,
             &aria_properties,
@@ -176,6 +269,21 @@ mod platform {
     }
 }
 
+const WTS_STATE_CONNECTED: i32 = 1;
+const WTS_FLAGS_LOCK: i32 = 0;
+const WTS_FLAGS_UNLOCK: i32 = 1;
+
+fn classify_session_lock_state(session_state: i32, session_flags: i32) -> bool {
+    if session_flags == WTS_FLAGS_LOCK {
+        return true;
+    }
+    session_state == WTS_STATE_CONNECTED && session_flags != WTS_FLAGS_UNLOCK
+}
+
+fn is_secure_desktop_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("Winlogon")
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UiaControlKind {
     Edit,
@@ -183,10 +291,12 @@ enum UiaControlKind {
     TextHost,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_uia_focus_editable(
     kind: UiaControlKind,
     enabled: bool,
     focusable: bool,
+    is_password: bool,
     value_read_only: Option<bool>,
     class_name: &str,
     aria_properties: &str,
@@ -197,6 +307,9 @@ fn classify_uia_focus_editable(
     }
     if aria_property_is(aria_properties, "readonly", "true") {
         return false;
+    }
+    if is_password {
+        return value_read_only != Some(true);
     }
     match kind {
         UiaControlKind::Edit => value_read_only != Some(true),
@@ -281,6 +394,7 @@ mod tests {
             UiaControlKind::Edit,
             true,
             true,
+            false,
             Some(false),
             "",
             "",
@@ -290,8 +404,20 @@ mod tests {
             UiaControlKind::Edit,
             true,
             true,
+            false,
             None,
             "",
+            "",
+            false,
+        ));
+        // Password fields (e.g. LogonUI / UAC / WinUI PasswordBox) must trigger soft keyboard
+        assert!(classify_uia_focus_editable(
+            UiaControlKind::TextHost,
+            true,
+            true,
+            true,
+            None,
+            "PasswordBox",
             "",
             false,
         ));
@@ -300,6 +426,7 @@ mod tests {
             UiaControlKind::Edit,
             true,
             true,
+            false,
             Some(true),
             "",
             "",
@@ -309,6 +436,7 @@ mod tests {
             UiaControlKind::Edit,
             true,
             true,
+            false,
             None,
             "",
             "readonly=true",
@@ -319,6 +447,7 @@ mod tests {
             UiaControlKind::Edit,
             false,
             true,
+            false,
             Some(false),
             "",
             "",
@@ -327,6 +456,7 @@ mod tests {
         assert!(!classify_uia_focus_editable(
             UiaControlKind::Edit,
             true,
+            false,
             false,
             Some(false),
             "",
@@ -338,6 +468,7 @@ mod tests {
             UiaControlKind::Document,
             true,
             true,
+            false,
             Some(false),
             "",
             "",
@@ -347,6 +478,7 @@ mod tests {
             UiaControlKind::Document,
             true,
             true,
+            false,
             Some(true),
             "",
             "",
@@ -356,6 +488,7 @@ mod tests {
             UiaControlKind::Document,
             true,
             true,
+            false,
             Some(false),
             "",
             "readonly=true",
@@ -365,10 +498,26 @@ mod tests {
             UiaControlKind::Document,
             true,
             true,
+            false,
             None,
             "",
             "",
             false,
         ));
+    }
+
+    #[test]
+    fn lock_screen_and_winlogon_desktop_detection() {
+        // Unlocked active session
+        assert!(!classify_session_lock_state(0, WTS_FLAGS_UNLOCK));
+        // Locked active session (Win+L)
+        assert!(classify_session_lock_state(0, WTS_FLAGS_LOCK));
+        // Pre-login screen (WTSConnected before any user unlocks)
+        assert!(classify_session_lock_state(WTS_STATE_CONNECTED, -1));
+        assert!(classify_session_lock_state(WTS_STATE_CONNECTED, WTS_FLAGS_LOCK));
+        // Secure desktop name matching
+        assert!(is_secure_desktop_name("Winlogon"));
+        assert!(is_secure_desktop_name("winlogon"));
+        assert!(!is_secure_desktop_name("Default"));
     }
 }
