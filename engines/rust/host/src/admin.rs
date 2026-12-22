@@ -592,11 +592,13 @@ fn handle<R: BufRead>(
             eprintln!("Host admin mutation rejected with 403: disallowed Origin/Referer on {req_path:?}");
             return Ok(Some((403, json!({"status":false})).into()));
         }
-        if let Some(token) = field("X-CSRF-Token")? {
-            if let Err(error) = tokens.verify(csrf::scope(&state), token) {
-                let value = json!({"status":false,"status_code":400,"error":error.message()});
-                return Ok(Some(Response(400, Body::Json { value, deny_frames: true })));
-            }
+        let Some(token) = field("X-CSRF-Token")? else {
+            let value = json!({"status":false,"status_code":403,"error":"Missing CSRF token"});
+            return Ok(Some(Response(403, Body::Json { value, deny_frames: true })));
+        };
+        if let Err(error) = tokens.verify(csrf::scope(&state), token) {
+            let value = json!({"status":false,"status_code":400,"error":error.message()});
+            return Ok(Some(Response(400, Body::Json { value, deny_frames: true })));
         }
         Ok(None)
     };

@@ -1863,7 +1863,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void openAppList(ComputerDetails pc, boolean showHidden) {
-                doAppList(pc, false, false, true);
+                doAppList(pc, false, showHidden, false);
             }
 
             @Override

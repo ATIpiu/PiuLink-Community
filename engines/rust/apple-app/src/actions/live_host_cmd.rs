@@ -1197,7 +1197,7 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已刷新主机状态与系统权限。")
             }
             "open-console" => {
-                let https_port = self.state.host_settings.port.saturating_add(1);
+                let https_port = self.state.host_settings.port.saturating_sub(5);
                 let url = format!("https://127.0.0.1:{https_port}/");
                 self.state.last_external_url = Some(url.clone());
                 let mut res = DispatchResult::ok(cmd, "已打开本机控制台。");
