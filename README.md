@@ -31,12 +31,12 @@
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
-| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
-| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
-| iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
-| HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
+| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
+| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
+| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
+| iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
+| HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
 | 远程诊断助手 | [Windows / macOS / Linux（官网各平台页）](https://blog.atipiu.org/piulink/#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
 
 > 提示：P2P 打洞直连在严格对称型 NAT 网络下可能受限；局域网直连、公网地址或自建组网（如 Tailscale）可独立稳定使用。
