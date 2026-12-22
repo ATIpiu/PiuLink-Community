@@ -7,7 +7,10 @@ use windows::{
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
             Direct3D11::*,
-            Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE},
+            Dxgi::{
+                Common::DXGI_FORMAT, CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1,
+                DXGI_ADAPTER_FLAG_SOFTWARE,
+            },
         },
         Media::MediaFoundation::{
             IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform, MFCreateDXGIDeviceManager,
@@ -16,6 +19,24 @@ use windows::{
         },
     },
 };
+
+#[derive(Clone)]
+pub struct GpuFrame {
+    pub width: u32,
+    pub height: u32,
+    format: DXGI_FORMAT,
+    device: usize,
+}
+
+impl GpuFrame {
+    pub fn format(&self) -> DXGI_FORMAT {
+        self.format
+    }
+
+    pub fn device_raw(&self) -> usize {
+        self.device
+    }
+}
 
 pub(crate) struct D3dVideo {
     device: ID3D11Device,
@@ -177,6 +198,16 @@ impl D3dVideo {
             readback: None,
             pixel,
         })
+    }
+
+    pub(crate) unsafe fn copy_gpu_frame(
+        &mut self,
+        _buffer: &IMFDXGIBuffer,
+        _aperture: Aperture,
+    ) -> Result<GpuFrame> {
+        // Shared-texture presentation is not wired into the Windows presenter yet.
+        // Decode.rs falls back to the CPU readback path when this returns an error.
+        Err(Error::from(MF_E_UNSUPPORTED_D3D_TYPE))
     }
 
     pub(crate) unsafe fn read_frame(

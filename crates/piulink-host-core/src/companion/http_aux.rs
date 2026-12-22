@@ -61,11 +61,17 @@ pub(super) fn handle_input_status_route<S: TerminalHttpStream>(
                 200,
                 &ctx.microphone_input_status_json(capabilities_only),
             ),
-            "textFocus" => write_json_response(
-                reader.into_inner(),
-                200,
-                &serde_json::json!({ "active": query_text_focus_active() }),
-            ),
+            "textFocus" => {
+                let active = match ctx.text_focus_probe.as_ref() {
+                    Some(probe) => probe(),
+                    None => crate::input_focus::text_focus_active(),
+                };
+                write_json_response(
+                    reader.into_inner(),
+                    200,
+                    &serde_json::json!({ "active": active }),
+                )
+            }
             "viewportCaret" | "viewportPointer" => {
                 let (pointer, caret) = query_viewport_geometry();
                 let point_json = |pt: Option<(f64, f64)>| match pt {
@@ -103,23 +109,6 @@ fn normalize_screen_point(
     let nx = ((px - origin_x) as f64 / width as f64).clamp(0.0, 1.0);
     let ny = ((py - origin_y) as f64 / height as f64).clamp(0.0, 1.0);
     Some((nx, ny))
-}
-
-#[cfg(windows)]
-fn query_text_focus_active() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
-    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    let ok = unsafe { GetGUIThreadInfo(0, &mut info) };
-    if ok == 0 {
-        return false;
-    }
-    !info.hwndCaret.is_null()
-}
-
-#[cfg(not(windows))]
-fn query_text_focus_active() -> bool {
-    false
 }
 
 #[cfg(windows)]
