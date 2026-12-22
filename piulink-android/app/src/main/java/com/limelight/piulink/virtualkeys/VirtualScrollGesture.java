@@ -24,13 +24,6 @@ public final class VirtualScrollGesture {
             clicks--;
             accumulator -= thresholdPx;
         }
-        if (clicks > MAX_CLICKS_PER_EVENT) {
-            clicks = MAX_CLICKS_PER_EVENT;
-            accumulator = 0f;
-        } else if (clicks < -MAX_CLICKS_PER_EVENT) {
-            clicks = -MAX_CLICKS_PER_EVENT;
-            accumulator = 0f;
-        }
         return (byte) clicks;
     }
 

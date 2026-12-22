@@ -3482,6 +3482,13 @@ PerformanceOverlayView performanceOverlayView;
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || width <= 0 || height <= 0 ||
                     (prefConfig.width == width && prefConfig.height == height)) return;
+            applyVideoModeOnUi(width, height, prefConfig.fps);
+        });
+    }
+
+    private void applyVideoModeOnUi(int width, int height, int fps) {
+        if (isFinishing() || isDestroyed() || width <= 0 || height <= 0) return;
+        if (prefConfig.width != width || prefConfig.height != height) {
             boolean orientationChanged = PreferenceConfiguration.usePortraitStream(prefConfig.width, prefConfig.height, television)
                     != PreferenceConfiguration.usePortraitStream(width, height, television);
             prefConfig.width = width;
@@ -3492,10 +3499,20 @@ PerformanceOverlayView performanceOverlayView;
                 streamView.getHolder().setSizeFromLayout();
                 streamView.setDesiredAspectRatio(width / (double)height);
             }
-            onLiveCaptureChanged(lastCaptureWidth, lastCaptureHeight);
-            updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
-            scheduleInviteBitrateRestore();
-        });
+        }
+        int effectiveFps = fps > 0 ? fps : prefConfig.fps;
+        if (prefConfig.fps != effectiveFps) applyLiveFrameRate(effectiveFps);
+        onLiveCaptureChanged(lastCaptureWidth, lastCaptureHeight);
+        updateAutoBitrateForVideoMode(width, height, effectiveFps);
+        scheduleInviteBitrateRestore();
+    }
+
+    private void applyLiveFrameRate(int fps) {
+        prefConfig.fps = fps;
+        decoderRenderer.setLiveFrameRate(fps);
+        Surface surface = streamView.getHolder().getSurface();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
+            surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
     }
 
     private void animatePointerPan(boolean local) {
@@ -4997,17 +5014,16 @@ PerformanceOverlayView performanceOverlayView;
             return;
         }
         FrameLayout stage = findViewById(R.id.streamVideoStage);
-        FrameLayout layer = findViewById(R.id.virtualKeysLayer);
-        if (stage == null || layer == null) {
+        View zOrderAnchor = findViewById(R.id.virtualKeysAnchor);
+        if (stage == null || zOrderAnchor == null) {
             return;
         }
-        // Keep the full-screen anchor GONE and mount controls directly in streamVideoStage
-        // so ViewGroup touch splitting lets a second finger swipe StreamView while holding the joystick.
-        layer.setVisibility(View.GONE);
+        // Mount controls directly in streamVideoStage (below a GONE anchor) so ViewGroup touch
+        // splitting lets each finger target either StreamView or a virtual key independently.
         virtualKeyOverlay = new com.limelight.piulink.virtualkeys.VirtualKeyOverlayController(
                 this,
                 stage,
-                layer,
+                zOrderAnchor,
                 new com.limelight.piulink.virtualkeys.VirtualKeyInputDispatcher.Sink() {
                     @Override
                     public void sendKeyboard(short keyWithPrefix, byte direction, byte modifiers) {
@@ -5841,31 +5857,31 @@ PerformanceOverlayView performanceOverlayView;
         MonitorSelection.StreamMode mode = new MonitorSelection.StreamMode() {
             public boolean supports(int w, int h, int fps) { return decoderRenderer.supportsLiveMode(w, h, fps); }
             public void applied(int fps) {
-                prefConfig.fps = fps;
-                decoderRenderer.setLiveFrameRate(fps);
+                applyLiveFrameRate(fps);
                 updateAutoBitrateForVideoMode(prefConfig.width, prefConfig.height, fps);
                 scheduleInviteBitrateRestore();
-                Surface surface = streamView.getHolder().getSurface();
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
-                    surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                 showStreamToast(getString(R.string.stream_toast_fps_applied, fps));
             }
             @Override
             public void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {
                 if (width <= 0 || height <= 0) return;
-                onVideoSizeRendered(width, height);
-                onLiveCaptureChanged(width, height);
-                updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
+                runOnUiThread(() -> applyVideoModeOnUi(width, height, fps > 0 ? fps : prefConfig.fps));
             }
             @Override
             public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
                 getIntent().putExtra(EXTRA_SUPER_SCREEN, superScreen);
                 if (width > 0 && height > 0) {
-                    onVideoSizeRendered(width, height);
-                    onLiveCaptureChanged(width, height);
+                    applyVideoModeOnUi(width, height, fps);
                     showStreamToast(getString(R.string.stream_toast_display_applied, width, height));
                 }
-                if (fps > 0) applied(fps);
+                if (fps > 0) {
+                    if (width <= 0 || height <= 0) {
+                        applyLiveFrameRate(fps);
+                        updateAutoBitrateForVideoMode(prefConfig.width, prefConfig.height, fps);
+                        scheduleInviteBitrateRestore();
+                    }
+                    showStreamToast(getString(R.string.stream_toast_fps_applied, fps));
+                }
             }
         };
         String profile = MonitorSelection.displayProfile(host, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false));
@@ -7428,10 +7444,7 @@ private String hudModeKey(int mode) {
                         getIntent().getStringExtra(EXTRA_HOST),
                         getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
                         getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION),
-                        (w, h) -> {
-                            onVideoSizeRendered(w, h);
-                            onLiveCaptureChanged(w, h);
-                        });
+                        Game.this::onVideoSizeRendered);
                 if (com.limelight.piulink.PiuLinkRustBridge.nativeGetNdkDecodedFrames() > 0) {
                     firstVideoFrameRendered = true;
                     if (spinner != null) {

@@ -62,10 +62,10 @@ public final class VirtualKeyOverlayController {
     }
 
     /**
-     * When {@code zOrderAnchor} is a child inside {@code container} (e.g. {@code streamVideoStage}
-     * with {@code virtualKeysLayer} kept {@code GONE} as the anchor), virtual key views are added
-     * directly to {@code container} right below the anchor so Android's ViewGroup touch splitting
-     * lets other fingers hit {@code StreamView} simultaneously while holding the joystick or keys.
+     * When {@code zOrderAnchor} is a child inside {@code container}, virtual key views are added
+     * directly to {@code container} right below the anchor. Both the controls and {@code StreamView}
+     * are then direct children of the same ViewGroup, so Android can route each pointer to its own
+     * child without a full-screen overlay trying to hand pointers back to a sibling.
      */
     public VirtualKeyOverlayController(Activity activity, FrameLayout container, View zOrderAnchor, VirtualKeyInputDispatcher.Sink sink) {
         this.activity = activity;

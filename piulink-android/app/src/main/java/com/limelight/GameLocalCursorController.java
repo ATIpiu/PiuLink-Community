@@ -6,8 +6,11 @@ import com.limelight.nvstream.NvConnection;
  * Local/host cursor hiding handshake and cursor shape polling extracted from {@link Game}.
  */
 final class GameLocalCursorController {
-    private static final int CURSOR_SEND_MAX_RETRIES = 50;
-    private static final int CURSOR_HANDSHAKE_MAX_RETRIES = 20;
+    // Worst case without confirmation: three handshakes, each with up to 9 sends spaced 100 ms
+    // apart or 2 s of polling, plus two short backoffs — under 10 seconds before host-cursor fallback.
+    private static final int CURSOR_SEND_MAX_RETRIES = 8;
+    private static final int CURSOR_HANDSHAKE_MAX_RETRIES = 2;
+    private static final int CURSOR_POLL_MAX_RETRIES = 20;
     private final Game game;
 
     GameLocalCursorController(Game game) {
@@ -57,9 +60,7 @@ final class GameLocalCursorController {
             }
             return;
         }
-        if (ack == 0 || poll >= 24) {
-            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
-                    "PiuLink local cursor did not receive confirmation", ack);
+        if (ack == 0 || poll >= CURSOR_POLL_MAX_RETRIES) {
             if (handshakeAttempt < CURSOR_HANDSHAKE_MAX_RETRIES) {
                 // The previous stream session or native control channel may still be settling;
                 // retry instead of silently leaving the saved local-cursor setting disabled.
@@ -68,6 +69,8 @@ final class GameLocalCursorController {
                         () -> sendHostCursorMode(session, enabled, generation, 0, handshakeAttempt + 1), delay);
                 return;
             }
+            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
+                    "PiuLink local cursor did not receive confirmation after retries", ack);
             if (enabled) session.setHostCursorHidden(false);
             return;
         }

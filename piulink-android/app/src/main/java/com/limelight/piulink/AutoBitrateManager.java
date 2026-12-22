@@ -20,12 +20,22 @@ public final class AutoBitrateManager {
         StreamPath path = streamPath(context, hostAddress);
         long selectedBudget = MoonBridge.rustAutoBitrateStartup(routeCode(path.route), width, height, fps,
                 path.downstreamKbps, saveDataOnMeteredNetwork, tuningCode(tuningMode), path.vpnInvite);
-        int budgetKbps = (int) (selectedBudget >>> 32);
-        int selectedKbps = (int) selectedBudget;
+        int budgetKbps = unpackCeilingKbps(selectedBudget);
+        int selectedKbps = unpackSelectedKbps(selectedBudget);
         boolean holdQuality = android.preference.PreferenceManager.getDefaultSharedPreferences(context)
                 .getBoolean("checkbox_hold_loss_quality", true);
         return new Session(path, budgetKbps, selectedKbps, holdQuality, width, height, fps,
                 saveDataOnMeteredNetwork, tuningMode);
+    }
+
+    // Rust packs the handshake-selected bitrate in the low 32 bits and the bandwidth
+    // ceiling in the high 32 bits.
+    static int unpackSelectedKbps(long selectedBudget) {
+        return (int) selectedBudget;
+    }
+
+    static int unpackCeilingKbps(long selectedBudget) {
+        return (int) (selectedBudget >>> 32);
     }
 
     static final int ROUTE_LOCAL = 0;
@@ -139,21 +149,23 @@ public final class AutoBitrateManager {
 
         /**
          * Recomputes the automatic bitrate budget after a live resolution/FPS change and resets
-         * the feedback state for the new mode. Returns the new target bitrate in kbps, or 0 when
-         * the mode is unchanged or reinitialization failed.
+         * the feedback state for the new mode. Returns the new initial target bitrate in kbps,
+         * or 0 when the mode is unchanged or reinitialization failed. The full bandwidth ceiling
+         * remains available through {@link #getCeilingKbps()}.
          */
         public synchronized int reconfigureVideoMode(int width, int height, int fps) {
             if (width <= 0 || height <= 0 || fps <= 0) return 0;
             if (width == modeWidth && height == modeHeight && fps == modeFps) return 0;
             long selectedBudget = MoonBridge.rustAutoBitrateStartup(routeCode(route), width, height, fps,
                     downstreamEstimateKbps, saveDataOnMeteredNetwork, tuningCode(tuningMode), vpnInvite);
-            int newCeiling = (int) (selectedBudget >>> 32);
-            if (newCeiling <= 0) return 0;
+            int newCeiling = unpackCeilingKbps(selectedBudget);
+            int newSelected = unpackSelectedKbps(selectedBudget);
+            if (newCeiling <= 0 || newSelected <= 0 || newSelected > newCeiling) return 0;
             modeWidth = width;
             modeHeight = height;
             modeFps = fps;
             ceilingKbps = newCeiling;
-            selectedKbps = newCeiling;
+            selectedKbps = newSelected;
             if (!MoonBridge.rustAutoBitrateFeedbackInit(feedbackState, vpnTransport,
                     selectedKbps, ceilingKbps, holdQuality)) {
                 return 0;
@@ -161,7 +173,7 @@ public final class AutoBitrateManager {
             if (!MoonBridge.rustAutoBitrateFeedbackSetLocalLan(feedbackState, localLan)) {
                 return 0;
             }
-            return ceilingKbps;
+            return selectedKbps;
         }
 
         public int getSelectedKbps() { return selectedKbps; }
