@@ -26,11 +26,11 @@ $env:PIULINK_RUST_CACHE_ROOT = "C:\Users\15227\Documents\Codex\PiuLink\work\.rus
 | 平台 | 文件路径 | 同步字段 |
 | --- | --- | --- |
 | Windows Host | `apps/windows-host/rust-host/Cargo.toml` | `version = "X.Y.Z"` |
-| Windows Client | `apps/windows-client/rust-client/installer-version.txt` | `X.Y.Z` |
+| Windows Client | `apps/windows-client/rust-client/installer-version.txt`、`apps/windows-client/rust-client/Cargo.toml` | `X.Y.Z` / `version = "X.Y.Z"` |
 | Windows Host MSI 默认值 | `apps/windows-host/installers/PiuLink.Host.Setup/PiuLink.Host.Setup.wixproj` | `PiuLinkRustHostVersion` |
 | Android | `piulink-android/app/build.gradle` | `versionName "X.Y.Z"` 与递增的 `versionCode` |
-| Linux Suite | `apps/linux-suite/VERSION` | `X.Y.Z` |
-| macOS | `apps/macos-client/VERSION` | `X.Y.Z` |
+| Linux Suite | `apps/linux-suite/VERSION`、`apps/linux-host/rust-host/Cargo.toml`、`apps/linux-client/rust-client/Cargo.toml`、`apps/linux-suite/rust-suite/Cargo.toml` | `X.Y.Z` / `version = "X.Y.Z"` |
+| macOS | `apps/macos-client/VERSION`、`engines/rust/apple-app/Cargo.toml` | `X.Y.Z` / `version = "X.Y.Z"` |
 | iOS | `apps/ios-client/prepare.py` | `MARKETING_VERSION = X.Y.Z;` 与递增的 `CURRENT_PROJECT_VERSION` |
 | HarmonyOS | `apps/harmony-client/piulink.patch` | `"versionName": "X.Y.Z"` 与递增的 `"versionCode"` |
 
