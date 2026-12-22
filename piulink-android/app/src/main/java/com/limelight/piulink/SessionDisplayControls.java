@@ -1044,10 +1044,11 @@ public final class SessionDisplayControls {
                 ? (currentWidth + " × " + currentHeight)
                 : (videoW > 0 && videoH > 0 ? (videoW + " × " + videoH) : "—");
         final int targetFps = videoFps;
+        final int[] visibleChoices = choices;
         return buildBentoModeTile(R.string.stream_session_resolution, readout, R.string.stream_session_resolution_explained,
                 R.drawable.ic_computer, labels, checked < 0 ? -1 : labels.size() - 1 - checked, which -> {
-                    int offset = choices.length - 2 - 2 * which;
-                    int nextW = choices[offset], nextH = choices[offset + 1];
+                    int offset = visibleChoices.length - 2 - 2 * which;
+                    int nextW = visibleChoices[offset], nextH = visibleChoices[offset + 1];
                     request(action, key, -1, activity.getString(R.string.stream_session_resolution_changing),
                             new DisplayInventoryClient.Mode(nextW, nextH, targetFps));
                 });

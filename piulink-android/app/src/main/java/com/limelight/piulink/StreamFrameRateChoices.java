@@ -137,7 +137,7 @@ public final class StreamFrameRateChoices {
 
     private static List<Integer> cachedRates(Context context, PreferenceConfiguration prefs) {
         SharedPreferences prefsStore = PreferenceManager.getDefaultSharedPreferences(context);
-        return parseRates(prefsStore.getString(cacheKey(prefs.width, prefs.height), ""));
+        return parseRates(prefsStore.getString(cacheKey(context, prefs.width, prefs.height), ""));
     }
 
     private static List<Integer> lastStreamRates(Context context) {
