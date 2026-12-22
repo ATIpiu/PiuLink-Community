@@ -14,24 +14,57 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "ATIpiu/PiuLink-Community"
 VERSION = r"(?P<v>\d+\.\d+\.\d+)"
 FORMATS = {
-    "win-suite": rf"PiuLink-Windows-{VERSION}-win-x64\.exe",
-    "android-client": rf"PiuLink-Android-{VERSION}-nonRoot-universal-release\.apk",
-    "android-arm64": rf"PiuLink-Android-{VERSION}-nonRoot-arm64-v8a-release\.apk",
-    "harmony-client": rf"PiuLink-HarmonyOS-{VERSION}-unsigned\.hap",
-    "ios-client": rf"PiuLink-iOS-{VERSION}-arm64-unsigned\.ipa",
-    "mac-universal": rf"PiuLink-Mac-{VERSION}-universal-unsigned\.zip",
-    "linux-universal": rf"PiuLink-Client-{VERSION}-linux-universal\.tar\.gz",
-    "linux-suite": rf"piulink-suite_{VERSION}(?:-1)?_amd64\.deb",
-    "linux-host": rf"piulink-host_{VERSION}-1_amd64\.deb",
-    "linux-host-portable": rf"PiuLink-Host-{VERSION}-ubuntu26\.04-x64\.tar\.gz",
-    "win-assist": rf"PiuLink-RemoteAssist-{VERSION}-win-x64\.exe",
-    "mac-assist": rf"PiuLink-RemoteAssist-{VERSION}-macos-universal\.zip",
-    "linux-assist": rf"PiuLink-RemoteAssist-{VERSION}-linux-x64\.tar\.gz",
+    "win-suite": (
+        rf"PiuLink-v{VERSION}-win-x64\.exe",
+        rf"PiuLink-Windows-{VERSION}-win-x64\.exe",
+    ),
+    "android-client": (
+        rf"PiuLink-v{VERSION}-android-universal\.apk",
+        rf"PiuLink-Android-{VERSION}-nonRoot-universal-release\.apk",
+    ),
+    "android-arm64": (
+        rf"PiuLink-v{VERSION}-android-arm64-v8a\.apk",
+        rf"PiuLink-Android-{VERSION}-nonRoot-arm64-v8a-release\.apk",
+    ),
+    "harmony-client": (
+        rf"PiuLink-v{VERSION}-harmonyos-unsigned\.hap",
+        rf"PiuLink-HarmonyOS-{VERSION}-unsigned\.hap",
+    ),
+    "ios-client": (
+        rf"PiuLink-v{VERSION}-ios-arm64-unsigned\.ipa",
+        rf"PiuLink-iOS-{VERSION}-arm64-unsigned\.ipa",
+    ),
+    "mac-universal": (
+        rf"PiuLink-v{VERSION}-macos-universal-unsigned\.zip",
+        rf"PiuLink-Mac-{VERSION}-universal-unsigned\.zip",
+    ),
+    "linux-universal": (rf"PiuLink-Client-{VERSION}-linux-universal\.tar\.gz",),
+    "linux-suite": (
+        rf"PiuLink-v{VERSION}-linux-amd64\.deb",
+        rf"piulink-suite_{VERSION}(?:-1)?_amd64\.deb",
+    ),
+    "linux-host": (rf"piulink-host_{VERSION}-1_amd64\.deb",),
+    "linux-host-portable": (rf"PiuLink-Host-{VERSION}-ubuntu26\.04-x64\.tar\.gz",),
+    "win-assist": (
+        rf"PiuLink-v{VERSION}-assist-win-x64\.exe",
+        rf"PiuLink-RemoteAssist-{VERSION}-win-x64\.exe",
+    ),
+    "mac-assist": (
+        rf"PiuLink-v{VERSION}-assist-macos-universal\.zip",
+        rf"PiuLink-RemoteAssist-{VERSION}-macos-universal\.zip",
+    ),
+    "linux-assist": (
+        rf"PiuLink-v{VERSION}-assist-linux-x64\.tar\.gz",
+        rf"PiuLink-RemoteAssist-{VERSION}-linux-x64\.tar\.gz",
+    ),
 }
 for arch, deb in [("arm64", "arm64"), ("x64", "amd64")]:
-    FORMATS["mac-" + arch] = rf"PiuLink-Mac-{VERSION}-osx-{arch}-unsigned\.zip"
-    FORMATS["linux-" + arch] = rf"piulink-client_{VERSION}-1_{deb}\.deb"
-    FORMATS["linux-" + arch + "-portable"] = rf"PiuLink-Client-{VERSION}-linux-{arch}\.tar\.gz"
+    FORMATS["mac-" + arch] = (
+        rf"PiuLink-v{VERSION}-macos-{arch}-unsigned\.zip",
+        rf"PiuLink-Mac-{VERSION}-osx-{arch}-unsigned\.zip",
+    )
+    FORMATS["linux-" + arch] = (rf"piulink-client_{VERSION}-1_{deb}\.deb",)
+    FORMATS["linux-" + arch + "-portable"] = (rf"PiuLink-Client-{VERSION}-linux-{arch}\.tar\.gz",)
 
 
 def harmony_compatible_map(record, maps):
@@ -144,8 +177,8 @@ def main(
                 raise ValueError(f"Publish the release before indexing: {tag}")
             for asset in release["assets"]:
                 name = asset["name"]
-                for channel, pattern in FORMATS.items():
-                    match = re.fullmatch(pattern, name)
+                for channel, patterns in FORMATS.items():
+                    match = next((m for p in patterns if (m := re.fullmatch(p, name))), None)
                     if not match:
                         continue
                     version = match["v"]

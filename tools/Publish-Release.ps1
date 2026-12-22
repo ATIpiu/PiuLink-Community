@@ -444,7 +444,7 @@ cargo "`$CARGO_SUBCMD" --release "`${CARGO_TARGET_ARGS[@]}" --manifest-path apps
 cargo "`$CARGO_SUBCMD" --release "`${CARGO_TARGET_ARGS[@]}" --manifest-path engines/rust/host/Cargo.toml --bin piulink-stream-host
 cargo "`$CARGO_SUBCMD" --release "`${CARGO_TARGET_ARGS[@]}" --manifest-path engines/rust/integration/linux-player/Cargo.toml --bin piulink-linux-player
 mkdir -p target/suite-bin target/suite-dist
-cp -f "`$RELEASE_DIR/piulink-suite" "`$RELEASE_DIR/piulink-linux-host" "`$RELEASE_DIR/piulink-linux-client" "`$RELEASE_DIR/piulink-stream-host" "`$RELEASE_DIR/piulink-linux-player" target/suite-bin/
+cp -f "apps/linux-suite/rust-suite/`$RELEASE_DIR/piulink-suite" "`$RELEASE_DIR/piulink-linux-host" "`$RELEASE_DIR/piulink-linux-client" "`$RELEASE_DIR/piulink-stream-host" "`$RELEASE_DIR/piulink-linux-player" target/suite-bin/
 ./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist --version $qLinuxVer$maxGlibcArg
 ls -lh $qDebPath
 "@
