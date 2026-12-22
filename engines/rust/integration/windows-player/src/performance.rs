@@ -148,6 +148,6 @@ mod tests {
         assert_eq!(lines[0], "1920 × 1080  ·  AV1  ·  HDR  ·  4:4:4");
         assert_eq!(lines[1], "接收 59.8 / 显示 57.2 FPS");
         assert_eq!(lines[2], "14.92 Mb/s  ·  帧丢失 2.0%  ·  RTT 21 ms");
-        assert_eq!(lines[3], "主机 —  ·  解码 2.5 ms  ·  绘制 0.8 ms");
+        assert_eq!(lines[3], "主机 —  ·  解码 2.5 ms  ·  绘制 0.8 ms  ·  日志记录中");
     }
 }

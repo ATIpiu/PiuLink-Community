@@ -259,6 +259,8 @@ export struct GameMenuDialog {
   @State private bitrateSliderValue: number = 0;
   @State private isAdjustingBitrate: boolean = false;
   @State private abrEnabled: boolean = false;
+  private isTogglingAbr: boolean = false;
+  private isSyncingAbrToggle: boolean = false;
   private bitrateDebounceTimer: number = -1;
   @State private audioVibrationEnabled: boolean = false;
   @State private audioVibrationStrength: number = 60;
@@ -592,6 +594,74 @@ export struct GameMenuDialog {
 
   private formatBitrate(kbps: number): string {
     return kbps >= 1000 ? `${(kbps / 1000).toFixed(0)} Mbps` : `${kbps} kbps`;
+  }
+
+  /** 与 StreamViewModel 自动启动共用同一智能码率策略解析逻辑 */
+  private async resolveEffectiveAbrMode(): Promise<string> {
+    const savedMode = await PreferencesUtil.get<string>(SettingsKeys.ABR_MODE, 'balanced');
+    const holdQualityOnLoss = await PreferencesUtil.get<boolean>(SettingsKeys.HOLD_QUALITY_ON_LOSS, false);
+    if (holdQualityOnLoss) {
+      return 'quality';
+    }
+    return savedMode || 'balanced';
+  }
+
+  private syncAbrToggleState(enabled: boolean): void {
+    if (this.abrEnabled === enabled) {
+      return;
+    }
+    this.isSyncingAbrToggle = true;
+    this.abrEnabled = enabled;
+    this.isSyncingAbrToggle = false;
+  }
+
+  private async handleToggleAbr(isOn: boolean): Promise<void> {
+    if (this.isSyncingAbrToggle || this.isTogglingAbr) {
+      return;
+    }
+    if (isOn === this.viewModel.isAbrEnabled()) {
+      this.syncAbrToggleState(isOn);
+      return;
+    }
+    this.isTogglingAbr = true;
+    try {
+      if (isOn) {
+        if (!this.viewModel.getSession()) {
+          this.syncAbrToggleState(this.viewModel.isAbrEnabled());
+          ToastQueue.show({ message: '串流会话未就绪，无法启用智能码率', duration: 2000 });
+          return;
+        }
+        const effectiveMode = await this.resolveEffectiveAbrMode();
+        await this.viewModel.startAbr(effectiveMode);
+        const actualEnabled = this.viewModel.isAbrEnabled();
+        this.syncAbrToggleState(actualEnabled);
+        if (actualEnabled) {
+          ToastQueue.show({ message: '智能码率已启用', duration: 2000 });
+        } else {
+          ToastQueue.show({ message: '智能码率启用失败，请检查串流状态', duration: 2000 });
+        }
+      } else {
+        await this.viewModel.stopAbr();
+        const actualEnabled = this.viewModel.isAbrEnabled();
+        this.syncAbrToggleState(actualEnabled);
+        this.currentBitrate = this.viewModel.getCurrentBitrate();
+        this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
+        if (!actualEnabled) {
+          ToastQueue.show({ message: '智能码率已关闭', duration: 2000 });
+        } else {
+          ToastQueue.show({ message: '智能码率关闭失败', duration: 2000 });
+        }
+      }
+    } catch (err) {
+      this.syncAbrToggleState(this.viewModel.isAbrEnabled());
+      Logger.warn('GameMenuDialog', `切换智能码率失败: ${(err as Error).message}`);
+      ToastQueue.show({
+        message: isOn ? '智能码率启用失败' : '智能码率关闭失败',
+        duration: 2000
+      });
+    } finally {
+      this.isTogglingAbr = false;
+    }
   }
 
   private applyBitrateChange(): void {
@@ -2695,17 +2765,8 @@ export struct GameMenuDialog {
           .switchPointColor(StreamMenuColors.OnAccent)
           .width(40)
           .height(22)
-          .onChange(async (isOn: boolean) => {
-            this.abrEnabled = isOn;
-            if (isOn) {
-              await this.viewModel.startAbr('balanced');
-              ToastQueue.show({ message: '智能码率已启用', duration: 2000 });
-            } else {
-              await this.viewModel.stopAbr();
-              ToastQueue.show({ message: '智能码率已关闭', duration: 2000 });
-              this.currentBitrate = this.viewModel.getCurrentBitrate();
-              this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
-            }
+          .onChange((isOn: boolean) => {
+            this.handleToggleAbr(isOn).catch(() => {});
           })
       }
       .width('100%')

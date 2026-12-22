@@ -17,6 +17,7 @@ pub(super) fn fixture_host(identity: Identity, profile: &Path) -> Host {
         access: Mutex::new(AccessState::default()),
         sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
         guardian_path: profile.join("session-guardian.json"),
+        super_screen_isolate_path: profile.join("super-screen-isolate.json"),
         clipboard: None,
         microphone: None,
         virtual_displays: Arc::new(Mutex::new(VirtualDisplays::new(Path::new(""), false))),

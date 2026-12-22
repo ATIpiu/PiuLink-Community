@@ -26,7 +26,7 @@ pub fn validate_selection_request(req: &DisplaySelectionRequest) -> Result<()> {
         (None, None) => {}
     }
     if let Some(hz) = req.refresh_rate {
-        if !(10..=480).contains(&hz) {
+        if !(15..=480).contains(&hz) {
             bail!("Invalid refresh rate: {hz}");
         }
     }
@@ -294,7 +294,7 @@ pub(super) fn apply_windows_mode_if_requested(
         bail!("Invalid display dimensions: {width}x{height}");
     }
     if let Some(hz) = req.refresh_rate {
-        if !(10..=480).contains(&hz) {
+        if !(15..=480).contains(&hz) {
             bail!("Invalid refresh rate: {hz}");
         }
     }

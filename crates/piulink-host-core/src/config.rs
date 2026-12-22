@@ -24,7 +24,7 @@ pub struct HostPreferences {
     pub recover_windows: bool,
     #[serde(default = "default_true")]
     pub session_guardian: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "autoUnlockAgent")]
     pub auto_unlock_enabled: bool,
     #[serde(default)]
     pub exclusive_display: bool,
@@ -346,6 +346,11 @@ mod tests {
         fs::write(cfg.preferences_path(), r#"{"sessionGuardian":false}"#).unwrap();
         assert!(cfg.load_preferences().auto_unlock_enabled);
 
+        // Legacy autoUnlockAgent alias is respected on read.
+        fs::write(cfg.preferences_path(), r#"{"autoUnlockAgent":false}"#).unwrap();
+        assert!(!cfg.load_preferences().auto_unlock_enabled);
+
+        fs::write(cfg.preferences_path(), r#"{"sessionGuardian":false}"#).unwrap();
         let mut prefs = cfg.load_preferences();
         prefs.auto_unlock_enabled = false;
         cfg.save_preferences(&prefs).unwrap();

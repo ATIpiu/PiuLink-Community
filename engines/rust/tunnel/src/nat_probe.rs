@@ -165,7 +165,7 @@ pub async fn probe_nat_profile_with_deadline(
                 if has_stun_override || stun_host.is_none() {
                     Vec::new()
                 } else {
-                    resolve_secondary_stun_v4_many(extra_stun, no_primary, 3).await
+                    resolve_secondary_stun_v4_many(extra_stun, no_primary, 4).await
                 }
             };
             tokio::join!(v4_fut, v6_fut, sec_fut)
@@ -179,7 +179,7 @@ pub async fn probe_nat_profile_with_deadline(
                         resolve_stun_v6_target(host, extra_stun).await
                     }
                 },
-                resolve_secondary_stun_v4_many(extra_stun, no_primary, 2)
+                resolve_secondary_stun_v4_many(extra_stun, no_primary, 4)
             )
         } else {
             (None, None, Vec::new())
@@ -208,7 +208,7 @@ pub async fn probe_nat_profile_with_deadline(
             if seen_ips.insert(sec.ip()) {
                 stun_targets.push(sec);
                 added_sec += 1;
-                if added_sec >= 2 {
+                if added_sec >= 4 {
                     break;
                 }
             }
@@ -331,6 +331,62 @@ pub async fn probe_nat_profile_with_deadline(
                     Err(_) => {
                         set.abort_all();
                         break;
+                    }
+                }
+            }
+            // If every physical NIC failed STUN (e.g. active internet is via a campus/corporate
+            // VPN, hotspot, TUN, or virtual/VM adapter while a LAN-only/WSL adapter stayed in
+            // `v4_ifaces`), fall back to an OS-routed unbound socket (`0.0.0.0:0`, `if_index=0`)
+            // so we still obtain reflexive candidates without leaking normal physical-NIC users.
+            let fallback_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if best_ok.is_none()
+                && !fallback_budget.is_zero()
+                && !stun_targets.is_empty()
+                && !v4_ifaces.iter().any(|i| i.ip.is_unspecified())
+            {
+                let os_iface = V4IfaceAddr {
+                    name: "default".into(),
+                    ip: Ipv4Addr::UNSPECIFIED,
+                    if_index: 0,
+                    netmask: None,
+                };
+                if let Ok(os_s1) = factory.bind_v4(Ipv4Addr::UNSPECIFIED, 0, 0) {
+                    if let Ok(os_local) = os_s1.local_addr() {
+                        let os_s2 = factory.bind_v4(Ipv4Addr::UNSPECIFIED, 0, 0).ok();
+                        let os_probe = async {
+                            tokio::join!(
+                                probe_stun_batch(os_s1.as_ref(), &stun_targets, DEFAULT_STUN_DELAYS_MS),
+                                async {
+                                    if let Some(ref sock2) = os_s2 {
+                                        probe_stun_batch(
+                                            sock2.as_ref(),
+                                            &stun_targets,
+                                            DEFAULT_STUN_DELAYS_MS,
+                                        )
+                                        .await
+                                        .into_iter()
+                                        .flatten()
+                                        .next()
+                                    } else {
+                                        None
+                                    }
+                                }
+                            )
+                        };
+                        if let Ok((os_batch, os_s2_res)) =
+                            tokio::time::timeout(fallback_budget, os_probe).await
+                        {
+                            if os_batch.iter().any(Option::is_some) {
+                                best_ok = Some((
+                                    total_v4,
+                                    os_s1,
+                                    os_iface,
+                                    os_local,
+                                    os_batch,
+                                    os_s2_res,
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -531,6 +587,13 @@ pub async fn probe_nat_profile_with_deadline(
                     unique_srflx.push(addr);
                 }
             }
+            if kind == NatKind::MultiWan {
+                if let Some(s2) = s2_mapped {
+                    if !unique_srflx.iter().any(|a| a.ip() == s2.ip()) && seen.insert(s2) {
+                        unique_srflx.push(s2);
+                    }
+                }
+            }
             (
                 Some(sock),
                 Some(iface),
@@ -661,7 +724,10 @@ pub fn classify_v4_nat_with_distinct_ips(
         return (NatKind::Open, 0, hint);
     }
 
-    let unique_ips: HashSet<IpAddr> = observed.iter().map(SocketAddr::ip).collect();
+    let mut unique_ips: HashSet<IpAddr> = observed.iter().map(SocketAddr::ip).collect();
+    if let Some(s2) = s2_mapped {
+        unique_ips.insert(s2.ip());
+    }
     if unique_ips.len() > 1 {
         return (NatKind::MultiWan, 0, hint);
     }
@@ -931,5 +997,244 @@ mod tests {
         assert_eq!(res.profile.v4_kind, NatKind::Unknown);
         assert!(DEFAULT_PROBE_NAT_DEADLINE >= Duration::from_millis(3500));
         assert!(DEFAULT_PROBE_NAT_DEADLINE <= Duration::from_millis(4500));
+    }
+
+    #[test]
+    fn classify_v4_nat_detects_multi_wan_from_s2_mapped_ip() {
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let p1: SocketAddr = "198.51.100.10:40001".parse().unwrap();
+        let p2: SocketAddr = "198.51.100.10:40001".parse().unwrap();
+        let s2: SocketAddr = "203.0.113.20:40002".parse().unwrap();
+        let (kind, _, _) = classify_v4_nat_with_distinct_ips(local, &[p1, p2], Some(s2), None, true);
+        assert_eq!(kind, NatKind::MultiWan);
+    }
+
+    #[tokio::test]
+    async fn probe_stun_batch_retries_attempt2_for_distinct_ip_secondary_stun() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DelayedSecondarySock {
+            primary_ip: IpAddr,
+            sec_ip: IpAddr,
+            sec_attempts: AtomicUsize,
+            pending: tokio::sync::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl UdpSocketLike for DelayedSecondarySock {
+            async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+                if buf.len() < 20 {
+                    return Ok(buf.len());
+                }
+                let mut txid = [0u8; 12];
+                txid.copy_from_slice(&buf[8..20]);
+                let should_reply = if target.ip() == self.primary_ip {
+                    true
+                } else if target.ip() == self.sec_ip {
+                    // Only reply on the 3rd attempt (attempt_idx == 2)
+                    self.sec_attempts.fetch_add(1, Ordering::SeqCst) >= 2
+                } else {
+                    false
+                };
+                if should_reply {
+                    let mut resp = [0u8; 32];
+                    resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+                    resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+                    resp[4..8].copy_from_slice(&crate::stun::STUN_MAGIC_COOKIE);
+                    resp[8..20].copy_from_slice(&txid);
+                    resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+                    resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+                    resp[25] = 0x01;
+                    let xport = 41234u16 ^ 0x2112;
+                    resp[26..28].copy_from_slice(&xport.to_be_bytes());
+                    let ip = Ipv4Addr::new(198, 51, 100, 77).octets();
+                    for i in 0..4 {
+                        resp[28 + i] = ip[i] ^ crate::stun::STUN_MAGIC_COOKIE[i];
+                    }
+                    self.pending.lock().await.push((resp.to_vec(), target));
+                }
+                Ok(buf.len())
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                loop {
+                    if let Some((pkt, src)) = self.pending.lock().await.pop() {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        return Ok((n, src));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok("192.168.1.5:41234".parse().unwrap())
+            }
+
+            fn set_ttl_v4(&self, _ttl: u32) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let primary_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let sec_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2));
+        let sock = DelayedSecondarySock {
+            primary_ip,
+            sec_ip,
+            sec_attempts: AtomicUsize::new(0),
+            pending: tokio::sync::Mutex::new(Vec::new()),
+        };
+        let targets = vec![
+            SocketAddr::new(primary_ip, STUN_PRIMARY_PORT),
+            SocketAddr::new(primary_ip, STUN_ALT_PORT),
+            SocketAddr::new(sec_ip, STUN_PRIMARY_PORT),
+        ];
+        let res = probe_stun_batch(&sock, &targets, &[30, 30, 60]).await;
+        assert!(res[0].is_some(), "primary:3478 should reply");
+        assert!(res[1].is_some(), "primary:3479 should reply");
+        assert!(
+            res[2].is_some(),
+            "secondary distinct-IP STUN must not be abandoned before attempt 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_nat_profile_falls_back_to_os_route_when_physical_nics_fail_stun() {
+        use crate::net_iface::{V4IfaceAddr, V6IfaceAddr};
+        use crate::transport::{UdpSocketFactory, UdpSocketLike};
+
+        struct DeadPhysicalSock;
+        #[async_trait::async_trait]
+        impl UdpSocketLike for DeadPhysicalSock {
+            async fn send_to(&self, buf: &[u8], _target: SocketAddr) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            async fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok("192.168.56.1:42000".parse().unwrap())
+            }
+            fn set_ttl_v4(&self, _ttl: u32) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct WorkingOsRouteSock {
+            pending: tokio::sync::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
+        }
+        #[async_trait::async_trait]
+        impl UdpSocketLike for WorkingOsRouteSock {
+            async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+                if buf.len() >= 20 {
+                    let mut resp = [0u8; 32];
+                    resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+                    resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+                    resp[4..8].copy_from_slice(&crate::stun::STUN_MAGIC_COOKIE);
+                    resp[8..20].copy_from_slice(&buf[8..20]);
+                    resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+                    resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+                    resp[25] = 0x01;
+                    let xport = 51234u16 ^ 0x2112;
+                    resp[26..28].copy_from_slice(&xport.to_be_bytes());
+                    let ip = Ipv4Addr::new(198, 51, 100, 88).octets();
+                    for i in 0..4 {
+                        resp[28 + i] = ip[i] ^ crate::stun::STUN_MAGIC_COOKIE[i];
+                    }
+                    self.pending.lock().await.push((resp.to_vec(), target));
+                }
+                Ok(buf.len())
+            }
+            async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                loop {
+                    if let Some((pkt, src)) = self.pending.lock().await.pop() {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        return Ok((n, src));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok("0.0.0.0:51234".parse().unwrap())
+            }
+            fn set_ttl_v4(&self, _ttl: u32) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FallbackFactory;
+        impl UdpSocketFactory for FallbackFactory {
+            fn bind_v4(
+                &self,
+                ip: Ipv4Addr,
+                _port: u16,
+                _if_index: u32,
+            ) -> std::io::Result<Arc<dyn UdpSocketLike>> {
+                if ip.is_unspecified() {
+                    Ok(Arc::new(WorkingOsRouteSock {
+                        pending: tokio::sync::Mutex::new(Vec::new()),
+                    }))
+                } else {
+                    Ok(Arc::new(DeadPhysicalSock))
+                }
+            }
+            fn bind_v6(
+                &self,
+                _ip: std::net::Ipv6Addr,
+                _port: u16,
+                _if_index: u32,
+            ) -> std::io::Result<Arc<dyn UdpSocketLike>> {
+                Err(std::io::Error::other("no v6"))
+            }
+            fn bind_ephemeral_v4_many(
+                &self,
+                _ip: Ipv4Addr,
+                _count: usize,
+                _if_index: u32,
+            ) -> Vec<Arc<dyn UdpSocketLike>> {
+                Vec::new()
+            }
+            fn local_v4_ifaces(&self) -> Vec<V4IfaceAddr> {
+                vec![V4IfaceAddr {
+                    name: "vEthernet (WSL)".into(),
+                    ip: Ipv4Addr::new(192, 168, 56, 1),
+                    if_index: 9,
+                    netmask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+                }]
+            }
+            fn local_v6_ifaces(&self) -> Vec<V6IfaceAddr> {
+                Vec::new()
+            }
+            fn default_gateway_v4(&self) -> Option<Ipv4Addr> {
+                None
+            }
+            fn is_simulated(&self) -> bool {
+                true
+            }
+        }
+
+        let targets = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), STUN_PRIMARY_PORT),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), STUN_PRIMARY_PORT),
+        ];
+        let probe = probe_nat_profile_with_deadline(
+            Arc::new(FallbackFactory),
+            None,
+            Some(targets),
+            None,
+            &[],
+            Duration::from_millis(2500),
+        )
+        .await;
+        assert_eq!(probe.profile.v4_kind, NatKind::Cone);
+        assert_eq!(
+            probe.v4_srflx.first().copied(),
+            Some("198.51.100.88:51234".parse().unwrap())
+        );
+        assert_eq!(
+            probe.v4_iface.as_ref().map(|i| i.ip),
+            Some(Ipv4Addr::UNSPECIFIED)
+        );
     }
 }

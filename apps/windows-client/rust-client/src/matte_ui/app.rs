@@ -73,6 +73,7 @@ pub(super) fn App() -> Element {
         let exe = exe_path_hook.clone();
         let tx_poll = tx_hook.clone();
         let gen_atomic = state.read().local_host_gen_atomic.clone();
+        std::thread::spawn(settings::ensure_client_autostart_on_launch);
         if settings::local_host_installed(&exe) {
             if let Some(host_exe) = host_executable(&exe).filter(|p| p.is_file()) {
                 let mut cmd = std::process::Command::new(&host_exe);

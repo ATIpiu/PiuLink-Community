@@ -20,7 +20,7 @@ use windows::{
     },
 };
 
-const GPU_POOL_MAX_SLOTS: usize = 4;
+const GPU_POOL_MAX_SLOTS: usize = 8;
 
 /// A decoded NV12/P010 video frame resident in GPU VRAM.
 ///
@@ -90,10 +90,17 @@ pub(crate) fn clear_shared_device_if(device: &ID3D11Device) {
 }
 
 fn get_cached_shared_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-    shared_device_slot()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|e| (e.device.clone(), e.context.clone())))
+    let mut guard = shared_device_slot().lock().ok()?;
+    let healthy = guard
+        .as_ref()
+        .is_some_and(|e| unsafe { e.device.GetDeviceRemovedReason().is_ok() });
+    if !healthy {
+        *guard = None;
+        return None;
+    }
+    guard
+        .as_ref()
+        .map(|e| (e.device.clone(), e.context.clone()))
 }
 
 fn cache_shared_device(device: &ID3D11Device, context: &ID3D11DeviceContext) {

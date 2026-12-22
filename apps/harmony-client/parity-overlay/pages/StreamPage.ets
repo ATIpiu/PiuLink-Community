@@ -488,11 +488,8 @@ struct StreamPage {
     }
     // 每次进入随机选一条小课堂提示
     this.connectingTip = pickRandomConnectingTip();
-    PreferencesUtil.get<boolean>('PiuLink.HostScreenOff', false).then((enabled: boolean) => {
-      if (!this.pageDisposed) {
-        this.hostScreenOff = enabled;
-      }
-    }).catch(() => {});
+    // 主机息屏状态仅绑定当前主机与当前会话实测确认结果，不跨主机复用全局持久化键值
+    this.hostScreenOff = false;
     PreferencesUtil.get<boolean>('PiuLink.LockOnDisconnect', false).then((enabled: boolean) => {
       if (!this.pageDisposed) {
         this.lockOnDisconnect = enabled;
@@ -1287,7 +1284,6 @@ struct StreamPage {
       const ack = MoonBridge.getPiuLinkControlAck(6);
       if (ack === expectedAck) {
         this.hostScreenOff = off;
-        PreferencesUtil.put('PiuLink.HostScreenOff', off).catch(() => {});
         ToastQueue.show({ message: off ? '隐私屏 · 已开启' : '隐私屏 · 已关闭', duration: 1800 });
         return;
       }

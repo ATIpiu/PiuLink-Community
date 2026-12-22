@@ -666,7 +666,6 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                 let st = state.read();
                                 (st.draft_settings.clone(), st.draft_display.clone())
                             };
-                            let default_res = crate::devices::save_default_stream_settings(&stgs_save);
                             if !dev_id.is_empty() {
                                 spawn_action(
                                     state,
@@ -674,7 +673,10 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                     "正在保存串流设置…",
                                 );
                             } else {
-                                match default_res {
+                                let mut defaults = stgs_save;
+                                defaults.extras.host_gamepad.clear();
+                                defaults.extras.microphone_backend.clear();
+                                match crate::devices::save_default_stream_settings(&defaults) {
                                     Ok(()) => announce(state, "默认串流设置已保存"),
                                     Err(err) => announce(state, format!("保存失败：{err}")),
                                 }

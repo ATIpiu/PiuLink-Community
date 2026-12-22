@@ -138,13 +138,24 @@ void RemoveOwnedStartup() {
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                       0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
-    wchar_t command[32768]{};
-    DWORD bytes = sizeof(command);
-    if (RegGetValueW(key, nullptr, L"PiuLink Host", RRF_RT_REG_SZ, nullptr, command, &bytes) == ERROR_SUCCESS) {
-        const auto quoted = L"\"" + roles[0].path + L"\"";
-        if (!_wcsicmp(command, quoted.c_str()) || !_wcsicmp(command, (quoted + L" --silent").c_str()) ||
-            !_wcsicmp(command, (quoted + L" --sign-in").c_str()))
-            RegDeleteValueW(key, L"PiuLink Host");
+    const wchar_t* valueNames[] = {L"PiuLink Host", L"PiuLinkHost", L"PiuLink"};
+    const auto hostQuoted = L"\"" + roles[0].path + L"\"";
+    const auto clientQuoted = L"\"" + roles[1].path + L"\"";
+    for (const wchar_t* valueName : valueNames) {
+        wchar_t command[32768]{};
+        DWORD bytes = sizeof(command);
+        if (RegGetValueW(key, nullptr, valueName, RRF_RT_REG_SZ, nullptr, command, &bytes) == ERROR_SUCCESS) {
+            const bool matchesHost =
+                !_wcsicmp(command, hostQuoted.c_str()) ||
+                !_wcsicmp(command, (hostQuoted + L" --silent").c_str()) ||
+                !_wcsicmp(command, (hostQuoted + L" --sign-in").c_str());
+            const bool matchesClient =
+                !_wcsicmp(command, clientQuoted.c_str()) ||
+                !_wcsicmp(command, (clientQuoted + L" --silent").c_str());
+            if (matchesHost || matchesClient) {
+                RegDeleteValueW(key, valueName);
+            }
+        }
     }
     RegCloseKey(key);
 }

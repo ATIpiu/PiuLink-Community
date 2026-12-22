@@ -141,6 +141,7 @@ pub(super) struct HostShared {
     pub(super) live_telemetry: Option<crate::state::LiveTelemetry>,
     pub(super) active_stream_host: Option<String>,
     pub(super) active_stream_app: Option<String>,
+    pub(super) super_screen_isolate: Option<bool>,
 }
 
 impl Default for HostShared {
@@ -168,6 +169,7 @@ impl Default for HostShared {
             live_telemetry: None,
             active_stream_host: None,
             active_stream_app: None,
+            super_screen_isolate: None,
         }
     }
 }
@@ -234,6 +236,13 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
     if line.starts_with("Host ready:") {
         g.ready = true;
         g.dirty = true;
+        return;
+    }
+    if let Some(flag) = line.strip_prefix("Super screen isolate: ") {
+        if let Ok(enabled) = flag.trim().parse::<bool>() {
+            g.super_screen_isolate = Some(enabled);
+            g.dirty = true;
+        }
         return;
     }
     if line.starts_with("Client paired: ") {
@@ -337,5 +346,19 @@ mod tests {
         assert!(g.pending_approval.is_none());
         assert!(g.needs_device_refresh);
         assert!(g.dirty);
+    }
+
+    #[test]
+    fn super_screen_isolate_stdout_event_updates_shared_state() {
+        let shared = Arc::new(Mutex::new(HostShared::default()));
+        handle_host_stdout_line(&shared, "Super screen isolate: false");
+        {
+            let g = shared.lock().unwrap();
+            assert_eq!(g.super_screen_isolate, Some(false));
+            assert!(g.dirty);
+        }
+        handle_host_stdout_line(&shared, "Super screen isolate: true");
+        let g = shared.lock().unwrap();
+        assert_eq!(g.super_screen_isolate, Some(true));
     }
 }

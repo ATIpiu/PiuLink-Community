@@ -172,10 +172,6 @@ impl Window {
                 };
                 match self.stream_settings() {
                     Ok((settings, display)) => {
-                        let mut defaults = settings.clone();
-                        defaults.extras.host_gamepad.clear();
-                        defaults.extras.microphone_backend.clear();
-                        let _ = crate::devices::save_default_stream_settings(&defaults);
                         self.start(
                             Action::Configure(id, settings, display),
                             "正在保存该设备的连接设置…",
@@ -338,11 +334,35 @@ impl Window {
             .map(|device| safe_address(&device.address))
             .unwrap_or("通过局域网发现电脑，或粘贴对方发来的连接码");
         set_text(self.controls.selected_detail, details);
+        let profile_id = device
+            .as_ref()
+            .and_then(|device| device.id.as_deref())
+            .and_then(|id| id.parse::<Uuid>().ok());
         let mut settings = device
             .and_then(|device| device.stream_settings)
             .unwrap_or_else(crate::devices::load_default_stream_settings);
-        if let Some(player_mode) = newer_player_display_mode() {
-            settings.display_mode = player_mode;
+        if let Some(profile_id) = profile_id {
+            if let Some(player_mode) = crate::devices::sync_player_display_mode(profile_id) {
+                settings.display_mode = player_mode.clone();
+                if let Some(saved) = self
+                    .saved
+                    .iter_mut()
+                    .find(|d| d.id.as_deref() == Some(&profile_id.to_string()))
+                {
+                    if let Some(ref mut stgs) = saved.stream_settings {
+                        stgs.display_mode = player_mode.clone();
+                    }
+                }
+                if let Some(visible) = self
+                    .visible
+                    .iter_mut()
+                    .find(|d| d.id.as_deref() == Some(&profile_id.to_string()))
+                {
+                    if let Some(ref mut stgs) = visible.stream_settings {
+                        stgs.display_mode = player_mode;
+                    }
+                }
+            }
         }
         self.populate_settings(&settings);
         self.layout();
@@ -499,20 +519,4 @@ impl Window {
         };
         Ok((settings, self.selected_display()))
     }
-}
-
-fn newer_player_display_mode() -> Option<String> {
-    let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("PiuLink")
-        .join("Client");
-    let defaults_path = base.join("default-stream-settings.json");
-    let defaults_mtime = std::fs::metadata(&defaults_path).ok()?.modified().ok()?;
-    let hosts_mtime = std::fs::metadata(base.join("hosts.json"))
-        .ok()
-        .and_then(|m| m.modified().ok());
-    if hosts_mtime.is_some_and(|hm| defaults_mtime <= hm) {
-        return None;
-    }
-    let mode = crate::devices::load_default_stream_settings().display_mode;
-    matches!(mode.as_str(), "fullscreen" | "windowed" | "borderless").then_some(mode)
 }

@@ -5,8 +5,19 @@ use piulink_client_engine::{
     receive::{BUFFER_TYPE_PICDATA, BUFFER_TYPE_PPS, BUFFER_TYPE_SPS, BUFFER_TYPE_VPS},
 };
 use serde::Serialize;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub const HEADLESS_FRAME_DECODED_MARKER: &str = "PIULINK_TEST_HEADLESS_FRAME_DECODED";
+
+pub fn should_emit_headless_first_frame_marker(
+    prev_frames: u64,
+    total_frames: u64,
+    headless: bool,
+) -> bool {
+    headless && prev_frames == 0 && total_frames > 0
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +170,7 @@ impl MacPlatformBridge {
 
 struct MacVideoSink {
     decoder: VtDecoder,
+    headless: bool,
     units_submitted: Arc<AtomicU64>,
     video_bytes: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
@@ -203,7 +215,13 @@ impl VideoSink for MacVideoSink {
                     Ok(total) => {
                         let elapsed_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
                         self.decode_time_us.store(elapsed_us, Ordering::Relaxed);
-                        self.frames_decoded.store(total, Ordering::Release);
+                        let prev = self.frames_decoded.swap(total, Ordering::AcqRel);
+                        let emit_marker = self.headless
+                            || std::env::var_os("PIULINK_TEST_HEADLESS_LOOPBACK").is_some();
+                        if should_emit_headless_first_frame_marker(prev, total, emit_marker) {
+                            println!("{HEADLESS_FRAME_DECODED_MARKER}");
+                            let _ = std::io::stdout().flush();
+                        }
                         0
                     }
                     Err(code) => {
@@ -295,6 +313,7 @@ impl ClientPlatformBridge for MacPlatformBridge {
                 }
                 Some(Box::new(MacVideoSink {
                     decoder,
+                    headless: self.headless,
                     units_submitted: Arc::clone(&self.video_units_submitted),
                     video_bytes: Arc::clone(&self.video_bytes),
                     frames_decoded: Arc::clone(&self.frames_decoded),
@@ -373,5 +392,14 @@ mod tests {
             assert!(!is_retryable_error(fatal));
             assert!(!is_retryable_termination(fatal));
         }
+    }
+
+    #[test]
+    fn emits_headless_first_frame_marker_only_once_after_first_decoded_frame() {
+        assert!(!should_emit_headless_first_frame_marker(0, 0, true));
+        assert!(!should_emit_headless_first_frame_marker(0, 1, false));
+        assert!(should_emit_headless_first_frame_marker(0, 1, true));
+        assert!(!should_emit_headless_first_frame_marker(1, 2, true));
+        assert!(!should_emit_headless_first_frame_marker(2, 2, true));
     }
 }

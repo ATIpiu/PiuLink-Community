@@ -230,6 +230,7 @@ pub fn run() -> io::Result<()> {
             input: inbox,
             telemetry: None,
             telemetry_name: name,
+            telemetry_reconnect: Default::default(),
             first_reported: false,
             last_startup_notice: Instant::now(),
             measured: Instant::now(),

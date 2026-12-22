@@ -33,7 +33,7 @@ impl Default for PunchOptions {
             stun_override: None,
             stun_v6_override: None,
             disable_sym_birthday,
-            total_timeout: Duration::from_secs(12),
+            total_timeout: Duration::from_secs(18),
         }
     }
 }
@@ -342,7 +342,7 @@ pub async fn rendezvous_v3_with_deps(
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(2500),
-                    sig_c.send_punch_report(&report),
+                    sig_c.send_punch_report_final(&report),
                 )
                 .await;
             });
@@ -358,14 +358,11 @@ pub async fn rendezvous_v3_with_deps(
             pool.close_all_except(None).await;
             if err == "cancelled" {
                 let report = build_report("cancelled", None, Some("cancelled".to_owned()), None);
-                let sig_c = sig.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(1500),
-                        sig_c.send_punch_report(&report),
-                    )
-                    .await;
-                });
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    sig.send_punch_report_final(&report),
+                )
+                .await;
             } else {
                 let (fail_reason, fail_detail) = classify_and_sanitize_fail_detail(&err);
                 let report = build_report(

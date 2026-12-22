@@ -13,7 +13,7 @@ use piulink_client_engine::platform::{
 
 use crate::aaudio::{self, AAudioSink};
 #[cfg(unix)]
-use crate::mediacodec_ndk::{NativeWindowHandle, NdkVideoDecoder};
+use crate::mediacodec_ndk::{NativeWindowHandle, NdkKeyframeBackoff, NdkVideoDecoder};
 
 #[derive(Clone, Copy)]
 struct ActiveAudioParams {
@@ -39,6 +39,7 @@ impl AudioSink for SharedAAudioSink {
 struct SharedNdkVideoSink {
     decoder: Arc<NdkVideoDecoder>,
     start_instant: std::time::Instant,
+    keyframe_backoff: NdkKeyframeBackoff,
 }
 
 #[cfg(unix)]
@@ -75,20 +76,40 @@ impl VideoSink for SharedNdkVideoSink {
         }
         // Dedicated `piulink-ndk-out` thread drains decoded frames asynchronously with zero
         // lock contention against this input thread.
+        let now = std::time::Instant::now();
+        let output_frames = get_ndk_decoded_frames();
         match self.decoder.queue_nalu(data, pts_us, flags, 12_000) {
             Ok(true) => {
+                self.keyframe_backoff
+                    .on_queue_result(true, is_video_frame, output_frames, now);
                 note_ndk_unit_stats(data.len(), is_video_frame, 0, false, t0.elapsed().as_micros() as u64);
                 0
             }
             Ok(false) => {
+                let req_idr = self.keyframe_backoff.on_queue_result(
+                    false,
+                    is_video_frame,
+                    output_frames,
+                    now,
+                );
                 note_ndk_unit_stats(data.len(), is_video_frame, 0, true, t0.elapsed().as_micros() as u64);
-                0
+                if req_idr { -1 } else { 0 }
             }
             Err(_) => {
+                let req_idr = self.keyframe_backoff.on_queue_result(
+                    false,
+                    is_video_frame,
+                    output_frames,
+                    now,
+                );
                 note_ndk_unit_stats(data.len(), is_video_frame, 0, true, t0.elapsed().as_micros() as u64);
-                -1
+                if req_idr { -1 } else { 0 }
             }
         }
+    }
+
+    fn decoded_frame_count(&self) -> Option<u64> {
+        Some(get_ndk_decoded_frames())
     }
 }
 
@@ -677,6 +698,7 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                 return Some(Box::new(SharedNdkVideoSink {
                     decoder: Arc::clone(&session.decoder),
                     start_instant: std::time::Instant::now(),
+                    keyframe_backoff: NdkKeyframeBackoff::new(get_ndk_decoded_frames()),
                 }));
             }
         }

@@ -31,9 +31,21 @@ pub(super) fn wide(s: &str) -> Vec<u16> {
 }
 
 pub const AUTOSTART_VALUE_NAME: &str = "PiuLinkHost";
+pub const CLIENT_AUTOSTART_VALUE_NAME: &str = "PiuLink";
+pub const LEGACY_HOST_AUTOSTART_VALUE_NAME: &str = "PiuLink Host";
 
 #[cfg(windows)]
 const AUTOSTART_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const STARTUP_APPROVED_RUN_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// Returns `true` when a Windows `StartupApproved\Run` `REG_BINARY` blob marks the
+/// startup item as disabled (Task Manager / Windows Settings sets byte 0 to an odd
+/// value such as `0x03` or `0x07`, whereas `0x02`/`0x06` means enabled).
+pub fn is_startup_approved_disabled(data: &[u8]) -> bool {
+    data.first().is_some_and(|&b| (b & 1) == 1)
+}
 
 pub fn autostart_command_line() -> String {
     match std::env::current_exe() {
@@ -203,15 +215,16 @@ pub fn pick_files_to_send_dialog() -> Result<Vec<PathBuf>> {
     }
 }
 
-/// Queries whether `value_name` is registered under
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-pub fn query_windows_autostart(value_name: &str) -> Result<bool> {
+/// Reads the raw command line registered for `value_name` under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, if present and non-empty.
+pub fn query_windows_autostart_raw(value_name: &str) -> Result<Option<String>> {
     #[cfg(windows)]
     {
         use std::ptr::null_mut;
         use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
             RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            REG_EXPAND_SZ, REG_SZ,
         };
 
         let subkey = wide(AUTOSTART_RUN_SUBKEY);
@@ -220,7 +233,7 @@ pub fn query_windows_autostart(value_name: &str) -> Result<bool> {
             RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
         };
         if open_res == ERROR_FILE_NOT_FOUND {
-            return Ok(false);
+            return Ok(None);
         }
         if open_res != ERROR_SUCCESS {
             bail!("RegOpenKeyExW(Run) failed with Win32 error {open_res}");
@@ -238,12 +251,128 @@ pub fn query_windows_autostart(value_name: &str) -> Result<bool> {
                 &mut size,
             )
         };
-        unsafe { RegCloseKey(hkey) };
-        match query_res {
-            ERROR_SUCCESS => Ok(size > 2),
-            ERROR_FILE_NOT_FOUND => Ok(false),
-            other => bail!("RegQueryValueExW({value_name}) failed with Win32 error {other}"),
+        if query_res == ERROR_FILE_NOT_FOUND {
+            unsafe { RegCloseKey(hkey) };
+            return Ok(None);
         }
+        if query_res != ERROR_SUCCESS {
+            unsafe { RegCloseKey(hkey) };
+            bail!("RegQueryValueExW({value_name}) failed with Win32 error {query_res}");
+        }
+        if (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || size <= 2 {
+            unsafe { RegCloseKey(hkey) };
+            return Ok(None);
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(std::mem::size_of::<u16>())];
+        let mut read_size = size;
+        let read_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast(),
+                &mut read_size,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if read_res != ERROR_SUCCESS {
+            bail!("RegQueryValueExW({value_name}) read failed with Win32 error {read_res}");
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let text = String::from_utf16_lossy(&buf[..len]);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = value_name;
+        Ok(None)
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_startup_approved_disabled(value_name: &str) -> bool {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_BINARY,
+    };
+
+    let subkey = wide(STARTUP_APPROVED_RUN_SUBKEY);
+    let mut hkey: HKEY = null_mut();
+    let open_res = unsafe {
+        RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+    };
+    if open_res != ERROR_SUCCESS {
+        return false;
+    }
+    let val_w = wide(value_name);
+    let mut reg_type = 0u32;
+    let mut buf = [0u8; 64];
+    let mut size = buf.len() as u32;
+    let query_res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if query_res != ERROR_SUCCESS || reg_type != REG_BINARY || size == 0 {
+        return false;
+    }
+    let slice_len = (size as usize).min(buf.len());
+    is_startup_approved_disabled(&buf[..slice_len])
+}
+
+#[cfg(windows)]
+fn clear_windows_startup_approved(value_name: &str) {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    };
+
+    let subkey = wide(STARTUP_APPROVED_RUN_SUBKEY);
+    let mut hkey: HKEY = null_mut();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_res != ERROR_SUCCESS {
+        return;
+    }
+    let val_w = wide(value_name);
+    unsafe {
+        let _ = RegDeleteValueW(hkey, val_w.as_ptr());
+        RegCloseKey(hkey);
+    }
+}
+
+/// Queries whether `value_name` is registered under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` AND not disabled in
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`.
+pub fn query_windows_autostart(value_name: &str) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        if query_windows_autostart_raw(value_name)?.is_none() {
+            return Ok(false);
+        }
+        Ok(!is_windows_startup_approved_disabled(value_name))
     }
     #[cfg(not(windows))]
     {
@@ -253,7 +382,9 @@ pub fn query_windows_autostart(value_name: &str) -> Result<bool> {
 }
 
 /// Registers or removes `value_name` under
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and clears any stale
+/// `StartupApproved\Run` override so Task Manager disablement is lifted when
+/// the user explicitly re-enables autostart in PiuLink.
 pub fn set_windows_autostart(value_name: &str, enabled: bool, command_line: &str) -> Result<()> {
     #[cfg(windows)]
     {
@@ -309,6 +440,7 @@ pub fn set_windows_autostart(value_name: &str, enabled: bool, command_line: &str
         if res != ERROR_SUCCESS {
             bail!("Failed to update HKCU Run value '{value_name}' (Win32 error {res})");
         }
+        clear_windows_startup_approved(value_name);
         Ok(())
     }
     #[cfg(not(windows))]
@@ -316,4 +448,9 @@ pub fn set_windows_autostart(value_name: &str, enabled: bool, command_line: &str
         let _ = (value_name, enabled, command_line);
         Ok(())
     }
+}
+
+/// Removes the legacy spaced `PiuLink Host` Run entry and its StartupApproved override.
+pub fn clear_legacy_windows_autostart() {
+    let _ = set_windows_autostart(LEGACY_HOST_AUTOSTART_VALUE_NAME, false, "");
 }

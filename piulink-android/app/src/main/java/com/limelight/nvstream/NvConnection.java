@@ -509,18 +509,27 @@ public class NvConnection {
 
         String requestedGamepad = context.streamConfig.getHostGamepadMode();
         context.requestedGamepadMode = null;
-        if (!"host".equals(requestedGamepad)) {
+        boolean hasAttachedGamepad = context.streamConfig.getAttachedGamepadMask() != 0;
+        if (!"host".equals(requestedGamepad) || hasAttachedGamepad) {
             String offeredModes = null;
             try {
                 offeredModes = h.getPairedGamepadModes();
             } catch (IOException | XmlPullParserException e) {
                 LimeLog.warning("Unable to read paired host gamepad modes: " + e.getMessage());
             }
-            if (NvHTTP.supportsRequestedGamepad(requestedGamepad, offeredModes)) {
-                context.requestedGamepadMode = requestedGamepad;
-            } else {
+            boolean hostGamepadUnavailable = offeredModes != null && "none".equalsIgnoreCase(offeredModes.trim());
+            if (hostGamepadUnavailable && hasAttachedGamepad) {
+                LimeLog.warning("Host advertised PiuLinkGamepadModes=none while client has attached gamepad mask=0x"
+                        + Integer.toHexString(context.streamConfig.getAttachedGamepadMask()));
                 context.connListener.displayTransientMessage(appContext.getString(
-                        com.limelight.R.string.gamepad_mode_unavailable));
+                        com.limelight.R.string.gamepad_host_driver_missing));
+            } else if (!"host".equals(requestedGamepad)) {
+                if (NvHTTP.supportsRequestedGamepad(requestedGamepad, offeredModes)) {
+                    context.requestedGamepadMode = requestedGamepad;
+                } else {
+                    context.connListener.displayTransientMessage(appContext.getString(
+                            com.limelight.R.string.gamepad_mode_unavailable));
+                }
             }
         }
 

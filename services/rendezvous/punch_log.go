@@ -393,11 +393,19 @@ func (l *punchAuditLogger) recordStatsLocked(rec punchAuditRecord, now time.Time
 
 	cNat := rec.Client.NatKind
 	if cNat == "" {
-		cNat = "unknown"
+		if rec.Client.NotJoined {
+			cNat = "not_joined"
+		} else {
+			cNat = "unknown"
+		}
 	}
 	hNat := rec.Host.NatKind
 	if hNat == "" {
-		hNat = "unknown"
+		if rec.Host.NotJoined {
+			hNat = "not_joined"
+		} else {
+			hNat = "unknown"
+		}
 	}
 	addOutcomeCount(b.byNatPair, cNat+"->"+hNat, rec)
 }

@@ -20,6 +20,52 @@ use serde::Deserialize;
 use std::io::{BufReader, Read};
 use std::time::Duration;
 
+const ERR_DISPLAY_RECOVERY_SNAPSHOT_FAILED: &str = "display_recovery_snapshot_failed";
+
+struct TopologyHoldGuard<F: FnOnce()> {
+    release: Option<F>,
+}
+
+impl<F: FnOnce()> TopologyHoldGuard<F> {
+    fn new(active: bool, release: F) -> Self {
+        Self {
+            release: active.then_some(release),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.release.is_some()
+    }
+
+    fn release_now(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for TopologyHoldGuard<F> {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+fn acquire_topology_hold<'a>(
+    host_fp: Option<&'a str>,
+    session_id: &'a str,
+    peer_fp: Option<&'a str>,
+    hold_ms: u32,
+) -> TopologyHoldGuard<impl FnOnce() + 'a> {
+    let active = peer_fp.is_some_and(|fp| {
+        crate::stream_admin::live_topology_hold(host_fp, session_id, fp, hold_ms).is_ok()
+    });
+    TopologyHoldGuard::new(active, move || {
+        if let Some(fp) = peer_fp {
+            let _ = crate::stream_admin::live_topology_hold(host_fp, session_id, fp, 0);
+        }
+    })
+}
+
 pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
     ctx: &CompanionContext,
     mut reader: BufReader<&mut S>,
@@ -357,7 +403,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         &serde_json::json!({"error": "output_protected"}),
                     );
                 }
-                let Some(target) = active_display.as_ref() else {
+                let Some(target) = target_by_key else {
                     return write_json_response(
                         reader.into_inner(),
                         409,
@@ -486,10 +532,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     has_available_mttvdd_target(),
                 ));
                 if was_exclusive || had_super_pending || !has_active_physical_now {
-                    let hold_active = peer_fp.is_some_and(|fp| {
-                        crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
-                            .is_ok()
-                    });
+                    let mut hold_guard =
+                        acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000);
+                    let hold_active = hold_guard.is_active();
                     let prep_res = prepare_physical_return(
                         None,
                         None,
@@ -518,16 +563,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     // `restore_primary_scales_and_windows_verified` mid-stream, which can
                     // churn DPI/window state while WGC is rebinding. Full scale/window
                     // restoration runs automatically on disconnect.
-                    if hold_active {
-                        if let Some(fp) = peer_fp {
-                            let _ = crate::stream_admin::live_topology_hold(
-                                host_fp,
-                                &cmd.session_id,
-                                fp,
-                                0,
-                            );
-                        }
-                    }
+                    hold_guard.release_now();
                 } else {
                     let attached = crate::display_topology::activate_virtual_display_keeping_physical_with_primary(
                         preferred_primary_path,
@@ -558,10 +594,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 let currently_capturing_virtual =
                     active_display.as_ref().is_some_and(|d| d.is_virtual);
                 let has_active_physical = displays_now.iter().any(|d| !d.is_virtual);
-                let hold_active = peer_fp.is_some_and(|fp| {
-                    crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
-                        .is_ok()
-                });
+                let mut hold_guard =
+                    acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000);
+                let hold_active = hold_guard.is_active();
 
                 // Zero-disconnect order when closing an extended virtual display:
                 // 1. If capture is on the virtual display, pick an active physical display
@@ -611,16 +646,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                     o.displays,
                                 ),
                                 Err(err) => {
-                                    if hold_active {
-                                        if let Some(fp) = peer_fp {
-                                            let _ = crate::stream_admin::live_topology_hold(
-                                                host_fp,
-                                                &cmd.session_id,
-                                                fp,
-                                                0,
-                                            );
-                                        }
-                                    }
+                                    hold_guard.release_now();
                                     return write_json_response(
                                         reader.into_inner(),
                                         409,
@@ -633,23 +659,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             }
                         };
                     if let Some(fp) = peer_fp {
+                        let encode_mode = resolve_physical_switch_encode_mode(
+                            target_w,
+                            target_h,
+                            cmd.fps,
+                        );
                         match live_switch_capture_with_retry(
                             host_fp,
                             &cmd.session_id,
                             fp,
                             &target_id,
-                            Some((target_w, target_h, target_fps)),
+                            Some(encode_mode),
                         ) {
                             Ok(v) => encoded_video = Some(v),
                             Err(err) => {
-                                if hold_active {
-                                    let _ = crate::stream_admin::live_topology_hold(
-                                        host_fp,
-                                        &cmd.session_id,
-                                        fp,
-                                        0,
-                                    );
-                                }
+                                hold_guard.release_now();
                                 if err.to_string().contains("failed with HTTP")
                                     || crate::stream_admin::get_stream_state(host_fp).is_ok()
                                 {
@@ -700,16 +724,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             .and_then(|e| e.primary_monitor_path.as_deref()),
                     );
                 }
-                if hold_active {
-                    if let Some(fp) = peer_fp {
-                        let _ = crate::stream_admin::live_topology_hold(
-                            host_fp,
-                            &cmd.session_id,
-                            fp,
-                            0,
-                        );
-                    }
-                }
+                hold_guard.release_now();
                 if !hold_active {
                     finalize_physical_return(
                         host_fp,
@@ -760,15 +775,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         reader.into_inner(),
                         503,
                         &serde_json::json!({
-                            "error": "display_recovery_snapshot_failed",
+                            "error": ERR_DISPLAY_RECOVERY_SNAPSHOT_FAILED,
                             "detail": err.to_string(),
                         }),
                     );
                 }
-                let hold_active = peer_fp.is_some_and(|fp| {
-                    crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
-                        .is_ok()
-                });
+                let mut hold_guard =
+                    acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000);
+                let hold_active = hold_guard.is_active();
                 let rollback = || {
                     // Streaming continues after a failed switch. Consuming an existing
                     // journal here lets the next attempt snapshot a transient primary.
@@ -938,14 +952,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                         encoded_video = Some(video);
                                     }
                                     Err(err) => {
-                                        if hold_active {
-                                            let _ = crate::stream_admin::live_topology_hold(
-                                                host_fp,
-                                                &cmd.session_id,
-                                                fp,
-                                                0,
-                                            );
-                                        }
+                                        hold_guard.release_now();
                                         rollback();
                                         *ctx.exclusive_display
                                             .lock()
@@ -978,16 +985,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         }
                     }
                     Err(err) => {
-                        if hold_active {
-                            if let Some(fp) = peer_fp {
-                                let _ = crate::stream_admin::live_topology_hold(
-                                    host_fp,
-                                    &cmd.session_id,
-                                    fp,
-                                    0,
-                                );
-                            }
-                        }
+                        hold_guard.release_now();
                         rollback();
                         return write_json_response(
                             reader.into_inner(),
@@ -1010,10 +1008,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     virtual_was_preexisting,
                     pending_before_exit.as_ref(),
                 );
-                let hold_active = peer_fp.is_some_and(|fp| {
-                    crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
-                        .is_ok()
-                });
+                let mut hold_guard =
+                    acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000);
+                let hold_active = hold_guard.is_active();
                 // When `topology-hold` is active and we are tearing down the virtual display,
                 // wake physical displays + detach virtual in ONE atomic SetDisplayConfig call
                 // so capture rebuilds ONCE instead of twice.
@@ -1048,23 +1045,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         // 2. Live hot-switch capture onto the physical display FIRST
                         //    (with brief retry while DXGI enumerates newly woken outputs).
                         if let Some(fp) = peer_fp {
+                            let encode_mode = resolve_physical_switch_encode_mode(
+                                outcome.width,
+                                outcome.height,
+                                cmd.fps,
+                            );
                             match live_switch_capture_with_retry(
                                 host_fp,
                                 &cmd.session_id,
                                 fp,
                                 &outcome.active_display_id,
-                                Some((outcome.width, outcome.height, outcome.fps)),
+                                Some(encode_mode),
                             ) {
                                 Ok(v) => encoded_video = Some(v),
                                 Err(err) => {
-                                    if hold_active {
-                                        let _ = crate::stream_admin::live_topology_hold(
-                                            host_fp,
-                                            &cmd.session_id,
-                                            fp,
-                                            0,
-                                        );
-                                    }
+                                    hold_guard.release_now();
                                     if err.to_string().contains("failed with HTTP")
                                         || crate::stream_admin::get_stream_state(host_fp).is_ok()
                                     {
@@ -1182,6 +1177,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         });
                     }
                     Err(err) => {
+                        hold_guard.release_now();
                         return write_json_response(
                             reader.into_inner(),
                             409,
@@ -1201,7 +1197,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         &serde_json::json!({"error": "output_protected"}),
                     );
                 }
-                let Some(target) = active_display.as_ref() else {
+                let Some(target) = target_by_key else {
                     return write_json_response(
                         reader.into_inner(),
                         409,
@@ -1221,7 +1217,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             reader.into_inner(),
                             503,
                             &serde_json::json!({
-                                "error": "recovery_snapshot_failed",
+                                "error": ERR_DISPLAY_RECOVERY_SNAPSHOT_FAILED,
                                 "detail": detail,
                             }),
                         );
@@ -1298,7 +1294,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 reader.into_inner(),
                                 503,
                                 &serde_json::json!({
-                                    "error": "recovery_snapshot_failed",
+                                    "error": ERR_DISPLAY_RECOVERY_SNAPSHOT_FAILED,
                                     "detail": detail,
                                 }),
                             );
@@ -1552,9 +1548,57 @@ pub(super) fn compute_virtual_extension_flags(
     }
 }
 
+/// Resolves the `(width, height, fps)` mode passed to `live_switch_capture` when switching
+/// back to a physical display.
+///
+/// - Aligns odd dimensions down to even values so encoder validation never rejects them.
+/// - Preserves the session's already-negotiated stream fps (`0`) unless the client explicitly
+///   requested a target `fps`, preventing high-refresh physical monitors (e.g. 200Hz) from
+///   forcing the encoder fps above the client's negotiated budget and causing corruption.
+pub(crate) fn resolve_physical_switch_encode_mode(
+    width: u32,
+    height: u32,
+    requested_fps: Option<u32>,
+) -> (u32, u32, u32) {
+    let even_w = if width > 1 { width & !1 } else { width };
+    let even_h = if height > 1 { height & !1 } else { height };
+    let fps = requested_fps.filter(|&f| (15..=480).contains(&f)).unwrap_or(0);
+    (even_w, even_h, fps)
+}
+
 #[cfg(test)]
 mod virtual_extension_state_tests {
-    use super::compute_virtual_extension_flags;
+    use super::{
+        compute_virtual_extension_flags, resolve_physical_switch_encode_mode, TopologyHoldGuard,
+    };
+
+    #[test]
+    fn topology_hold_guard_releases_once_on_drop_or_explicit_release() {
+        let releases = std::cell::Cell::new(0usize);
+        {
+            let _guard = TopologyHoldGuard::new(true, || releases.set(releases.get() + 1));
+            // Simulate early return on error path.
+        }
+        assert_eq!(releases.get(), 1);
+
+        let releases = std::cell::Cell::new(0usize);
+        {
+            let mut guard = TopologyHoldGuard::new(true, || releases.set(releases.get() + 1));
+            assert!(guard.is_active());
+            guard.release_now();
+            assert!(!guard.is_active());
+            assert_eq!(releases.get(), 1);
+            // Subsequent drop must not double-release.
+        }
+        assert_eq!(releases.get(), 1);
+
+        let releases = std::cell::Cell::new(0usize);
+        {
+            let guard = TopologyHoldGuard::new(false, || releases.set(releases.get() + 1));
+            assert!(!guard.is_active());
+        }
+        assert_eq!(releases.get(), 0);
+    }
 
     #[test]
     fn super_screen_excludes_virtual_extension_flags() {
@@ -1581,6 +1625,26 @@ mod virtual_extension_state_tests {
         assert_eq!(
             compute_virtual_extension_flags(false, false, false, false),
             (false, false)
+        );
+    }
+
+    #[test]
+    fn physical_switch_preserves_session_fps_unless_requested_and_aligns_odd_dims() {
+        assert_eq!(
+            resolve_physical_switch_encode_mode(2560, 1440, None),
+            (2560, 1440, 0)
+        );
+        assert_eq!(
+            resolve_physical_switch_encode_mode(2561, 1441, Some(120)),
+            (2560, 1440, 120)
+        );
+        assert_eq!(
+            resolve_physical_switch_encode_mode(1920, 1080, Some(480)),
+            (1920, 1080, 480)
+        );
+        assert_eq!(
+            resolve_physical_switch_encode_mode(1920, 1080, Some(0)),
+            (1920, 1080, 0)
         );
     }
 }

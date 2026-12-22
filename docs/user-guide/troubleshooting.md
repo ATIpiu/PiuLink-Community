@@ -91,11 +91,18 @@ piulink-linux-host set-port 48989
 
 ---
 
-## 附录：远程诊断助手（Windows / macOS / Linux）
-如遇复杂网络打洞、显卡编码或显示恢复故障需要远程协助排查，可直接前往官网下载中心（`https://blog.atipiu.org/piulink/#downloads`）对应平台页面下载 **PiuLink 远程诊断助手**（`TLS 1.3 · 零驻留`，退出即销毁，不安装后台服务）：
+## 附录：远程诊断助手（Windows / macOS / Linux · P2P 打洞失败远程协助教程）
+如遇复杂网络、P2P 打洞失败、显卡编码或显示恢复故障需要群主远程协助排查，请前往官网下载中心（`https://blog.atipiu.org/piulink/#downloads`），在**控制端与被控端**都下载安装 **PiuLink 远程诊断助手**（`TLS 1.3 · 零驻留`，退出即销毁，不安装后台服务）：
 
-- **Windows x64**：`PiuLink-RemoteAssist-0.1.0-win-x64.exe`（双击运行，授权后即可协助排查，关闭窗口立即断开）
-- **macOS（Apple Silicon / Intel 通用）**：`PiuLink-RemoteAssist-0.1.0-macos-universal.zip`（解压后运行 `PiuLink-RemoteAssist.app`）
-- **Linux x64（静态编译免依赖）**：`PiuLink-RemoteAssist-0.1.0-linux-x64.tar.gz`（解压后在终端运行 `./PiuLink-RemoteAssist`，按 `Ctrl+C` 退出即清理）
+- **Windows x64**（`PiuLink-RemoteAssist-0.1.0-win-x64.exe`）：
+  1. 下载后**右键选择「以管理员身份运行」**。
+  2. 设置一个**临时密码**，将连接信息与临时密码**私聊发给群主**（请勿发在公开群聊）。
+  3. 远程调试结束后，**立即将密码修改回自己的密码**，并在「本机被控中心 → 概览与安全 → 安全与已配对设备」中**清理调试期间新增的信任设备**。
+- **macOS（Apple Silicon / Intel 通用）**（`PiuLink-RemoteAssist-0.1.0-macos-universal.zip`）：
+  1. 解压后将 `PiuLink-RemoteAssist.app` 拖入「应用程序」并打开；若提示未签名拦截，前往 **「系统设置 → 隐私与安全性」** 点击 **「仍要打开」**。
+  2. 按提示授予必需权限（**「录屏与系统录音」「辅助功能」「本地网络」**）。
+  3. 同样设置一个**临时密码**，连同连接信息**私聊发给群主**协助调试。
+  4. 调试结束后，**立即将密码改回自己的密码**，并在「安全与已配对设备」中**移除调试期间新增的信任设备**。
+- **Linux x64（静态编译免依赖）**（`PiuLink-RemoteAssist-0.1.0-linux-x64.tar.gz`）：解压后在终端运行 `./PiuLink-RemoteAssist`，按 `Ctrl+C` 退出即清理。
 
 普通日常使用请直接使用官网各平台统一主安装包。

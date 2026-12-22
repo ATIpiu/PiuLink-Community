@@ -407,7 +407,20 @@ pub(crate) fn set_local_host_pref(
     let target = access::Target::beside(executable)
         .filter(|t| t.is_installed())
         .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
-    target
+    // Keep the desktop client's own HKCU\...\Run\PiuLink entry & tray-prefs in sync
+    // regardless of whether the request is handled over the PiuLink.Host named pipe
+    // or the direct fallback engine.
+    match name {
+        "autoStart" => {
+            let silent = super::local_direct::current_client_silent_pref();
+            super::local_direct::sync_client_autostart(value, silent)?;
+        }
+        "silentStart" => {
+            super::local_direct::sync_client_silent_pref(value)?;
+        }
+        _ => {}
+    }
+    let mut summary = target
         .request(
             access::Command::SetHostPref {
                 name: name.to_owned(),
@@ -415,7 +428,13 @@ pub(crate) fn set_local_host_pref(
             },
             stop,
         )
-        .map(LocalHostSummary::from_state)
+        .map(LocalHostSummary::from_state)?;
+    if name == "autoStart" {
+        summary.auto_start = value && super::local_direct::is_registry_autostart_enabled();
+    } else if name == "silentStart" {
+        summary.silent_start = value;
+    }
+    Ok(summary)
 }
 
 pub(crate) fn run_local_host_action(

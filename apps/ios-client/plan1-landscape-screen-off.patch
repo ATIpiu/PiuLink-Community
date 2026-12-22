@@ -1,6 +1,6 @@
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
-@@ -76,7 +76,14 @@
+@@ -76,7 +76,15 @@
      CAGradientLayer *_streamMenuBackground;
      NSArray<UIButton *> *_streamMenuTabs;
      UIScrollView *_streamMenuScroll;
@@ -11,11 +11,12 @@
 +    UIButton *_streamMenuCompactClose;
 +    NSLayoutConstraint *_streamMenuWidth;
 +    BOOL _hostScreenOff;
++    NSString *_hostScreenOffHostKey;
 +    NSUInteger _hostScreenOffPollGen;
      NSInteger _streamMenuTab;
      BOOL _streamMenuOpen;
      BOOL _streamMenuReady;
-@@ -512,6 +519,7 @@
+@@ -512,6 +520,7 @@
      close.accessibilityIdentifier = @"piulink.stream.close";
      [close.widthAnchor constraintEqualToConstant:48].active = YES;
      UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, close]];
@@ -23,7 +24,7 @@
      header.alignment = UIStackViewAlignmentCenter;
      header.spacing = 8;
  
-@@ -540,6 +548,30 @@
+@@ -540,6 +549,30 @@
      tabs.layer.borderWidth = 1;
      tabs.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
  
@@ -54,7 +55,7 @@
      _streamMenuScroll = [UIScrollView new];
      _streamMenuScroll.alwaysBounceVertical = NO;
      _streamMenuContent = [UIStackView new];
-@@ -565,16 +597,18 @@
+@@ -565,16 +598,18 @@
      _streamApplyVideoMode.accessibilityTraits &= ~UIAccessibilityTraitSelected;
      _streamApplyVideoMode.hidden = YES;
      UIStackView *footer = [[UIStackView alloc] initWithArrangedSubviews:@[exit, _streamApplyVideoMode]];
@@ -74,7 +75,7 @@
      preferredWidth.priority = UILayoutPriorityRequired - 1;
      [NSLayoutConstraint activateConstraints:@[
          [_streamMenuHandle.leftAnchor constraintEqualToAnchor:safe.leftAnchor],
-@@ -1171,6 +1205,49 @@
+@@ -1171,6 +1206,64 @@
          if (owner && owner->_streamMenuOpen && owner->_streamMenuReady) [owner updateStreamMenuPage];
      }];
  }
@@ -91,15 +92,30 @@
 +    _streamMenuWidth.constant = self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad
 +        ? 380 : (compact ? 430 : 300);
 +}
++- (NSString *)hostScreenOffSessionKey {
++    NSString *host = self.streamConfig.host ?: @"";
++    NSString *app = self.streamConfig.appName ?: @"";
++    return [NSString stringWithFormat:@"%@|%@", host, app];
++}
++- (void)syncHostScreenOffSessionScope {
++    NSString *key = [self hostScreenOffSessionKey];
++    if (![_hostScreenOffHostKey isEqualToString:key]) {
++        _hostScreenOffHostKey = [key copy];
++        _hostScreenOff = NO;
++        _hostScreenOffPollGen++;
++    }
++}
 +- (void)changeHostScreenOff:(UISwitch *)sender {
++    [self syncHostScreenOffSessionScope];
 +    BOOL target = sender.isOn;
 +    BOOL previous = _hostScreenOff;
++    NSString *hostKey = _hostScreenOffHostKey;
 +    PLSendPiuLinkControl(6, target ? 1 : 0);
 +    NSUInteger gen = ++_hostScreenOffPollGen;
-+    [self pollHostScreenOffAck:gen previous:previous attempt:0 sender:sender];
++    [self pollHostScreenOffAck:gen previous:previous hostKey:hostKey attempt:0 sender:sender];
 +}
-+- (void)pollHostScreenOffAck:(NSUInteger)gen previous:(BOOL)previous attempt:(NSInteger)attempt sender:(UISwitch *)sender {
-+    if (gen != _hostScreenOffPollGen) return;
++- (void)pollHostScreenOffAck:(NSUInteger)gen previous:(BOOL)previous hostKey:(NSString *)hostKey attempt:(NSInteger)attempt sender:(UISwitch *)sender {
++    if (gen != _hostScreenOffPollGen || ![[self hostScreenOffSessionKey] isEqualToString:hostKey]) return;
 +    int ack = PLGetPiuLinkControlAck(6);
 +    if (ack == 2) {
 +        _hostScreenOff = YES;
@@ -112,28 +128,29 @@
 +        return;
 +    }
 +    if (ack == 0 || attempt >= 15) {
-+        _hostScreenOff = (ack == 0) ? NO : previous;
++        _hostScreenOff = previous;
 +        [sender setOn:_hostScreenOff animated:YES];
 +        return;
 +    }
 +    __weak typeof(self) weakSelf = self;
 +    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-+        [weakSelf pollHostScreenOffAck:gen previous:previous attempt:attempt + 1 sender:sender];
++        [weakSelf pollHostScreenOffAck:gen previous:previous hostKey:hostKey attempt:attempt + 1 sender:sender];
 +    });
 +}
  - (void)updateStreamMenuPage {
      for (UIButton *button in _streamMenuTabs) {
          BOOL selected = button.tag == _streamMenuTab;
-@@ -1190,6 +1267,8 @@
+@@ -1190,6 +1283,9 @@
      switch (_streamMenuTab) {
          case 0: {
              StreamConfiguration *config = self.streamConfig;
++            [self syncHostScreenOffSessionScope];
 +            [self addStreamMenuToggle:PLClientText(@"Turn off host screen", @"被控端息屏")
 +                           identifier:@"piulink.stream.host-screen-off" value:_hostScreenOff action:@selector(changeHostScreenOff:)];
              UIButton *hostDisplay = [self windowsSuperScreenButton] ?: [self liveMacDisplayButton];
              if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];
              UIButton *physicalDisplay = [self windowsPhysicalDisplayButton];
-@@ -1228,32 +1307,51 @@
+@@ -1228,32 +1324,51 @@
              break;
          }
          case 1: {
@@ -201,7 +218,7 @@
              }
              break;
          }
-@@ -1276,6 +1374,7 @@
+@@ -1276,6 +1391,7 @@
              break;
          }
      }

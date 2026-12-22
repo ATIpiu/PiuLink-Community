@@ -17,6 +17,7 @@ pub enum ServiceRunState {
     StartPending,
     StopPending,
     Running,
+    AccessDenied,
     Unknown,
 }
 
@@ -81,6 +82,91 @@ pub fn ensure_failure_recovery(service_name: &str) -> Result<()> {
     {
         let _ = service_name;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceStartType {
+    Auto,
+    Demand,
+    Disabled,
+    Unknown,
+}
+
+/// Queries the SCM start type (`AUTO_START` / `DEMAND_START` / `DISABLED`) of a Windows service.
+pub fn query_service_start_type(service_name: &str) -> ServiceStartType {
+    #[cfg(windows)]
+    {
+        query_windows_service_start_type(service_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = service_name;
+        ServiceStartType::Unknown
+    }
+}
+
+/// Sets the SCM start type of a Windows service to `SERVICE_AUTO_START` (`auto = true`)
+/// or `SERVICE_DEMAND_START` (`auto = false`). When enabling auto-start, also ensures
+/// SCM failure recovery actions are configured.
+pub fn set_service_start_type(service_name: &str, auto: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        set_windows_service_start_type(service_name, auto)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (service_name, auto);
+        bail!("Service control requires Windows: {service_name}");
+    }
+}
+
+/// Sets the SCM start type of a Windows service, falling back to an elevated `sc.exe config`
+/// prompt if the current process lacks `SERVICE_CHANGE_CONFIG` permission.
+pub fn set_service_start_type_with_fallback(service_name: &str, auto: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let snap = query_windows_service_status(service_name);
+        if !snap.installed {
+            return Ok(());
+        }
+        let target = if auto {
+            ServiceStartType::Auto
+        } else {
+            ServiceStartType::Demand
+        };
+        if query_windows_service_start_type(service_name) == target {
+            if auto {
+                let _ = ensure_windows_failure_recovery(service_name);
+            }
+            return Ok(());
+        }
+        if let Err(err) = set_windows_service_start_type(service_name, auto) {
+            if is_access_denied_error(&err) {
+                let start_arg = if auto { "auto" } else { "demand" };
+                run_sc_elevated(&["config", service_name, "start=", start_arg])?;
+                if auto {
+                    let _ = run_sc_elevated(&[
+                        "failure",
+                        service_name,
+                        "reset=",
+                        "86400",
+                        "actions=",
+                        "restart/5000/restart/15000/restart/30000",
+                    ]);
+                    let _ = run_sc_elevated(&["failureflag", service_name, "1"]);
+                }
+            } else {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (service_name, auto);
+        bail!("Service control requires Windows: {service_name}");
     }
 }
 
@@ -161,7 +247,9 @@ pub fn restart_service_with_fallback(
             bail!("Service '{service_name}' is not installed.");
         }
         if current.state != ServiceRunState::Stopped {
-            let _ = stop_service_with_fallback(service_name);
+            if let Err(err) = stop_service_with_fallback(service_name) {
+                eprintln!("service_control: stop before restart failed: {err}");
+            }
             wait_for_service_stopped(service_name, std::time::Duration::from_secs(10))?;
         }
         start_service_with_fallback(service_name, listen_port)
@@ -180,6 +268,86 @@ fn is_access_denied_error(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(windows)]
+const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const WIN32_ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+#[cfg(windows)]
+fn wait_child_with_timeout<T, F, K, W>(
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut try_wait: F,
+    mut kill: K,
+    mut wait: W,
+    timeout_msg: impl FnOnce() -> String,
+) -> Result<T>
+where
+    F: FnMut() -> std::io::Result<Option<T>>,
+    K: FnMut(),
+    W: FnMut(),
+{
+    let started = std::time::Instant::now();
+    loop {
+        match try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if started.elapsed() > timeout {
+                    kill();
+                    wait();
+                    bail!("{}", timeout_msg());
+                }
+                std::thread::sleep(poll_interval);
+            }
+            Err(err) => {
+                kill();
+                wait();
+                return Err(err.into());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn snapshot_from_open_service_error(
+    service_name: &str,
+    raw_os_error: Option<i32>,
+) -> ServiceStatusSnapshot {
+    match raw_os_error {
+        Some(WIN32_ERROR_SERVICE_DOES_NOT_EXIST) => ServiceStatusSnapshot {
+            service_name: service_name.to_string(),
+            installed: false,
+            state: ServiceRunState::NotInstalled,
+            pid: None,
+        },
+        Some(WIN32_ERROR_ACCESS_DENIED) => ServiceStatusSnapshot {
+            service_name: service_name.to_string(),
+            installed: true,
+            state: ServiceRunState::AccessDenied,
+            pid: None,
+        },
+        _ => ServiceStatusSnapshot {
+            service_name: service_name.to_string(),
+            installed: false,
+            state: ServiceRunState::Unknown,
+            pid: None,
+        },
+    }
+}
+
+#[cfg(windows)]
+fn format_open_service_error(service_name: &str, op: &str, err: &std::io::Error) -> String {
+    match err.raw_os_error() {
+        Some(WIN32_ERROR_SERVICE_DOES_NOT_EXIST) => {
+            format!("Service '{service_name}' is not installed (os error 1060).")
+        }
+        Some(WIN32_ERROR_ACCESS_DENIED) => {
+            format!("OpenServiceW('{service_name}') for {op} access denied (os error 5): {err}")
+        }
+        _ => format!("OpenServiceW('{service_name}') for {op} failed: {err}"),
+    }
+}
+
+#[cfg(windows)]
 fn run_sc_elevated(args: &[&str]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -191,22 +359,37 @@ fn run_sc_elevated(args: &[&str]) -> Result<()> {
     let ps_cmd = format!(
         "$p = Start-Process -FilePath 'sc.exe' -ArgumentList @({arg_list}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
     );
-    let output = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &ps_cmd,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
-    if !output.status.success() {
+    let child = std::cell::RefCell::new(
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps_cmd,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?,
+    );
+    // UAC may sit unconfirmed forever; bound the hold on the caller's lock.
+    let status = wait_child_with_timeout(
+        std::time::Duration::from_secs(120),
+        std::time::Duration::from_millis(100),
+        || child.borrow_mut().try_wait(),
+        || {
+            let _ = child.borrow_mut().kill();
+        },
+        || {
+            let _ = child.borrow_mut().wait();
+        },
+        || format!("Elevated sc.exe {:?} timed out after 120s (UAC not confirmed).", args),
+    )?;
+    if !status.success() {
         bail!(
             "Elevated sc.exe {:?} failed (exit={:?}).",
             args,
-            output.status.code()
+            status.code()
         );
     }
     Ok(())
@@ -295,17 +478,7 @@ fn query_windows_service_status(service_name: &str) -> ServiceStatusSnapshot {
         if svc.is_null() {
             let err = std::io::Error::last_os_error();
             CloseServiceHandle(scm);
-            let not_installed = err.raw_os_error() == Some(1060);
-            return ServiceStatusSnapshot {
-                service_name: service_name.to_string(),
-                installed: false,
-                state: if not_installed {
-                    ServiceRunState::NotInstalled
-                } else {
-                    ServiceRunState::Unknown
-                },
-                pid: None,
-            };
+            return snapshot_from_open_service_error(service_name, err.raw_os_error());
         }
 
         let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
@@ -340,6 +513,110 @@ fn query_windows_service_status(service_name: &str) -> ServiceStatusSnapshot {
             },
         }
     }
+}
+
+#[cfg(windows)]
+fn query_windows_service_start_type(service_name: &str) -> ServiceStartType {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+        QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_BOOT_START,
+        SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_QUERY_CONFIG, SERVICE_SYSTEM_START,
+    };
+
+    let svc_wide = to_wide_null(service_name);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return ServiceStartType::Unknown;
+        }
+        let svc = OpenServiceW(scm, svc_wide.as_ptr(), SERVICE_QUERY_CONFIG);
+        if svc.is_null() {
+            CloseServiceHandle(scm);
+            return ServiceStartType::Unknown;
+        }
+        let mut needed: u32 = 0;
+        let _ = QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return ServiceStartType::Unknown;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = QueryServiceConfigW(
+            svc,
+            buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
+            needed,
+            &mut needed,
+        );
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if ok == 0 {
+            return ServiceStartType::Unknown;
+        }
+        let cfg = &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>());
+        match cfg.dwStartType {
+            SERVICE_AUTO_START | SERVICE_BOOT_START | SERVICE_SYSTEM_START => {
+                ServiceStartType::Auto
+            }
+            SERVICE_DEMAND_START => ServiceStartType::Demand,
+            SERVICE_DISABLED => ServiceStartType::Disabled,
+            _ => ServiceStartType::Unknown,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_windows_service_start_type(service_name: &str, auto: bool) -> Result<()> {
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+        SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+    };
+
+    let svc_wide = to_wide_null(service_name);
+    let desired = if auto {
+        SERVICE_AUTO_START
+    } else {
+        SERVICE_DEMAND_START
+    };
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            bail!("OpenSCManagerW failed.");
+        }
+        let svc = OpenServiceW(scm, svc_wide.as_ptr(), SERVICE_CHANGE_CONFIG);
+        if svc.is_null() {
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(scm);
+            bail!("OpenServiceW('{service_name}') for start type failed: {err}");
+        }
+        let ok = ChangeServiceConfigW(
+            svc,
+            SERVICE_NO_CHANGE,
+            desired,
+            SERVICE_NO_CHANGE,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        let err = if ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if let Some(err) = err {
+            bail!("ChangeServiceConfigW('{service_name}') failed: {err}");
+        }
+    }
+    if auto {
+        let _ = ensure_windows_failure_recovery(service_name);
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -403,11 +680,17 @@ fn ensure_windows_failure_recovery(service_name: &str) -> Result<()> {
         let flag = SERVICE_FAILURE_ACTIONS_FLAG {
             fFailureActionsOnNonCrashFailures: 1,
         };
-        let _ = ChangeServiceConfig2W(
+        let flag_rc = ChangeServiceConfig2W(
             svc,
             SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
             (&flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast(),
         );
+        if flag_rc == 0 {
+            eprintln!(
+                "ChangeServiceConfig2W('{service_name}') FAILURE_ACTIONS_FLAG failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
 
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
@@ -421,7 +704,9 @@ fn ensure_windows_failure_recovery(service_name: &str) -> Result<()> {
 
 #[cfg(windows)]
 fn start_windows_service(service_name: &str) -> Result<ServiceStatusSnapshot> {
-    let _ = ensure_windows_failure_recovery(service_name);
+    if let Err(err) = ensure_windows_failure_recovery(service_name) {
+        eprintln!("service_control: failure recovery not ensured: {err}");
+    }
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, StartServiceW, SC_MANAGER_CONNECT,
         SERVICE_QUERY_STATUS, SERVICE_START,
@@ -435,8 +720,9 @@ fn start_windows_service(service_name: &str) -> Result<ServiceStatusSnapshot> {
         }
         let svc = OpenServiceW(scm, svc_wide.as_ptr(), SERVICE_START | SERVICE_QUERY_STATUS);
         if svc.is_null() {
+            let err = std::io::Error::last_os_error();
             CloseServiceHandle(scm);
-            bail!("Service '{service_name}' not found or access denied.");
+            bail!("{}", format_open_service_error(service_name, "start", &err));
         }
         let ok = StartServiceW(svc, 0, std::ptr::null());
         CloseServiceHandle(svc);
@@ -467,8 +753,9 @@ fn stop_windows_service(service_name: &str) -> Result<ServiceStatusSnapshot> {
         }
         let svc = OpenServiceW(scm, svc_wide.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS);
         if svc.is_null() {
+            let err = std::io::Error::last_os_error();
             CloseServiceHandle(scm);
-            bail!("Service '{service_name}' not found or access denied.");
+            bail!("{}", format_open_service_error(service_name, "stop", &err));
         }
         let mut status: SERVICE_STATUS = std::mem::zeroed();
         let ok = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
@@ -493,5 +780,89 @@ mod tests {
         let snap = query_service_status("PiuLink_NonExistent_Service_Test_9999");
         assert!(!snap.installed);
         assert_eq!(snap.state, ServiceRunState::NotInstalled);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_service_error_distinguishes_not_installed_access_denied_and_other() {
+        let missing = snapshot_from_open_service_error("TestSvc", Some(1060));
+        assert!(!missing.installed);
+        assert_eq!(missing.state, ServiceRunState::NotInstalled);
+
+        let denied = snapshot_from_open_service_error("TestSvc", Some(5));
+        assert!(denied.installed, "ERROR_ACCESS_DENIED must not be misclassified as NotInstalled");
+        assert_eq!(denied.state, ServiceRunState::AccessDenied);
+
+        let other = snapshot_from_open_service_error("TestSvc", Some(1722));
+        assert!(!other.installed);
+        assert_eq!(other.state, ServiceRunState::Unknown);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_service_failure_message_only_marks_error_5_as_access_denied() {
+        let missing_err = anyhow::anyhow!(format_open_service_error(
+            "TestSvc",
+            "start",
+            &std::io::Error::from_raw_os_error(1060),
+        ));
+        assert!(!is_access_denied_error(&missing_err));
+
+        let denied_err = anyhow::anyhow!(format_open_service_error(
+            "TestSvc",
+            "start",
+            &std::io::Error::from_raw_os_error(5),
+        ));
+        assert!(is_access_denied_error(&denied_err));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_child_with_timeout_kills_and_waits_on_try_wait_error_and_timeout() {
+        // 1. try_wait returns Err -> must kill + wait before propagating error.
+        let mut killed = false;
+        let mut waited = false;
+        let res: Result<u32> = wait_child_with_timeout(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(1),
+            || Err(std::io::Error::new(std::io::ErrorKind::Other, "wait failed")),
+            || killed = true,
+            || waited = true,
+            || "timeout".to_string(),
+        );
+        assert!(res.is_err());
+        assert!(killed, "try_wait Err must kill child process");
+        assert!(waited, "try_wait Err must wait child process");
+
+        // 2. timeout -> must kill + wait before returning timeout error.
+        let mut killed = false;
+        let mut waited = false;
+        let res: Result<u32> = wait_child_with_timeout(
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(2),
+            || Ok(None),
+            || killed = true,
+            || waited = true,
+            || "timed out".to_string(),
+        );
+        assert!(res.is_err());
+        assert!(killed, "timeout must kill child process");
+        assert!(waited, "timeout must wait child process");
+
+        // 3. normal exit -> must NOT kill or wait.
+        let mut killed = false;
+        let mut waited = false;
+        let res = wait_child_with_timeout(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(1),
+            || Ok(Some(42u32)),
+            || killed = true,
+            || waited = true,
+            || "timeout".to_string(),
+        )
+        .unwrap();
+        assert_eq!(res, 42);
+        assert!(!killed);
+        assert!(!waited);
     }
 }

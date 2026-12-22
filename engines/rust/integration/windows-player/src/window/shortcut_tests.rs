@@ -43,6 +43,7 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
         bytes: vec![128; 16 * 8 * 3 / 2],
         format: PictureFormat::Nv12,
         bitmap: OnceLock::new(),
+        gpu_frame: None,
     }));
     mouse_move();
     assert!(matches!(received.try_recv(), Ok(Input::Position { .. })));

@@ -255,10 +255,14 @@ impl Host {
                 if !verify_session()? {
                     return Ok(error(403, "session_required"));
                 }
+                if let Err(err) = self.set_super_screen_isolate(true) {
+                    eprintln!("Failed to persist super screen isolate preference: {err:#}");
+                }
                 let desktop = describe(&after, final_state);
                 return Ok(render(&after, final_state, desktop));
             }
             SessionAction::CloseVirtualExtension | SessionAction::ExitSuperScreen => {
+                let is_exit_super_screen = matches!(action, SessionAction::ExitSuperScreen);
                 let updated = if !inventory.is_physical(current.display) {
                     if let Some(physical_id) = inventory.primary_physical_id() {
                         match self
@@ -297,6 +301,11 @@ impl Host {
                 let after = self.capture_inventory().unwrap_or(inventory);
                 if !verify_session()? {
                     return Ok(error(403, "session_required"));
+                }
+                if is_exit_super_screen {
+                    if let Err(err) = self.set_super_screen_isolate(false) {
+                        eprintln!("Failed to persist super screen isolate preference: {err:#}");
+                    }
                 }
                 let desktop = describe(&after, updated);
                 return Ok(render(&after, updated, desktop));
@@ -476,6 +485,9 @@ impl Host {
     ) {
         let mut virtuals = self.virtual_displays.lock().unwrap();
         let (count, status) = virtuals.creation_capability(inventory.is_physical(current.display));
+        let super_screen_available = virtuals.unavailable_reason().is_none();
+        let super_screen_active =
+            !inventory.is_physical(current.display) && virtuals.contains(current.display);
         let removable = virtuals
             .session_ids(session)
             .into_iter()
@@ -484,6 +496,9 @@ impl Host {
             .collect::<Vec<_>>();
         response["virtualCount"] = json!(count);
         response["createStatus"] = json!(status);
+        response["superScreenActive"] = json!(super_screen_active);
+        response["superScreenAvailable"] = json!(super_screen_available);
+        response["superScreenIsolate"] = json!(self.super_screen_isolate_enabled());
         if let Some(outputs) = response["outputs"].as_array_mut() {
             for output in outputs {
                 let can_remove = output["key"]

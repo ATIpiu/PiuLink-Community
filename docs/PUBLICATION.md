@@ -26,7 +26,7 @@ PiuLink 由主工程、Android 工程和原生依赖组成。公开仓库的同�
 
 | 附件 | 对应信息 |
 | --- | --- |
-| Windows 一体化整合包（EXE） | 组件版本、架构、签名状态、引擎版本和环境依赖。面向指定机器的安装与回滚套件留作本地备份。 |
+| Windows 一体化整合包（EXE） | 统一由 `Build-Client.ps1`（含 `PiuLink.Client.Rust.exe`、`PiuLink-Stream-Rust.exe`、`piulink.exe`）与 `Build-WindowsSuite.ps1` 打包为包含 Host MSI、Client MSI 的 WiX Burn 整合安装程序，并保持包内版本与 Release 标签同步递增。 |
 | Android APK | 同一版本提供正式签名的通用版（默认）和 ARM64 专用版。分别核对包名、版本号、签名证书、实际 ABI 和 Gradle 原始产物摘要。 |
 | macOS ZIP、Linux DEB、iOS 未签名 IPA、HarmonyOS 未签名 HAP | 分别说明架构、平台、签名或实机验证情况。iOS / HarmonyOS 未签名包须标明真机安装前需自行签名。 |
 | 对应源码、第三方声明、`SHA256SUMS` | 精确对应每一份分发的 GPL 二进制，提供应用修改、引擎补丁、子模块、必要的构建输入和构建脚本。GitHub 自动生成的仓库 ZIP 不展开子模块。 |

@@ -36,10 +36,10 @@ impl Mode {
                 .filter(|value| (min..=max).contains(value) && value % 2 == 0)
                 .ok_or_else(invalid)
         };
-        if !(10..=480).contains(&settings.frames_per_second)
+        if !(15..=480).contains(&settings.frames_per_second)
             || !(500..=500_000).contains(&settings.bitrate_kbps)
         {
-            return Err("帧率须为 10–480，码率须为 500–500000 Kbps。".into());
+            return Err("帧率须为 15–480，码率须为 500–500000 Kbps。".into());
         }
         Ok(Self {
             width: dimension(width, 320, 8192)?,

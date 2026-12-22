@@ -31,12 +31,14 @@ impl Default for VddDeviceInfo {
     }
 }
 
-/// Validates that an instance ID matches `ROOT\DISPLAY\<subkey>` with safe characters only.
+/// Validates that an instance ID matches `ROOT\DISPLAY\<subkey>` or `ROOT\MTTVDD\<subkey>`
+/// with safe characters only.
 pub fn is_allowed_vdd_instance_id(instance_id: &str) -> bool {
-    let Some(rest) = instance_id
-        .strip_prefix(r"ROOT\DISPLAY\")
-        .or_else(|| instance_id.strip_prefix(r"root\display\"))
-    else {
+    let lower = instance_id.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix(r"root\display\")
+        .or_else(|| lower.strip_prefix(r"root\mttvdd\"));
+    let Some(rest) = rest else {
         return false;
     };
     !rest.is_empty()
@@ -669,57 +671,151 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
     }
 }
 
-#[cfg(windows)]
-fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
-    let base_dir = crate::shared_text::local_data_dir()
-        .join("PiuLink")
-        .join("RustHost")
-        .join("vdd-download");
-    let ext_dir = base_dir.join("ext");
-    let zip_path = base_dir.join("VirtualDisplayDriver-x64.Driver.Only.zip");
-    fs::create_dir_all(&base_dir)?;
-
-    let arch_asset = if cfg!(target_arch = "aarch64") {
+pub(super) fn vdd_release_download_urls(want_arm64: bool) -> Vec<String> {
+    let arch_asset = if want_arm64 {
         "VirtualDisplayDriver-ARM64.Driver.Only.zip"
     } else {
         "VirtualDisplayDriver-x64.Driver.Only.zip"
     };
-    let url = format!(
+    let official = format!(
         "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest/download/{arch_asset}"
     );
-    let zip_lit = zip_path.to_string_lossy().replace('\'', "''");
-    let ext_lit = ext_dir.to_string_lossy().replace('\'', "''");
+    vec![
+        official.clone(),
+        format!("https://gh-proxy.com/{official}"),
+        format!("https://ghfast.top/{official}"),
+    ]
+}
+
+pub(super) fn find_vdd_assets_in_dir(
+    root: &Path,
+    want_arm64: bool,
+) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    if !root.is_dir() {
+        return (None, None, None);
+    }
+    let mut inf = None;
+    let mut devcon = None;
+    let mut settings = None;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if (!want_arm64 && dname == "arm64")
+                    || (want_arm64 && (dname == "x64" || dname == "x86"))
+                {
+                    continue;
+                }
+                stack.push(p);
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let path_lower = p.to_string_lossy().to_ascii_lowercase();
+            if lower == "mttvdd.inf" {
+                let is_arm_path =
+                    path_lower.contains("\\arm64\\") || path_lower.contains("/arm64/");
+                let matches_arch = is_arm_path == want_arm64;
+                if matches_arch && (inf.is_none() || path_lower.contains("signeddrivers")) {
+                    inf = Some(p);
+                }
+            } else if lower == "devcon.exe" && devcon.is_none() {
+                devcon = Some(p);
+            } else if lower == "vdd_settings.xml" && settings.is_none() {
+                settings = Some(p);
+            }
+        }
+    }
+    (inf, devcon, settings)
+}
+
+pub(super) fn format_vdd_install_missing_inf_error(
+    winget_missing: bool,
+    bundled_diag: &str,
+    winget_diag: &str,
+    dl_diag: &str,
+) -> String {
+    let prefix = if winget_missing {
+        "当前系统未安装 WinGet（常见于 LTSC / 精简版 Windows），且自动下载虚拟屏驱动包失败"
+    } else {
+        "未能通过本地驱动包、WinGet 或在线下载获取 MttVDD.inf 虚拟屏驱动"
+    };
+    format!(
+        "{prefix}。请检查网络连接后重试，或点击「官方驱动页」手动下载安装 Virtual Display Driver。详情：{bundled_diag}{winget_diag}{dl_diag}"
+    )
+}
+
+#[cfg(windows)]
+fn vdd_download_cache_dir() -> PathBuf {
+    crate::shared_text::local_data_dir()
+        .join("PiuLink")
+        .join("RustHost")
+        .join("vdd-download")
+}
+
+#[cfg(windows)]
+fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
+    let want_arm64 = cfg!(target_arch = "aarch64");
+    let base_dir = vdd_download_cache_dir();
+    let ext_dir = base_dir.join("ext");
+    let zip_path = base_dir.join(if want_arm64 {
+        "VirtualDisplayDriver-ARM64.Driver.Only.zip"
+    } else {
+        "VirtualDisplayDriver-x64.Driver.Only.zip"
+    });
+    fs::create_dir_all(&base_dir)?;
+
     let ps = PathBuf::from(
         std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
     )
     .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let cmd = format!(
-        "$ErrorActionPreference = 'Stop'; Invoke-WebRequest -Uri '{url}' -OutFile '{zip_lit}' -UseBasicParsing; Expand-Archive -Path '{zip_lit}' -DestinationPath '{ext_lit}' -Force"
-    );
-    let out = hidden_command(&ps)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-        .output()?;
-    if !out.status.success() {
-        bail!(
-            "Failed to download VDD release: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+    let zip_lit = zip_path.to_string_lossy().replace('\'', "''");
+    let ext_lit = ext_dir.to_string_lossy().replace('\'', "''");
+
+    let mut errors = Vec::new();
+    for url in vdd_release_download_urls(want_arm64) {
+        let _ = fs::remove_file(&zip_path);
+        let _ = fs::remove_dir_all(&ext_dir);
+        let url_lit = url.replace('\'', "''");
+        let cmd = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; \
+             Invoke-WebRequest -Uri '{url_lit}' -OutFile '{zip_lit}' -UseBasicParsing -TimeoutSec 30; \
+             Expand-Archive -Path '{zip_lit}' -DestinationPath '{ext_lit}' -Force"
         );
+        let out = hidden_command(&ps)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .output();
+        match out {
+            Ok(output) if output.status.success() => {
+                let (inf, _, settings) = find_vdd_assets_in_dir(&ext_dir, want_arm64);
+                if let Some(inf_path) = inf {
+                    return Ok((inf_path, settings));
+                }
+                errors.push(format!("{url}: 压缩包内未找到 MttVDD.inf"));
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                errors.push(format!("{url}: {stderr}"));
+            }
+            Err(err) => {
+                errors.push(format!("{url}: {err}"));
+            }
+        }
     }
-    let inf = ext_dir.join("MttVDD.inf");
-    if !inf.is_file() {
-        bail!("Downloaded VDD archive did not contain MttVDD.inf.");
-    }
-    let settings = ext_dir.join("vdd_settings.xml");
-    Ok((inf, settings.is_file().then_some(settings)))
+    bail!("下载虚拟屏驱动包失败（{}）", errors.join("；"));
 }
 
-/// Installs MikeTheTech VirtualDisplayDriver via `winget` (`VirtualDrivers.Virtual-Display-Driver`
-/// version `25.7.23`) and registers `Root\MttVDD` with `devcon.exe`, matching
-/// `VirtualDisplayControlService.InstallFromWinGetAsync`.
+/// Installs MikeTheTech VirtualDisplayDriver via local bundled/cached package, `winget`,
+/// or direct official/mirror download + `SetupAPI`/`pnputil`/`devcon` fallback.
 pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
     #[cfg(not(windows))]
     {
-        bail!("WinGet virtual display installation is only supported on Windows.");
+        bail!("虚拟显示器驱动安装仅支持 Windows 平台。");
     }
     #[cfg(windows)]
     {
@@ -730,7 +826,7 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             return Ok(before);
         }
 
-        // Prefer bundled drivers/display/MttVDD.inf via SetupAPI (works on Win10 without WinGet/devcon).
+        // 1. Prefer bundled drivers/display/MttVDD.inf via SetupAPI (works without WinGet/devcon).
         let mut bundled_diag = String::new();
         if let Some(bundled_inf) = find_bundled_vdd_inf() {
             match super::vdd_setup::install_piulink_virtual_display(&bundled_inf) {
@@ -740,18 +836,38 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                         return Ok(after);
                     }
                     bundled_diag = format!(
-                        " (bundled INF {} completed without registering Root\\MttVDD)",
+                        " (内置驱动 {} 安装完成但未注册 Root\\MttVDD)",
                         bundled_inf.display()
                     );
                 }
                 Err(err) => {
-                    bundled_diag = format!(" (bundled INF install failed: {err})");
+                    bundled_diag = format!(" (内置驱动直接安装失败: {err})");
                 }
             }
         }
 
+        // 2. Check local WinGet package cache, previous download cache, and Windows DriverStore.
         let (mut inf_path, mut devcon_path, mut settings_path) = find_winget_vdd_assets();
+        if inf_path.is_none() {
+            let (cached_inf, cached_devcon, cached_settings) =
+                find_vdd_assets_in_dir(&vdd_download_cache_dir().join("ext"), cfg!(target_arch = "aarch64"));
+            if cached_inf.is_some() {
+                inf_path = cached_inf;
+                if devcon_path.is_none() {
+                    devcon_path = cached_devcon;
+                }
+                if settings_path.is_none() {
+                    settings_path = cached_settings;
+                }
+            }
+        }
+        if inf_path.is_none() {
+            inf_path = find_driver_store_vdd_inf();
+        }
+
+        // 3. Try winget when no local INF is available; gracefully skip if winget is absent (LTSC/stripped Windows).
         let mut winget_diag = String::new();
+        let mut winget_missing = false;
         if inf_path.is_none() {
             let args = [
                 "install",
@@ -765,12 +881,17 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             let out = hidden_command("winget.exe").args(args).output();
             match out {
                 Err(err) => {
-                    winget_diag = format!(" (winget launch failed: {err})");
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        winget_missing = true;
+                        winget_diag = " (系统未安装 winget，已自动切换直链下载回退)".to_string();
+                    } else {
+                        winget_diag = format!(" (winget 启动失败: {err})");
+                    }
                 }
                 Ok(output) => {
                     if !output.status.success() {
                         winget_diag = format!(
-                            " (winget exit {:?}: {} {})",
+                            " (winget 退出码 {:?}: {} {})",
                             output.status.code(),
                             String::from_utf8_lossy(&output.stdout).trim(),
                             String::from_utf8_lossy(&output.stderr).trim()
@@ -784,6 +905,7 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             settings_path = found.2;
         }
 
+        // 4. Fallback: directly download official/mirror VDD driver archive.
         let mut dl_diag = String::new();
         if inf_path.is_none() {
             match download_latest_vdd_release() {
@@ -794,13 +916,21 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                     }
                 }
                 Err(err) => {
-                    dl_diag = format!(" (GitHub download failed: {err})");
+                    dl_diag = format!(" ({err})");
                 }
             }
         }
 
         let Some(inf) = inf_path else {
-            bail!("WinGet and GitHub release download did not provide MttVDD.inf{bundled_diag}{winget_diag}{dl_diag}; please install Virtual Display Driver manually.");
+            bail!(
+                "{}",
+                format_vdd_install_missing_inf_error(
+                    winget_missing,
+                    &bundled_diag,
+                    &winget_diag,
+                    &dl_diag,
+                )
+            );
         };
 
         // Ensure C:\VirtualDisplayDriver\vdd_settings.xml exists before driver arrival.
@@ -813,24 +943,46 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             }
         }
 
-        if devcon_path.is_none() {
-            super::vdd_setup::install_piulink_virtual_display(&inf)?;
-            let after = inspect_vdd(None);
-            if after.installed {
-                return Ok(after);
+        // 5. Try direct SetupAPI install first (fast path when already elevated).
+        let setup_err = match super::vdd_setup::install_piulink_virtual_display(&inf) {
+            Ok(()) => {
+                let after = inspect_vdd(None);
+                if after.installed {
+                    return Ok(after);
+                }
+                Some("SetupAPI 安装完成但尚未检测到 Root\\MttVDD".to_string())
             }
-            bail!("WinGet Virtual Display Driver package is missing devcon.exe and direct SetupAPI install did not register Root\\MttVDD.");
-        }
-        let devcon = devcon_path.unwrap();
+            Err(err) => Some(err.to_string()),
+        };
 
+        // 6. Elevated fallback: prefer devcon if present, otherwise pnputil /add-driver /install + /scan-devices.
         let inf_lit = inf.to_string_lossy().replace('\'', "''");
-        let devcon_lit = devcon.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "$ErrorActionPreference = 'Stop'\n\
-             & '{devcon_lit}' install '{inf_lit}' 'Root\\MttVDD'\n\
-             $rc = if ($LASTEXITCODE -eq 1) {{ 3010 }} else {{ $LASTEXITCODE }}\n\
-             exit $rc"
-        );
+        let pnputil = resolve_pnputil_path();
+        let pnputil_lit = pnputil.to_string_lossy().replace('\'', "''");
+        let script = if let Some(devcon) = devcon_path.as_ref() {
+            let devcon_lit = devcon.to_string_lossy().replace('\'', "''");
+            format!(
+                "$ErrorActionPreference = 'Stop'\n\
+                 & '{devcon_lit}' install '{inf_lit}' 'Root\\MttVDD'\n\
+                 $rc = if ($LASTEXITCODE -eq 1) {{ 3010 }} else {{ $LASTEXITCODE }}\n\
+                 if ($rc -ne 0 -and $rc -ne 3010) {{\n\
+                     & '{pnputil_lit}' /add-driver '{inf_lit}' /install\n\
+                     $rc = $LASTEXITCODE\n\
+                     & '{pnputil_lit}' /scan-devices | Out-Null\n\
+                 }}\n\
+                 if ($rc -eq 259 -or $rc -eq 3010) {{ exit 0 }}\n\
+                 exit $rc"
+            )
+        } else {
+            format!(
+                "$ErrorActionPreference = 'Stop'\n\
+                 & '{pnputil_lit}' /add-driver '{inf_lit}' /install\n\
+                 $rc = $LASTEXITCODE\n\
+                 & '{pnputil_lit}' /scan-devices | Out-Null\n\
+                 if ($rc -eq 259 -or $rc -eq 3010) {{ exit 0 }}\n\
+                 exit $rc"
+            )
+        };
         let utf16: Vec<u8> = script
             .encode_utf16()
             .flat_map(|u| u.to_le_bytes())
@@ -841,9 +993,23 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
         )
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         let params = format!("-NoProfile -NonInteractive -EncodedCommand {encoded}");
-        let code = run_elevated_executable(&ps, &params, ps.parent(), true)?;
+        let code = run_elevated_executable(&ps, &params, ps.parent(), true).map_err(|err| {
+            let setup_note = setup_err
+                .as_deref()
+                .map(|s| format!("（SetupAPI：{s}）"))
+                .unwrap_or_default();
+            anyhow::anyhow!(
+                "提权安装虚拟屏驱动失败：{err}{setup_note}。请在弹出的系统权限提示中点击「是」，或点击「官方驱动页」手动安装。"
+            )
+        })?;
         if code != 0 && code != 3010 {
-            bail!("Virtual display driver installation failed (exit {code}).");
+            let setup_note = setup_err
+                .as_deref()
+                .map(|s| format!("（SetupAPI：{s}）"))
+                .unwrap_or_default();
+            bail!(
+                "虚拟屏驱动安装未成功（退出码 {code}）{setup_note}。请尝试点击「官方驱动页」手动安装，或重启 Windows 后重试。"
+            );
         }
 
         for _ in 0..15 {
@@ -853,7 +1019,9 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
-        bail!("Driver installer completed, but Windows has not detected Root\\MttVDD yet.");
+        bail!(
+            "驱动安装程序已执行完成，但 Windows 暂未识别到 Root\\MttVDD 虚拟显示适配器。请重启系统或点击「官方驱动页」手动安装。"
+        );
     }
 }
 
@@ -1015,6 +1183,7 @@ pub(crate) fn matches_vdd_adapter(hardware_id: Option<&str>, display_name: &str)
             || lower.contains("mttvdd")
             || lower.contains("virtualdisplaydriver")
             || lower.contains("virtual_display_driver")
+            || lower.contains("iddsampledriver")
         {
             return true;
         }
@@ -1023,7 +1192,32 @@ pub(crate) fn matches_vdd_adapter(hardware_id: Option<&str>, display_name: &str)
     name_lower.contains("mttvdd")
         || name_lower.contains("piulink virtual display")
         || name_lower.contains("virtual display driver")
+        || name_lower.contains("vdd by mtt")
+        || name_lower.contains("mtt1337")
         || name_lower.contains("mikethetech")
+        || name_lower.contains("iddsampledriver")
+}
+
+pub(super) fn select_best_vdd_candidate(candidates: Vec<VddDeviceInfo>) -> VddDeviceInfo {
+    const CM_PROB_DISABLED: u32 = 22;
+
+    if let Some(enabled_dev) = candidates.iter().find(|c| c.state_known && c.enabled) {
+        return enabled_dev.clone();
+    }
+    if let Some(disabled_dev) = candidates
+        .iter()
+        .find(|c| c.state_known && matches!(c.problem_code, None | Some(CM_PROB_DISABLED)))
+    {
+        return disabled_dev.clone();
+    }
+    if let Some(known_dev) = candidates.iter().find(|c| c.state_known) {
+        return known_dev.clone();
+    }
+    // Preserve installed phantom/unlocated VDD adapters instead of falsely reporting Not installed.
+    candidates
+        .into_iter()
+        .find(|c| c.installed)
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -1051,180 +1245,183 @@ fn inspect_vdd_windows(expected_instance_id: Option<&str>) -> VddDeviceInfo {
     }
 
     const CR_SUCCESS: u32 = 0;
+    const CM_LOCATE_DEVNODE_PHANTOM: u32 = 0x0000_0001;
     const DN_STARTED: u32 = 0x0000_0008;
     const CM_PROB_DISABLED: u32 = 22;
-
-    let enum_root = wide(r"SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY");
-    let mut root: HKEY = null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, enum_root.as_ptr(), 0, KEY_READ, &mut root) }
-        != ERROR_SUCCESS
-    {
-        return VddDeviceInfo::default();
-    }
 
     let hw_val = wide("HardwareID");
     let friendly_val = wide("FriendlyName");
     let desc_val = wide("DeviceDesc");
     let mut candidates: Vec<VddDeviceInfo> = Vec::new();
-    let mut index = 0u32;
 
-    loop {
-        let mut name_buf = [0u16; 256];
-        let mut name_len = name_buf.len() as u32;
-        if unsafe {
-            RegEnumKeyExW(
-                root,
-                index,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        } != ERROR_SUCCESS
-        {
-            break;
-        }
-        index += 1;
-        let subkey = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-        let instance_id = format!(r"ROOT\DISPLAY\{subkey}");
-        if let Some(expected) = expected_instance_id {
-            if !instance_id.eq_ignore_ascii_case(expected) {
-                continue;
-            }
-        }
-        if !is_allowed_vdd_instance_id(&instance_id) {
-            continue;
-        }
-
-        let wide_sub = wide(&subkey);
-        let mut dev_key: HKEY = null_mut();
-        if unsafe { RegOpenKeyExW(root, wide_sub.as_ptr(), 0, KEY_READ, &mut dev_key) }
+    for (enum_subkey, prefix) in [
+        (r"SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY", r"ROOT\DISPLAY"),
+        (r"SYSTEM\CurrentControlSet\Enum\ROOT\MTTVDD", r"ROOT\MTTVDD"),
+    ] {
+        let enum_root = wide(enum_subkey);
+        let mut root: HKEY = null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, enum_root.as_ptr(), 0, KEY_READ, &mut root) }
             != ERROR_SUCCESS
         {
             continue;
         }
 
-        let mut hw_type = 0u32;
-        let mut hw_buf = [0u16; 512];
-        let mut hw_len = (hw_buf.len() * 2) as u32;
-        let hw_ok = unsafe {
-            RegQueryValueExW(
-                dev_key,
-                hw_val.as_ptr(),
-                null_mut(),
-                &mut hw_type,
-                hw_buf.as_mut_ptr().cast(),
-                &mut hw_len,
-            )
-        } == ERROR_SUCCESS
-            && (hw_type == REG_MULTI_SZ || hw_type == REG_SZ)
-            && hw_len >= 2;
-
-        let hw_str = hw_ok.then(|| {
-            String::from_utf16_lossy(&hw_buf[..(hw_len as usize / 2).min(hw_buf.len())])
-        });
-
-        let mut display_name = String::new();
-        for val in [&friendly_val, &desc_val] {
-            let mut vt = 0u32;
-            let mut dbuf = [0u16; 256];
-            let mut dlen = (dbuf.len() * 2) as u32;
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
             if unsafe {
-                RegQueryValueExW(
-                    dev_key,
-                    val.as_ptr(),
+                RegEnumKeyExW(
+                    root,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
                     null_mut(),
-                    &mut vt,
-                    dbuf.as_mut_ptr().cast(),
-                    &mut dlen,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
                 )
-            } == ERROR_SUCCESS
-                && vt == REG_SZ
-                && dlen >= 2
+            } != ERROR_SUCCESS
             {
-                let s = String::from_utf16_lossy(&dbuf[..(dlen as usize / 2).min(dbuf.len())])
-                    .trim_end_matches('\0')
-                    .trim()
-                    .to_string();
-                if !s.is_empty() {
-                    display_name = s;
-                    break;
+                break;
+            }
+            index += 1;
+            let subkey = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let instance_id = format!(r"{prefix}\{subkey}");
+            if let Some(expected) = expected_instance_id {
+                if !instance_id.eq_ignore_ascii_case(expected) {
+                    continue;
                 }
             }
-        }
-        unsafe { RegCloseKey(dev_key) };
+            if !is_allowed_vdd_instance_id(&instance_id) {
+                continue;
+            }
 
-        if !matches_vdd_adapter(hw_str.as_deref(), &display_name) {
-            continue;
-        }
-        if display_name.is_empty() {
-            display_name = "Virtual Display Driver".to_string();
-        }
+            let wide_sub = wide(&subkey);
+            let mut dev_key: HKEY = null_mut();
+            if unsafe { RegOpenKeyExW(root, wide_sub.as_ptr(), 0, KEY_READ, &mut dev_key) }
+                != ERROR_SUCCESS
+            {
+                continue;
+            }
 
-        let wide_inst = wide(&instance_id);
-        let mut dev_node: u32 = 0;
-        let locate_res = unsafe { CM_Locate_DevNodeW(&mut dev_node, wide_inst.as_ptr(), 0) };
-        if locate_res != CR_SUCCESS {
-            candidates.push(VddDeviceInfo {
-                installed: true,
-                enabled: false,
-                state_known: false,
-                instance_id: Some(instance_id),
-                display_name,
-                problem_code: None,
+            let mut hw_type = 0u32;
+            let mut hw_buf = [0u16; 512];
+            let mut hw_len = (hw_buf.len() * 2) as u32;
+            let hw_ok = unsafe {
+                RegQueryValueExW(
+                    dev_key,
+                    hw_val.as_ptr(),
+                    null_mut(),
+                    &mut hw_type,
+                    hw_buf.as_mut_ptr().cast(),
+                    &mut hw_len,
+                )
+            } == ERROR_SUCCESS
+                && (hw_type == REG_MULTI_SZ || hw_type == REG_SZ)
+                && hw_len >= 2;
+
+            let hw_str = hw_ok.then(|| {
+                String::from_utf16_lossy(&hw_buf[..(hw_len as usize / 2).min(hw_buf.len())])
             });
-            continue;
-        }
 
-        let mut node_status: u32 = 0;
-        let mut problem_code: u32 = 0;
-        let status_res = unsafe {
-            CM_Get_DevNode_Status(&mut node_status, &mut problem_code, dev_node, 0)
-        };
-        if status_res != CR_SUCCESS {
-            candidates.push(VddDeviceInfo {
-                installed: true,
-                enabled: false,
-                state_known: false,
-                instance_id: Some(instance_id),
-                display_name,
-                problem_code: None,
-            });
-            continue;
-        }
+            let mut display_name = String::new();
+            for val in [&friendly_val, &desc_val] {
+                let mut vt = 0u32;
+                let mut dbuf = [0u16; 256];
+                let mut dlen = (dbuf.len() * 2) as u32;
+                if unsafe {
+                    RegQueryValueExW(
+                        dev_key,
+                        val.as_ptr(),
+                        null_mut(),
+                        &mut vt,
+                        dbuf.as_mut_ptr().cast(),
+                        &mut dlen,
+                    )
+                } == ERROR_SUCCESS
+                    && vt == REG_SZ
+                    && dlen >= 2
+                {
+                    let s = String::from_utf16_lossy(&dbuf[..(dlen as usize / 2).min(dbuf.len())])
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string();
+                    if !s.is_empty() {
+                        display_name = s;
+                        break;
+                    }
+                }
+            }
+            unsafe { RegCloseKey(dev_key) };
 
-        let enabled = problem_code != CM_PROB_DISABLED && (node_status & DN_STARTED) != 0;
-        candidates.push(VddDeviceInfo {
-            installed: true,
-            enabled,
-            state_known: true,
-            instance_id: Some(instance_id),
-            display_name,
-            problem_code: if problem_code == 0 {
-                None
+            if !matches_vdd_adapter(hw_str.as_deref(), &display_name) {
+                continue;
+            }
+            if display_name.is_empty() {
+                display_name = "Virtual Display Driver".to_string();
+            }
+
+            let wide_inst = wide(&instance_id);
+            let mut dev_node: u32 = 0;
+            let locate_res = unsafe { CM_Locate_DevNodeW(&mut dev_node, wide_inst.as_ptr(), 0) };
+            let is_phantom = if locate_res != CR_SUCCESS {
+                let phantom_res = unsafe {
+                    CM_Locate_DevNodeW(&mut dev_node, wide_inst.as_ptr(), CM_LOCATE_DEVNODE_PHANTOM)
+                };
+                phantom_res == CR_SUCCESS
             } else {
-                Some(problem_code)
-            },
-        });
+                false
+            };
+            if locate_res != CR_SUCCESS && !is_phantom {
+                candidates.push(VddDeviceInfo {
+                    installed: true,
+                    enabled: false,
+                    state_known: false,
+                    instance_id: Some(instance_id),
+                    display_name,
+                    problem_code: None,
+                });
+                continue;
+            }
+
+            let mut node_status: u32 = 0;
+            let mut problem_code: u32 = 0;
+            let status_res = unsafe {
+                CM_Get_DevNode_Status(&mut node_status, &mut problem_code, dev_node, 0)
+            };
+            if status_res != CR_SUCCESS {
+                candidates.push(VddDeviceInfo {
+                    installed: true,
+                    enabled: false,
+                    state_known: false,
+                    instance_id: Some(instance_id),
+                    display_name,
+                    problem_code: None,
+                });
+                continue;
+            }
+
+            let enabled =
+                !is_phantom && problem_code != CM_PROB_DISABLED && (node_status & DN_STARTED) != 0;
+            candidates.push(VddDeviceInfo {
+                installed: true,
+                enabled,
+                state_known: !is_phantom,
+                instance_id: Some(instance_id),
+                display_name,
+                problem_code: if problem_code == 0 {
+                    None
+                } else {
+                    Some(problem_code)
+                },
+            });
+        }
+
+        unsafe { RegCloseKey(root) };
     }
 
-    unsafe { RegCloseKey(root) };
-
-    if let Some(enabled_dev) = candidates.iter().find(|c| c.state_known && c.enabled) {
-        return enabled_dev.clone();
-    }
-    if let Some(disabled_dev) = candidates
-        .iter()
-        .find(|c| c.state_known && matches!(c.problem_code, None | Some(CM_PROB_DISABLED)))
-    {
-        return disabled_dev.clone();
-    }
-    candidates
-        .into_iter()
-        .find(|c| c.state_known)
-        .unwrap_or_default()
+    select_best_vdd_candidate(candidates)
 }
 
 #[cfg(test)]

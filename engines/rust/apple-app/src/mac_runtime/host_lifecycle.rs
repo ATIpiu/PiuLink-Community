@@ -6,7 +6,7 @@ use super::paths::{
 };
 use super::persistence::{
     evaluate_host_onboarding_first_install, load_hosts_json, load_rendezvous_servers,
-    read_host_audio_sink, read_host_port,
+    read_host_audio_sink, read_host_port, read_host_super_screen_isolate,
 };
 use super::MacRuntime;
 use crate::state::AppleAppState;
@@ -37,6 +37,8 @@ impl MacRuntime {
         state.host_settings.custom_port_enabled = port != 48989;
         state.host_settings.custom_port = (port != 48989).then_some(port);
         state.host_settings.audio_sink = read_host_audio_sink(&host_profile_dir());
+        state.host_settings.super_screen_isolate =
+            read_host_super_screen_isolate(&host_profile_dir());
         let awdl_flag = awdl_flag_path().exists();
         state.host_settings.awdl_suppress_enabled = awdl_flag;
         if let Ok(mut g) = self.shared.lock() {
@@ -253,6 +255,7 @@ impl MacRuntime {
         let host_name = if host_name.is_empty() { "Mac".to_owned() } else { host_name };
 
         let audio_sink = read_host_audio_sink(&profile);
+        let super_screen_isolate = read_host_super_screen_isolate(&profile);
         let mut cmd = Command::new(&self.paths.host_bin);
         cmd.current_dir(&self.paths.host_dir)
             .args([
@@ -275,6 +278,8 @@ impl MacRuntime {
                 "true",
                 "--virtual-displays",
                 "true",
+                "--super-screen-isolate",
+                if super_screen_isolate { "true" } else { "false" },
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -470,22 +475,51 @@ impl MacRuntime {
         let plist_dir = home_dir().join("Library/LaunchAgents");
         let _ = fs::create_dir_all(&plist_dir);
         let plist_path = plist_dir.join("labs.atipiu.piulink.mac.plist");
+        let uid = Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let domain = uid.as_deref().map(|u| format!("gui/{u}"));
         if enabled {
             let exe = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "/Applications/PiuLink.app/Contents/MacOS/piulink-mac".into());
+            let escaped_exe = exe
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;");
             let plist = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                  <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
                  <plist version=\"1.0\"><dict>\n\
                  <key>Label</key><string>labs.atipiu.piulink.mac</string>\n\
-                 <key>ProgramArguments</key><array><string>{exe}</string></array>\n\
+                 <key>ProgramArguments</key><array><string>{escaped_exe}</string></array>\n\
                  <key>RunAtLoad</key><true/>\n\
                  </dict></plist>\n"
             );
             fs::write(&plist_path, plist).map_err(|e| format!("写入开机自启配置失败：{e}"))?;
-        } else if plist_path.exists() {
-            let _ = fs::remove_file(&plist_path);
+            if let Some(ref dom) = domain {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootout", dom, &plist_path.to_string_lossy()])
+                    .output();
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootstrap", dom, &plist_path.to_string_lossy()])
+                    .output();
+            }
+        } else {
+            if let Some(ref dom) = domain {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootout", dom, &plist_path.to_string_lossy()])
+                    .output();
+            }
+            if plist_path.exists() {
+                let _ = fs::remove_file(&plist_path);
+            }
         }
         Ok(())
     }

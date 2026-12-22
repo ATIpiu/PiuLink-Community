@@ -4,7 +4,7 @@
 //! client TLS identity generation & persistence, and negotiated stream launch params.
 
 use anyhow::{bail, Context, Result};
-use piulink_client_app::StreamPrefs;
+use piulink_client_app::{prefs::ResolutionMode, StreamPrefs};
 use piulink_client_core::{
     certificates_from_pem, child_text, generate_client_identity, parse_server_info, Endpoint,
     HostServerInfo, GAMESTREAM_PORT,
@@ -398,6 +398,141 @@ pub fn parse_app_list_xml(xml: &str) -> Result<Vec<RemoteApp>> {
     Ok(apps)
 }
 
+/// Normalizes a candidate `(width, height)` into valid even stream dimensions within
+/// `[StreamPrefs::MIN_DIMENSION..=StreamPrefs::MAX_DIMENSION]`.
+pub fn normalize_stream_dimension(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width < StreamPrefs::MIN_DIMENSION || height < StreamPrefs::MIN_DIMENSION {
+        return None;
+    }
+    let w = (width.min(StreamPrefs::MAX_DIMENSION) / 2) * 2;
+    let h = (height.min(StreamPrefs::MAX_DIMENSION) / 2) * 2;
+    if w >= StreamPrefs::MIN_DIMENSION && h >= StreamPrefs::MIN_DIMENSION {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Best-effort runtime probe of the active Linux client display resolution for `MatchClient`
+/// when no live WebView/window size was supplied (e.g. CLI launches).
+pub fn detect_current_client_screen_size() -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(dim) = probe_xrandr_current_screen_size() {
+            return Some(dim);
+        }
+        if let Some(dim) = probe_wlr_randr_screen_size() {
+            return Some(dim);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn parse_wxh_token(token: &str) -> Option<(u32, u32)> {
+    let cleaned = token.trim().trim_end_matches([',', '*', '+']);
+    let (w_str, h_str) = cleaned.split_once('x')?;
+    let w: u32 = w_str.parse().ok()?;
+    let h: u32 = h_str.parse().ok()?;
+    normalize_stream_dimension(w, h)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_xrandr_current_screen_size() -> Option<(u32, u32)> {
+    let output = std::process::Command::new("xrandr")
+        .arg("--current")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fallback_connected = None;
+    for line in text.lines() {
+        if !line.contains(" connected") {
+            continue;
+        }
+        let is_primary = line.contains(" primary ");
+        for token in line.split_whitespace() {
+            if let Some((dim_part, _)) = token.split_once('+') {
+                if let Some(dim) = parse_wxh_token(dim_part) {
+                    if is_primary {
+                        return Some(dim);
+                    }
+                    if fallback_connected.is_none() {
+                        fallback_connected = Some(dim);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    fallback_connected
+}
+
+#[cfg(target_os = "linux")]
+fn probe_wlr_randr_screen_size() -> Option<(u32, u32)> {
+    let output = std::process::Command::new("wlr-randr").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if line.contains("(current)") {
+            for token in line.split_whitespace() {
+                if let Some(dim) = parse_wxh_token(token) {
+                    return Some(dim);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the effective `(width, height)` for a stream launch.
+///
+/// When `prefs.resolution_mode == ResolutionMode::MatchClient`, dynamically uses the current
+/// client screen size (from `live_client_size` or OS display probe) instead of stale saved
+/// `prefs.width`/`prefs.height`, falling back to normalized saved dimensions or `1920x1080`.
+pub fn resolve_effective_stream_resolution(
+    prefs: &StreamPrefs,
+    live_client_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if prefs.resolution_mode == ResolutionMode::MatchClient {
+        if let Some((w, h)) = live_client_size.and_then(|(w, h)| normalize_stream_dimension(w, h)) {
+            return (w, h);
+        }
+        if let Some(dim) = detect_current_client_screen_size() {
+            return dim;
+        }
+        return normalize_stream_dimension(prefs.width, prefs.height).unwrap_or((1920, 1080));
+    }
+    (prefs.width, prefs.height)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_launch_request_path(
+    verb: &str,
+    request_uuid: &str,
+    app_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    key_hex: &str,
+    ri_key_id: i32,
+    hdr_enabled: bool,
+    surround: u32,
+    prepared_request_id: Option<&str>,
+) -> String {
+    let hdr_q = if hdr_enabled { "&hdrMode=1" } else { "" };
+    let prepared_q = prepared_request_id
+        .map(|id| format!("&piulinkPrepared={id}"))
+        .unwrap_or_default();
+    format!(
+        "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={request_uuid}&appid={app_id}&mode={width}x{height}x{fps}&additionalStates=1&sops=1&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode=0&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1{prepared_q}",
+    )
+}
+
 /// Negotiates `/launch` or `/resume` with the Host and builds a `PlayerLaunchConfig`
 /// ready to pass to `piulink-linux-player --stdin-config`.
 pub fn negotiate_stream_launch(
@@ -407,6 +542,38 @@ pub fn negotiate_stream_launch(
     app_id: u32,
     app_title: &str,
     prefs: &StreamPrefs,
+    identity: &ClientIdentity,
+    pinned_fp: Option<[u8; 32]>,
+    prepared_request_id: Option<&str>,
+    timeout: Duration,
+) -> Result<PlayerLaunchConfig> {
+    negotiate_stream_launch_with_client_size(
+        host,
+        http_port,
+        https_port,
+        app_id,
+        app_title,
+        prefs,
+        None,
+        identity,
+        pinned_fp,
+        prepared_request_id,
+        timeout,
+    )
+}
+
+/// Same as [`negotiate_stream_launch`], accepting an optional live client display size `(w, h)`
+/// so `ResolutionMode::MatchClient` dynamically resolves the current screen resolution at
+/// connect time and uses the exact same dimensions for both the Host request and local player.
+#[allow(clippy::too_many_arguments)]
+pub fn negotiate_stream_launch_with_client_size(
+    host: &str,
+    http_port: u16,
+    https_port: u16,
+    app_id: u32,
+    app_title: &str,
+    prefs: &StreamPrefs,
+    live_client_size: Option<(u32, u32)>,
     identity: &ClientIdentity,
     pinned_fp: Option<[u8; 32]>,
     prepared_request_id: Option<&str>,
@@ -429,17 +596,22 @@ pub fn negotiate_stream_launch(
         piulink_client_app::AudioConfigPref::Surround71 => (8, 0x63F),
     };
     let surround = (mask << 16) | u32::from(channels);
-    let hdr_q = if prefs.hdr_enabled { "&hdrMode=1" } else { "" };
-    let prepared_q = prepared_request_id
-        .map(|id| format!("&piulinkPrepared={id}"))
-        .unwrap_or_default();
+    let (effective_width, effective_height) =
+        resolve_effective_stream_resolution(prefs, live_client_size);
+    let req_uuid = uuid::Uuid::new_v4().simple().to_string();
 
-    let path = format!(
-        "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={}&appid={app_id}&mode={}x{}x{}&additionalStates=1&sops=1&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode=0&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1{prepared_q}",
-        uuid::Uuid::new_v4().simple(),
-        prefs.width,
-        prefs.height,
+    let path = build_launch_request_path(
+        verb,
+        &req_uuid,
+        app_id,
+        effective_width,
+        effective_height,
         prefs.fps,
+        &key_hex,
+        ri_key_id,
+        prefs.hdr_enabled,
+        surround,
+        prepared_request_id,
     );
 
     let body = match https_get_mtls(host, https_port, &path, identity, pinned_fp, timeout) {
@@ -476,8 +648,8 @@ pub fn negotiate_stream_launch(
         rtsp_url,
         ri_key: *ri_key,
         ri_key_id,
-        width: prefs.width,
-        height: prefs.height,
+        width: effective_width,
+        height: effective_height,
         fps: prefs.fps as u16,
         codec,
         server_codec_modes: info.as_ref().and_then(|s| s.server_codec_modes),
@@ -524,4 +696,78 @@ pub fn quit_remote_app(
 pub fn parse_endpoint_host_port(address: &str) -> Result<(String, u16)> {
     let ep = Endpoint::parse(address).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok((ep.host, ep.port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_client_uses_live_screen_size_instead_of_stale_saved_dimensions() {
+        let prefs = StreamPrefs {
+            width: 1920,
+            height: 1080,
+            resolution_mode: ResolutionMode::MatchClient,
+            fps: 60,
+            ..StreamPrefs::default()
+        };
+
+        // Monitor / DPI scale changed to 2560x1600
+        let (w1, h1) = resolve_effective_stream_resolution(&prefs, Some((2560, 1600)));
+        assert_eq!((w1, h1), (2560, 1600));
+        let path1 = build_launch_request_path(
+            "launch",
+            "req1",
+            1,
+            w1,
+            h1,
+            prefs.fps,
+            "00",
+            1,
+            false,
+            0x30002,
+            None,
+        );
+        assert!(path1.contains("&mode=2560x1600x60&"));
+
+        // Monitor / DPI scale changed again to odd 3441x1441 -> normalized to even 3440x1440
+        let (w2, h2) = resolve_effective_stream_resolution(&prefs, Some((3441, 1441)));
+        assert_eq!((w2, h2), (3440, 1440));
+        let path2 = build_launch_request_path(
+            "resume",
+            "req2",
+            1,
+            w2,
+            h2,
+            prefs.fps,
+            "00",
+            1,
+            false,
+            0x30002,
+            None,
+        );
+        assert!(path2.contains("&mode=3440x1440x60&"));
+    }
+
+    #[test]
+    fn fixed_mode_ignores_live_client_size_and_keeps_configured_resolution() {
+        let prefs = StreamPrefs {
+            width: 1920,
+            height: 1080,
+            resolution_mode: ResolutionMode::Fixed,
+            fps: 120,
+            ..StreamPrefs::default()
+        };
+        assert_eq!(
+            resolve_effective_stream_resolution(&prefs, Some((3840, 2160))),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn normalize_stream_dimension_clamps_and_rejects_too_small() {
+        assert_eq!(normalize_stream_dimension(100, 100), None);
+        assert_eq!(normalize_stream_dimension(9999, 5001), Some((7680, 5000)));
+        assert_eq!(normalize_stream_dimension(1921, 1081), Some((1920, 1080)));
+    }
 }

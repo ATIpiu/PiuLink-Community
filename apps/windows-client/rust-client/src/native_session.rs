@@ -830,7 +830,7 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
                 continue;
             }
             for &fps in &inventory.virtual_refresh_rates {
-                if !(10..=480).contains(&fps) {
+                if !(15..=480).contains(&fps) {
                     continue;
                 }
                 out.push(crate::commands::DisplayMode {
@@ -866,7 +866,7 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
                 .filter(|m| {
                     (100..=99999).contains(&m.width)
                         && (100..=99999).contains(&m.height)
-                        && (10..=480).contains(&m.fps)
+                        && (15..=480).contains(&m.fps)
                 })
                 .map(|m| crate::commands::DisplayMode {
                     width: m.width,

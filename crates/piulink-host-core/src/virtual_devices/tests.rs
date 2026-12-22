@@ -348,8 +348,87 @@ fn matches_vdd_adapter_handles_hw_variants_and_friendly_names() {
     assert!(vdd::matches_vdd_adapter(None, "PiuLink Virtual Display"));
     assert!(vdd::matches_vdd_adapter(Some(r"ROOT\DISPLAY\0001"), "Virtual Display Driver"));
     assert!(vdd::matches_vdd_adapter(Some(r"ROOT\DISPLAY\0002"), "MikeTheTech Virtual Monitor"));
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\MTTVDD\0000"), "VDD by MTT"));
+    assert!(vdd::matches_vdd_adapter(None, "IddSampleDriver"));
     assert!(!vdd::matches_vdd_adapter(Some(r"PCI\VEN_10DE"), "NVIDIA GeForce RTX 4090"));
     assert!(!vdd::matches_vdd_adapter(None, "Generic PnP Monitor"));
+}
+
+#[test]
+fn select_best_vdd_candidate_preserves_phantom_installed_adapter() {
+    let phantom = vdd::VddDeviceInfo {
+        installed: true,
+        enabled: false,
+        state_known: false,
+        instance_id: Some(r"ROOT\DISPLAY\0000".to_string()),
+        display_name: "Virtual Display Driver".to_string(),
+        problem_code: None,
+    };
+    let chosen = vdd::select_best_vdd_candidate(vec![phantom.clone()]);
+    assert!(chosen.installed);
+    assert_eq!(chosen.instance_id.as_deref(), Some(r"ROOT\DISPLAY\0000"));
+    assert!(!chosen.enabled);
+
+    let enabled = vdd::VddDeviceInfo {
+        installed: true,
+        enabled: true,
+        state_known: true,
+        instance_id: Some(r"ROOT\DISPLAY\PIULINK".to_string()),
+        display_name: "PiuLink Virtual Display".to_string(),
+        problem_code: None,
+    };
+    let chosen2 = vdd::select_best_vdd_candidate(vec![phantom, enabled]);
+    assert!(chosen2.installed && chosen2.enabled);
+    assert_eq!(chosen2.instance_id.as_deref(), Some(r"ROOT\DISPLAY\PIULINK"));
+}
+
+#[test]
+fn vdd_instance_id_allowlist_accepts_display_and_mttvdd_roots() {
+    assert!(vdd::is_allowed_vdd_instance_id(r"ROOT\DISPLAY\0000"));
+    assert!(vdd::is_allowed_vdd_instance_id(r"ROOT\DISPLAY\PIULINK"));
+    assert!(vdd::is_allowed_vdd_instance_id(r"ROOT\MTTVDD\0000"));
+    assert!(!vdd::is_allowed_vdd_instance_id(r"PCI\VEN_10DE\0000"));
+    assert!(!vdd::is_allowed_vdd_instance_id(r"ROOT\DISPLAY\bad;cmd"));
+}
+
+#[test]
+fn vdd_release_download_urls_include_official_and_mirror_fallbacks() {
+    let x64_urls = vdd::vdd_release_download_urls(false);
+    assert!(x64_urls.len() >= 2);
+    assert!(x64_urls[0].contains("VirtualDisplayDriver-x64.Driver.Only.zip"));
+    assert!(x64_urls.iter().skip(1).any(|u| u.contains("gh-proxy.com")));
+
+    let arm64_urls = vdd::vdd_release_download_urls(true);
+    assert!(arm64_urls[0].contains("VirtualDisplayDriver-ARM64.Driver.Only.zip"));
+}
+
+#[test]
+fn vdd_missing_inf_error_gives_clear_chinese_guidance_when_winget_missing() {
+    let msg = vdd::format_vdd_install_missing_inf_error(true, "", " (no winget)", " (net err)");
+    assert!(msg.contains("未安装 WinGet"));
+    assert!(msg.contains("官方驱动页"));
+    assert!(!msg.contains("program not found"));
+}
+
+#[test]
+fn find_vdd_assets_in_dir_locates_nested_inf_and_settings() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-vdd-assets-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let nested = dir.join("SignedDrivers").join("x64").join("VDD");
+    std::fs::create_dir_all(&nested).unwrap();
+    let inf_path = nested.join("MttVDD.inf");
+    let xml_path = dir.join("vdd_settings.xml");
+    std::fs::write(&inf_path, b"[Version]\n").unwrap();
+    std::fs::write(&xml_path, b"<vdd_settings/>\n").unwrap();
+
+    let (inf, devcon, settings) = vdd::find_vdd_assets_in_dir(&dir, false);
+    assert_eq!(inf, Some(inf_path));
+    assert_eq!(devcon, None);
+    assert_eq!(settings, Some(xml_path));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(windows)]

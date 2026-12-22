@@ -346,6 +346,7 @@ pub(super) fn render_script_wiring() -> String {
     const prefHEl = document.getElementById('pref-height');
     const syncResPreset = () => {{
       if (!resPresetEl || !prefWEl || !prefHEl) return;
+      if (resPresetEl.value === 'match_client') return;
       const val = `${{Number(prefWEl.value)}}x${{Number(prefHEl.value)}}`;
       const matched = Array.from(resPresetEl.options).some(o => o.value === val);
       resPresetEl.value = matched ? val : 'custom';
@@ -353,38 +354,46 @@ pub(super) fn render_script_wiring() -> String {
     if (resPresetEl) {{
       resPresetEl.addEventListener('change', () => {{
         if (resPresetEl.value === 'match_client') {{
-          const dpr = Math.max(1, Number(window.devicePixelRatio || 1));
-          const sw = Math.max(320, Math.min(8192, Math.floor((window.screen.width * dpr) / 2) * 2));
-          const sh = Math.max(240, Math.min(8192, Math.floor((window.screen.height * dpr) / 2) * 2));
-          if (prefWEl) prefWEl.value = String(sw);
-          if (prefHEl) prefHEl.value = String(sh);
-        }} else if (resPresetEl.value !== 'custom') {{
-          const [w, h] = resPresetEl.value.split('x');
-          if (prefWEl) prefWEl.value = w;
-          if (prefHEl) prefHEl.value = h;
+          const screen = currentClientScreenSize();
+          if (prefWEl) {{ prefWEl.value = String(screen.width); prefWEl.disabled = true; }}
+          if (prefHEl) {{ prefHEl.value = String(screen.height); prefHEl.disabled = true; }}
+        }} else {{
+          if (prefWEl) prefWEl.disabled = false;
+          if (prefHEl) prefHEl.disabled = false;
+          if (resPresetEl.value !== 'custom') {{
+            const [w, h] = resPresetEl.value.split('x');
+            if (prefWEl) prefWEl.value = w;
+            if (prefHEl) prefHEl.value = h;
+          }}
         }}
       }});
     }}
     if (prefWEl) prefWEl.addEventListener('input', syncResPreset);
     if (prefHEl) prefHEl.addEventListener('input', syncResPreset);
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
+      const isZh = CURRENT_LANG.startsWith('zh');
+      const isMatchClient = resPresetEl && resPresetEl.value === 'match_client';
       const w = Number(document.getElementById('pref-width').value);
       const h = Number(document.getElementById('pref-height').value);
-      if (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 8192 || h < 240 || h > 8192 || w % 2 !== 0 || h % 2 !== 0) {{
-        toast(isZh ? '分辨率须为偶数宽高（宽 320–8192，高 240–8192）' : 'Resolution must be even integers (W 320–8192, H 240–8192)', true);
+      if (!isMatchClient && (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 7680 || h < 320 || h > 7680 || w % 2 !== 0 || h % 2 !== 0)) {{
+        toast(isZh ? '分辨率须为偶数宽高（320–7680）' : 'Resolution must be even integers (320–7680)', true);
         return;
       }}
       try {{
-        await api('prefs/save', {{
-          width: w,
-          height: h,
+        const payload = {{
+          resolutionMode: isMatchClient ? 'match_client' : 'fixed',
           fps: Number(document.getElementById('pref-fps').value),
           bitrateKbps: Number(document.getElementById('pref-bitrate').value),
           codec: document.getElementById('pref-codec').value,
           audioConfig: document.getElementById('pref-audio').value,
           framePacing: document.getElementById('pref-pacing').value,
           hdrEnabled: document.getElementById('pref-hdr').checked
-        }});
+        }};
+        if (!isMatchClient) {{
+          payload.width = w;
+          payload.height = h;
+        }}
+        await api('prefs/save', payload);
         syncResPreset();
         toast('Stream preferences saved');
       }} catch (e) {{ toast(e.message, true); }}

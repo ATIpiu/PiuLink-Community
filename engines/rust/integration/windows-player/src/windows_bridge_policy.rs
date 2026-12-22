@@ -301,7 +301,7 @@ mod tests {
     fn validates_reply_to_live_display_request() {
         assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":120}"#, 0), (3, 120));
         assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":0}"#, 0), (3, 0));
-        assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":241}"#, 0), (0, 0));
+        assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":481}"#, 0), (0, 0));
         assert_eq!(parse_command(br#"{"command":"displayModeResult","value":60}"#, 0), (0, 0));
     }
 

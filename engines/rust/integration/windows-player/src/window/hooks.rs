@@ -26,6 +26,63 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{PostMessageW, HTCLIENT, WM_SETCURSOR},
 };
 
+const TELEMETRY_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
+const TELEMETRY_RECONNECT_MAX: Duration = Duration::from_secs(10);
+const TELEMETRY_DISCONNECTED_DETAIL: &str = "串流控制通道已断开。";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TelemetryReconnectState {
+    consecutive_failures: u32,
+    next_attempt_at: Option<Instant>,
+}
+
+impl TelemetryReconnectState {
+    fn can_attempt(&self, now: Instant) -> bool {
+        self.next_attempt_at.is_none_or(|until| now >= until)
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        let shift = self.consecutive_failures.min(5);
+        let delay = TELEMETRY_RECONNECT_INITIAL
+            .saturating_mul(1u32 << shift)
+            .min(TELEMETRY_RECONNECT_MAX);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_attempt_at = Some(now + delay);
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_attempt_at = None;
+    }
+}
+
+fn attempt_telemetry_reconnect<B, E>(
+    telemetry: &mut Option<B>,
+    telemetry_name: Option<&str>,
+    reconnect: &mut TelemetryReconnectState,
+    now: Instant,
+    open: impl FnOnce(&str) -> Result<B, E>,
+) -> Option<bool> {
+    if telemetry.is_some() {
+        return None;
+    }
+    let name = telemetry_name?;
+    if !reconnect.can_attempt(now) {
+        return None;
+    }
+    match open(name) {
+        Ok(bridge) => {
+            *telemetry = Some(bridge);
+            reconnect.record_success();
+            Some(true)
+        }
+        Err(_) => {
+            reconnect.record_failure(now);
+            Some(false)
+        }
+    }
+}
+
 pub(super) struct Hooks {
     pub(super) window: usize,
     pub(super) frames: FrameSlot,
@@ -34,6 +91,7 @@ pub(super) struct Hooks {
     pub(super) input: mpsc::Receiver<Input>,
     pub(super) telemetry: Option<Bridge>,
     pub(super) telemetry_name: Option<String>,
+    pub(super) telemetry_reconnect: TelemetryReconnectState,
     pub(super) first_reported: bool,
     pub(super) last_startup_notice: Instant,
     pub(super) measured: Instant,
@@ -77,14 +135,18 @@ impl PlaybackHooks for Hooks {
     }
 
     fn service_presentation(&mut self) -> io::Result<()> {
+        if self.telemetry.is_none() && self.sequence > 0 {
+            self.maybe_connect_telemetry(Instant::now());
+        }
         if self.first_reported || self.telemetry.is_none() {
             return Ok(());
         }
         if self.controls.first_presented.load(Ordering::Acquire) {
-            if self.report(0.0, true).is_err() {
+            if self.report(0.0, true).is_ok() {
+                self.first_reported = true;
+            } else {
                 self.degrade_telemetry();
             }
-            self.first_reported = true;
         } else if self.last_startup_notice.elapsed() >= Duration::from_secs(1) {
             if self.report_pending_presentation().is_err() {
                 self.degrade_telemetry();
@@ -369,19 +431,10 @@ impl Hooks {
             )?;
         }
         self.frame_count += 1;
-        if let Some(name) = self.telemetry_name.take() {
-            match Bridge::open(&name) {
-                Ok(bridge) => {
-                    self.telemetry = Some(bridge);
-                    if self.report_pending_presentation().is_err() {
-                        self.degrade_telemetry();
-                    }
-                }
-                Err(_) => {
-                    self.degrade_telemetry();
-                }
-            }
-        } else if self.measured.elapsed() >= Duration::from_secs(1) {
+        if self.telemetry.is_none() {
+            self.maybe_connect_telemetry(Instant::now());
+        }
+        if self.measured.elapsed() >= Duration::from_secs(1) {
             let fps = f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64();
             if self.report(fps, false).is_err() {
                 self.degrade_telemetry();
@@ -390,6 +443,47 @@ impl Hooks {
             self.frame_count = 0;
         }
         Ok(())
+    }
+
+    fn maybe_connect_telemetry(&mut self, now: Instant) {
+        let Some(connected) = attempt_telemetry_reconnect(
+            &mut self.telemetry,
+            self.telemetry_name.as_deref(),
+            &mut self.telemetry_reconnect,
+            now,
+            Bridge::open,
+        ) else {
+            return;
+        };
+        if !connected {
+            self.mark_telemetry_disconnected();
+            return;
+        }
+        if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
+            if mic.state == MicrophoneState::Failed
+                && mic.detail == TELEMETRY_DISCONNECTED_DETAIL
+            {
+                mic.state = MicrophoneState::Off;
+                mic.detail.clear();
+                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+            }
+        }
+        if !self.first_reported {
+            if self.controls.first_presented.load(Ordering::Acquire) {
+                if self.report(0.0, true).is_ok() {
+                    self.first_reported = true;
+                } else {
+                    self.degrade_telemetry();
+                }
+            } else if self.report_pending_presentation().is_err() {
+                self.degrade_telemetry();
+            }
+        } else {
+            let fps = f64::from(self.controls.fps_milli.load(Ordering::Relaxed)) / 1000.0;
+            if self.report(fps, false).is_err() {
+                self.degrade_telemetry();
+            }
+        }
     }
 
     fn rate_time(&self) -> u64 {
@@ -409,12 +503,21 @@ impl Hooks {
             .store(rate.auto_selected, Ordering::Relaxed);
     }
 
-    fn degrade_telemetry(&mut self) {
+    fn mark_telemetry_disconnected(&mut self) {
         if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
-            mic.state = MicrophoneState::Failed;
-            mic.detail = "串流控制通道已断开。".into();
-            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+            if mic.state != MicrophoneState::Failed
+                || mic.detail != TELEMETRY_DISCONNECTED_DETAIL
+            {
+                mic.state = MicrophoneState::Failed;
+                mic.detail = TELEMETRY_DISCONNECTED_DETAIL.into();
+                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+            }
         }
+    }
+
+    fn degrade_telemetry(&mut self) {
+        self.telemetry_reconnect.record_failure(Instant::now());
+        self.mark_telemetry_disconnected();
         self.telemetry = None;
     }
 
@@ -443,5 +546,114 @@ impl Hooks {
             self.last_startup_notice = Instant::now();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_reconnect_preserves_pipe_name_and_backs_off_until_recovery() {
+        let mut telemetry: Option<String> = None;
+        let telemetry_name = Some("piulink-engine-1234-test".to_string());
+        let mut reconnect = TelemetryReconnectState::default();
+        let t0 = Instant::now();
+        let mut attempts = 0usize;
+
+        // First attempt fails -> backoff 500ms, pipe name preserved.
+        let res = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t0,
+            |name| {
+                attempts += 1;
+                assert_eq!(name, "piulink-engine-1234-test");
+                Err::<String, _>("pipe busy")
+            },
+        );
+        assert_eq!(res, Some(false));
+        assert!(telemetry.is_none());
+        assert_eq!(attempts, 1);
+
+        // Attempt before backoff elapses is skipped.
+        let skipped = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t0 + Duration::from_millis(499),
+            |_| {
+                attempts += 1;
+                Ok::<String, &str>("should-not-run".into())
+            },
+        );
+        assert_eq!(skipped, None);
+        assert_eq!(attempts, 1);
+
+        // Second failure at +500ms doubles backoff to 1000ms.
+        let t1 = t0 + TELEMETRY_RECONNECT_INITIAL;
+        let res2 = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t1,
+            |_| {
+                attempts += 1;
+                Err::<String, _>("still down")
+            },
+        );
+        assert_eq!(res2, Some(false));
+        assert_eq!(attempts, 2);
+        assert!(!reconnect.can_attempt(t1 + Duration::from_millis(999)));
+        assert!(reconnect.can_attempt(t1 + Duration::from_secs(1)));
+
+        // Reconnect succeeds once backoff expires and resets failure counter.
+        let t2 = t1 + Duration::from_secs(1);
+        let res3 = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t2,
+            |name| {
+                attempts += 1;
+                Ok::<String, &str>(format!("connected:{name}"))
+            },
+        );
+        assert_eq!(res3, Some(true));
+        assert_eq!(telemetry.as_deref(), Some("connected:piulink-engine-1234-test"));
+        assert_eq!(reconnect.consecutive_failures, 0);
+        assert!(reconnect.next_attempt_at.is_none());
+
+        // Mid-session drop can reconnect again using the preserved pipe name.
+        telemetry = None;
+        reconnect.record_failure(t2);
+        assert!(!reconnect.can_attempt(t2 + Duration::from_millis(400)));
+        let res4 = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t2 + TELEMETRY_RECONNECT_INITIAL,
+            |name| Ok::<String, &str>(format!("reconnected:{name}")),
+        );
+        assert_eq!(res4, Some(true));
+        assert_eq!(
+            telemetry.as_deref(),
+            Some("reconnected:piulink-engine-1234-test")
+        );
+
+        // Repeated failures cap backoff at TELEMETRY_RECONNECT_MAX.
+        let mut cap_state = TelemetryReconnectState::default();
+        let mut now = t0;
+        for _ in 0..10 {
+            cap_state.record_failure(now);
+            let next = cap_state.next_attempt_at.unwrap();
+            assert!(next.duration_since(now) <= TELEMETRY_RECONNECT_MAX);
+            now = next;
+        }
+        assert_eq!(
+            cap_state.next_attempt_at.unwrap().duration_since(now - TELEMETRY_RECONNECT_MAX),
+            TELEMETRY_RECONNECT_MAX
+        );
     }
 }

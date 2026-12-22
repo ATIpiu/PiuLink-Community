@@ -283,10 +283,11 @@ impl State {
             });
         let target = letterbox(viewport, frame.width as i32, frame.height as i32);
         if let (Some(skin), Some(panel)) = (chrome.as_ref(), stats_panel) {
+            let mut pending_hud_log = None;
             if let Ok(info) = self.controls.performance.lock() {
                 let mode = self.controls.hud_mode_value();
                 let lines = if mode.should_log_detailed() {
-                    self.controls.maybe_log_detailed_hud(*info, frame.width, frame.height);
+                    pending_hud_log = Some(*info);
                     info.lines(frame.width, frame.height)
                 } else {
                     info.simple_lines(frame.width, frame.height)
@@ -294,6 +295,11 @@ impl State {
                 if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
                     let _ = hud.update(window, skin, panel, &lines);
                 }
+            }
+            if let Some(info) = pending_hud_log {
+                // File IO outside the performance lock: the lock is hot on the
+                // bitrate-sampling path.
+                self.controls.maybe_log_detailed_hud(info, frame.width, frame.height);
             }
         } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
             hud.hide();
@@ -514,7 +520,17 @@ pub(super) struct Bitmap {
 }
 
 impl Bitmap {
+    fn has_complete_pixels(&self) -> bool {
+        usize::try_from(self.width)
+            .ok()
+            .and_then(|w| usize::try_from(self.height).ok().and_then(|h| w.checked_mul(h)))
+            .is_some_and(|expected| expected > 0 && self.pixels.len() >= expected)
+    }
+
     unsafe fn draw(&self, dc: HDC, rect: RECT) -> bool {
+        if !self.has_complete_pixels() {
+            return false;
+        }
         let bitmap = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -704,5 +720,20 @@ mod render_tests {
             surface_monitor.replace(monitor_handle),
             monitor_handle
         ));
+    }
+
+    #[test]
+    fn gdi_bitmap_fallback_rejects_empty_zero_copy_picture_without_oob_draw() {
+        let zero_copy_picture = Picture {
+            width: 1920,
+            height: 1080,
+            bytes: Vec::new(),
+            gpu_frame: None,
+            serial: 1,
+            format: PictureFormat::Nv12,
+            bitmap: std::sync::OnceLock::new(),
+        };
+        let bitmap = Bitmap::from_frame(&zero_copy_picture, false);
+        assert!(!bitmap.has_complete_pixels());
     }
 }

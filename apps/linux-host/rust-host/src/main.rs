@@ -551,14 +551,33 @@ fn handle_install_user(bin_dir: Option<&Path>, as_json: bool) -> Result<()> {
         .status()
         .is_ok_and(|s| s.success());
 
+    let enabled = if reloaded {
+        Command::new("systemctl")
+            .args(["--user", "enable", "--now", SYSTEMD_USER_UNIT])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        false
+    };
+
     let report = serde_json::json!({
         "unitPath": unit_path,
         "execBin": exec_bin,
         "installedBinaries": installed_bins,
         "systemdReloaded": reloaded,
+        "systemdEnabled": enabled,
     });
     if as_json {
         print_value(&report)?;
+    } else if enabled {
+        println!(
+            "Installed and enabled {} (ExecStart={} run).",
+            unit_path.display(),
+            exec_bin.display()
+        );
     } else {
         println!(
             "Installed {} (ExecStart={} run). Run 'piulink-linux-host setup desktop|headless' and 'systemctl --user enable --now {}'.",

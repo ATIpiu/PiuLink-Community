@@ -562,6 +562,15 @@ pub(super) fn render_script_core(
       await refreshSessions();
     }}
 
+    function currentClientScreenSize() {{
+      const dpr = Math.max(1, Number(window.devicePixelRatio || 1));
+      const rawW = (window.screen && window.screen.width) || window.innerWidth || 1920;
+      const rawH = (window.screen && window.screen.height) || window.innerHeight || 1080;
+      const width = Math.max(320, Math.min(7680, Math.floor((rawW * dpr) / 2) * 2));
+      const height = Math.max(320, Math.min(7680, Math.floor((rawH * dpr) / 2) * 2));
+      return {{ width, height }};
+    }}
+
     async function openHostDetail(uuid) {{
       SELECTED_HOST = HOSTS.find(h => h.uuid === uuid);
       if (!SELECTED_HOST) return;
@@ -581,7 +590,14 @@ pub(super) fn render_script_core(
           row.innerHTML = `<span>${{escapeHtml(a.title)}}</span><button class="p-btn p-primary pl-mini-btn">Stream</button>`;
           row.querySelector('button').addEventListener('click', async () => {{
             try {{
-              const s = await api('stream/launch', {{ uuid, appId: a.id, appTitle: a.title }});
+              const screen = currentClientScreenSize();
+              const s = await api('stream/launch', {{
+                uuid,
+                appId: a.id,
+                appTitle: a.title,
+                clientWidth: screen.width,
+                clientHeight: screen.height
+              }});
               toast('Launched stream PID ' + s.pid);
               await refreshSessions();
             }} catch (e) {{ toast(e.message, true); }}
@@ -990,8 +1006,28 @@ pub(super) fn render_script_core(
       if (!TOKEN) return;
       await refreshRendezvousServers().catch(() => {{}});
       const p = await api('prefs');
-      document.getElementById('pref-width').value = p.width;
-      document.getElementById('pref-height').value = p.height;
+      const resPresetEl = document.getElementById('pref-res-preset');
+      const prefWEl = document.getElementById('pref-width');
+      const prefHEl = document.getElementById('pref-height');
+      const isMatchClient = p.resolutionMode === 'match_client';
+      if (isMatchClient) {{
+        const screen = currentClientScreenSize();
+        prefWEl.value = String(screen.width);
+        prefHEl.value = String(screen.height);
+        prefWEl.disabled = true;
+        prefHEl.disabled = true;
+        if (resPresetEl) resPresetEl.value = 'match_client';
+      }} else {{
+        prefWEl.value = p.width;
+        prefHEl.value = p.height;
+        prefWEl.disabled = false;
+        prefHEl.disabled = false;
+        if (resPresetEl) {{
+          const val = `${{Number(p.width)}}x${{Number(p.height)}}`;
+          const matched = Array.from(resPresetEl.options).some(o => o.value === val);
+          resPresetEl.value = matched ? val : 'custom';
+        }}
+      }}
       document.getElementById('pref-fps').value = p.fps;
       document.getElementById('pref-bitrate').value = p.bitrateKbps;
       document.getElementById('pref-codec').value = p.codec;

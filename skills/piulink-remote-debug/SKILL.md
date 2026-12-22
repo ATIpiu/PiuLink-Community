@@ -7,15 +7,15 @@ description: Remote Windows host debugging playbook using PiuLink-RemoteAssist a
 
 Use this skill whenever you need to inspect, diagnose, or apply minimal fixes on a **remote Windows host** (e.g. PiuLink Host/Client connection failures, P2P hole-punching, firewall/port/service issues, or identity/pairing errors) via `PiuLink-RemoteAssist` and `assist/mc-shell.js`.
 
-## Safety & Privacy Rules (Mandatory)
+## Safety & Privacy Practices
 
-1. **Consent-Gated Session**: Never connect without the remote user launching `PiuLink-RemoteAssist` and approving the local Chinese consent prompt.
-2. **Keep Session Alive**: **NEVER** run `close` or terminate the daemon until the remote user explicitly confirms the issue is resolved and debugging is complete.
-3. **Read-Only First**: Always complete read-only diagnostics (Step 3) and identify the root cause before making any state changes.
-4. **Minimal Incremental Patches**: Apply only the smallest targeted fix needed.
-   - **NEVER** overwrite or delete existing `device-access.json` or `host-prefs.json` without first creating a timestamped backup.
+1. **Consent-Gated Session**: Connect after the remote user launches `PiuLink-RemoteAssist` and approves the local Chinese consent prompt.
+2. **Keep Session Alive**: Keep the daemon session open throughout debugging, and run `close` once the remote user explicitly confirms the issue is resolved.
+3. **Read-Only First**: Complete read-only diagnostics (Step 3) and identify the root cause before making any state changes.
+4. **Minimal Incremental Patches**: Apply the smallest targeted fix needed.
+   - Create a timestamped backup before editing `device-access.json` or `host-prefs.json`.
    - Preserve existing pairing certificates, device access entries, and user preferences.
-5. **Zero Secret / PII Leaks**: **NEVER** print or echo passwords, `PIULINK_MC_PASS`, bearer tokens, pairing keys, private IPs, invite links, or full raw logs in chat replies. Summarize only relevant error codes, service states, and masked/structural details.
+5. **Zero Secret / PII Leaks**: Summarize only relevant error codes, service states, and masked/structural details in chat replies, keeping passwords, `PIULINK_MC_PASS`, bearer tokens, pairing keys, private IPs, invite links, and raw logs private.
 6. **Live Verification**: After any patch or service restart, re-run targeted health/status checks to verify the fix live before reporting back.
 
 ---
@@ -27,7 +27,7 @@ Ask the remote user to:
 2. Click **「开始远程协助」** in the UI.
 3. Watch for and **approve the local Chinese consent prompt** when the operator initiates the shell connection.
 
-Do not attempt `exec` until the user has launched the tool and `wait-ready` confirms `OPENED`.
+Proceed to `exec` once the user has launched the tool and `wait-ready` confirms `OPENED`.
 
 ---
 

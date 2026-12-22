@@ -731,3 +731,42 @@ func TestPunchAuditSanitizationAndEnumAllowlisting(t *testing.T) {
 		t.Fatalf("expected %d runes, got %d", maxDiagTextLen, utf8.RuneCountInString(truncated))
 	}
 }
+
+func TestPunchStatsNotJoinedDoesNotPolluteUnknown(t *testing.T) {
+	now := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+	cap := &auditCapture{}
+	var statsLines []string
+	logger := cap.logger(false, "", 0, func() time.Time { return now })
+	logger.statsInterval = 5 * time.Minute
+	logger.emitStatsLog = func(line string) {
+		statsLines = append(statsLines, line)
+	}
+	s, d, _, _, room, cert := setupPunchTestEnv(t, &now, logger)
+
+	id := strings.Repeat("f", 32)
+	cTicket := openTestCall(t, s, d, room, cert, id, "203.0.113.50", now)
+	sendV3Signal(t, s, d, cTicket, id, "203.0.113.50", makeEnvelopePayload(t, "hello", 1, "P1", map[string]any{
+		"nat": map[string]any{"v4Kind": "sym_hard", "v4Delta": 0, "v4PortHint": "full"},
+	}))
+	sendV3Signal(t, s, d, cTicket, id, "203.0.113.50", makeEnvelopePayload(t, "punch_report", 2, "P2", map[string]any{
+		"outcome": "failed", "stage": 0, "failReason": "timeout", "localNat": "sym_hard",
+	}))
+
+	now = now.Add(punchReportGrace + time.Second)
+	s.PruneExpired(now)
+	logger.flushStats(now)
+
+	if len(statsLines) != 1 {
+		t.Fatalf("expected 1 stats line, got %d", len(statsLines))
+	}
+	var sum punchStatsSummary
+	if err := json.Unmarshal([]byte(statsLines[0]), &sum); err != nil {
+		t.Fatalf("unmarshal stats: %v", err)
+	}
+	if got := sum.ByNatPair["sym_hard->not_joined"]; got == nil || got.Failed != 1 {
+		t.Fatalf("expected sym_hard->not_joined failed=1, got %+v (all=%+v)", got, sum.ByNatPair)
+	}
+	if _, leaked := sum.ByNatPair["sym_hard->unknown"]; leaked {
+		t.Fatalf("not_joined host must not be bucketed under sym_hard->unknown: %+v", sum.ByNatPair)
+	}
+}

@@ -270,8 +270,32 @@ pub(crate) use app::host::Host;
 use app::runtime::{listen, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER, PRE_HEADER_IDLE_SECS};
 
 #[cfg(windows)]
-fn main() -> anyhow::Result<()> {
-    app::runtime::run()
+const EXIT_ALREADY_RUNNING: u8 = 2;
+
+#[cfg(windows)]
+fn is_addr_in_use_error(error: &anyhow::Error) -> bool {
+    const WSAEADDRINUSE: i32 = 10048;
+    error.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|io_err| {
+            io_err.kind() == io::ErrorKind::AddrInUse
+                || io_err.raw_os_error() == Some(WSAEADDRINUSE)
+        })
+    })
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    match app::runtime::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            if is_addr_in_use_error(&error) {
+                std::process::ExitCode::from(EXIT_ALREADY_RUNNING)
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
 }
 
 #[cfg(all(test, windows))]

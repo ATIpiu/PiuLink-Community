@@ -40,19 +40,25 @@ impl Mode {
             .split('x')
             .collect::<Vec<_>>()
             .try_into()
-            .map_err(|_| anyhow!("invalid video mode"))?;
+            .map_err(|_| anyhow!("invalid video mode ({value})"))?;
+        let raw_width: u32 = width.parse()?;
+        let raw_height: u32 = height.parse()?;
+        let fps: u32 = fps.parse()?;
         let mode = Self {
-            width: width.parse()?,
-            height: height.parse()?,
-            fps: fps.parse()?,
+            width: if raw_width > 1 { raw_width & !1 } else { raw_width },
+            height: if raw_height > 1 { raw_height & !1 } else { raw_height },
+            fps,
         };
-        ensure!(mode.supported(), "unsupported video mode");
+        ensure!(
+            mode.supported(),
+            "unsupported video mode ({raw_width}x{raw_height}@{fps}fps; allowed: 64..=8192 dimensions, 1..=480 fps)"
+        );
         Ok(mode)
     }
 
     pub(super) fn supported(self) -> bool {
         let within_8k = (64..=8192).contains(&self.width) && (64..=8192).contains(&self.height);
-        within_8k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=240).contains(&self.fps)
+        within_8k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=480).contains(&self.fps)
     }
 
     pub(super) fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {

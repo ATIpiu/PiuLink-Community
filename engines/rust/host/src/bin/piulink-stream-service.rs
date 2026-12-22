@@ -564,6 +564,81 @@ enum SignIn {
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreloginSignInDecision {
+    RestartIntoUserSession,
+    AdoptWhileStreaming,
+    KeepAdopted,
+}
+
+#[cfg(windows)]
+const PRELOGIN_STREAM_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+#[cfg(windows)]
+fn decide_prelogin_sign_in(
+    user_signed_in: bool,
+    owner_matches: bool,
+    active_stream: bool,
+) -> PreloginSignInDecision {
+    if !owner_matches || !active_stream {
+        PreloginSignInDecision::RestartIntoUserSession
+    } else if !user_signed_in {
+        PreloginSignInDecision::AdoptWhileStreaming
+    } else {
+        PreloginSignInDecision::KeepAdopted
+    }
+}
+
+#[cfg(windows)]
+fn parse_serverinfo_active_stream(response: &str) -> bool {
+    if response.contains("SUNSHINE_SERVER_BUSY") {
+        return true;
+    }
+    if let Some(start) = response.find("<currentgame>") {
+        let rest = &response[start + "<currentgame>".len()..];
+        if let Some(end) = rest.find("</currentgame>") {
+            let value = rest[..end].trim();
+            return !value.is_empty() && value != "0";
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn prelogin_worker_has_active_stream() -> bool {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 48989));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    if stream
+        .write_all(b"GET /serverinfo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let mut response = String::new();
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if response.len() >= 16_384 || response.contains("</root>") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    parse_serverinfo_active_stream(&response)
+}
+
+#[cfg(windows)]
 const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(15);
 #[cfg(windows)]
 const WORKER_RECOVERY_SUPPRESS_THRESHOLD: u32 = 3;
@@ -596,7 +671,8 @@ fn worker_exit_backoff(failures: u32, exit_code: Option<u32>) -> Duration {
     if exit_code == Some(EXIT_ALREADY_RUNNING) {
         match failures {
             0 | 1 => Duration::from_secs(30),
-            _ => Duration::from_secs(60),
+            2 => Duration::from_secs(60),
+            _ => Duration::from_secs(120),
         }
     } else {
         worker_restart_backoff(failures)
@@ -630,6 +706,7 @@ const REPEATED_LOG_SUMMARY_INTERVAL: u32 = 10;
 #[cfg(windows)]
 #[derive(Default)]
 struct RepeatedLogSuppressor {
+    last_key: Option<String>,
     last_message: Option<String>,
     suppressed: u32,
 }
@@ -637,9 +714,11 @@ struct RepeatedLogSuppressor {
 #[cfg(windows)]
 impl RepeatedLogSuppressor {
     /// Returns `Some(line)` when the message should be emitted, or `None` if suppressed.
-    fn filter(&mut self, message: String) -> Option<String> {
-        if self.last_message.as_deref() == Some(message.as_str()) {
+    /// Deduplicates by `key` so messages with incrementing attempt counters are still collapsed.
+    fn filter(&mut self, key: &str, message: String) -> Option<String> {
+        if self.last_key.as_deref() == Some(key) {
             self.suppressed = self.suppressed.saturating_add(1);
+            self.last_message = Some(message.clone());
             if self.suppressed.is_multiple_of(REPEATED_LOG_SUMMARY_INTERVAL) {
                 return Some(format!(
                     "{message} (repeated {} additional times)",
@@ -656,6 +735,7 @@ impl RepeatedLogSuppressor {
         } else {
             None
         };
+        self.last_key = Some(key.to_owned());
         self.last_message = Some(message.clone());
         Some(match prefix {
             Some(p) => format!("{p}{message}"),
@@ -665,6 +745,7 @@ impl RepeatedLogSuppressor {
 
     fn reset(&mut self) -> Option<String> {
         let suppressed = std::mem::take(&mut self.suppressed);
+        self.last_key = None;
         let prev = self.last_message.take();
         if suppressed > 0 {
             Some(format!(
@@ -748,13 +829,29 @@ impl BridgeRestartState {
         }
     }
 
-    fn record_failure(&mut self, now: std::time::Instant) -> Option<Duration> {
+    fn record_failure_with_code(
+        &mut self,
+        now: std::time::Instant,
+        exit_code: Option<u32>,
+    ) -> Option<Duration> {
         self.maybe_reset_healthy(now);
         self.failures = self.failures.saturating_add(1);
         self.started_at = None;
-        let delay = prelogin_bridge_backoff(self.failures);
+        let delay = if exit_code == Some(EXIT_ALREADY_RUNNING) {
+            match self.failures {
+                1 => Some(Duration::from_secs(30)),
+                2 => Some(Duration::from_secs(60)),
+                _ => None,
+            }
+        } else {
+            prelogin_bridge_backoff(self.failures)
+        };
         self.retry_at = delay.map(|d| now + d);
         delay
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) -> Option<Duration> {
+        self.record_failure_with_code(now, None)
     }
 
     fn should_restart(&self, now: std::time::Instant) -> bool {
@@ -789,6 +886,7 @@ struct Worker {
     prelogin_handoff_event_name: Option<String>,
     prelogin_bridge_state: BridgeRestartState,
     prelogin_tray_retry: PreloginTrayRetry,
+    prelogin_stream_check_at: Option<std::time::Instant>,
 }
 
 #[cfg(windows)]
@@ -966,6 +1064,7 @@ impl Worker {
             prelogin_handoff_event_name: None,
             prelogin_bridge_state: BridgeRestartState::default(),
             prelogin_tray_retry: PreloginTrayRetry::default(),
+            prelogin_stream_check_at: None,
         })
     }
 
@@ -1031,6 +1130,7 @@ impl Worker {
             prelogin_handoff_event_name: handoff_name_opt,
             prelogin_bridge_state,
             prelogin_tray_retry: PreloginTrayRetry::default(),
+            prelogin_stream_check_at: None,
         })
     }
 
@@ -1142,7 +1242,34 @@ impl Worker {
         }
     }
 
+    fn user_autostart_explicitly_disabled(token: &OwnedHandle) -> bool {
+        let mut env = null_mut();
+        if unsafe { CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0) } == 0
+            || env.is_null()
+        {
+            return false;
+        }
+        let environment = Environment(env);
+        let Some(local_app_data) = extract_env_var(environment.0.cast(), "LOCALAPPDATA") else {
+            return false;
+        };
+        let prefs_path = std::path::PathBuf::from(local_app_data)
+            .join("PiuLink")
+            .join("RustHost")
+            .join("host-prefs.json");
+        let Ok(raw) = std::fs::read_to_string(&prefs_path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        val.get("autoStart").and_then(serde_json::Value::as_bool) == Some(false)
+    }
+
     fn launch_tray_with_token(token: &OwnedHandle) -> io::Result<()> {
+        if Self::user_autostart_explicitly_disabled(token) {
+            return Ok(());
+        }
         let service = std::env::current_exe()?;
         let install_root = service
             .parent()
@@ -1187,17 +1314,47 @@ impl Worker {
         }
         let user_token = unsafe { OwnedHandle::from_raw_handle(raw) };
         let owner = owned_vdd_broker::user_sid(&user_token);
-        if !owner.is_ok_and(|sid| self.prelogin_owner.as_ref() == Some(&sid)) {
-            return SignIn::Restart;
-        }
-        if self.user_signed_in {
+        let owner_matches = owner.is_ok_and(|sid| self.prelogin_owner.as_ref() == Some(&sid));
+        let now = std::time::Instant::now();
+        if self.user_signed_in
+            && owner_matches
+            && self
+                .prelogin_stream_check_at
+                .is_some_and(|at| now.saturating_duration_since(at) < PRELOGIN_STREAM_IDLE_POLL_INTERVAL)
+        {
             return SignIn::Unchanged;
         }
-        let now = std::time::Instant::now();
+        let active_stream = if owner_matches {
+            self.prelogin_stream_check_at = Some(now);
+            prelogin_worker_has_active_stream()
+        } else {
+            false
+        };
+        match decide_prelogin_sign_in(self.user_signed_in, owner_matches, active_stream) {
+            PreloginSignInDecision::RestartIntoUserSession => {
+                save_prelogin_local_app_data(&user_token);
+                if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
+                    unsafe { SetEvent(handoff.as_raw_handle()) };
+                }
+                eprintln!(
+                    "PiuLink service: active console user signed into session {} (owner_matches={owner_matches}, active_stream={active_stream}) — restarting pre-login SYSTEM worker into interactive user session",
+                    self.session
+                );
+                return SignIn::Restart;
+            }
+            PreloginSignInDecision::KeepAdopted => {
+                return SignIn::Unchanged;
+            }
+            PreloginSignInDecision::AdoptWhileStreaming => {}
+        }
         if !self.prelogin_tray_retry.ready(now) {
             return SignIn::Unchanged;
         }
         save_prelogin_local_app_data(&user_token);
+        eprintln!(
+            "PiuLink service: active stream detected during sign-in on session {}; temporarily adopting pre-login worker and will switch to interactive user session once stream ends",
+            self.session
+        );
         // The pre-login broker was created on the logon screen's Winlogon desktop.
         // Re-create it after the session has actually signed in so it attaches to
         // the current Winlogon desktop instance before the next lock.
@@ -1261,7 +1418,10 @@ impl Worker {
                     .then_some(code)
             });
             drop(self.prelogin_bridge.take());
-            if let Some(delay) = self.prelogin_bridge_state.record_failure(now) {
+            if let Some(delay) = self
+                .prelogin_bridge_state
+                .record_failure_with_code(now, bridge_exit_code)
+            {
                 if bridge_exit_code == Some(EXIT_ALREADY_RUNNING) {
                     eprintln!(
                         "PiuLink service: pre-login bridge exited — 检测到旧实例占用单实例锁（exit code 2），请检查残留 PiuLink.Host / piulink-stream-host 进程或执行 --exit (failure {}/{MAX_PRELOGIN_BRIDGE_FAILURES}); scheduling restart in {} s",
@@ -1449,14 +1609,16 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                 start_failures = start_failures.saturating_add(1);
             }
             if let Some(w) = worker.as_mut() {
-                w.suppress_recovery = !should_run_worker_recovery(start_failures);
+                w.suppress_recovery = exit_code == Some(EXIT_ALREADY_RUNNING)
+                    || !should_run_worker_recovery(start_failures);
             }
             worker.take();
             worker_started_at = None;
             let delay = if exited {
                 let d = worker_exit_backoff(start_failures, exit_code);
                 let msg = format_worker_exit_log(worker_session, exit_code, start_failures, d);
-                if let Some(line) = log_suppressor.filter(msg) {
+                let key = format!("worker-exit:{worker_session}:{exit_code:?}");
+                if let Some(line) = log_suppressor.filter(&key, msg) {
                     eprintln!("{line}");
                 }
                 d
@@ -1491,7 +1653,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                         "Service: Worker::start(session={session}) failed (retrying in {} s): {error:#}",
                         delay.as_secs()
                     );
-                    if let Some(line) = log_suppressor.filter(msg) {
+                    let key = format!("worker-start:{session}:{:?}", error.kind());
+                    if let Some(line) = log_suppressor.filter(&key, msg) {
                         eprintln!("{line}");
                     }
                     retry = std::time::Instant::now() + delay;
@@ -1710,8 +1873,12 @@ mod tests {
             Duration::from_secs(60)
         );
         assert_eq!(
+            worker_exit_backoff(3, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
             worker_exit_backoff(10, Some(EXIT_ALREADY_RUNNING)),
-            Duration::from_secs(60)
+            Duration::from_secs(120)
         );
         assert_eq!(worker_exit_backoff(1, Some(1)), Duration::from_secs(5));
         assert_eq!(worker_exit_backoff(2, None), Duration::from_secs(10));
@@ -1746,16 +1913,61 @@ mod tests {
     #[test]
     fn repeated_log_suppressor_deduplicates_and_summarizes() {
         let mut s = RepeatedLogSuppressor::default();
-        assert_eq!(s.filter("err A".into()), Some("err A".into()));
-        for _ in 1..REPEATED_LOG_SUMMARY_INTERVAL {
-            assert_eq!(s.filter("err A".into()), None);
+        assert_eq!(s.filter("key-a", "err A #1".into()), Some("err A #1".into()));
+        for i in 2..=REPEATED_LOG_SUMMARY_INTERVAL {
+            assert_eq!(s.filter("key-a", format!("err A #{i}")), None);
         }
-        let summary = s.filter("err A".into()).expect("summary expected");
+        let summary = s
+            .filter("key-a", "err A #11".into())
+            .expect("summary expected");
         assert!(summary.contains("repeated 10 additional times"));
-        let next = s.filter("err B".into()).expect("new message expected");
+        let next = s
+            .filter("key-b", "err B".into())
+            .expect("new message expected");
         assert!(next.contains("suppressed 10x"));
         assert!(next.contains("err B"));
         assert_eq!(s.reset(), None);
+    }
+
+    #[test]
+    fn prelogin_sign_in_restarts_into_user_session_unless_streaming() {
+        // Normal reboot + local login (no active stream): immediately switch out of SYSTEM session.
+        assert_eq!(
+            decide_prelogin_sign_in(false, true, false),
+            PreloginSignInDecision::RestartIntoUserSession
+        );
+        // Remote unlock (active stream): adopt temporarily so the live stream does not freeze.
+        assert_eq!(
+            decide_prelogin_sign_in(false, true, true),
+            PreloginSignInDecision::AdoptWhileStreaming
+        );
+        // While remote-unlock stream is still active: keep adopted.
+        assert_eq!(
+            decide_prelogin_sign_in(true, true, true),
+            PreloginSignInDecision::KeepAdopted
+        );
+        // Once remote-unlock stream ends: restart into interactive user session.
+        assert_eq!(
+            decide_prelogin_sign_in(true, true, false),
+            PreloginSignInDecision::RestartIntoUserSession
+        );
+        // Different user signed in: always restart immediately.
+        assert_eq!(
+            decide_prelogin_sign_in(false, false, true),
+            PreloginSignInDecision::RestartIntoUserSession
+        );
+    }
+
+    #[test]
+    fn serverinfo_active_stream_parser_detects_busy_and_idle() {
+        assert!(!parse_serverinfo_active_stream(
+            "<root><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state></root>"
+        ));
+        assert!(parse_serverinfo_active_stream(
+            "<root><currentgame>881448767</currentgame><state>SUNSHINE_SERVER_BUSY</state></root>"
+        ));
+        assert!(parse_serverinfo_active_stream("<currentgame>1</currentgame>"));
+        assert!(!parse_serverinfo_active_stream(""));
     }
 
     #[test]

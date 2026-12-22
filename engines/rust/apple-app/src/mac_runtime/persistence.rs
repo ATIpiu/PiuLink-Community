@@ -206,6 +206,52 @@ pub fn write_host_audio_sink(profile: &Path, sink: Option<&str>) -> Result<(), S
     })
 }
 
+pub fn read_host_super_screen_isolate(profile: &Path) -> bool {
+    let path = profile.join("host.conf");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return true;
+    };
+    let mut value = true;
+    for line in contents.lines() {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("super_screen_isolate") {
+                if let Ok(parsed) = v.trim().parse::<bool>() {
+                    value = parsed;
+                }
+            }
+        }
+    }
+    value
+}
+
+pub fn write_host_super_screen_isolate(profile: &Path, enabled: bool) -> Result<(), String> {
+    let path = profile.join("host.conf");
+    let mut lines: Vec<String> = if path.exists() {
+        fs::read_to_string(&path)
+            .map_err(|e| format!("read host.conf failed: {e}"))?
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start_matches('\u{feff}').trim();
+                !t.split_once('=').is_some_and(|(k, _)| {
+                    k.trim().eq_ignore_ascii_case("super_screen_isolate")
+                })
+            })
+            .map(str::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    lines.push(format!("super_screen_isolate = {enabled}"));
+    fs::create_dir_all(profile).map_err(|e| format!("create profile dir failed: {e}"))?;
+    let tmp = profile.join(format!(".sunshine.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write temp conf failed: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename conf failed: {e}")
+    })
+}
+
 // --- hosts.json Persistence ---
 
 pub fn load_hosts_json(state: &mut AppleAppState) {

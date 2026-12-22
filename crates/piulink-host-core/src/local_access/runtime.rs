@@ -290,6 +290,16 @@ impl HostRuntimeState {
         let service_stopped = !stream_service_running
             && stream_service_state.as_deref() == Some("Stopped");
 
+        let effective_auto_start = if self.allow_registry_autostart {
+            self.preferences.auto_start
+                && (super::shell::query_windows_autostart(super::shell::CLIENT_AUTOSTART_VALUE_NAME)
+                    .unwrap_or(false)
+                    || super::shell::query_windows_autostart(super::shell::AUTOSTART_VALUE_NAME)
+                        .unwrap_or(false))
+        } else {
+            self.preferences.auto_start
+        };
+
         WireState {
             ready: display_ready && stream_service_running && stream_port_listening,
             enabled,
@@ -306,7 +316,7 @@ impl HostRuntimeState {
             addresses: detect_lan_ipv4(),
             host_fingerprint,
             authorized_device_count,
-            auto_start: self.preferences.auto_start,
+            auto_start: effective_auto_start,
             silent_start: self.preferences.silent_start,
             recover_windows: self.preferences.recover_windows,
             exclusive_display: self.preferences.exclusive_display,

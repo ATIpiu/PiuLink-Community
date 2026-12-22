@@ -119,16 +119,94 @@ fn collect_roots(ctx: &CompanionContext) -> Vec<RemoteRootEntry> {
     roots
 }
 
+#[allow(dead_code)]
+fn has_windows_ads_colon(raw: &str) -> bool {
+    let normalized = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(raw);
+    let bytes = normalized.as_bytes();
+    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &normalized[2..]
+    } else {
+        normalized
+    };
+    rest.contains(':')
+}
+
+fn normalize_path_for_policy(path: &Path) -> String {
+    let display = strip_windows_verbatim_prefix(path);
+    let mut normalized = display.replace('\\', "/").to_ascii_lowercase();
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn contains_path_segment_prefix(normalized: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel_idx) = normalized[start..].find(needle) {
+        let end = start + rel_idx + needle.len();
+        if end == normalized.len() || normalized.as_bytes()[end] == b'/' {
+            return true;
+        }
+        start = start + rel_idx + 1;
+    }
+    false
+}
+
+fn is_sensitive_path(path: &Path) -> bool {
+    let normalized = normalize_path_for_policy(path);
+
+    const SENSITIVE_SEGMENTS: &[&str] = &[
+        "/.ssh",
+        "/.gnupg",
+        "/.aws",
+        "/.config/piulink",
+        "/programdata/piulink",
+        "/windows/system32/config",
+    ];
+    if SENSITIVE_SEGMENTS
+        .iter()
+        .any(|needle| contains_path_segment_prefix(&normalized, needle))
+    {
+        return true;
+    }
+
+    const SENSITIVE_ROOTS: &[&str] = &["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/proc", "/sys"];
+    SENSITIVE_ROOTS.iter().any(|root| {
+        normalized == *root
+            || (normalized.starts_with(root)
+                && normalized.as_bytes().get(root.len()) == Some(&b'/'))
+    })
+}
+
 fn resolve_validated_path(raw: &str) -> Result<PathBuf, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
+        return Err("invalid_path");
+    }
+    #[cfg(windows)]
+    if has_windows_ads_colon(trimmed) {
         return Err("invalid_path");
     }
     let candidate = PathBuf::from(trimmed);
     if !candidate.is_absolute() {
         return Err("invalid_path");
     }
-    fs::canonicalize(&candidate).map_err(|_| "not_found")
+    if is_sensitive_path(&candidate) {
+        return Err("access_denied");
+    }
+    let canonical = fs::canonicalize(&candidate).map_err(|_| "not_found")?;
+    #[cfg(windows)]
+    if has_windows_ads_colon(&canonical.to_string_lossy()) {
+        return Err("invalid_path");
+    }
+    if is_sensitive_path(&canonical) {
+        return Err("access_denied");
+    }
+    Ok(canonical)
 }
 
 pub(super) fn handle_transfer_roots_route<S: TerminalHttpStream>(
@@ -183,9 +261,14 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
     let canonical = match resolve_validated_path(&req.path) {
         Ok(p) => p,
         Err(code) => {
+            let status = match code {
+                "not_found" => 404,
+                "access_denied" => 403,
+                _ => 400,
+            };
             return write_json_response(
                 reader.into_inner(),
-                if code == "not_found" { 404 } else { 400 },
+                status,
                 &serde_json::json!({"error": code}),
             );
         }
@@ -226,7 +309,11 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let entry_path = strip_windows_verbatim_prefix(&entry.path());
+        let entry_fs_path = entry.path();
+        if is_sensitive_path(&entry_fs_path) {
+            continue;
+        }
+        let entry_path = strip_windows_verbatim_prefix(&entry_fs_path);
         entries.push(RemoteFileEntry {
             name,
             path: entry_path,
@@ -296,9 +383,14 @@ pub(super) fn handle_transfer_download_route<S: TerminalHttpStream>(
     let canonical = match resolve_validated_path(&req.path) {
         Ok(p) => p,
         Err(code) => {
+            let status = match code {
+                "not_found" => 404,
+                "access_denied" => 403,
+                _ => 400,
+            };
             return write_json_response(
                 reader.into_inner(),
-                if code == "not_found" { 404 } else { 400 },
+                status,
                 &serde_json::json!({"error": code}),
             );
         }
@@ -398,5 +490,78 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = Cursor::new(Vec::<u8>::new());
+    }
+
+    #[test]
+    fn sensitive_path_blacklist_enforces_boundaries() {
+        // Blocked sensitive paths (both exact directory and nested files, Unix & Windows separators)
+        for blocked in [
+            "/home/alice/.ssh",
+            "/home/alice/.ssh/id_ed25519",
+            "/home/alice/.gnupg",
+            "/home/alice/.gnupg/private-keys-v1.d/key",
+            "/home/alice/.aws",
+            "/home/alice/.aws/credentials",
+            "/home/alice/.config/piulink",
+            "/home/alice/.config/piulink/host-key.pem",
+            r"C:\Users\Alice\.gnupg\pubring.kbx",
+            r"C:\Users\Alice\.aws\config",
+            r"C:\Users\Alice\.config\piulink\state.json",
+            r"C:\ProgramData\PiuLink\host-key.pem",
+            "/etc/shadow",
+        ] {
+            assert!(
+                is_sensitive_path(Path::new(blocked)),
+                "expected sensitive path to be blocked: {blocked}"
+            );
+        }
+
+        // Allowed sibling paths that share a prefix but not a path boundary
+        for allowed in [
+            "/home/alice/.gnupg-backup/notes.txt",
+            "/home/alice/.aws2/readme.txt",
+            "/home/alice/.config/piulink-export/report.txt",
+            r"C:\Users\Alice\Documents\piulink.txt",
+        ] {
+            assert!(
+                !is_sensitive_path(Path::new(allowed)),
+                "expected non-sensitive sibling path to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_ads_colon_check_rejects_streams_and_allows_drive_prefix() {
+        assert!(!has_windows_ads_colon(r"C:\Users\Alice\hello.txt"));
+        assert!(!has_windows_ads_colon(r"c:/Users/Alice/hello.txt"));
+        assert!(!has_windows_ads_colon(r"\\?\C:\Users\Alice\hello.txt"));
+        assert!(!has_windows_ads_colon(r"\\server\share\hello.txt"));
+
+        assert!(has_windows_ads_colon(r"C:\Users\Alice\hello.txt::$DATA"));
+        assert!(has_windows_ads_colon(r"C:\Users\Alice\hello.txt:Zone.Identifier"));
+        assert!(has_windows_ads_colon(r"C:\Users\Alice\.aws\credentials::$DATA"));
+        assert!(has_windows_ads_colon(r"\\?\C:\Users\Alice\hello.txt:stream"));
+        assert!(has_windows_ads_colon(r"\\server\share\hello.txt:ads"));
+        assert!(has_windows_ads_colon(r"C::\invalid"));
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_validated_path(r"C:\Windows\win.ini::$DATA"),
+                Err("invalid_path")
+            );
+            assert_eq!(
+                resolve_validated_path(r"C:\Users\Alice\.gnupg\secring.gpg"),
+                Err("access_denied")
+            );
+            assert_eq!(
+                resolve_validated_path(r"C:\Users\Alice\.aws\credentials"),
+                Err("access_denied")
+            );
+            assert_eq!(
+                resolve_validated_path(r"C:\Users\Alice\.config\piulink\host.json"),
+                Err("access_denied")
+            );
+        }
     }
 }

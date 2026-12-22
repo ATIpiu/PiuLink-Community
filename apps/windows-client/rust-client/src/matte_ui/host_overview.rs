@@ -334,7 +334,19 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                         }
                     }
                     div { class: "p-host-status-right",
-                        if !host.ready && host.installed && host.display_ready && host.stream_service_state.as_deref() != Some("NotInstalled") {
+                        if !host.ready && host.installed && !host.display_ready && !host.vdd_installed {
+                            button {
+                                r#type: "button",
+                                class: "p-host-pill-primary",
+                                "data-act": "bento-install-vdd",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    spawn_host_action(state, "wingetVdd", "虚拟屏驱动安装完成");
+                                },
+                                Icon { kind: IconKind::Monitor, size: 14 }
+                                span { "一键安装 VDD" }
+                            }
+                        } else if !host.ready && host.installed && host.display_ready && host.stream_service_state.as_deref() != Some("NotInstalled") {
                             if host.stream_service_running && !host.stream_port_listening {
                                 button {
                                     r#type: "button",
@@ -598,7 +610,7 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                 div { class: "p-super-topology", dangerous_inner_html: "{topology_svg}" }
                 div { class: "p-bento-toggle-pair",
                     label { class: "p-bento-toggle-item",
-                        title: "与「设置 → 虚拟显示器与恢复 → 独占虚拟屏（超级屏）策略」同步",
+                        title: "串流时优先切至虚拟屏并临时屏蔽物理显示器输出",
                         span { "超级屏隔离" }
                         input {
                             class: "p-switch",

@@ -85,7 +85,7 @@ use pairing::*;
 use types::*;
 
 pub(super) const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--managed-ports] [--name NAME] [--display-id ID] [--clipboard true|false] [--session-guardian-default true|false] [--file-inbox DIR] [--microphone-device UID] [--microphone-default-input true|false] [--virtual-displays true|false] [--headless-capture]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--managed-ports] [--name NAME] [--display-id ID] [--clipboard true|false] [--session-guardian-default true|false] [--file-inbox DIR] [--microphone-device UID] [--microphone-default-input true|false] [--virtual-displays true|false] [--super-screen-isolate true|false] [--headless-capture]";
 pub(super) const GUARDIAN_POLL: Duration = Duration::from_millis(250);
 pub(super) const DESKTOP_ART: &[u8] = include_bytes!("../../../../host/assets/desktop.png");
 pub(super) const MAX_CLIENTS: usize = 48;
@@ -262,6 +262,15 @@ pub(crate) fn run() -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => options.session_guardian_default,
         Err(_) => false,
     };
+    let super_screen_isolate_path = options.profile.join("super-screen-isolate.json");
+    let super_screen_isolate_enabled = match fs::read(&super_screen_isolate_path) {
+        Ok(value) => serde_json::from_slice(&value)
+            .unwrap_or_else(|_| options.super_screen_isolate.unwrap_or(false)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            options.super_screen_isolate.unwrap_or(false)
+        }
+        Err(_) => options.super_screen_isolate.unwrap_or(false),
+    };
     let host = Arc::new(Host {
         enrollment_tls: enrollment_transport::tls(&identity)?,
         identity,
@@ -275,6 +284,7 @@ pub(crate) fn run() -> Result<()> {
         })
         .with_virtual_displays(virtual_displays.clone()),
         guardian_path,
+        super_screen_isolate_path,
         clipboard,
         microphone,
         virtual_displays,
@@ -291,6 +301,8 @@ pub(crate) fn run() -> Result<()> {
         stopped: AtomicBool::new(false),
     });
     host.sessions.set_guardian(guardian_enabled);
+    host.sessions
+        .set_super_screen_isolate(super_screen_isolate_enabled);
     let receiver = host
         .files
         .as_ref()
@@ -391,6 +403,7 @@ pub(super) struct Host {
     pub(super) access: Mutex<AccessState>,
     pub(super) sessions: Sessions,
     pub(super) guardian_path: PathBuf,
+    pub(super) super_screen_isolate_path: PathBuf,
     pub(super) clipboard: Option<PathBuf>,
     pub(super) microphone: Option<RemoteMicrophone>,
     pub(super) virtual_displays: Arc<Mutex<VirtualDisplays>>,

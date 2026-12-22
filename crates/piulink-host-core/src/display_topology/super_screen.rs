@@ -151,7 +151,7 @@ pub fn enter_super_screen_with_preexisting(
         }
     }
     if let Some(hz) = fps {
-        if !(10..=480).contains(&hz) {
+        if !(15..=480).contains(&hz) {
             bail!("Invalid Super Screen refresh rate: {hz}");
         }
     }

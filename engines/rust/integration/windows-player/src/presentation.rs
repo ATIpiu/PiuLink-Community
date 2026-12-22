@@ -284,12 +284,16 @@ impl D3dPresenter {
         target: (u32, u32),
         vsync: bool,
     ) -> Result<Duration> {
+        validate_size((frame.width, frame.height))?;
         let needs_color_space = {
             let inner = self
                 .inner
                 .as_mut()
                 .ok_or_else(|| Error::from(E_UNEXPECTED))?;
             if frame.device_raw() != inner.renderer.device.as_raw() as usize {
+                return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
+            }
+            if !video_color_matches_gpu_format(inner.renderer.color, frame.format()) {
                 return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
             }
             unsafe {
@@ -300,11 +304,7 @@ impl D3dPresenter {
                         target.0,
                         target.1,
                         DXGI_FORMAT_UNKNOWN,
-                        if inner.allow_tearing {
-                            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-                        } else {
-                            DXGI_SWAP_CHAIN_FLAG(0)
-                        },
+                        swap_chain_flags(inner.allow_tearing),
                     )?;
                     inner.size = target;
                     true
@@ -321,6 +321,15 @@ impl D3dPresenter {
             .as_mut()
             .ok_or_else(|| Error::from(E_UNEXPECTED))?;
         unsafe {
+            if !inner.frame_latency_waitable.is_invalid()
+                && !inner.frame_latency_waitable.0.is_null()
+            {
+                let _ = windows_sys::Win32::System::Threading::WaitForSingleObjectEx(
+                    inner.frame_latency_waitable.0,
+                    16,
+                    0,
+                );
+            }
             let present_flags = if !vsync && inner.allow_tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
@@ -664,9 +673,16 @@ unsafe fn shader_bytes(blob: &ID3DBlob) -> &[u8] {
 
 struct GpuSrvEntry {
     texture_raw: usize,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
     _texture: ID3D11Texture2D,
     y_srv: ID3D11ShaderResourceView,
     uv_srv: ID3D11ShaderResourceView,
+}
+
+fn video_color_matches_gpu_format(color: VideoColor, format: DXGI_FORMAT) -> bool {
+    !color.packed_444() && color.format().0 == format
 }
 
 struct VideoProcessor {
@@ -744,6 +760,13 @@ impl VideoProcessor {
         &mut self,
         frame: &GpuFrame,
     ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
+        if !video_color_matches_gpu_format(self.color, frame.format()) {
+            return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
+        }
+        // Release cached SRVs and textures from previous resolutions/formats immediately.
+        self.gpu_srvs.retain(|e| {
+            e.width == frame.width && e.height == frame.height && e.format == frame.format()
+        });
         let raw = frame.texture().as_raw() as usize;
         if let Some(entry) = self.gpu_srvs.iter().find(|e| e.texture_raw == raw) {
             return Ok((entry.y_srv.clone(), entry.uv_srv.clone()));
@@ -790,6 +813,9 @@ impl VideoProcessor {
         }
         self.gpu_srvs.push(GpuSrvEntry {
             texture_raw: raw,
+            width: frame.width,
+            height: frame.height,
+            format: frame.format(),
             _texture: frame.texture().clone(),
             y_srv: y_srv.clone(),
             uv_srv: uv_srv.clone(),
@@ -1267,5 +1293,37 @@ mod tests {
             blit_duration < Duration::from_millis(10),
             "blit duration {blit_duration:?} must exclude Present() VSync wait"
         );
+    }
+
+    #[test]
+    fn gpu_zero_copy_format_validation_matches_presenter_color_mode() {
+        assert!(video_color_matches_gpu_format(
+            VideoColor::Bt709Limited,
+            DXGI_FORMAT_NV12
+        ));
+        assert!(video_color_matches_gpu_format(
+            VideoColor::Bt709Full,
+            DXGI_FORMAT_NV12
+        ));
+        assert!(video_color_matches_gpu_format(
+            VideoColor::Hdr10,
+            DXGI_FORMAT_P010
+        ));
+        assert!(!video_color_matches_gpu_format(
+            VideoColor::Bt709Limited,
+            DXGI_FORMAT_P010
+        ));
+        assert!(!video_color_matches_gpu_format(
+            VideoColor::Hdr10,
+            DXGI_FORMAT_NV12
+        ));
+        assert!(!video_color_matches_gpu_format(
+            VideoColor::Bt709Limited444,
+            DXGI_FORMAT_AYUV
+        ));
+        assert!(!video_color_matches_gpu_format(
+            VideoColor::Hdr10444,
+            DXGI_FORMAT_Y410
+        ));
     }
 }

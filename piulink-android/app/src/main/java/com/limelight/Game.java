@@ -2274,14 +2274,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return true;
         }
 
-        if (!television && !streamMenuOpen && !shortcutRailOpen && gamepadBack) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                suppressOverlayFallbackUntilMs = SystemClock.uptimeMillis() + 750;
-                onBackPressed();
-            }
-            return true;
-        }
-
         if (handleExternalKeyboardEscPassThrough(event)) {
             return true;
         }
@@ -2293,6 +2285,21 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (!shortcutRailOpen && !streamMenuOpen &&
                 handleStreamOverlayNavigation(keyCode, event)) {
             return true;
+        }
+
+        // Route hardware gamepad button/D-pad events directly to ControllerHandler during
+        // active gameplay so focus drifting onto an overlay/dock button never swallows them.
+        if (!television && !streamMenuOpen && !shortcutRailOpen && !leavingStream && !pcKeyboardVisible()
+                && canSendRemoteText()
+                && (event.getSource() & (InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK)) != 0
+                && ControllerHandler.isGameControllerDevice(event.getDevice())) {
+            int action = event.getAction();
+            if (action == KeyEvent.ACTION_DOWN && handleKeyDown(event)) {
+                return true;
+            }
+            if (action == KeyEvent.ACTION_UP && handleKeyUp(event)) {
+                return true;
+            }
         }
         return super.dispatchKeyEvent(event);
     }

@@ -19,8 +19,53 @@ use tokio::{
 
 const STREAM_ERROR: VarInt = VarInt::from_u32(0x5049);
 const MAX_ACTIVE_STREAMS: usize = 64;
+const MAX_EPHEMERAL_PORT_ATTEMPTS: usize = 64;
 const TCP_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const VIDEO_UDP_PORT: u16 = 48998;
+
+fn is_valid_ephemeral_file_port(port: u16, reverse_file_target_port: u16) -> bool {
+    port >= 1024
+        && port != FILE_TRANSFER_PORT
+        && port != DESKTOP_FILE_RECEIVE_PORT
+        && port != reverse_file_target_port
+        && !crate::DEFAULT_TCP_PORTS.contains(&port)
+}
+
+async fn bind_ephemeral_tcp_listener(
+    listen_ip: IpAddr,
+    reverse_file_target_port: u16,
+) -> io::Result<(TcpListener, u16)> {
+    bind_ephemeral_tcp_listener_with(reverse_file_target_port, || async {
+        let candidate = TcpListener::bind((listen_ip, 0)).await?;
+        let allocated = candidate.local_addr()?.port();
+        Ok((candidate, allocated))
+    })
+    .await
+}
+
+async fn bind_ephemeral_tcp_listener_with<T, F, Fut>(
+    reverse_file_target_port: u16,
+    mut bind_once: F,
+) -> io::Result<(T, u16)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<(T, u16)>>,
+{
+    let mut reserved = Vec::with_capacity(MAX_EPHEMERAL_PORT_ATTEMPTS);
+    for _ in 0..MAX_EPHEMERAL_PORT_ATTEMPTS {
+        let (candidate, allocated) = bind_once().await?;
+        if is_valid_ephemeral_file_port(allocated, reverse_file_target_port) {
+            return Ok((candidate, allocated));
+        }
+        reserved.push(candidate);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        format!(
+            "failed to allocate ephemeral TCP port after {MAX_EPHEMERAL_PORT_ATTEMPTS} attempts"
+        ),
+    ))
+}
 
 pub struct StartedForwarders {
     pub file_transfer_port: u16,
@@ -60,21 +105,11 @@ pub async fn start_forwarders(
             let mut file_port = 0u16;
             for &port in &cfg.tcp_ports {
                 let listener = if port == FILE_TRANSFER_PORT && cfg.ephemeral_file_port {
-                    let mut reserved = Vec::new();
-                    loop {
-                        let candidate = TcpListener::bind((listen_ip, 0)).await?;
-                        let allocated = candidate.local_addr()?.port();
-                        if allocated >= 1024
-                            && allocated != FILE_TRANSFER_PORT
-                            && allocated != DESKTOP_FILE_RECEIVE_PORT
-                            && allocated != cfg.reverse_file_target_port
-                            && !crate::DEFAULT_TCP_PORTS.contains(&allocated)
-                        {
-                            file_port = allocated;
-                            break candidate;
-                        }
-                        reserved.push(candidate);
-                    }
+                    let (candidate, allocated) =
+                        bind_ephemeral_tcp_listener(listen_ip, cfg.reverse_file_target_port)
+                            .await?;
+                    file_port = allocated;
+                    candidate
                 } else {
                     let bound = TcpListener::bind((listen_ip, port)).await?;
                     if port == FILE_TRANSFER_PORT {
@@ -479,5 +514,51 @@ async fn write_host_udp(
         if let Some(sock) = sockets.get(&port) {
             let _ = sock.send(&payload).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn bind_ephemeral_tcp_listener_allocates_valid_port() {
+        let (listener, port) =
+            bind_ephemeral_tcp_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                .await
+                .expect("ephemeral bind should succeed on localhost");
+        assert!(is_valid_ephemeral_file_port(port, 0));
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+    }
+
+    #[tokio::test]
+    async fn bind_ephemeral_tcp_listener_retries_disallowed_ports_then_succeeds() {
+        let sequence = [80u16, FILE_TRANSFER_PORT, DESKTOP_FILE_RECEIVE_PORT, 55000, 55123];
+        let mut idx = 0usize;
+        let (token, port) = bind_ephemeral_tcp_listener_with(55000, || {
+            let p = sequence[idx];
+            idx += 1;
+            async move { Ok((p, p)) }
+        })
+        .await
+        .expect("should succeed once a valid port is returned");
+        assert_eq!(token, 55123);
+        assert_eq!(port, 55123);
+        assert_eq!(idx, 5);
+    }
+
+    #[tokio::test]
+    async fn bind_ephemeral_tcp_listener_fails_after_bounded_attempts() {
+        let mut attempts = 0usize;
+        let err = bind_ephemeral_tcp_listener_with(0, || {
+            attempts += 1;
+            async move { Ok(((), FILE_TRANSFER_PORT)) }
+        })
+        .await
+        .expect_err("should fail when all attempts collide with reserved ports");
+        assert_eq!(attempts, MAX_EPHEMERAL_PORT_ATTEMPTS);
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        assert!(err.to_string().contains("64"));
     }
 }

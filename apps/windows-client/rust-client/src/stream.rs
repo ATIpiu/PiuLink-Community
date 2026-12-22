@@ -541,7 +541,13 @@ fn playback(
     };
     cancelled(cancel)?;
     (request.on_progress)("正在等待远端画面…");
-    let mut session = player.launch(&parameters, &pipe, live, request.auto_reconnect)?;
+    let mut session = player.launch(
+        &parameters,
+        &pipe,
+        live,
+        request.auto_reconnect,
+        request.unlock_profile,
+    )?;
     let foundation = (lease.id.is_empty() && lease.port == 0)
         .then(|| microphone::foundation::Session::new(parameters.ri_key, parameters.ri_key_id as u32));
     drop(parameters);

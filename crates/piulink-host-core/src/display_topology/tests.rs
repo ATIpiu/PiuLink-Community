@@ -39,6 +39,18 @@ fn selection_request_deserializes_aliases_and_validates() {
     };
     assert!(validate_selection_request(&bad_pair).is_err());
 
+    // Refresh rate lower bound is 15 Hz (aligned with client and stream session).
+    let low_fps = DisplaySelectionRequest {
+        refresh_rate: Some(14),
+        ..Default::default()
+    };
+    assert!(validate_selection_request(&low_fps).is_err());
+    let min_fps = DisplaySelectionRequest {
+        refresh_rate: Some(15),
+        ..Default::default()
+    };
+    assert!(validate_selection_request(&min_fps).is_ok());
+
     // Unsupported DPI scale fails validation.
     let bad_scale = DisplaySelectionRequest {
         scale_percent: Some(133),

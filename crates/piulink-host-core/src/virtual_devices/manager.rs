@@ -221,7 +221,7 @@ impl VirtualDeviceManager {
         let probed = probe_virtual_devices_registry();
         let vdd_info = inspect_vdd(None);
         let mic_has_package = self.has_mic_package();
-        let vdd_installed = vdd_info.installed;
+        let vdd_installed = vdd_info.installed || !probed.vdd_devices.is_empty();
         let vdd_enabled = vdd_info.installed && vdd_info.enabled;
         let wasapi_mic_ready = crate::microphone::has_wasapi_virtual_microphone();
         let mic_ready = !probed.mic_devices.is_empty() || wasapi_mic_ready;
@@ -229,6 +229,8 @@ impl VirtualDeviceManager {
 
         let vdd_devices = if vdd_info.installed {
             vec![vdd_info.display_name.clone()]
+        } else if !probed.vdd_devices.is_empty() {
+            probed.vdd_devices.clone()
         } else {
             Vec::new()
         };

@@ -36,7 +36,7 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                         input {
                             class: "p-switch",
                             r#type: "checkbox",
-                            disabled: busy || !host.ready,
+                            disabled: busy,
                             checked: host.auto_start,
                             onchange: move |e| {
                                 spawn_host_pref(state, "autoStart", e.checked(), "已更新开机自启设置");
@@ -51,7 +51,7 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                         input {
                             class: "p-switch",
                             r#type: "checkbox",
-                            disabled: busy || !host.ready,
+                            disabled: busy,
                             checked: host.silent_start,
                             onchange: move |e| {
                                 spawn_host_pref(state, "silentStart", e.checked(), "已更新静默托盘设置");
@@ -99,21 +99,13 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                 }
                 div { class: "sec-card",
                     div { class: "v6-card-rows",
-                    label { class: "p-setting-row",
+                    div { class: "p-setting-row",
                         span {
-                            "独占虚拟屏（超级屏）策略"
-                            small { "串流时优先切至虚拟屏并临时屏蔽物理显示器输出（与首页「超级屏隔离」同步）" }
+                            "超级屏隔离"
+                            small { "串流时优先切至虚拟屏并临时屏蔽物理显示器输出，请在「被控端」概览页的「显示与超级屏」卡片中切换" }
                         }
-                        input {
-                            class: "p-switch",
-                            r#type: "checkbox",
-                            disabled: busy || !host.ready,
-                            checked: host.exclusive_display,
-                            onchange: move |e| {
-                                let on = e.checked();
-                                state.write().local_host.exclusive_display = on;
-                                spawn_host_pref(state, "exclusiveDisplay", on, "已更新独占虚拟屏策略");
-                            },
+                        span { class: "p-badge",
+                            if host.exclusive_display { "已开启" } else { "未开启" }
                         }
                     }
                     label { class: "p-setting-row",
@@ -139,7 +131,7 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             button {
                                 r#type: "button",
                                 class: if host.vdd_enabled { "p-btn p-secondary" } else { "p-btn p-primary" },
-                                disabled: busy || !host.ready,
+                                disabled: busy,
                                 onclick: move |_| {
                                     let act = if host.vdd_enabled { "disableVdd" } else { "createVdd" };
                                     let msg = if host.vdd_enabled { "已关闭超级隐私虚拟屏" } else { "已创建超级隐私虚拟屏" };
@@ -151,15 +143,15 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             button {
                                 r#type: "button",
                                 class: "p-btn p-primary",
-                                disabled: busy || !host.ready,
-                                onclick: move |_| { spawn_host_action(state, "wingetVdd", "已打开 winget 安装虚拟屏驱动"); },
-                                "一键安装 VDD (winget)"
+                                disabled: busy,
+                                onclick: move |_| { spawn_host_action(state, "wingetVdd", "虚拟屏驱动安装完成"); },
+                                "一键安装 VDD"
                             }
                         }
                         button {
                             r#type: "button",
                             class: "p-btn p-secondary",
-                            disabled: busy || !host.ready,
+                            disabled: busy,
                             onclick: move |_| { spawn_host_action(state, "openVddReleases", "已打开官方 MttVDD 下载页"); },
                             "官方驱动页"
                         }
@@ -173,7 +165,7 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                         button {
                             r#type: "button",
                             class: "p-btn p-secondary",
-                            disabled: busy || !host.ready,
+                            disabled: busy,
                             onclick: move |_| { spawn_host_action(state, "repairDesktop", "已执行桌面布局修复"); },
                             "修复桌面拓扑"
                         }

@@ -80,4 +80,6 @@
     <string name="stream_osc_mode_resize">Gamepad edit mode: drag to resize controls (tap gear to save)</string>
     <string name="stream_osc_mode_saved">Gamepad layout saved</string>
     <string name="stream_osc_layout_reset">Virtual gamepad layout reset to default</string>
+    <string name="settings_quick_display_scope_hint">Sets global defaults. In-stream Display settings remember per-PC overrides.</string>
+    <string name="settings_custom_fps_title">Select Frame Rate</string>
 </resources>

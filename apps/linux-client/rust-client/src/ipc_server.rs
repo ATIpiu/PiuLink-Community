@@ -6,7 +6,8 @@
 
 use anyhow::{Context, Result};
 use piulink_client_app::{
-    AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref, DEFAULT_WOL_PORT,
+    prefs::ResolutionMode, AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref,
+    DEFAULT_WOL_PORT,
 };
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -733,13 +734,21 @@ fn dispatch_api(
                         .ok()
                         .flatten()
                     });
-            let cfg = gamestream::negotiate_stream_launch(
+            let live_client_size = body
+                .get("clientWidth")
+                .and_then(Value::as_u64)
+                .zip(body.get("clientHeight").and_then(Value::as_u64))
+                .and_then(|(w, h)| {
+                    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+                });
+            let cfg = gamestream::negotiate_stream_launch_with_client_size(
                 host,
                 rec.http_port,
                 rec.https_port,
                 app_id,
                 app_title,
                 &prefs,
+                live_client_size,
                 &identity,
                 None,
                 prepared_id.as_deref(),
@@ -1098,11 +1107,22 @@ fn dispatch_api(
         "prefs" => Ok(serde_json::to_value(load_prefs(&state.paths)?)?),
         "prefs/save" => {
             let mut prefs = load_prefs(&state.paths)?;
-            if let Some(v) = body.get("width").and_then(Value::as_u64) {
-                prefs.width = u32::try_from(v).map_err(|_| anyhow::anyhow!("width out of range"))?;
+            if let Some(v) = body.get("resolutionMode").and_then(Value::as_str) {
+                prefs.resolution_mode = match v.to_ascii_lowercase().as_str() {
+                    "match_client" | "match-client" | "matchclient" => ResolutionMode::MatchClient,
+                    "match_host" | "match-host" | "matchhost" => ResolutionMode::MatchHost,
+                    _ => ResolutionMode::Fixed,
+                };
             }
-            if let Some(v) = body.get("height").and_then(Value::as_u64) {
-                prefs.height = u32::try_from(v).map_err(|_| anyhow::anyhow!("height out of range"))?;
+            if prefs.resolution_mode == ResolutionMode::Fixed {
+                if let Some(v) = body.get("width").and_then(Value::as_u64) {
+                    prefs.width =
+                        u32::try_from(v).map_err(|_| anyhow::anyhow!("width out of range"))?;
+                }
+                if let Some(v) = body.get("height").and_then(Value::as_u64) {
+                    prefs.height =
+                        u32::try_from(v).map_err(|_| anyhow::anyhow!("height out of range"))?;
+                }
             }
             if let Some(v) = body.get("fps").and_then(Value::as_u64) {
                 prefs.fps = v as u32;

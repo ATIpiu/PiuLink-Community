@@ -64,12 +64,18 @@ pub(super) fn is_plausible_lan_target(
     };
     let mask = u32::from(netmask.unwrap_or(std::net::Ipv4Addr::new(255, 255, 255, 0)));
     let same_egress_24 = shares_srflx_prefix24(local_srflx, all_remote_cands);
+    let missing_any_srflx = local_srflx.is_empty()
+        || !all_remote_cands
+            .iter()
+            .any(|c| matches!(c.kind, CandidateKind::SrflxV4 | CandidateKind::UpnpV4));
     for l in local_lans {
         if let IpAddr::V4(lip) = l.ip() {
             let lnet = u32::from(lip) & mask;
             if (u32::from(rip) & mask) == lnet
                 || campus_shared_private_block(lip, rip)
-                || (same_egress_24 && is_rfc1918_or_cgnat(lip) && is_rfc1918_or_cgnat(rip))
+                || ((same_egress_24 || missing_any_srflx)
+                    && is_rfc1918_or_cgnat(lip)
+                    && is_rfc1918_or_cgnat(rip))
             {
                 return true;
             }
@@ -383,6 +389,34 @@ pub(super) fn launch_dual_predict_side(
     }));
 }
 
+/// Determines whether the local side acts as the multi-socket ("hard") side in an
+/// asymmetric birthday punch. Shared by `loop_runner` (for StageSync timing skew)
+/// and `launch_birthday_side`.
+pub(super) fn is_hard_birthday_side(role: Role, local_kind: NatKind, remote_kind: NatKind) -> bool {
+    let local_sym = local_kind.is_symmetric();
+    let remote_sym = remote_kind.is_symmetric();
+    let local_easy = local_kind.is_easy_sym();
+    let remote_easy = remote_kind.is_easy_sym();
+    let local_multi_or_unknown = matches!(local_kind, NatKind::MultiWan | NatKind::Unknown);
+    let remote_multi_or_unknown = matches!(remote_kind, NatKind::MultiWan | NatKind::Unknown);
+
+    if local_sym && !remote_sym {
+        true
+    } else if !local_sym && remote_sym {
+        false
+    } else if !local_easy && remote_easy {
+        true
+    } else if local_easy && !remote_easy {
+        false
+    } else if local_multi_or_unknown && !remote_multi_or_unknown {
+        true
+    } else if !local_multi_or_unknown && remote_multi_or_unknown {
+        false
+    } else {
+        role == Role::Host
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_birthday_side(
     role: Role,
@@ -408,8 +442,6 @@ pub(super) fn launch_birthday_side(
     let remote_easy = remote_nat.v4_kind.is_easy_sym();
     let local_hard = probe.profile.v4_kind.is_hard_sym();
     let remote_hard = remote_nat.v4_kind.is_hard_sym();
-    let local_multi_or_unknown = matches!(probe.profile.v4_kind, NatKind::MultiWan | NatKind::Unknown);
-    let remote_multi_or_unknown = matches!(remote_nat.v4_kind, NatKind::MultiWan | NatKind::Unknown);
 
     // Bilateral SymHard <-> SymHard:
     // Both sides run a controlled, smoothly paced multi-socket interleaved spray across
@@ -536,21 +568,7 @@ pub(super) fn launch_birthday_side(
     //   targeting EasySym's predicted delta ports, while EasySym sprays from 1 socket.
     // - If one side is MultiWan/Unknown and the other is Cone/Open, MultiWan/Unknown acts as hard.
     // - If both are the same class, Host acts as hard.
-    let act_as_hard = if local_sym && !remote_sym {
-        true
-    } else if !local_sym && remote_sym {
-        false
-    } else if !local_easy && remote_easy {
-        true
-    } else if local_easy && !remote_easy {
-        false
-    } else if local_multi_or_unknown && !remote_multi_or_unknown {
-        true
-    } else if !local_multi_or_unknown && remote_multi_or_unknown {
-        false
-    } else {
-        role == Role::Host
-    };
+    let act_as_hard = is_hard_birthday_side(role, probe.profile.v4_kind, remote_nat.v4_kind);
 
     if act_as_hard {
         let Some(ref iface) = probe.v4_iface else {
@@ -1273,5 +1291,20 @@ mod tests {
         assert_eq!(all.len(), 64_512);
         assert_eq!(all.iter().copied().collect::<HashSet<_>>().len(), 64_512);
         assert!(stratified_random_ports(PortPoolHint::Full, 0).is_empty());
+    }
+
+    #[test]
+    fn plausible_lan_allows_rfc1918_when_srflx_missing() {
+        let local_lan: SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        let remote_lan = SignalCandidate {
+            id: 1,
+            kind: CandidateKind::LanV4,
+            addr: "192.168.2.30:50001".parse().unwrap(),
+            pri: 1000,
+        };
+        assert!(
+            is_plausible_lan_target(&[local_lan], &[], None, &remote_lan, &[remote_lan.clone()]),
+            "different 192.168.x subnets should be tried when STUN srflx is missing"
+        );
     }
 }

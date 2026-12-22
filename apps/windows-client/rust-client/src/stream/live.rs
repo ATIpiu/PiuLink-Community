@@ -82,27 +82,12 @@ impl<'a> Coordinator<'a> {
         menu: bool,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
-        if request == -1 || (menu && !self.initial_attempted) {
-            self.initial_attempted = true;
-            let loaded = self.refresh(pipe, cancel)?;
-            if request == -1 {
-                return acknowledge(pipe, if loaded { -1 } else { 0 }, cancel);
-            }
-        }
-        if request == 0 {
-            return Ok(());
-        }
-        let result = self.apply(request, cancel);
-        if menu && (result.is_ok() || request >= FIRST_TOKEN) {
-            self.refresh(pipe, cancel)?;
-        }
-        let code = match result {
-            Ok(fps) => fps
-                .filter(|fps| (15..=480).contains(fps))
-                .map_or(-1, i32::from),
-            Err(_) => 0,
+        let mut ops = LiveOps {
+            coordinator: self,
+            pipe,
+            cancel,
         };
-        acknowledge(pipe, code, cancel)
+        handle_with(&mut ops, request, menu)
     }
 
     fn refresh(&mut self, pipe: &mut EnginePipe, cancel: &AtomicBool) -> Result<bool, String> {
@@ -112,7 +97,8 @@ impl<'a> Coordinator<'a> {
         let loaded = data.is_ok();
         let (state, inventory) = match data {
             Ok(pair) => pair,
-            Err(_) => {
+            Err(err) => {
+                eprintln!("[piulink-client] WARN: live display snapshot failed: {err}");
                 self.entries.clear();
                 pipe.send(
                     &json!({ "protocolVersion": 1, "command": "displayMenuSnapshot", "data": "" }),
@@ -341,6 +327,99 @@ impl<'a> Coordinator<'a> {
     }
 }
 
+trait LiveControlOps {
+    fn initial_attempted(&self) -> bool;
+    fn set_initial_attempted(&mut self);
+    fn refresh(&mut self) -> Result<bool, String>;
+    fn apply(&self, request: i32) -> Result<Option<u16>, String>;
+    fn ack(&mut self, code: i32) -> Result<(), String>;
+    fn log_warn(&mut self, msg: &str);
+}
+
+struct LiveOps<'a, 'b> {
+    coordinator: &'b mut Coordinator<'a>,
+    pipe: &'b mut EnginePipe,
+    cancel: &'b AtomicBool,
+}
+
+impl LiveControlOps for LiveOps<'_, '_> {
+    fn initial_attempted(&self) -> bool {
+        self.coordinator.initial_attempted
+    }
+    fn set_initial_attempted(&mut self) {
+        self.coordinator.initial_attempted = true;
+    }
+    fn refresh(&mut self) -> Result<bool, String> {
+        self.coordinator.refresh(self.pipe, self.cancel)
+    }
+    fn apply(&self, request: i32) -> Result<Option<u16>, String> {
+        self.coordinator.apply(request, self.cancel)
+    }
+    fn ack(&mut self, code: i32) -> Result<(), String> {
+        acknowledge(self.pipe, code, self.cancel)
+    }
+    fn log_warn(&mut self, msg: &str) {
+        eprintln!("[piulink-client] WARN: {msg}");
+    }
+}
+
+fn handle_with<O: LiveControlOps>(ops: &mut O, request: i32, menu: bool) -> Result<(), String> {
+    let mut deferred_refresh_err: Option<String> = None;
+    if request == -1 || (menu && !ops.initial_attempted()) {
+        ops.set_initial_attempted();
+        let loaded = match ops.refresh() {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                ops.log_warn(&format!(
+                    "live display menu refresh failed (request={request}): {err}"
+                ));
+                deferred_refresh_err = Some(err);
+                false
+            }
+        };
+        if request == -1 {
+            ops.ack(if loaded { -1 } else { 0 })?;
+            return match deferred_refresh_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        }
+    }
+    if request == 0 {
+        return match deferred_refresh_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
+    }
+    let result = ops.apply(request);
+    if menu && (result.is_ok() || request >= FIRST_TOKEN) {
+        if let Err(err) = ops.refresh() {
+            ops.log_warn(&format!(
+                "live display menu post-apply refresh failed (request={request}): {err}"
+            ));
+            if deferred_refresh_err.is_none() {
+                deferred_refresh_err = Some(err);
+            }
+        }
+    }
+    let code = match &result {
+        Ok(fps) => fps
+            .filter(|fps| (15..=480).contains(fps))
+            .map_or(-1, i32::from),
+        Err(err) => {
+            ops.log_warn(&format!(
+                "live display mode apply failed (request={request}): {err}"
+            ));
+            0
+        }
+    };
+    ops.ack(code)?;
+    match deferred_refresh_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 fn acknowledge(pipe: &mut EnginePipe, value: i32, cancel: &AtomicBool) -> Result<(), String> {
     pipe.send(
         &json!({ "protocolVersion": 1, "command": "displayModeResult", "value": value }),
@@ -554,5 +633,81 @@ mod tests {
         );
         assert_eq!(stream_mode(current, 90).unwrap().fps, 90);
         assert!(stream_mode(current, 91).is_err());
+    }
+
+    struct MockOps {
+        initial_attempted: bool,
+        refresh_result: Result<bool, String>,
+        apply_result: Result<Option<u16>, String>,
+        acks: Vec<i32>,
+        warnings: Vec<String>,
+    }
+
+    impl LiveControlOps for MockOps {
+        fn initial_attempted(&self) -> bool {
+            self.initial_attempted
+        }
+        fn set_initial_attempted(&mut self) {
+            self.initial_attempted = true;
+        }
+        fn refresh(&mut self) -> Result<bool, String> {
+            self.refresh_result.clone()
+        }
+        fn apply(&self, _request: i32) -> Result<Option<u16>, String> {
+            self.apply_result.clone()
+        }
+        fn ack(&mut self, code: i32) -> Result<(), String> {
+            self.acks.push(code);
+            Ok(())
+        }
+        fn log_warn(&mut self, msg: &str) {
+            self.warnings.push(msg.to_string());
+        }
+    }
+
+    #[test]
+    fn handle_sends_ack_even_when_initial_refresh_fails() {
+        let mut ops = MockOps {
+            initial_attempted: false,
+            refresh_result: Err("refresh exploded".to_string()),
+            apply_result: Ok(None),
+            acks: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let err = handle_with(&mut ops, -1, true).unwrap_err();
+        assert!(ops.initial_attempted);
+        assert_eq!(ops.acks, vec![0]);
+        assert_eq!(err, "refresh exploded");
+        assert!(ops.warnings.iter().any(|w| w.contains("refresh exploded")));
+    }
+
+    #[test]
+    fn handle_sends_ack_even_when_post_apply_refresh_fails() {
+        let mut ops = MockOps {
+            initial_attempted: true,
+            refresh_result: Err("post-refresh failed".to_string()),
+            apply_result: Ok(Some(120)),
+            acks: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let err = handle_with(&mut ops, 120, true).unwrap_err();
+        assert_eq!(ops.acks, vec![120]);
+        assert_eq!(err, "post-refresh failed");
+        assert!(ops.warnings.iter().any(|w| w.contains("post-refresh failed")));
+    }
+
+    #[test]
+    fn handle_logs_apply_error_and_acknowledges_zero() {
+        let mut ops = MockOps {
+            initial_attempted: true,
+            refresh_result: Ok(true),
+            apply_result: Err("host rejected mode".to_string()),
+            acks: Vec::new(),
+            warnings: Vec::new(),
+        };
+        handle_with(&mut ops, FIRST_TOKEN, true)
+            .expect("transient apply failure should ack and keep control loop alive");
+        assert_eq!(ops.acks, vec![0]);
+        assert!(ops.warnings.iter().any(|w| w.contains("host rejected mode")));
     }
 }

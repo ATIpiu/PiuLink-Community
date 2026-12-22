@@ -66,6 +66,7 @@ impl Player {
         pipe: &EnginePipe,
         live: bool,
         auto_reconnect: bool,
+        profile_id: Option<uuid::Uuid>,
     ) -> Result<Session, String> {
         let payload = Zeroizing::new(
             serde_json::to_vec(parameters).map_err(|_| "无法编码串流会话画面参数。")?,
@@ -85,6 +86,9 @@ impl Player {
                 "PIULINK_SESSION_DISPLAY_CONTROL",
                 if live { "1" } else { "0" },
             );
+        if let Some(id) = profile_id {
+            command.env("PIULINK_PROFILE_ID", id.to_string());
+        }
         let job = create_job()?;
         let mut child = command.spawn().map_err(|_| "无法启动整合端播放器。")?;
         let last_stderr = spawn_stderr_tail(child.stderr.take());

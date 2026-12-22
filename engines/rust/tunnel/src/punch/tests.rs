@@ -1172,3 +1172,102 @@ async fn punch_v3_sym_easy_high_jitter_and_clock_skew() {
         trials
     );
 }
+
+#[tokio::test]
+async fn punch_v3_source_cancel_reports_cancelled_and_aborts_host() {
+    let inet = SimInternet::new(SimConfig {
+        latency_ms: 5,
+        jitter_ms: 0,
+        loss_rate: 1.0, // block all UDP so peers stay in punch loop until cancelled
+        seed: 707,
+        ..SimConfig::default()
+    });
+    let src_ep = inet.add_endpoint(EndpointSpec {
+        lan_v4: Some(Ipv4Addr::new(192, 168, 10, 2)),
+        wan_v4: Some(next_sim_wan_ip()),
+        nat_v4: Some(NatBehavior::PortRestrictedCone),
+        v6: None,
+        v6_firewall: false,
+        upnp_enabled: false,
+    });
+    let host_ep = inet.add_endpoint(EndpointSpec {
+        lan_v4: Some(Ipv4Addr::new(192, 168, 20, 2)),
+        wan_v4: Some(next_sim_wan_ip()),
+        nat_v4: Some(NatBehavior::PortRestrictedCone),
+        v6: None,
+        v6_firewall: false,
+        upnp_enabled: false,
+    });
+    let hub = InMemorySignalHub::new(20);
+    let src_sig = Arc::new(InMemorySignalEndpoint {
+        hub: hub.clone(),
+        role: Role::Source,
+        extra_stun: Vec::new(),
+    });
+    let host_sig = Arc::new(InMemorySignalEndpoint {
+        hub: hub.clone(),
+        role: Role::Host,
+        extra_stun: Vec::new(),
+    });
+    let id = "a".repeat(32);
+    let key = [0x5Au8; 32];
+    let fp = "b".repeat(64);
+    let opts = PunchOptions {
+        stun_override: Some(Vec::new()),
+        stun_v6_override: None,
+        disable_sym_birthday: true,
+        total_timeout: Duration::from_secs(10),
+    };
+    let src_stop = Arc::new(AtomicBool::new(false));
+    let src_stop_trigger = src_stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        src_stop_trigger.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    let started = Instant::now();
+    let (s_res, h_res) = tokio::join!(
+        rendezvous_v3_with_deps(
+            src_ep,
+            src_sig,
+            None,
+            &id,
+            "src-ticket",
+            &key,
+            Role::Source,
+            None,
+            opts.clone(),
+            src_stop,
+        ),
+        rendezvous_v3_with_deps(
+            host_ep,
+            host_sig,
+            None,
+            &id,
+            "host-ticket",
+            &key,
+            Role::Host,
+            Some(&fp),
+            opts,
+            Arc::new(AtomicBool::new(false)),
+        ),
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(s_res.err().as_deref(), Some("cancelled"), "source should cancel");
+    assert_eq!(
+        h_res.err().as_deref(),
+        Some("cancelled"),
+        "host should receive PeerCancelled instead of timing out"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "host should abort promptly after peer cancel, took {elapsed:?}"
+    );
+
+    let src_envs = hub.recorded_envelopes(&id, Role::Source).await;
+    assert!(
+        src_envs.iter().any(|e| e.kind == "punch_report" && e.body.contains("\"cancelled\"")),
+        "source must deliver cancelled punch_report even when stopping=true: {src_envs:?}"
+    );
+}

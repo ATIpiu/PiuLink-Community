@@ -24,6 +24,8 @@ const MEDIA_PING: Duration = Duration::from_millis(500);
 const RETRY_IDR: Duration = Duration::from_millis(250);
 const IDR_DEBOUNCE: Duration = Duration::from_millis(120);
 const PENDING_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
+const PENDING_HDR_TIMEOUT: Duration = Duration::from_millis(1500);
+const PENDING_HDR_MAX_FRAMES: usize = 90;
 const RATE_SAMPLE: Duration = Duration::from_secs(1);
 const HDR_STATUS: u16 = 0x010e;
 // Hold short P2P network bursts (3-6 frames arriving together) without dropping
@@ -203,7 +205,7 @@ pub fn play(
 
     let host_hdr_state = Arc::new(AtomicI8::new(-1));
     let mut host_hdr = None;
-    let mut pending_hdr: Option<DecodedFrames> = None;
+    let mut pending_hdr = PendingHdrGate::default();
     let mut text = None::<TextTransfer>;
     struct HdrMetadataGuard;
     impl Drop for HdrMetadataGuard {
@@ -640,11 +642,14 @@ pub fn play(
                     "The host capture display is not in HDR mode",
                 ));
             }
-            if host_hdr == Some(true) {
-                if let Some(pending) = pending_hdr.take() {
-                    if pending.present(hooks, true)? {
-                        control.mark_video_decoded();
-                    }
+            let (released_hdr, hdr_timed_out) =
+                pending_hdr.poll_release(host_hdr, Instant::now());
+            if hdr_timed_out {
+                log_pending_hdr_timeout(&pending_hdr);
+            }
+            if let Some(pending) = released_hdr {
+                if pending.present(hooks, true)? {
+                    control.mark_video_decoded();
                 }
             }
 
@@ -673,9 +678,22 @@ pub fn play(
                         hdr_pending,
                     }) => {
                         handled_video_event = true;
-                        if hdr && host_hdr.is_none() && hdr_pending {
-                            pending_hdr = Some(frames);
-                        } else if frames.present(hooks, host_hdr == Some(true))? {
+                        if hdr
+                            && host_hdr.is_none()
+                            && hdr_pending
+                            && !pending_hdr.is_fallback_released()
+                        {
+                            let (released, timed_out) =
+                                pending_hdr.push(frames, Instant::now());
+                            if timed_out {
+                                log_pending_hdr_timeout(&pending_hdr);
+                            }
+                            if let Some(pending) = released {
+                                if pending.present(hooks, true)? {
+                                    control.mark_video_decoded();
+                                }
+                            }
+                        } else if frames.present(hooks, pending_hdr.is_released(host_hdr))? {
                             control.mark_video_decoded();
                         }
                     }
@@ -1011,13 +1029,17 @@ enum DecodedFrames {
 }
 
 impl DecodedFrames {
-    fn has_frames(&self) -> bool {
+    fn frame_count(&self) -> usize {
         match self {
-            Self::None => false,
-            Self::Sdr(frames) => !frames.is_empty(),
-            Self::Hdr(frames) => !frames.is_empty(),
-            Self::Yuv444(frames) => !frames.is_empty(),
+            Self::None => 0,
+            Self::Sdr(frames) => frames.len(),
+            Self::Hdr(frames) => frames.len(),
+            Self::Yuv444(frames) => frames.len(),
         }
+    }
+
+    fn has_frames(&self) -> bool {
+        self.frame_count() > 0
     }
 
     fn is_hdr_pending(&self) -> bool {
@@ -1045,6 +1067,76 @@ impl DecodedFrames {
             Self::Yuv444(_) | Self::Hdr(_) | Self::None => Ok(false),
         }
     }
+}
+
+#[derive(Default)]
+struct PendingHdrGate {
+    buffered: Option<DecodedFrames>,
+    first_buffered_at: Option<Instant>,
+    buffered_frames: usize,
+    fallback_released: bool,
+}
+
+impl PendingHdrGate {
+    fn is_fallback_released(&self) -> bool {
+        self.fallback_released
+    }
+
+    fn is_released(&self, host_hdr: Option<bool>) -> bool {
+        host_hdr == Some(true) || self.fallback_released
+    }
+
+    fn should_fallback(&self, now: Instant) -> bool {
+        self.buffered.is_some()
+            && (self.buffered_frames >= PENDING_HDR_MAX_FRAMES
+                || self
+                    .first_buffered_at
+                    .is_some_and(|since| now.saturating_duration_since(since) >= PENDING_HDR_TIMEOUT))
+    }
+
+    fn push(&mut self, frames: DecodedFrames, now: Instant) -> (Option<DecodedFrames>, bool) {
+        if self.fallback_released {
+            return (Some(frames), false);
+        }
+        self.first_buffered_at.get_or_insert(now);
+        self.buffered_frames = self
+            .buffered_frames
+            .saturating_add(frames.frame_count().max(1));
+        self.buffered = Some(frames);
+        if self.should_fallback(now) {
+            self.fallback_released = true;
+            return (self.buffered.take(), true);
+        }
+        (None, false)
+    }
+
+    fn poll_release(
+        &mut self,
+        host_hdr: Option<bool>,
+        now: Instant,
+    ) -> (Option<DecodedFrames>, bool) {
+        if host_hdr == Some(true) {
+            return (self.buffered.take(), false);
+        }
+        if host_hdr.is_none() && !self.fallback_released && self.should_fallback(now) {
+            self.fallback_released = true;
+            return (self.buffered.take(), true);
+        }
+        (None, false)
+    }
+}
+
+fn log_pending_hdr_timeout(gate: &PendingHdrGate) {
+    let elapsed_ms = gate
+        .first_buffered_at
+        .map(|since| since.elapsed().as_millis())
+        .unwrap_or(0);
+    let detail = format!(
+        "elapsed_ms={elapsed_ms} buffered_frames={} fallback=present_default_without_hdr_status",
+        gate.buffered_frames
+    );
+    eprintln!("[piulink-player] WARNING: host did not send HDR_STATUS before timeout; releasing pending HDR frames ({detail})");
+    trace_playback_event("hdr.status_timeout", &detail);
 }
 
 fn record_decoded_frame(
@@ -1951,5 +2043,85 @@ mod tests {
             last_ms.load(Ordering::Acquire),
             Duration::from_millis(recorded) + VIDEO_TIMEOUT
         ));
+    }
+
+    #[test]
+    fn pending_hdr_gate_releases_after_timeout_when_host_never_sends_hdr_status() {
+        let mut gate = PendingHdrGate::default();
+        let t0 = Instant::now();
+        let make_hdr_batch = || {
+            DecodedFrames::Yuv444(vec![Packed444Frame {
+                width: 64,
+                height: 32,
+                timestamp: Some(1),
+                bytes: vec![0; 64 * 32 * 4],
+                format: Packed444Format::Y410,
+            }])
+        };
+
+        // First frame buffered while host_hdr is None.
+        let (released, timed_out) = gate.push(make_hdr_batch(), t0);
+        assert!(released.is_none());
+        assert!(!timed_out);
+        assert!(!gate.is_released(None));
+
+        // Before PENDING_HDR_TIMEOUT elapses, poll_release still withholds.
+        let (released, timed_out) =
+            gate.poll_release(None, t0 + PENDING_HDR_TIMEOUT - Duration::from_millis(1));
+        assert!(released.is_none());
+        assert!(!timed_out);
+
+        // Once PENDING_HDR_TIMEOUT elapses (even with only 1 static frame), it releases with fallback.
+        let (released, timed_out) = gate.poll_release(None, t0 + PENDING_HDR_TIMEOUT);
+        assert!(released.is_some());
+        assert!(timed_out);
+        assert!(gate.is_fallback_released());
+        assert!(gate.is_released(None));
+
+        // Subsequent frames pass through immediately without triggering another timeout warning.
+        let (released, timed_out) =
+            gate.push(make_hdr_batch(), t0 + PENDING_HDR_TIMEOUT + Duration::from_millis(16));
+        assert!(released.is_some());
+        assert!(!timed_out);
+    }
+
+    #[test]
+    fn pending_hdr_gate_releases_at_frame_cap_and_honors_early_host_confirmation() {
+        let make_hdr_batch = || {
+            DecodedFrames::Yuv444(vec![Packed444Frame {
+                width: 64,
+                height: 32,
+                timestamp: Some(2),
+                bytes: vec![0; 64 * 32 * 4],
+                format: Packed444Format::Y410,
+            }])
+        };
+
+        // Frame-cap path: high-fps burst without HDR_STATUS releases at PENDING_HDR_MAX_FRAMES.
+        let mut cap_gate = PendingHdrGate::default();
+        let t0 = Instant::now();
+        for i in 1..PENDING_HDR_MAX_FRAMES {
+            let (released, timed_out) =
+                cap_gate.push(make_hdr_batch(), t0 + Duration::from_millis(i as u64));
+            assert!(released.is_none());
+            assert!(!timed_out);
+        }
+        let (released, timed_out) = cap_gate.push(
+            make_hdr_batch(),
+            t0 + Duration::from_millis(PENDING_HDR_MAX_FRAMES as u64),
+        );
+        assert!(released.is_some());
+        assert!(timed_out);
+        assert!(cap_gate.is_fallback_released());
+
+        // Normal confirmation path: host_hdr == Some(true) releases immediately with timed_out == false.
+        let mut confirmed_gate = PendingHdrGate::default();
+        assert!(confirmed_gate.push(make_hdr_batch(), t0).0.is_none());
+        let (released, timed_out) =
+            confirmed_gate.poll_release(Some(true), t0 + Duration::from_millis(50));
+        assert!(released.is_some());
+        assert!(!timed_out);
+        assert!(!confirmed_gate.is_fallback_released());
+        assert!(confirmed_gate.is_released(Some(true)));
     }
 }

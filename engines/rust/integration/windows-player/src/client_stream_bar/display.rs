@@ -125,11 +125,16 @@ pub extern "C" fn pl_client_stream_display_queue(value: i32) {
         || FRAME_RATES.contains(&value)
         || value == REFRESH_DISPLAY_MENU
         || value >= FIRST_DISPLAY_TOKEN)
-        && DISPLAY_STATUS
-            .compare_exchange(0, DISPLAY_PENDING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
     {
-        DISPLAY_REQUEST.store(value, Ordering::Release);
+        // Only an in-flight request blocks a new one; IDLE/APPLIED/FAILED all accept.
+        let cur = DISPLAY_STATUS.load(Ordering::Acquire);
+        if cur != DISPLAY_PENDING
+            && DISPLAY_STATUS
+                .compare_exchange(cur, DISPLAY_PENDING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            DISPLAY_REQUEST.store(value, Ordering::Release);
+        }
     }
 }
 

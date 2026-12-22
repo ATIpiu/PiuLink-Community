@@ -110,7 +110,14 @@ fn gather_local_ipv4s() -> Vec<Ipv4Addr> {
     ips
 }
 
-async fn bind_physical_udp_socket() -> std::io::Result<UdpSocket> {
+fn bind_unbound_udp_socket() -> std::io::Result<UdpSocket> {
+    let std_sock = StdUdpSocket::bind("0.0.0.0:0")?;
+    crate::net_iface::disable_udp_connreset(&std_sock);
+    std_sock.set_nonblocking(true)?;
+    UdpSocket::from_std(std_sock)
+}
+
+async fn bind_physical_udp_socket() -> std::io::Result<(UdpSocket, bool)> {
     for iface in physical_ipv4_candidates() {
         let bind_addr = SocketAddr::new(IpAddr::V4(iface.ip), 0);
         if let Ok(std_sock) = StdUdpSocket::bind(bind_addr) {
@@ -119,15 +126,26 @@ async fn bind_physical_udp_socket() -> std::io::Result<UdpSocket> {
             crate::net_iface::set_windows_unicast_if_v4(&std_sock, iface.if_index);
             if std_sock.set_nonblocking(true).is_ok() {
                 if let Ok(sock) = UdpSocket::from_std(std_sock) {
-                    return Ok(sock);
+                    return Ok((sock, true));
                 }
             }
         }
     }
-    let std_sock = StdUdpSocket::bind("0.0.0.0:0")?;
-    crate::net_iface::disable_udp_connreset(&std_sock);
-    std_sock.set_nonblocking(true)?;
-    UdpSocket::from_std(std_sock)
+    bind_unbound_udp_socket().map(|sock| (sock, false))
+}
+
+async fn bind_and_gather_candidates() -> std::io::Result<(Arc<UdpSocket>, Vec<String>)> {
+    let (sock, bound_physical) = bind_physical_udp_socket().await?;
+    let (candidates, got_stun) = gather_candidates(&sock).await;
+    if !got_stun && bound_physical {
+        if let Ok(fallback_sock) = bind_unbound_udp_socket() {
+            let (fallback_cands, fallback_got_stun) = gather_candidates(&fallback_sock).await;
+            if fallback_got_stun {
+                return Ok((Arc::new(fallback_sock), fallback_cands));
+            }
+        }
+    }
+    Ok((Arc::new(sock), candidates))
 }
 
 async fn stun_probe_udp(sock: &UdpSocket, server: SocketAddr, timeout: Duration) -> Option<SocketAddr> {
@@ -150,10 +168,11 @@ async fn stun_probe_udp(sock: &UdpSocket, server: SocketAddr, timeout: Duration)
     None
 }
 
-async fn gather_candidates(sock: &UdpSocket) -> Vec<String> {
+async fn gather_candidates(sock: &UdpSocket) -> (Vec<String>, bool) {
     let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
     let mut seen: HashSet<SocketAddr> = HashSet::new();
     let mut out = Vec::new();
+    let mut got_stun = false;
 
     for ip in gather_local_ipv4s() {
         let addr = SocketAddr::new(IpAddr::V4(ip), local_port);
@@ -165,6 +184,7 @@ async fn gather_candidates(sock: &UdpSocket) -> Vec<String> {
     for &(host, port) in DEFAULT_STUN_SERVERS {
         if let Some(server) = stun::resolve_ipv4_addr(host, port).await {
             if let Some(mapped) = stun_probe_udp(sock, server, Duration::from_millis(650)).await {
+                got_stun = true;
                 if seen.insert(mapped) {
                     out.push(mapped.to_string());
                 }
@@ -173,7 +193,7 @@ async fn gather_candidates(sock: &UdpSocket) -> Vec<String> {
         }
     }
 
-    out
+    (out, got_stun)
 }
 
 fn build_punch_packet(secret: &[u8; 32], kind: u8, role: Role, nonce: u64) -> [u8; PUNCH_FRAME_LEN] {
@@ -296,14 +316,13 @@ pub fn start_host_session(
                 return;
             };
             rt.block_on(async move {
-                let sock = match bind_physical_udp_socket().await {
-                    Ok(s) => Arc::new(s),
+                let (sock, candidates) = match bind_and_gather_candidates().await {
+                    Ok(pair) => pair,
                     Err(e) => {
                         let _ = offer_tx.send(Err(format!("bind UDP failed: {e}")));
                         return;
                     }
                 };
-                let candidates = gather_candidates(&sock).await;
                 let local_offer = LocalOffer {
                     candidates,
                     fingerprint,
@@ -367,14 +386,13 @@ pub fn start_source_session(
                 return;
             };
             rt.block_on(async move {
-                let sock = match bind_physical_udp_socket().await {
-                    Ok(s) => Arc::new(s),
+                let (sock, candidates) = match bind_and_gather_candidates().await {
+                    Ok(pair) => pair,
                     Err(e) => {
                         on_offer(Err(format!("bind UDP failed: {e}")));
                         return;
                     }
                 };
-                let candidates = gather_candidates(&sock).await;
                 on_offer(Ok(LocalOffer {
                     candidates,
                     fingerprint,
@@ -592,7 +610,14 @@ async fn run_p2p_session(
         Role::Source => ("assist-source", "assist-host"),
         Role::Host => ("assist-host", "assist-source"),
     };
-    if let Err(e) = quic::authenticate(
+    if cancelled.load(Ordering::Acquire) {
+        connection.close(0u32.into(), b"cancelled");
+        send_task.abort();
+        recv_task.abort();
+        on_ready(Err("cancelled".into()));
+        return;
+    }
+    let auth_fut = quic::authenticate(
         &connection,
         role,
         "assist-p2p",
@@ -601,9 +626,19 @@ async fn run_p2p_session(
         &host_fp,
         &secret,
         false,
-    )
-    .await
-    {
+    );
+    let auth_res = tokio::select! {
+        biased;
+        _ = &mut stop_rx => {
+            connection.close(0u32.into(), b"cancelled");
+            send_task.abort();
+            recv_task.abort();
+            on_ready(Err("cancelled".into()));
+            return;
+        }
+        res = auth_fut => res,
+    };
+    if let Err(e) = auth_res {
         connection.close(0u32.into(), b"auth_failed");
         send_task.abort();
         recv_task.abort();
@@ -758,5 +793,107 @@ mod tests {
 
         src_handle.stop();
         host_handle.stop();
+    }
+
+    #[test]
+    fn assist_p2p_cancels_promptly_during_quic_authenticate() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio rt");
+        rt.block_on(async {
+            let secret: [u8; 32] = rand::random();
+            let host_cert = quic::generate_ephemeral_cert().expect("host cert");
+            let host_fp = host_cert.fingerprint.clone();
+
+            let host_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind host"));
+            let host_addr = host_sock.local_addr().unwrap();
+            let src_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind src"));
+            let src_addr = src_sock.local_addr().unwrap();
+
+            // Fake host: completes UDP hole-punch ACK and QUIC handshake, then stalls without calling quic::authenticate.
+            let fake_host = tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let mut got_ping = false;
+                while !got_ping {
+                    let (n, from) = host_sock.recv_from(&mut buf).await.unwrap();
+                    if parse_punch_packet(&secret, &buf[..n], Role::Source).is_some() {
+                        let ack = build_punch_packet(&secret, KIND_ACK, Role::Host, 1);
+                        let _ = host_sock.send_to(&ack, from).await;
+                        got_ping = true;
+                    }
+                }
+                let (to_udp_tx, mut to_udp_rx) = mpsc::channel::<Vec<u8>>(64);
+                let (from_udp_tx, from_udp_rx) = mpsc::channel::<Vec<u8>>(64);
+                let quic_sock = quic::Socket::new(host_addr, src_addr, to_udp_tx, from_udp_rx);
+                let s_send = host_sock.clone();
+                let t_send = tokio::spawn(async move {
+                    while let Some(data) = to_udp_rx.recv().await {
+                        let _ = s_send.send_to(&data, src_addr).await;
+                    }
+                });
+                let s_recv = host_sock.clone();
+                let t_recv = tokio::spawn(async move {
+                    let mut rbuf = vec![0u8; 65536];
+                    while let Ok((n, from)) = s_recv.recv_from(&mut rbuf).await {
+                        if from == src_addr {
+                            if n == PUNCH_FRAME_LEN && &rbuf[..8] == PUNCH_MAGIC {
+                                continue;
+                            }
+                            if from_udp_tx.send(rbuf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                let (_ep, conn) = quic::accept(quic_sock, host_cert, Duration::from_secs(30))
+                    .await
+                    .expect("host quic accept");
+                // Hold the connection open until peer closes it (never calling quic::authenticate).
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                t_send.abort();
+                t_recv.abort();
+            });
+
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_worker = cancelled.clone();
+            let (ready_tx, ready_rx) = oneshot::channel();
+
+            let src_task = tokio::spawn(run_p2p_session(
+                Role::Source,
+                src_sock,
+                secret,
+                vec![host_addr.to_string()],
+                host_fp,
+                None,
+                0,
+                cancel_worker,
+                stop_rx,
+                move |res| {
+                    let _ = ready_tx.send(res);
+                },
+            ));
+
+            // Allow UDP punch + QUIC handshake to complete so source enters quic::authenticate.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let cancel_at = Instant::now();
+            cancelled.store(true, Ordering::Release);
+            let _ = stop_tx.send(());
+
+            let ready = tokio::time::timeout(Duration::from_secs(3), ready_rx)
+                .await
+                .expect("cancel must not wait for 30s QUIC idle timeout")
+                .expect("ready channel");
+            let elapsed = cancel_at.elapsed();
+            assert_eq!(ready.unwrap_err(), "cancelled");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "expected prompt cancellation, took {elapsed:?}"
+            );
+
+            let _ = tokio::time::timeout(Duration::from_secs(2), src_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), fake_host).await;
+        });
     }
 }

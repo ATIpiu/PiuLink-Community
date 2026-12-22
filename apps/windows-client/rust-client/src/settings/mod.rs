@@ -45,6 +45,7 @@ pub(crate) use host_config::{
     record_event_detail, save_host_engine_config,
     save_local_file_inbox, upload_diagnostics, HostEngineConfig, PreparedUpdate, UpdateRelease,
 };
+pub(crate) use local_direct::ensure_client_autostart_on_launch;
 pub(crate) use profile::edit_profile;
 pub(crate) use routes::edit_routes;
 pub(crate) use skill_export::{export_skill_zip, pick_skill_save_path};

@@ -86,9 +86,9 @@ jobs:
         with:
           name: piulink-macos-unsigned
           path: ${{ runner.temp }}/piulink-mac/*-unsigned.zip
-          if-no-files-found: error
+          if-no-files-found: ${{ failure() && 'warn' || 'error' }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: piulink-macos-dmg
           path: ${{ runner.temp }}/piulink-mac/*-unsigned.dmg
-          if-no-files-found: error
+          if-no-files-found: ${{ failure() && 'warn' || 'error' }}

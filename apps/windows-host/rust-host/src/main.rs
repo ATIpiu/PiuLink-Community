@@ -17,11 +17,15 @@ use piulink_host_core::file_transfer::{
 };
 use piulink_host_core::invite_bridge::PreloginInviteBridge;
 use piulink_host_core::local_access::{
-    autostart_command_line, set_windows_autostart, HostRuntimeState, LocalAccessClient,
-    LocalAccessServer, WireRequest, AUTOSTART_VALUE_NAME, DEFAULT_PIPE_NAME,
+    autostart_command_line, clear_legacy_windows_autostart, query_windows_autostart_raw,
+    set_windows_autostart, HostRuntimeState, LocalAccessClient, LocalAccessServer, WireRequest,
+    AUTOSTART_VALUE_NAME, DEFAULT_PIPE_NAME,
 };
 use piulink_host_core::recovery::DisplayRecoveryJournal;
-use piulink_host_core::service_control::{guardian_check, start_service, stop_service, RUST_STREAM_SERVICE_NAME};
+use piulink_host_core::service_control::{
+    ensure_failure_recovery, guardian_check, set_service_start_type, start_service, stop_service,
+    RUST_STREAM_SERVICE_NAME,
+};
 use piulink_host_core::shared_text;
 use piulink_host_core::ssh::{default_authorized_keys_path, default_sshd_config_path, SshManager};
 use piulink_host_core::tls_identity::HostTlsIdentity;
@@ -581,9 +585,21 @@ fn run() -> Result<()> {
     runtime.allow_registry_autostart = real_host_mode;
     if real_host_mode && runtime.preferences.auto_start {
         let startup_cmd = autostart_command_line();
-        if let Err(err) = set_windows_autostart(AUTOSTART_VALUE_NAME, true, &startup_cmd) {
-            eprintln!("PiuLink Host: failed to ensure Windows startup entry: {err}");
+        // Only register or repair the HKCU Run entry when absent or pointing elsewhere,
+        // so we don't silently override an explicit Task Manager StartupApproved disable
+        // on every background launch (explicitly toggling autoStart in UI clears it).
+        let needs_register = match query_windows_autostart_raw(AUTOSTART_VALUE_NAME) {
+            Ok(Some(existing)) => !existing.eq_ignore_ascii_case(&startup_cmd),
+            _ => true,
+        };
+        if needs_register {
+            if let Err(err) = set_windows_autostart(AUTOSTART_VALUE_NAME, true, &startup_cmd) {
+                eprintln!("PiuLink Host: failed to ensure Windows startup entry: {err}");
+            }
         }
+        clear_legacy_windows_autostart();
+        let _ = set_service_start_type(RUST_STREAM_SERVICE_NAME, true);
+        let _ = ensure_failure_recovery(RUST_STREAM_SERVICE_NAME);
         if let Err(err) = start_service(RUST_STREAM_SERVICE_NAME) {
             eprintln!("PiuLink Host: failed to auto-start streaming service: {err}");
         }
@@ -919,33 +935,53 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
     if let Some(id) = &tls_identity {
         companion_ctx = companion_ctx.with_tls_identity(id);
     }
-    let companion = {
+    let (companion, saw_addr_in_use) = {
         let mut bound = None;
+        let mut addr_in_use = false;
         for attempt in 0..6 {
             match DisplayCompanionServer::start_with_context(bind_addr, companion_ctx.clone()) {
                 Ok(server) => {
                     bound = Some(server);
                     break;
                 }
-                Err(err) if attempt < 5 => {
-                    eprintln!(
-                        "[piulink-host] companion bind on {bind_addr} failed (attempt {}/6): {err}; retrying...",
-                        attempt + 1
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
                 Err(err) => {
-                    eprintln!(
-                        "[piulink-host] WARN: companion bind on {bind_addr} failed after 6 attempts: {err}; companion server disabled"
-                    );
+                    if err.chain().any(|cause| {
+                        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+                            io_err.kind() == std::io::ErrorKind::AddrInUse
+                                || io_err.raw_os_error() == Some(10048)
+                        })
+                    }) {
+                        addr_in_use = true;
+                    }
+                    if attempt < 5 {
+                        eprintln!(
+                            "[piulink-host] companion bind on {bind_addr} failed (attempt {}/6): {err}; retrying...",
+                            attempt + 1
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    } else {
+                        eprintln!(
+                            "[piulink-host] WARN: companion bind on {bind_addr} failed after 6 attempts: {err}; companion server disabled"
+                        );
+                    }
                 }
             }
         }
-        bound
+        (bound, addr_in_use)
     };
-    let companion = companion.ok_or_else(|| {
-        anyhow::anyhow!("prelogin companion listener failed to bind {bind_addr}")
-    })?;
+    let companion = match companion {
+        Some(server) => server,
+        None if saw_addr_in_use => {
+            return Err(anyhow::Error::new(AlreadyRunningError(format!(
+                "prelogin companion listener port {bind_addr} is already in use by another PiuLink.Host instance"
+            ))));
+        }
+        None => {
+            return Err(anyhow::anyhow!(
+                "prelogin companion listener failed to bind {bind_addr}"
+            ));
+        }
+    };
 
     let direct_exe = std::env::current_exe()
         .ok()

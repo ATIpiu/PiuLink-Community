@@ -124,7 +124,7 @@ pub(crate) fn physical(name: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn windows_description_is_virtual(desc: &str) -> bool {
+fn windows_description_is_vpn_or_local_virtual(desc: &str) -> bool {
     let desc = desc.to_ascii_lowercase();
     [
         "wintun",
@@ -136,10 +136,6 @@ fn windows_description_is_virtual(desc: &str) -> bool {
         "tailscale",
         "radmin",
         "hamachi",
-        "virtual",
-        "hyper-v",
-        "vmware",
-        "virtualbox",
         "wi-fi direct",
         "bluetooth",
         "npcap",
@@ -154,6 +150,19 @@ fn windows_description_is_virtual(desc: &str) -> bool {
     ]
     .iter()
     .any(|kw| desc.contains(kw))
+}
+
+#[cfg(any(windows, test))]
+fn windows_description_is_vm_virtual(desc: &str) -> bool {
+    let desc = desc.to_ascii_lowercase();
+    ["virtual", "hyper-v", "vmware", "virtualbox", "virtio"]
+        .iter()
+        .any(|kw| desc.contains(kw))
+}
+
+#[cfg(any(windows, test))]
+fn windows_description_is_virtual(desc: &str) -> bool {
+    windows_description_is_vpn_or_local_virtual(desc) || windows_description_is_vm_virtual(desc)
 }
 
 pub(crate) const UDP_RECV_NETWORK_DOWN_BACKOFF: Duration = Duration::from_millis(15);
@@ -463,10 +472,12 @@ fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
     };
 
     let mut primary_v4: Vec<(u32, V4IfaceAddr)> = Vec::new();
+    let mut vm_fallback_v4: Vec<(u32, V4IfaceAddr)> = Vec::new();
     let mut secondary_v4: Vec<(u32, V4IfaceAddr)> = Vec::new();
     let mut seen_v4 = HashSet::new();
 
     let mut primary_v6: Vec<(u32, V6IfaceAddr)> = Vec::new();
+    let mut vm_fallback_v6: Vec<(u32, V6IfaceAddr)> = Vec::new();
     let mut secondary_v6: Vec<(u32, V6IfaceAddr)> = Vec::new();
     let mut seen_v6 = HashSet::new();
 
@@ -481,11 +492,15 @@ fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
             let name = unsafe { decode_wide_cstr(entry.FriendlyName) };
             let desc = unsafe { decode_wide_cstr(entry.Description) };
             let is_wsl = name.to_ascii_lowercase().starts_with("vethernet (wsl");
+            let has_gateway = !entry.FirstGatewayAddress.is_null();
+            let is_vm_gateway = !is_wsl
+                && has_gateway
+                && !windows_description_is_vpn_or_local_virtual(&desc)
+                && windows_description_is_vm_virtual(&desc);
             if !name.is_empty()
                 && physical(&name)
-                && (is_wsl || !windows_description_is_virtual(&desc))
+                && (is_wsl || !windows_description_is_virtual(&desc) || is_vm_gateway)
             {
-                let has_gateway = !entry.FirstGatewayAddress.is_null();
                 let is_secondary = is_wsl || !has_gateway;
                 let v4_metric = entry.Ipv4Metric;
                 let v6_metric = entry.Ipv6Metric;
@@ -518,7 +533,9 @@ fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
                                     if_index: v4_if_index,
                                     netmask,
                                 };
-                                if is_secondary {
+                                if is_vm_gateway {
+                                    vm_fallback_v4.push((v4_metric, item));
+                                } else if is_secondary {
                                     secondary_v4.push((v4_metric, item));
                                 } else {
                                     primary_v4.push((v4_metric, item));
@@ -536,7 +553,9 @@ fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
                                     ip,
                                     if_index: v6_if_index,
                                 };
-                                if is_secondary {
+                                if is_vm_gateway {
+                                    vm_fallback_v6.push((v6_metric, item));
+                                } else if is_secondary {
                                     secondary_v6.push((v6_metric, item));
                                 } else {
                                     primary_v6.push((v6_metric, item));
@@ -549,6 +568,15 @@ fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
             }
         }
         adapter = entry.Next;
+    }
+
+    // On Cloud PCs / VMs (VirtIO, VMware, Hyper-V, VirtualBox) where no bare-metal gateway
+    // NIC exists, promote default-gateway VM adapters ahead of secondary/WSL adapters.
+    if primary_v4.is_empty() && !vm_fallback_v4.is_empty() {
+        primary_v4 = vm_fallback_v4;
+    }
+    if primary_v6.is_empty() && !vm_fallback_v6.is_empty() {
+        primary_v6 = vm_fallback_v6;
     }
 
     primary_v4.sort_by_key(|(metric, _)| *metric);

@@ -339,7 +339,11 @@ public final class MonitorSelection {
             // On first connect without an explicit per-host override, match the Host's default
             // physical resolution and refresh rate so the stream doesn't downscale or show "—".
             if (display.width > 0 && display.height > 0) {
-                int hostFps = display.refreshRate > 0 ? Math.min(display.refreshRate, 120) : fps;
+                boolean hasExplicitGlobalFps = android.preference.PreferenceManager
+                        .getDefaultSharedPreferences(activity).contains("list_fps");
+                int hostFps = hasExplicitGlobalFps
+                        ? prefs.fps
+                        : (display.refreshRate > 0 ? Math.min(display.refreshRate, 120) : fps);
                 if (savedFpsRevision != null && revision.equals(savedFpsRevision) && saved.contains(key + "fps")) {
                     hostFps = fps;
                 }

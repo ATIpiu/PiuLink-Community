@@ -34,16 +34,14 @@ Both `piulink.exe` (Client) and `piulink-host.exe` (Host) embed this exact `SKIL
    - `1`: Operation or execution failure
    - `2`: Service/network self-check failed (`check`, `doctor`, `probe`), or upload paused pending explicit user confirmation
    - `64`: Invalid arguments
-2. **ERROR/WARN First — Never Dump Full Raw Logs**:
-   - **NEVER** ask the user to copy-paste an entire raw log file, and **NEVER** paste unfiltered full logs into reports or chat replies.
-   - Always inspect structured state fields first (`status`, `check`, `doctor`, `tunnel`, `stream-stats`) and filter local or uploaded logs to **ERROR / WARN / failure events** (`error`, `warning`, `*_failed`, `connect.*`, `crash.*`) plus key environment/state fields.
-   - If the user is on a mobile/secondary device or non-CLI platform, ask them to click **「上传诊断日志」 (Upload Diagnostic Logs)** in PiuLink settings and share only the **20-character `receipt` ID** instead of copying raw logs.
+2. **ERROR/WARN First — Keep Outputs Compact**:
+   - Focus directly on structured state fields (`status`, `check`, `doctor`, `tunnel`, `stream-stats`) and filter local or uploaded logs to **ERROR / WARN / failure events** (`error`, `warning`, `*_failed`, `connect.*`, `crash.*`) plus key environment/state fields.
+   - For mobile/secondary devices or non-CLI platforms, guide the user to click **「上传诊断日志」 (Upload Diagnostic Logs)** in PiuLink settings and share the **20-character `receipt` ID**.
 3. **Multi-Endpoint Cross-Check (多端联合诊断)**:
    - Streaming, pairing, P2P/tunnel, black-screen, and stutter issues often cannot be diagnosed from one machine alone (e.g., PC Host logs look normal while the mobile Client hits a TLS/NAT/timeout failure, or vice versa).
    - Whenever possible, correlate **both ends** (e.g., PC Host + Android/iOS/HarmonyOS/macOS/Windows Client) using local CLI probes and/or their uploaded 20-character `receipt` IDs.
 4. **Privacy First (Zero Secrets / Zero PII)**:
-   - NEVER pass saved hostnames, personal IP addresses, usernames, passwords, PINs, pairing keys, bearer tokens, or invite links into shared reports or unredacted upload descriptions.
-   - All `logs`, `diagnose`, and `upload-logs` payloads are strictly app-only metadata (`schema`, `platform`, `version`, coarse `[env: OS | Cores | Display/GPU]`, and allowlisted/scrubbed event codes).
+   - Keep shared reports and upload descriptions strictly to anonymized metadata (`schema`, `platform`, `version`, coarse `[env: OS | Cores | Display/GPU]`, and allowlisted/scrubbed event codes), keeping personal hostnames, IP addresses, usernames, passwords, PINs, pairing keys, bearer tokens, and invite links local.
 
 ## Locate Binaries
 
@@ -189,9 +187,9 @@ When troubleshooting connection, pairing, P2P/tunnel, or streaming failures:
 | Stuttering / frame drops / encode-decode errors | Hardware encoder/decoder fallback or bitrate/RTT spike | Run `piulink stream-stats --json` and `piulink-host stream-stats --json` |
 | Diagnostic log upload fails with `HTTP 400` (`invalid_payload: ...`) | Payload violates `POST /piulink/v1/diagnostics` schema: unknown top-level field, unsupported `platform` (e.g. older HarmonyOS/client build), non-whitelisted `events[].code`, `reason`/`symbol` on disallowed event codes in older builds, `description > 500` runes, or UTF-8 body `> 32768` bytes (`> 16384` bytes on legacy collectors) | Run `upload-logs --dry-run --json` to inspect the exact payload and read the server's `invalid_payload: ...` detail; ensure no unknown top-level fields, keep `description` concise (`<= 500` chars), and update older clients/collectors to a fixed release |
 
-## Step 4 — Mandatory Privacy-First Upload Protocol
+## Step 4 — Privacy-First Two-Phase Upload Protocol
 
-Never trigger an upload silently. Always use the two-phase stateless protocol:
+Always follow the transparent two-phase stateless protocol:
 
 1. **Dry-Run Preview (100% Stateless, Zero Network Traffic)**:
    ```powershell
@@ -210,9 +208,8 @@ Never trigger an upload silently. Always use the two-phase stateless protocol:
      - Allowed event fields: `time` (Unix seconds), `code` (allowlisted event code), `level` (`debug|info|warning|error`), plus optional allowlisted metadata (`reason`, `symbol`, `value`, `port`, `status`, `elapsedMs`, `build`).
    - Confirm no personal IPs, usernames, hostnames, keys, or invite links remain (strings matching those are automatically scrubbed to `[ip]`, `[path]`, `[url]`, `[redacted]`).
    - Show the user the exact `payload` summary (highlighting ERROR/WARN counts and key event codes rather than dumping raw noise) and explicitly ask whether they approve uploading.
-3. **Upload Only After Explicit User Approval**:
-   - Do **not** pass `--yes` until the user explicitly confirms in chat.
-   - Once approved, execute:
+3. **Upload After Explicit User Approval**:
+   - Wait for explicit user confirmation in chat, then run with `--yes`:
      ```powershell
      & $client upload-logs --yes --json --description "<same brief symptom>"
      # or for Host:

@@ -1162,6 +1162,9 @@ public class StreamSettings extends ThemedActivity {
 
                     // Write the new bitrate value
                     resetBitrateToDefault(prefs, null, valueStr);
+                    if (!valueStr.equals(((ListPreference) preference).getValue())) {
+                        PreferenceConfiguration.noteDisplaySettingsChanged(getActivity());
+                    }
 
                     // Allow the original preference change to take place
                     return true;

@@ -612,7 +612,17 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                         }
                     }
                     div { style: "display: inline-flex; gap: 6px; margin-left: auto;",
-                        if !svc_not_installed && host.display_ready {
+                        if !host.display_ready && !host.vdd_installed {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary v6-sm",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    spawn_host_action(state, "wingetVdd", "虚拟屏驱动安装完成");
+                                },
+                                "一键安装 VDD"
+                            }
+                        } else if !svc_not_installed && host.display_ready {
                             if svc_running_port_down {
                                 button {
                                     r#type: "button",

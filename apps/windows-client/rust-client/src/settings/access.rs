@@ -471,11 +471,11 @@ fn decode(response: &[u8]) -> Result<State, String> {
     if state.host_port != 0 && !(1024..=65514).contains(&state.host_port) {
         return Err("本机接收组件返回的端口无效。".into());
     }
-    let stream_service_running = state.stream_service_running.unwrap_or(state.ready);
     let stream_port_listening = state.stream_port_listening.unwrap_or(state.ready);
+    let stream_service_running = state.stream_service_running.unwrap_or(state.ready);
     let service_stopped = state.service_stopped
         || matches!(state.stream_service_state.as_deref(), Some("Stopped"))
-        || (!stream_service_running
+        || (state.stream_service_running == Some(false)
             && !matches!(
                 state.stream_service_state.as_deref(),
                 Some("StartPending" | "NotInstalled")

@@ -20,6 +20,73 @@ fn windows_autostart_hkcu_round_trip_cleans_up() {
 }
 
 #[test]
+fn startup_approved_disabled_detection_and_recovery() {
+    assert!(!is_startup_approved_disabled(&[]));
+    assert!(!is_startup_approved_disabled(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!is_startup_approved_disabled(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(is_startup_approved_disabled(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(is_startup_approved_disabled(&[0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+
+    // End-to-end HKCU StartupApproved\Run override test with automatic cleanup.
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_BINARY, REG_OPTION_NON_VOLATILE,
+    };
+    let test_val = format!("PiuLinkApprovedTest_{}", Uuid::new_v4().simple());
+    set_windows_autostart(&test_val, true, r#""C:\PiuLink\PiuLink.Client.Rust.exe" --silent"#)
+        .unwrap();
+    assert!(query_windows_autostart(&test_val).unwrap());
+
+    // Simulate Task Manager disabling the Run entry via StartupApproved\Run.
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_w: Vec<u16> = test_val.encode_utf16().chain(std::iter::once(0)).collect();
+    let disabled_blob: [u8; 12] = [0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null_mut(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, ERROR_SUCCESS);
+    let set_rc = unsafe {
+        RegSetValueExW(
+            hkey,
+            val_w.as_ptr(),
+            0,
+            REG_BINARY,
+            disabled_blob.as_ptr(),
+            disabled_blob.len() as u32,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    assert_eq!(set_rc, ERROR_SUCCESS);
+
+    // Query must now report disabled despite the HKCU\...\Run value still existing.
+    assert!(!query_windows_autostart(&test_val).unwrap());
+
+    // Re-enabling via set_windows_autostart must clear the StartupApproved\Run block.
+    set_windows_autostart(&test_val, true, r#""C:\PiuLink\PiuLink.Client.Rust.exe" --silent"#)
+        .unwrap();
+    assert!(query_windows_autostart(&test_val).unwrap());
+
+    // Clean up both Run and StartupApproved\Run.
+    set_windows_autostart(&test_val, false, "").unwrap();
+    assert!(!query_windows_autostart(&test_val).unwrap());
+}
+
+#[test]
 fn local_access_password_policy_only_blocks_public_invite_and_trusted_devices_without_password() {
     let dir = std::env::temp_dir().join(format!("piulink-la-policy-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -210,5 +277,48 @@ fn open_file_name_buffer_parses_single_and_multi_selection_and_static_low_hz_per
     req.pref_value = Some(true);
     assert!(rt.handle_request(req).error.is_none());
     assert!(cfg.load_preferences().static_low_hz);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_access_server_returns_promptly_on_external_shutdown_without_workers() {
+    let dir = std::env::temp_dir().join(format!("piulink-la-pipe-stop-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = HostConfig::new(dir.clone());
+    let auth = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+    let rec = DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(std::sync::Mutex::new(HostRuntimeState::new(
+        cfg,
+        auth,
+        rec,
+        stop.clone(),
+    )));
+
+    let pipe_name = format!("PiuLink.Host.StopTest.{}", Uuid::new_v4().simple());
+    let server = LocalAccessServer::new(&pipe_name, state);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let res = server.serve_blocking();
+        let _ = done_tx.send(res);
+    });
+
+    // Give serve_blocking time to enter overlapped ConnectNamedPipe with zero clients/workers.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    // Verify a normal request round-trip over overlapped pipe works before shutdown.
+    let status_reply = LocalAccessClient::send(&pipe_name, &WireRequest::simple("status"), 2000)
+        .expect("status request should succeed over overlapped named pipe");
+    assert!(status_reply.error.is_none(), "{:?}", status_reply.error);
+
+    // Wait briefly so the accept loop is idle in ConnectNamedPipe again with no workers.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let res = done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("serve_blocking must return promptly when stop flag is set without workers");
+    assert!(res.is_ok(), "serve_blocking returned error: {res:?}");
+    handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

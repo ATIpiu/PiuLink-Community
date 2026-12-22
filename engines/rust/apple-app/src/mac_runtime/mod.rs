@@ -31,7 +31,8 @@ pub use paths::{
 };
 pub use persistence::{
     load_hosts_json, load_rendezvous_servers, read_host_audio_sink, read_host_port,
-    save_hosts_json, save_rendezvous_servers, write_host_audio_sink, write_host_port,
+    read_host_super_screen_isolate, save_hosts_json, save_rendezvous_servers,
+    write_host_audio_sink, write_host_port, write_host_super_screen_isolate,
 };
 pub use stream::AccessAuthOutcome;
 
@@ -121,6 +122,10 @@ impl MacRuntime {
             }
             if let Some(ref telem) = g.live_telemetry {
                 state.live_stream.telemetry = Some(telem.clone());
+            }
+            if let Some(isolate) = g.super_screen_isolate.take() {
+                state.host_settings.super_screen_isolate = isolate;
+                let _ = write_host_super_screen_isolate(&host_profile_dir(), isolate);
             }
             let refresh = g.ready && g.needs_device_refresh;
             g.needs_device_refresh = false;

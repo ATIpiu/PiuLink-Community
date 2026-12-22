@@ -58,8 +58,27 @@ public final class MobileSettingsOverview extends LinearLayout {
     private static final String[] QUICK_RES_VALUES = {"smart", "1920x1080", "2560x1440", "3840x2160"};
     private static final String[] QUICK_RES_LABELS = {"Smart", "1080p", "2K", "4K"};
     private static final String[] QUICK_FPS_VALUES = {"30", "60", "90", "120"};
+    private static final String[] ALL_FPS_VALUES = {"30", "45", "60", "90", "120", "144", "165", "240"};
     private static final String[] AUDIO_CHANNEL_VALUES = {"2", "51", "71"};
     private static final String[] AUDIO_CHANNEL_LABELS = {"2.0", "5.1", "7.1"};
+
+    private static final class SwitchRowBinding {
+        final View row;
+        final CheckBox toggle;
+        final int titleRes;
+        final String prefKey;
+        final boolean defaultVal;
+
+        SwitchRowBinding(View row, CheckBox toggle, int titleRes, String prefKey, boolean defaultVal) {
+            this.row = row;
+            this.toggle = toggle;
+            this.titleRes = titleRes;
+            this.prefKey = prefKey;
+            this.defaultVal = defaultVal;
+        }
+    }
+
+    private final java.util.List<SwitchRowBinding> switchBindings = new java.util.ArrayList<>();
 
     private final Activity activity;
     private final LinearLayout filterBarWrap;
@@ -90,6 +109,7 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final HorizontalScrollView resScroll;
     private final LinearLayout fpsWrap;
     private final TextView fpsLabel;
+    private final HorizontalScrollView fpsScroll;
     private final LinearLayout fpsTrack;
     private final TextView bitrate, resChip, fpsChip;
     private boolean updatingSlider;
@@ -227,6 +247,7 @@ public final class MobileSettingsOverview extends LinearLayout {
                     ed.putString("list_resolution", val);
                 }
                 ed.apply();
+                PreferenceConfiguration.noteDisplaySettingsChanged(activity);
                 refresh(true);
             });
             resTrack.addView(chip, new LayoutParams(-2, -2));
@@ -250,6 +271,8 @@ public final class MobileSettingsOverview extends LinearLayout {
         fpsLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         fpsLabel.setText(R.string.settings_quick_fps);
         fpsWrap.addView(fpsLabel, new LayoutParams(0, -2, 1));
+        fpsScroll = new HorizontalScrollView(activity);
+        fpsScroll.setHorizontalScrollBarEnabled(false);
         fpsTrack = createSegmentTrack();
         for (int i = 0; i < QUICK_FPS_VALUES.length; i++) {
             final String fpsVal = QUICK_FPS_VALUES[i];
@@ -257,6 +280,7 @@ public final class MobileSettingsOverview extends LinearLayout {
             chip.setOnClickListener(v -> {
                 PreferenceManager.getDefaultSharedPreferences(activity).edit()
                         .putString("list_fps", fpsVal).apply();
+                PreferenceConfiguration.noteDisplaySettingsChanged(activity);
                 refresh(true);
             });
             fpsTrack.addView(chip, new LayoutParams(-2, -2));
@@ -264,10 +288,15 @@ public final class MobileSettingsOverview extends LinearLayout {
         }
         Button fpsMore = createSegmentButton(activity.getString(R.string.settings_quick_more));
         fpsMore.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
-        fpsMore.setOnClickListener(v -> open.accept(0));
+        fpsMore.setOnClickListener(v -> showCustomFpsDialog());
         fpsTrack.addView(fpsMore, new LayoutParams(-2, -2));
-        fpsWrap.addView(fpsTrack, new LayoutParams(-2, -2));
+        fpsScroll.addView(fpsTrack);
+        fpsWrap.addView(fpsScroll, new LayoutParams(-2, -2));
         studioCard.addView(fpsWrap, new LayoutParams(-1, -2));
+        TextView displayScopeHint = label(12f, R.color.piulink_text_secondary);
+        displayScopeHint.setText(R.string.settings_quick_display_scope_hint);
+        displayScopeHint.setPaddingRelative(dp(16), 0, dp(16), dp(10));
+        studioCard.addView(displayScopeHint, new LayoutParams(-1, -2));
         addDivider(studioCard);
 
         // Inline Auto Bitrate switch + Glacier Bitrate Slider (matches master_4 & master_5)
@@ -615,6 +644,13 @@ public final class MobileSettingsOverview extends LinearLayout {
         pipRow.setContentDescription(activity.getString(R.string.settings_row_pip) + " · "
                 + activity.getString(pipOn ? R.string.settings_on_state : R.string.settings_off_state));
 
+        for (SwitchRowBinding binding : switchBindings) {
+            boolean checked = readSwitchValue(store, binding.prefKey, binding.defaultVal);
+            binding.toggle.setChecked(checked);
+            binding.row.setContentDescription(activity.getString(binding.titleRes) + " · "
+                    + activity.getString(checked ? R.string.settings_on_state : R.string.settings_off_state));
+        }
+
         if (autoUnlockValue != null) {
             autoUnlockValue.setText(AutoUnlockDialog.shortSummary(activity));
         }
@@ -873,12 +909,16 @@ public final class MobileSettingsOverview extends LinearLayout {
 
         line.setOnClickListener(v -> {
             SharedPreferences store = PreferenceManager.getDefaultSharedPreferences(activity);
-            boolean next = !store.getBoolean(prefKey, defaultVal);
+            boolean next = !readSwitchValue(store, prefKey, defaultVal);
             store.edit().putBoolean(prefKey, next).apply();
+            if ("checkbox_smart_display".equals(prefKey)) {
+                PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+            }
             refresh(true);
         });
 
         card.addView(line, new LayoutParams(-1, -2));
+        switchBindings.add(new SwitchRowBinding(line, toggle, titleRes, prefKey, defaultVal));
         if (rowOut != null) {
             rowOut[0] = line;
         }
@@ -886,6 +926,13 @@ public final class MobileSettingsOverview extends LinearLayout {
             addDivider(card);
         }
         return toggle;
+    }
+
+    private static boolean readSwitchValue(SharedPreferences store, String prefKey, boolean defaultVal) {
+        if (StreamLayout.BAR.equals(prefKey)) {
+            return StreamLayout.barEnabled(store);
+        }
+        return store.getBoolean(prefKey, defaultVal);
     }
 
     private void applyRippleForeground(View view) {
@@ -949,7 +996,7 @@ public final class MobileSettingsOverview extends LinearLayout {
             boolean wantFpsStacked = colWidth < dp(350);
             if (wantFpsStacked != fpsStacked) {
                 fpsStacked = wantFpsStacked;
-                applyInlineRowOrientation(fpsWrap, fpsLabel, fpsTrack, fpsStacked);
+                applyInlineRowOrientation(fpsWrap, fpsLabel, fpsScroll, fpsStacked);
             }
         }
         super.onMeasure(width, height);
@@ -1032,8 +1079,32 @@ public final class MobileSettingsOverview extends LinearLayout {
                             .putBoolean("checkbox_smart_display", false)
                             .putString("list_resolution", candidate)
                             .apply();
+                    PreferenceConfiguration.noteDisplaySettingsChanged(activity);
                     refresh(true);
                 })
+                .show();
+    }
+
+    private void showCustomFpsDialog() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+        String cur = prefs.getString("list_fps", "60");
+        CharSequence[] labels = new CharSequence[ALL_FPS_VALUES.length];
+        int checked = -1;
+        for (int i = 0; i < ALL_FPS_VALUES.length; i++) {
+            labels[i] = ALL_FPS_VALUES[i] + " FPS";
+            if (ALL_FPS_VALUES[i].equals(cur)) {
+                checked = i;
+            }
+        }
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle(R.string.settings_custom_fps_title)
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    prefs.edit().putString("list_fps", ALL_FPS_VALUES[which]).apply();
+                    PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+                    refresh(true);
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
                 .show();
     }
 

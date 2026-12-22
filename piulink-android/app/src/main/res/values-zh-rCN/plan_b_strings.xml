@@ -80,4 +80,6 @@
     <string name="stream_osc_mode_resize">已进入手柄缩放模式：拖动调整大小，点左上角齿轮保存退出</string>
     <string name="stream_osc_mode_saved">已保存虚拟手柄位置</string>
     <string name="stream_osc_layout_reset">已重置虚拟手柄默认位置</string>
+    <string name="settings_quick_display_scope_hint">此处为全局默认分辨率与帧率；串流内「屏幕设置」可按电脑单独记忆覆盖。</string>
+    <string name="settings_custom_fps_title">选择帧率</string>
 </resources>

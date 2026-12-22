@@ -120,6 +120,23 @@ impl MacRuntime {
         Ok(())
     }
 
+    pub fn set_super_screen_isolate(&self, enabled: bool) -> Result<bool, String> {
+        let json_str = self.send_ipc("Super screen isolate reply ", |id| {
+            format!("super-screen-isolate {id} {}", if enabled { "true" } else { "false" })
+        })?;
+        let val: Value = serde_json::from_str(&json_str)
+            .map_err(|e| format!("解析超级屏隔离响应失败：{e}"))?;
+        if val.get("ok").and_then(Value::as_bool) == Some(false) {
+            let err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("主机未接受超级屏隔离设置。")
+                .to_owned();
+            return Err(err);
+        }
+        Ok(val.get("enabled").and_then(Value::as_bool).unwrap_or(enabled))
+    }
+
     fn apply_virtual_displays_reply(
         json_str: &str,
         state: &mut AppleAppState,

@@ -618,6 +618,7 @@
     <string name="gamepad_mode_host">使用主机设置</string>
     <string name="gamepad_mode_auto">按连接的手柄自动选择</string>
     <string name="gamepad_mode_unavailable">主机未提供请求的手柄模式。本次使用主机设置。</string>
+    <string name="gamepad_host_driver_missing">电脑端未检测到虚拟手柄驱动（ViGEmBus）或已关闭手柄输入，请在电脑端 PiuLink 主机安装 ViGEmBus 驱动后重连。</string>
     <string name="mic_checking_host">正在检查主机麦克风…</string>
     <string name="microphone_backend_title">主机麦克风后端</string>
     <string name="microphone_backend_summary">使用主机默认配置，或仅将声音发送到指定的虚拟麦克风后端。</string>

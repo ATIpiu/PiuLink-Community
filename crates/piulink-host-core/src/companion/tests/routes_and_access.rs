@@ -1269,3 +1269,142 @@ fn session_enable_ok_false_returns_409_without_marking_exclusive() {
     server.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn session_enable_and_capture_reject_unknown_key_consistently_with_disable() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-target-consistency-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+        .unwrap();
+
+    let recovery = crate::recovery::DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let displays_state = Arc::new(Mutex::new(vec![
+        make_test_physical_display(0, "phys-1", "Monitor 1", r"\\.\DISPLAY1", 0, true),
+        make_test_physical_display(1, "phys-2", "Monitor 2", r"\\.\DISPLAY2", 1920, false),
+    ]));
+    let activated = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let enum_state = displays_state.clone();
+    let act_log = activated.clone();
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth.clone())
+        .with_tls_identity(&host_id)
+        .with_recovery(recovery)
+        .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+        .with_exclusive_display_activator(move |win_name, _| {
+            act_log.lock().unwrap().push(win_name.to_string());
+            Ok(true)
+        });
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+    let sid = "88888888-8888-4888-8888-888888888881";
+    let unknown_key = "f".repeat(64);
+
+    for action in ["enable", "disable", "capture"] {
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": action,
+                "key": unknown_key
+            })),
+        );
+        assert_eq!(st, 409, "action={action} resp={j}");
+        assert_eq!(j["error"], "output_unavailable", "action={action} resp={j}");
+    }
+    assert!(
+        activated.lock().unwrap().is_empty(),
+        "enable with unknown key must not fall back to active_display"
+    );
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_enable_and_disable_use_unified_display_recovery_snapshot_failed_code() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-snap-err-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Point recovery journal path at an existing directory so saving the snapshot fails deterministically.
+    let unwritable_journal_dir = dir.join("recovery-as-dir");
+    std::fs::create_dir_all(&unwritable_journal_dir).unwrap();
+
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+        .unwrap();
+
+    let recovery = crate::recovery::DisplayRecoveryJournal::new(unwritable_journal_dir);
+    let key1 = capture_key_hex(r"\\.\DISPLAY1");
+    let key2 = capture_key_hex(r"\\.\DISPLAY2");
+    let displays_state = Arc::new(Mutex::new(vec![
+        make_test_physical_display(0, "phys-1", "Monitor 1", r"\\.\DISPLAY1", 0, true),
+        make_test_physical_display(1, "phys-2", "Monitor 2", r"\\.\DISPLAY2", 1920, false),
+    ]));
+
+    let enum_state = displays_state.clone();
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth.clone())
+        .with_tls_identity(&host_id)
+        .with_recovery(recovery)
+        .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+        .with_exclusive_display_activator(|_, _| Ok(true))
+        .with_display_disabler(|_| Ok(true));
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+    let sid = "88888888-8888-4888-8888-888888888882";
+
+    let (st_en, j_en) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "enable",
+            "key": key1
+        })),
+    );
+    assert_eq!(st_en, 503, "{j_en}");
+    assert_eq!(j_en["error"], "display_recovery_snapshot_failed");
+
+    let (st_dis, j_dis) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "disable",
+            "key": key2
+        })),
+    );
+    assert_eq!(st_dis, 503, "{j_dis}");
+    assert_eq!(j_dis["error"], "display_recovery_snapshot_failed");
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

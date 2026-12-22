@@ -670,6 +670,20 @@ struct Collector {
     state: Mutex<CollectorState>,
     slots: Arc<Semaphore>,
     read_tokens: Vec<String>,
+    trusted_proxies: HashSet<IpAddr>,
+}
+
+fn load_trusted_proxies_from_env() -> HashSet<IpAddr> {
+    let mut proxies = HashSet::new();
+    if let Ok(raw) = std::env::var("PIULINK_DIAGNOSTICS_TRUSTED_PROXIES") {
+        for part in raw.split([',', ' ', '\t', '\n', '\r']) {
+            let trimmed = part.trim();
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                proxies.insert(ip);
+            }
+        }
+    }
+    proxies
 }
 
 fn load_read_tokens_from_env() -> Vec<String> {
@@ -749,6 +763,34 @@ impl Collector {
             }),
             slots: Arc::new(Semaphore::new(slots)),
             read_tokens,
+            trusted_proxies: HashSet::new(),
+        }
+    }
+
+    fn with_trusted_proxies(mut self, proxies: impl IntoIterator<Item = IpAddr>) -> Self {
+        self.trusted_proxies = proxies.into_iter().collect();
+        self
+    }
+
+    fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || self.trusted_proxies.contains(&ip),
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_loopback() || self.trusted_proxies.contains(&IpAddr::V4(v4))
+                    })
+                    || self.trusted_proxies.contains(&ip)
+            }
+        }
+    }
+
+    fn resolve_peer_ip(&self, req: &HttpRequest) -> Option<IpAddr> {
+        if self.is_trusted_proxy(req.remote_ip) {
+            req.header("x-piulink-peer")
+                .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+        } else {
+            Some(req.remote_ip)
         }
     }
 
@@ -928,10 +970,7 @@ impl Collector {
         if req.method != "POST" {
             return HttpResponse::empty(405);
         }
-        let Some(peer_raw) = req.header("x-piulink-peer") else {
-            return HttpResponse::bad_request("missing peer header");
-        };
-        let Ok(peer) = peer_raw.trim().parse::<IpAddr>() else {
+        let Some(peer) = self.resolve_peer_ip(req) else {
             return HttpResponse::bad_request("missing peer header");
         };
         if !self.admit(peer, SystemTime::now()) {
@@ -979,6 +1018,10 @@ impl Collector {
             return HttpResponse::empty(if path_only == ROUTE_PATH { 405 } else { 404 });
         }
         if !self.authorize_read(req.header("authorization")) {
+            let peer = self.resolve_peer_ip(req).unwrap_or(req.remote_ip);
+            if !self.admit(peer, SystemTime::now()) {
+                return HttpResponse::empty(429).with_header("Retry-After", "60");
+            }
             return HttpResponse::empty(401)
                 .with_header("WWW-Authenticate", r#"Bearer realm="piulink-diagnostics""#);
         }
@@ -1171,6 +1214,7 @@ struct HttpRequest {
     headers: HashMap<String, String>,
     body: Vec<u8>,
     body_too_large: bool,
+    remote_ip: IpAddr,
 }
 
 impl HttpRequest {
@@ -1253,7 +1297,7 @@ impl HttpResponse {
     }
 }
 
-fn read_http_request<R: Read>(stream: R) -> io::Result<Option<HttpRequest>> {
+fn read_http_request<R: Read>(stream: R, remote_ip: IpAddr) -> io::Result<Option<HttpRequest>> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     let n = reader.read_line(&mut request_line)?;
@@ -1333,6 +1377,7 @@ fn read_http_request<R: Read>(stream: R) -> io::Result<Option<HttpRequest>> {
         headers,
         body,
         body_too_large,
+        remote_ip,
     }))
 }
 
@@ -1353,11 +1398,14 @@ fn run_unix_daemon() {
         std::process::exit(1);
     }
     let listener = unsafe { UnixListener::from_raw_fd(3) };
-    let collector = Arc::new(Collector::new(
-        PathBuf::from(dir),
-        MAX_CONCURRENCY,
-        load_read_tokens_from_env(),
-    ));
+    let collector = Arc::new(
+        Collector::new(
+            PathBuf::from(dir),
+            MAX_CONCURRENCY,
+            load_read_tokens_from_env(),
+        )
+        .with_trusted_proxies(load_trusted_proxies_from_env()),
+    );
     if let Err(err) = collector.prune(SystemTime::now()) {
         eprintln!("initial prune failed: {err}");
         std::process::exit(1);
@@ -1382,7 +1430,7 @@ fn run_unix_daemon() {
             let Ok(mut write_half) = stream.try_clone() else {
                 return;
             };
-            match read_http_request(stream) {
+            match read_http_request(stream, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) {
                 Ok(Some(req)) => {
                     let resp = svc.handle_request(&req);
                     let _ = resp.write_to(&mut write_half);
@@ -1439,6 +1487,7 @@ mod tests {
             headers,
             body: body.as_bytes().to_vec(),
             body_too_large: body.len() > MAX_BODY,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         };
         let resp = c.handle_request(&req);
         (resp.status, String::from_utf8_lossy(&resp.body).into_owned())
@@ -1500,6 +1549,7 @@ mod tests {
             headers,
             body: Vec::new(),
             body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         };
         let resp = c.handle_request(&req);
         assert_eq!(resp.status, 200);
@@ -1554,6 +1604,7 @@ mod tests {
             headers,
             body: Vec::new(),
             body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         };
         let resp = c.handle_request(&req);
         assert_eq!(resp.status, 200);
@@ -1605,6 +1656,110 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.join(".upload-budget")).unwrap()).unwrap();
         assert_eq!(raw3["Today"], 1024);
         assert_eq!(raw3["ThisMonth"], 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untrusted_peer_ignores_spoofed_header_on_auth_failure_and_post() {
+        let dir = temp_dir("untrusted-peer");
+        let token = "secret-read-token-0123456789abcdef";
+        let c = Collector::new(dir.clone(), 2, vec![token.to_owned()]);
+        let attacker_ip: IpAddr = "198.51.100.20".parse().unwrap();
+        let victim_ip: IpAddr = "203.0.113.55".parse().unwrap();
+
+        // Attacker connects directly (non-loopback, not a trusted proxy) and rotates
+        // spoofed X-PiuLink-Peer headers on failing auth requests. All 6 failures must
+        // charge attacker_ip, so the 7th returns 429 and victim_ip stays unaffected.
+        for i in 0..7 {
+            let mut headers = HashMap::new();
+            let spoofed = if i == 0 {
+                victim_ip.to_string()
+            } else {
+                format!("203.0.113.{}", 60 + i)
+            };
+            headers.insert("x-piulink-peer".to_owned(), spoofed);
+            headers.insert("authorization".to_owned(), "Bearer wrong".to_owned());
+            let req = HttpRequest {
+                method: "GET".to_owned(),
+                target: ROUTE_PATH.to_owned(),
+                headers,
+                body: Vec::new(),
+                body_too_large: false,
+                remote_ip: attacker_ip,
+            };
+            let resp = c.handle_request(&req);
+            assert_eq!(resp.status, if i < 6 { 401 } else { 429 });
+        }
+
+        // Victim IP behind loopback proxy must NOT have been polluted by attacker's spoofed header.
+        let mut victim_headers = HashMap::new();
+        victim_headers.insert("x-piulink-peer".to_owned(), victim_ip.to_string());
+        victim_headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let victim_req = HttpRequest {
+            method: "POST".to_owned(),
+            target: ROUTE_PATH.to_owned(),
+            headers: victim_headers,
+            body: SAMPLE.as_bytes().to_vec(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        };
+        assert_eq!(c.handle_request(&victim_req).status, 201);
+
+        // Attacker POST directly without X-PiuLink-Peer is already rate-limited (429), not 400.
+        let mut post_headers = HashMap::new();
+        post_headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let attacker_post = HttpRequest {
+            method: "POST".to_owned(),
+            target: ROUTE_PATH.to_owned(),
+            headers: post_headers,
+            body: SAMPLE.as_bytes().to_vec(),
+            body_too_large: false,
+            remote_ip: attacker_ip,
+        };
+        assert_eq!(c.handle_request(&attacker_post).status, 429);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trusted_loopback_and_configured_proxy_honor_peer_header() {
+        let dir = temp_dir("trusted-proxy");
+        let token = "proxy-read-token-0123456789abcdef";
+        let proxy_ip: IpAddr = "10.0.0.2".parse().unwrap();
+        let c = Collector::new(dir.clone(), 2, vec![token.to_owned()])
+            .with_trusted_proxies([proxy_ip]);
+
+        // IPv6 loopback (::1) trusts X-PiuLink-Peer and isolates buckets per real client.
+        let client_a = "192.0.2.10";
+        let client_b = "192.0.2.11";
+        for i in 0..7 {
+            let mut headers = HashMap::new();
+            headers.insert("x-piulink-peer".to_owned(), client_a.to_owned());
+            let req = HttpRequest {
+                method: "GET".to_owned(),
+                target: ROUTE_PATH.to_owned(),
+                headers,
+                body: Vec::new(),
+                body_too_large: false,
+                remote_ip: IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            };
+            assert_eq!(c.handle_request(&req).status, if i < 6 { 401 } else { 429 });
+        }
+
+        // Configured trusted proxy honors X-PiuLink-Peer for client_b without colliding with client_a.
+        let mut headers = HashMap::new();
+        headers.insert("x-piulink-peer".to_owned(), client_b.to_owned());
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let req = HttpRequest {
+            method: "POST".to_owned(),
+            target: ROUTE_PATH.to_owned(),
+            headers,
+            body: SAMPLE.as_bytes().to_vec(),
+            body_too_large: false,
+            remote_ip: proxy_ip,
+        };
+        assert_eq!(c.handle_request(&req).status, 201);
 
         let _ = fs::remove_dir_all(&dir);
     }

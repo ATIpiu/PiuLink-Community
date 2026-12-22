@@ -1,7 +1,8 @@
 use super::runtime::HostRuntimeState;
 use super::shell::{
-    autostart_command_line, launch_shell_target, pick_files_to_send_dialog, set_windows_autostart,
-    supported_languages, AUTOSTART_VALUE_NAME,
+    autostart_command_line, clear_legacy_windows_autostart, launch_shell_target,
+    pick_files_to_send_dialog, set_windows_autostart, supported_languages, AUTOSTART_VALUE_NAME,
+    CLIENT_AUTOSTART_VALUE_NAME,
 };
 use super::wire::{
     RedactedFileTransferConfig, WireReply, WireRequest, MAX_APPROVAL_LABEL_UTF16,
@@ -207,13 +208,44 @@ impl HostRuntimeState {
                                     "Failed to update Windows startup entry: {err}"
                                 ));
                             }
+                            clear_legacy_windows_autostart();
+                            if !value {
+                                let _ = set_windows_autostart(CLIENT_AUTOSTART_VALUE_NAME, false, "");
+                            }
+                            if let Err(err) =
+                                crate::service_control::set_service_start_type_with_fallback(
+                                    crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                    value,
+                                )
+                            {
+                                eprintln!(
+                                    "[piulink-host] WARN: failed to update {} StartType(auto={value}): {err}",
+                                    crate::service_control::RUST_STREAM_SERVICE_NAME
+                                );
+                            }
+                            if value {
+                                let snap = crate::service_control::query_service_status(
+                                    crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                );
+                                if snap.installed
+                                    && snap.state == crate::service_control::ServiceRunState::Stopped
+                                {
+                                    let port = self.config.get_configured_http_port();
+                                    let _ = crate::service_control::start_service_with_fallback(
+                                        crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                        Some(port),
+                                    );
+                                }
+                            }
                         }
                         self.preferences.auto_start = value;
                     }
                     "silentStart" => self.preferences.silent_start = value,
                     "recoverWindows" => self.preferences.recover_windows = value,
                     "sessionGuardian" => self.preferences.session_guardian = value,
-                    "autoUnlockEnabled" => self.preferences.auto_unlock_enabled = value,
+                    "autoUnlockEnabled" | "autoUnlockAgent" => {
+                        self.preferences.auto_unlock_enabled = value;
+                    }
                     "exclusiveDisplay" => {
                         self.preferences.exclusive_display = value;
                     }
@@ -790,16 +822,14 @@ impl HostRuntimeState {
                                     crate::virtual_devices::install_vdd_from_winget()
                                 {
                                     self.cached_vdev = self.virtual_devices.probe();
-                                    return WireReply::err(format!(
-                                        "WinGet virtual display install failed: {err}"
-                                    ));
+                                    return WireReply::err(format!("{err}"));
                                 }
                             }
                             self.cached_vdev = self.virtual_devices.probe();
                             WireReply::ok_with_message(
                                 self.snapshot_state(false, false, None, false),
                                 format!(
-                                    "Virtual display driver installed via WinGet (live status: {}).",
+                                    "虚拟显示器驱动已就绪（当前状态：{}）。",
                                     self.cached_vdev.vdd_status
                                 ),
                             )

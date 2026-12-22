@@ -98,16 +98,22 @@ fn parse_env_toggle(value: Option<&str>) -> Option<bool> {
     None
 }
 
-fn parse_prefs_auto_unlock_agent(raw: &str) -> Option<bool> {
+pub(crate) fn env_toggle() -> Option<bool> {
+    parse_env_toggle(env::var(AUTO_UNLOCK_ENV).ok().as_deref())
+}
+
+pub(crate) fn parse_prefs_auto_unlock_enabled(raw: &str) -> Option<bool> {
     let val: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    val.get("autoUnlockAgent")?.as_bool()
+    val.get("autoUnlockEnabled")
+        .and_then(|v| v.as_bool())
+        .or_else(|| val.get("autoUnlockAgent").and_then(|v| v.as_bool()))
 }
 
 fn resolve_auto_unlock_enabled(env_value: Option<&str>, prefs_json: Option<&str>) -> bool {
     if let Some(enabled) = parse_env_toggle(env_value) {
         return enabled;
     }
-    if let Some(enabled) = prefs_json.and_then(parse_prefs_auto_unlock_agent) {
+    if let Some(enabled) = prefs_json.and_then(parse_prefs_auto_unlock_enabled) {
         return enabled;
     }
     true
@@ -145,7 +151,7 @@ pub(crate) fn trigger(credential: Zeroizing<String>) -> Outcome {
         return Outcome::Unavailable;
     }
     if !auto_unlock_agent_enabled() {
-        eprintln!("Auto-unlock unavailable: disabled by autoUnlockAgent setting");
+        eprintln!("Auto-unlock unavailable: disabled by autoUnlockEnabled setting");
         return Outcome::Unavailable;
     }
     if !can_auto_unlock() {
@@ -268,20 +274,28 @@ mod tests {
         assert_eq!(parse_env_toggle(Some("1")), Some(true));
         assert_eq!(parse_env_toggle(Some("TRUE")), Some(true));
 
-        assert_eq!(parse_prefs_auto_unlock_agent(r#"{"autoUnlockAgent":false}"#), Some(false));
-        assert_eq!(parse_prefs_auto_unlock_agent("\u{feff}{\"autoUnlockAgent\":true}"), Some(true));
-        assert_eq!(parse_prefs_auto_unlock_agent(r#"{"sessionGuardian":false}"#), None);
-        assert_eq!(parse_prefs_auto_unlock_agent("not json"), None);
+        assert_eq!(parse_prefs_auto_unlock_enabled(r#"{"autoUnlockEnabled":false}"#), Some(false));
+        assert_eq!(parse_prefs_auto_unlock_enabled("\u{feff}{\"autoUnlockEnabled\":true}"), Some(true));
+        // Legacy key compatibility and precedence of autoUnlockEnabled over autoUnlockAgent.
+        assert_eq!(parse_prefs_auto_unlock_enabled(r#"{"autoUnlockAgent":false}"#), Some(false));
+        assert_eq!(parse_prefs_auto_unlock_enabled("\u{feff}{\"autoUnlockAgent\":true}"), Some(true));
+        assert_eq!(
+            parse_prefs_auto_unlock_enabled(r#"{"autoUnlockEnabled":false,"autoUnlockAgent":true}"#),
+            Some(false)
+        );
+        assert_eq!(parse_prefs_auto_unlock_enabled(r#"{"sessionGuardian":false}"#), None);
+        assert_eq!(parse_prefs_auto_unlock_enabled("not json"), None);
 
         // Default is enabled when neither env nor preference key is present.
         assert!(resolve_auto_unlock_enabled(None, None));
         assert!(resolve_auto_unlock_enabled(None, Some(r#"{"sessionGuardian":false}"#)));
         // Preferences disable when env is unset or unrecognized.
+        assert!(!resolve_auto_unlock_enabled(None, Some(r#"{"autoUnlockEnabled":false}"#)));
         assert!(!resolve_auto_unlock_enabled(None, Some(r#"{"autoUnlockAgent":false}"#)));
-        assert!(!resolve_auto_unlock_enabled(Some("invalid"), Some(r#"{"autoUnlockAgent":false}"#)));
+        assert!(!resolve_auto_unlock_enabled(Some("invalid"), Some(r#"{"autoUnlockEnabled":false}"#)));
         // Explicit env overrides preferences.
-        assert!(!resolve_auto_unlock_enabled(Some("0"), Some(r#"{"autoUnlockAgent":true}"#)));
-        assert!(resolve_auto_unlock_enabled(Some("1"), Some(r#"{"autoUnlockAgent":false}"#)));
+        assert!(!resolve_auto_unlock_enabled(Some("0"), Some(r#"{"autoUnlockEnabled":true}"#)));
+        assert!(resolve_auto_unlock_enabled(Some("1"), Some(r#"{"autoUnlockEnabled":false}"#)));
     }
 
     #[test]

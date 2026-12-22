@@ -66,6 +66,12 @@ impl Host {
                         println!("Session reply {request} {reply}");
                     }
                 }
+                Some("super-screen-isolate") => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let reply = self.super_screen_isolate_command(parts);
+                        println!("Super screen isolate reply {request} {reply}");
+                    }
+                }
                 Some("switch-display") => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         self.switch_display_command(request, parts);
@@ -187,6 +193,7 @@ impl Host {
                 "clipboard": self.clipboard.is_some(),
                 "microphone": self.microphone.is_some(),
                 "virtualDisplays": self.virtual_displays.lock().unwrap().available(),
+                "superScreenIsolate": self.super_screen_isolate_enabled(),
                 "gamepad": crate::gamepad_native::authorized(),
                 "hevc": self.sessions.codecs().hevc >= 2,
                 "inputAllowed": Input::has_access(),
@@ -516,6 +523,37 @@ impl Host {
                 self.catalog.unpublish(id)
             }
             _ => bail!("Invalid application command"),
+        }
+    }
+
+    pub(super) fn super_screen_isolate_enabled(&self) -> bool {
+        self.sessions.super_screen_isolate_enabled()
+    }
+
+    pub(super) fn set_super_screen_isolate(&self, enabled: bool) -> Result<()> {
+        identity::save(&self.super_screen_isolate_path, &json!(enabled))?;
+        self.sessions.set_super_screen_isolate(enabled);
+        println!("Super screen isolate: {enabled}");
+        Ok(())
+    }
+
+    pub(super) fn super_screen_isolate_command<'a>(
+        &self,
+        mut arguments: impl Iterator<Item = &'a str>,
+    ) -> Value {
+        let _access = self.access.lock().unwrap();
+        let result = match (arguments.next(), arguments.next()) {
+            (None, None) => Ok(()),
+            (Some(value), None) => value
+                .parse::<bool>()
+                .context("Invalid super screen isolate setting")
+                .and_then(|enabled| self.set_super_screen_isolate(enabled)),
+            _ => Err(anyhow::anyhow!("Invalid super screen isolate command")),
+        };
+        let enabled = self.super_screen_isolate_enabled();
+        match result {
+            Ok(()) => json!({"ok": true, "enabled": enabled}),
+            Err(error) => json!({"ok": false, "error": error.to_string(), "enabled": enabled}),
         }
     }
 

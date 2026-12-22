@@ -937,6 +937,37 @@ impl AppleAppController {
                     .get("flag")
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.host_settings.super_screen_isolate);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = crate::mac_runtime::write_host_super_screen_isolate(
+                        &crate::mac_runtime::host_profile_dir(),
+                        next,
+                    ) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(cmd, err);
+                    }
+                    if self.state.host_settings.running {
+                        match rt.set_super_screen_isolate(next) {
+                            Ok(applied) => {
+                                self.state.host_settings.super_screen_isolate = applied;
+                                self.state.toast = Some(
+                                    if applied {
+                                        "已开启超级屏隔离"
+                                    } else {
+                                        "已关闭超级屏隔离"
+                                    }
+                                    .into(),
+                                );
+                                return DispatchResult::ok(cmd, "已切换超级屏隔离。");
+                            }
+                            Err(err) => {
+                                self.state.form_error = Some(err.clone());
+                                self.state.toast = Some(err.clone());
+                                return DispatchResult::err(cmd, err);
+                            }
+                        }
+                    }
+                }
                 self.state.host_settings.super_screen_isolate = next;
                 self.state.toast = Some(if next { "已开启超级屏隔离" } else { "已关闭超级屏隔离" }.into());
                 DispatchResult::ok(cmd, "已切换超级屏隔离。")

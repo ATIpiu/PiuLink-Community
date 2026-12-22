@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
@@ -18,13 +21,14 @@ use windows_sys::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    ShellExecuteExW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows,
@@ -238,9 +242,31 @@ unsafe extern "system" fn tray_wnd_proc(
                                 }
                             }
                             let _guard = ResetGuard;
-                            if stop_host_and_service() {
-                                close_main_window();
+                            let outcome = stop_host_and_service();
+                            // Always clear the in-progress latch BEFORE showing any modal dialog,
+                            // so dismissing or retrying never gets stuck ignoring clicks.
+                            EXIT_STOP_IN_PROGRESS.store(false, Ordering::Release);
+                            match outcome {
+                                StopServiceOutcome::Stopped => {
+                                    close_main_window();
+                                }
+                                StopServiceOutcome::UacCancelled => {
+                                    show_stop_service_feedback(
+                                        "已取消管理员权限授权，PiuLink 后台被控服务仍在运行。\n\n如需完全退出，请再次右键托盘图标选择「完全退出（停止被控服务）」并点击「是」。",
+                                    );
+                                }
+                                StopServiceOutcome::Failed => {
+                                    show_stop_service_feedback(
+                                        "未能停止后台被控服务，PiuLink 被控服务仍在后台运行。\n\n请再次右键托盘图标选择「完全退出（停止被控服务）」重试，或以管理员身份运行服务管理器停止 PiuLinkRustStream。",
+                                    );
+                                }
                             }
+                        });
+                    } else {
+                        std::thread::spawn(|| {
+                            show_stop_service_feedback(
+                                "正在停止 PiuLink 后台被控服务，请先完成当前权限确认或稍候重试。",
+                            );
                         });
                     }
                 }
@@ -695,94 +721,123 @@ fn query_rust_stream_service() -> ServiceQueryState {
     }
 }
 
-fn stop_host_and_service() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopServiceOutcome {
+    Stopped,
+    UacCancelled,
+    Failed,
+}
+
+static FEEDBACK_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn show_stop_service_feedback(text: &str) {
+    if FEEDBACK_DIALOG_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct DialogGuard;
+    impl Drop for DialogGuard {
+        fn drop(&mut self) {
+            FEEDBACK_DIALOG_OPEN.store(false, Ordering::Release);
+        }
+    }
+    let _guard = DialogGuard;
+    let title = to_wide("PiuLink");
+    let msg = to_wide(text);
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            msg.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | 0x0004_0000, // MB_TOPMOST
+        );
+    }
+}
+
+fn classify_elevation_error(win32_error: u32) -> StopServiceOutcome {
+    if win32_error == ERROR_CANCELLED || win32_error == ERROR_ACCESS_DENIED {
+        StopServiceOutcome::UacCancelled
+    } else {
+        StopServiceOutcome::Failed
+    }
+}
+
+fn wait_for_service_stopped(max_polls: usize) -> bool {
+    for _ in 0..max_polls {
+        match query_rust_stream_service() {
+            ServiceQueryState::NotInstalled | ServiceQueryState::Stopped => return true,
+            ServiceQueryState::RunningOrOther | ServiceQueryState::Unknown => {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+    matches!(
+        query_rust_stream_service(),
+        ServiceQueryState::NotInstalled | ServiceQueryState::Stopped
+    )
+}
+
+fn stop_host_and_service() -> StopServiceOutcome {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let mut stopped = false;
-    if let Ok(exe) = std::env::current_exe() {
-        let stop = AtomicBool::new(false);
-        if crate::settings::run_local_host_action(&exe, "stop", None, &stop).is_ok() {
-            for _ in 0..20 {
-                match query_rust_stream_service() {
-                    ServiceQueryState::NotInstalled | ServiceQueryState::Stopped => {
-                        stopped = true;
-                        break;
-                    }
-                    ServiceQueryState::RunningOrOther | ServiceQueryState::Unknown => {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                }
+    let mut stopped = matches!(
+        query_rust_stream_service(),
+        ServiceQueryState::NotInstalled | ServiceQueryState::Stopped
+    );
+
+    // 1. Try direct non-elevated `sc.exe stop PiuLinkRustStream` first (MSI grants IU SERVICE_STOP).
+    if !stopped {
+        if let Ok(output) = Command::new("sc.exe")
+            .args(["stop", "PiuLinkRustStream"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let code = output.status.code().unwrap_or(-1);
+            if output.status.success() || code == 1060 || code == 1062 {
+                stopped = wait_for_service_stopped(40);
             }
         }
     }
+
+    // 2. If non-elevated stop was denied or did not complete, request a single UAC elevation.
+    //    Do NOT kill PiuLink.Host.exe before UAC succeeds so cancelling UAC leaves Host intact.
+    if !stopped {
+        let verb = to_wide("runas");
+        let file = to_wide("powershell.exe");
+        let args = to_wide(
+            "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Stop-Service -Name 'PiuLinkRustStream' -Force -ErrorAction SilentlyContinue; Stop-Process -Name 'PiuLink.Host','piulink-direct','piulink-stream-host','piulink-stream-service' -Force -ErrorAction SilentlyContinue\"",
+        );
+        unsafe {
+            let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+            sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = verb.as_ptr();
+            sei.lpFile = file.as_ptr();
+            sei.lpParameters = args.as_ptr();
+            sei.nShow = 0; // SW_HIDE
+            if ShellExecuteExW(&mut sei) == 0 {
+                return classify_elevation_error(GetLastError());
+            }
+            if !sei.hProcess.is_null() {
+                WaitForSingleObject(sei.hProcess, 25_000);
+                CloseHandle(sei.hProcess);
+            }
+        }
+        stopped = wait_for_service_stopped(20);
+    }
+
+    if !stopped {
+        return StopServiceOutcome::Failed;
+    }
+
+    // 3. Service is confirmed stopped (or not installed); clean up remaining user-session Host processes.
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", "PiuLink.Host.exe", "/IM", "piulink-direct.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
-    if !stopped {
-        match query_rust_stream_service() {
-            ServiceQueryState::NotInstalled | ServiceQueryState::Stopped => {
-                stopped = true;
-            }
-            ServiceQueryState::RunningOrOther | ServiceQueryState::Unknown => {}
-        }
-    }
-
-    let mut uac_cancelled = false;
-    if !stopped {
-        let verb = to_wide("runas");
-        let file = to_wide("powershell.exe");
-        let args = to_wide(
-            "-NoProfile -WindowStyle Hidden -Command \"Stop-Service -Name 'PiuLinkRustStream' -Force -ErrorAction SilentlyContinue; Stop-Process -Name 'PiuLink.Host','piulink-direct','piulink-stream-host','piulink-stream-service' -Force -ErrorAction SilentlyContinue\"",
-        );
-        unsafe {
-            let res = ShellExecuteW(
-                null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                args.as_ptr(),
-                null(),
-                0, // SW_HIDE
-            );
-            let code = res as isize;
-            if code > 32 {
-                for _ in 0..20 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    match query_rust_stream_service() {
-                        ServiceQueryState::NotInstalled | ServiceQueryState::Stopped => {
-                            stopped = true;
-                            break;
-                        }
-                        ServiceQueryState::RunningOrOther | ServiceQueryState::Unknown => {}
-                    }
-                }
-            } else {
-                uac_cancelled = code == 5 || code == 1223;
-            }
-        }
-    }
-
-    if !stopped {
-        let title = to_wide("PiuLink");
-        let text = if uac_cancelled {
-            "已取消管理员权限授权，PiuLink 后台被控服务仍在运行。\n\n如需完全退出，请再次右键托盘图标选择「完全退出（停止被控服务）」并点击「是」。"
-        } else {
-            "未能停止后台被控服务，PiuLink 被控服务仍在后台运行。\n\n请再次右键托盘图标选择「完全退出（停止被控服务）」重试，或以管理员身份运行服务管理器停止 PiuLinkRustStream。"
-        };
-        let msg = to_wide(text);
-        unsafe {
-            MessageBoxW(
-                null_mut(),
-                msg.as_ptr(),
-                title.as_ptr(),
-                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | 0x0004_0000, // MB_TOPMOST
-            );
-        }
-    }
-    stopped
+    StopServiceOutcome::Stopped
 }
 
 unsafe fn build_notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
@@ -849,4 +904,23 @@ unsafe extern "system" fn find_main_window(hwnd: HWND, lparam: LPARAM) -> i32 {
 
 fn to_wide(value: &str) -> Vec<u16> {
     OsStr::new(value).encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevation_error_classification_detects_uac_cancel_and_failures() {
+        assert_eq!(
+            classify_elevation_error(ERROR_CANCELLED),
+            StopServiceOutcome::UacCancelled
+        );
+        assert_eq!(
+            classify_elevation_error(ERROR_ACCESS_DENIED),
+            StopServiceOutcome::UacCancelled
+        );
+        assert_eq!(classify_elevation_error(2), StopServiceOutcome::Failed);
+        assert_eq!(classify_elevation_error(0), StopServiceOutcome::Failed);
+    }
 }
