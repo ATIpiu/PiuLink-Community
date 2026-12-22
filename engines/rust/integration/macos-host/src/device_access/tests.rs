@@ -351,7 +351,7 @@ fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_bindi
         (fingerprint, reply.launch_permit.unwrap())
     };
     let (fingerprint, permit) = remember(client, &key, "Client A");
-    let (other_fingerprint, other_permit) = remember(other, &other_key, "Client B");
+    let (other_fingerprint, other_permit) = remember(other, &other_key, "Mac 客户端");
     assert_eq!(host.trusted_devices().len(), 2);
     let request = Uuid::new_v4();
     assert!(host.reserve(&permit, client, request));
