@@ -21,10 +21,22 @@ public final class VirtualKeyLayoutStore {
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_OPACITY = "opacity";
     private static final String KEY_ITEMS = "items_json";
+    private static final String KEY_LAYOUT_PRESET = "layout_preset";
 
     public static final int DEFAULT_OPACITY = 70;
     public static final int MIN_OPACITY = 20;
     public static final int MAX_OPACITY = 100;
+
+    public static final int LAYOUT_PRESET_STANDARD = 0;
+    public static final int LAYOUT_PRESET_COMPACT = 1;
+    public static final int LAYOUT_PRESET_ARROW = 2;
+    public static final int LAYOUT_PRESET_LEFT_HANDED = 3;
+    public static final int LAYOUT_PRESET_CUSTOM = -1;
+
+    private static final String[] LAYOUT_PRESET_NAMES = {
+            "标准布局", "紧凑布局", "方向键布局", "左手布局"
+    };
+    private static final float COMPACT_SCALE = 0.82f;
 
     private VirtualKeyLayoutStore() {}
 
@@ -99,13 +111,68 @@ public final class VirtualKeyLayoutStore {
     }
 
     public static void saveLayout(Context context, List<VirtualKeyItem> items) {
-        prefs(context).edit().putString(KEY_ITEMS, serialize(items)).apply();
+        String raw = serialize(items);
+        prefs(context).edit()
+                .putString(KEY_ITEMS, raw)
+                .putInt(KEY_LAYOUT_PRESET, matchingLayoutPreset(raw))
+                .apply();
     }
 
     public static List<VirtualKeyItem> resetLayout(Context context) {
         List<VirtualKeyItem> defaults = defaultGamingLayout();
         saveLayout(context, defaults);
         return defaults;
+    }
+
+    public static int getLayoutPreset(Context context) {
+        SharedPreferences preferences = prefs(context);
+        if (!preferences.contains(KEY_LAYOUT_PRESET)) {
+            String raw = preferences.getString(KEY_ITEMS, null);
+            return raw == null ? LAYOUT_PRESET_STANDARD : matchingLayoutPreset(raw);
+        }
+        int preset = preferences.getInt(KEY_LAYOUT_PRESET, LAYOUT_PRESET_STANDARD);
+        if (preset == LAYOUT_PRESET_CUSTOM) {
+            return LAYOUT_PRESET_CUSTOM;
+        }
+        return normalizeLayoutPreset(preset);
+    }
+
+    public static boolean isCustomLayout(Context context) {
+        return getLayoutPreset(context) == LAYOUT_PRESET_CUSTOM;
+    }
+
+    public static String getLayoutPresetName(Context context) {
+        int preset = getLayoutPreset(context);
+        return preset == LAYOUT_PRESET_CUSTOM
+                ? "自定义布局"
+                : LAYOUT_PRESET_NAMES[normalizeLayoutPreset(preset)];
+    }
+
+    public static int getLayoutPresetCount() {
+        return LAYOUT_PRESET_NAMES.length;
+    }
+
+    public static String[] getLayoutPresetNames() {
+        return LAYOUT_PRESET_NAMES.clone();
+    }
+
+    public static String getLayoutPresetName(int presetIndex) {
+        return LAYOUT_PRESET_NAMES[normalizeLayoutPreset(presetIndex)];
+    }
+
+    private static int normalizeLayoutPreset(int presetIndex) {
+        return presetIndex >= 0 && presetIndex < LAYOUT_PRESET_NAMES.length
+                ? presetIndex
+                : LAYOUT_PRESET_STANDARD;
+    }
+
+    private static int matchingLayoutPreset(String raw) {
+        for (int i = 0; i < LAYOUT_PRESET_NAMES.length; i++) {
+            if (serialize(layoutForPreset(i)).equals(raw)) {
+                return i;
+            }
+        }
+        return LAYOUT_PRESET_CUSTOM;
     }
 
     private static SharedPreferences prefs(Context context) {
@@ -129,6 +196,44 @@ public final class VirtualKeyLayoutStore {
         items.add(key("default_f", "F", 0x46, 0.88f, 0.46f, 54f, false));
         items.add(key("default_r", "R", 0x52, 0.67f, 0.60f, 52f, false));
         items.add(key("default_q", "Q", 0x51, 0.68f, 0.42f, 52f, false));
+        return items;
+    }
+
+    public static List<VirtualKeyItem> layoutForPreset(int presetIndex) {
+        switch (normalizeLayoutPreset(presetIndex)) {
+            case LAYOUT_PRESET_COMPACT:
+                return compactGamingLayout();
+            case LAYOUT_PRESET_ARROW:
+                return arrowWheelGamingLayout();
+            case LAYOUT_PRESET_LEFT_HANDED:
+                return leftHandedGamingLayout();
+            case LAYOUT_PRESET_STANDARD:
+            default:
+                return defaultGamingLayout();
+        }
+    }
+
+    private static List<VirtualKeyItem> compactGamingLayout() {
+        List<VirtualKeyItem> items = defaultGamingLayout();
+        for (VirtualKeyItem item : items) {
+            item.setSizeDp(item.sizeDp * COMPACT_SCALE);
+        }
+        return items;
+    }
+
+    private static List<VirtualKeyItem> arrowWheelGamingLayout() {
+        List<VirtualKeyItem> items = defaultGamingLayout();
+        VirtualKeyItem wasd = items.get(0);
+        items.set(0, new VirtualKeyItem("default_arrow", VirtualKeyItem.TYPE_ARROW_WHEEL, "方向",
+                0, (byte) 0, (byte) 0, wasd.xPercent, wasd.yPercent, wasd.sizeDp, false));
+        return items;
+    }
+
+    private static List<VirtualKeyItem> leftHandedGamingLayout() {
+        List<VirtualKeyItem> items = defaultGamingLayout();
+        for (VirtualKeyItem item : items) {
+            item.setPositionPercent(1f - item.xPercent, item.yPercent);
+        }
         return items;
     }
 

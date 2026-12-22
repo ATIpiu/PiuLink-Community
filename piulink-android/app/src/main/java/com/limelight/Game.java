@@ -369,6 +369,7 @@ PerformanceOverlayView performanceOverlayView;
     private static final String PREF_LOCK_ON_DISCONNECT = "piulink_lock_on_disconnect";
     private TextView virtualKeysMenuButton;
     private TextView virtualKeysEditMenuButton;
+    private TextView virtualGamepadMenuButton;
     private TextView gameLookMenuButton;
     com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
     boolean gameLookMode;
@@ -4464,6 +4465,7 @@ PerformanceOverlayView performanceOverlayView;
             }
             showStreamToast("虚拟手柄 · 已关闭");
         }
+        updateStreamMenuSettingStates();
     }
 
     void setGameLookMode(boolean enabled) {
@@ -5138,13 +5140,11 @@ PerformanceOverlayView performanceOverlayView;
             LinearLayout oscCard = GameStreamBentoUiHelper.createSectionWithHelp(
                     this, streamInputLeftCol, R.string.stream_section_osc_gamepad,
                     com.limelight.piulink.StreamHelpPopover.GAMEPAD);
-            android.widget.Switch oscSwitch = addStreamBentoSwitch(oscCard, R.string.stream_section_osc_gamepad,
-                    prefConfig.onscreenController && virtualController != null);
-            oscSwitch.setOnCheckedChangeListener((button, enabled) -> setVirtualGamepadEnabled(enabled));
+            virtualGamepadMenuButton = addStreamBentoRow(oscCard, R.drawable.ic_settings_touch,
+                    R.string.stream_section_osc_gamepad, true, view -> showVirtualGamepadLayoutDialog());
             addStreamBentoRow(oscCard, R.drawable.ic_settings, R.string.stream_osc_edit_layout, false, view -> {
                 if (!prefConfig.onscreenController || virtualController == null) {
                     setVirtualGamepadEnabled(true);
-                    oscSwitch.setChecked(true);
                 }
                 setStreamMenuOpen(false, false);
                 if (virtualController != null) {
@@ -5174,16 +5174,8 @@ PerformanceOverlayView performanceOverlayView;
                 false, view -> sendCtrlAltDel());
         streamInputShortcutsCard = keyboardCard;
         if (!television || UiHelper.isTouchscreenClient(this)) {
-            virtualKeysMenuButton = addStreamBentoSwitch(keyboardCard, R.string.menu_virtual_keys,
-                    virtualKeyOverlay != null && virtualKeyOverlay.isEnabled());
-            virtualKeysMenuButton.setOnClickListener(view -> {
-                if (virtualKeyOverlay != null) {
-                    boolean next = !virtualKeyOverlay.isEnabled();
-                    virtualKeyOverlay.setEnabled(next);
-                    updateStreamMenuSettingStates();
-                    showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
-                }
-            });
+            virtualKeysMenuButton = addStreamBentoRow(keyboardCard, R.drawable.ic_settings_touch,
+                    R.string.menu_virtual_keys, true, view -> showVirtualKeysLayoutDialog());
             virtualKeysEditMenuButton = addStreamBentoRow(keyboardCard, R.drawable.ic_settings,
                     R.string.menu_edit_virtual_keys, true, view -> {
                         setStreamMenuOpen(false, false);
@@ -6460,12 +6452,8 @@ private String hudModeKey(int mode) {
             ((android.widget.Switch)gameLookMenuButton).setChecked(gameLookMode);
         else updateBooleanMenuButton(gameLookMenuButton,
                 R.string.stream_tool_game_look, gameLookMode);
-        if (virtualKeyOverlay != null) {
-            if (virtualKeysMenuButton instanceof android.widget.Switch)
-                ((android.widget.Switch)virtualKeysMenuButton).setChecked(virtualKeyOverlay.isEnabled());
-            else updateBooleanMenuButton(virtualKeysMenuButton,
-                    R.string.menu_virtual_keys, virtualKeyOverlay.isEnabled());
-        }
+        refreshVirtualGamepadMenuLabel();
+        refreshVirtualKeysMenuLabel();
         if (hudSegmentedPicker != null) {
             hudSegmentedPicker.syncSelection(hudMode);
         }
@@ -6500,6 +6488,31 @@ private String hudModeKey(int mode) {
         button.setContentDescription(getString(titleResource) + " · " +
                 getString(enabled ? R.string.setting_state_on : R.string.setting_state_off));
         button.setSelected(enabled);
+    }
+
+    private void refreshVirtualGamepadMenuLabel() {
+        if (virtualGamepadMenuButton == null) return;
+        boolean enabled = prefConfig.onscreenController && virtualController != null;
+        String state = enabled
+                ? com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader
+                        .getLayoutPresetName(this)
+                : getString(R.string.setting_state_off);
+        String label = getString(R.string.stream_section_osc_gamepad) + " · " + state;
+        virtualGamepadMenuButton.setText(label);
+        virtualGamepadMenuButton.setContentDescription(label);
+        virtualGamepadMenuButton.setSelected(enabled);
+    }
+
+    private void refreshVirtualKeysMenuLabel() {
+        if (virtualKeysMenuButton == null) return;
+        boolean enabled = virtualKeyOverlay != null && virtualKeyOverlay.isEnabled();
+        String state = enabled
+                ? com.limelight.piulink.virtualkeys.VirtualKeyLayoutStore.getLayoutPresetName(this)
+                : getString(R.string.setting_state_off);
+        String label = getString(R.string.menu_virtual_keys) + " · " + state;
+        virtualKeysMenuButton.setText(label);
+        virtualKeysMenuButton.setContentDescription(label);
+        virtualKeysMenuButton.setSelected(enabled);
     }
 
     void setStreamMenuOpen(boolean open, boolean animate) {
@@ -6673,6 +6686,77 @@ private String hudModeKey(int mode) {
                             this, currentHostUuid(), PreferenceConfiguration.TOUCHPAD_SPEED_PREF, values[which]);
                     dialog.dismiss();
                 }).show(), this);
+    }
+
+    private void showVirtualGamepadLayoutDialog() {
+        String[] presets = com.limelight.binding.input.virtual_controller
+                .VirtualControllerLayoutPresets.names();
+        String[] options = new String[presets.length + 1];
+        options[0] = "关闭";
+        System.arraycopy(presets, 0, options, 1, presets.length);
+        boolean enabled = prefConfig.onscreenController && virtualController != null;
+        int currentPreset = com.limelight.binding.input.virtual_controller
+                .VirtualControllerConfigurationLoader.getLayoutPreset(this);
+        int checked = enabled
+                ? (currentPreset == com.limelight.binding.input.virtual_controller
+                        .VirtualControllerLayoutPresets.PRESET_CUSTOM ? -1 : currentPreset + 1)
+                : 0;
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(
+                this, R.layout.detail_sheet_option, options);
+        new TouchDialog(this)
+                .setTitle("选择虚拟手柄布局")
+                .setSingleChoiceItems(adapter, checked, (dialog, which) -> {
+                    if (which == 0) {
+                        setVirtualGamepadEnabled(false);
+                    } else {
+                        setVirtualGamepadEnabled(true);
+                        if (virtualController != null) {
+                            virtualController.applyLayoutPreset(which - 1);
+                            updateStreamMenuSettingStates();
+                        }
+                    }
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void showVirtualKeysLayoutDialog() {
+        if (virtualKeyOverlay == null) return;
+        String[] presets = com.limelight.piulink.virtualkeys.VirtualKeyLayoutStore
+                .getLayoutPresetNames();
+        String[] options = new String[presets.length + 1];
+        options[0] = "关闭";
+        System.arraycopy(presets, 0, options, 1, presets.length);
+        boolean enabled = virtualKeyOverlay.isEnabled();
+        int currentPreset = com.limelight.piulink.virtualkeys.VirtualKeyLayoutStore
+                .getLayoutPreset(this);
+        int checked = enabled
+                ? (currentPreset == com.limelight.piulink.virtualkeys.VirtualKeyLayoutStore
+                        .LAYOUT_PRESET_CUSTOM ? -1 : currentPreset + 1)
+                : 0;
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(
+                this, R.layout.detail_sheet_option, options);
+        new TouchDialog(this)
+                .setTitle("选择虚拟按键布局")
+                .setSingleChoiceItems(adapter, checked, (dialog, which) -> {
+                    if (which == 0) {
+                        if (virtualKeyOverlay.isEnabled()) {
+                            virtualKeyOverlay.setEnabled(false);
+                            showStreamToast(getString(R.string.stream_toast_vkeys_off));
+                        }
+                    } else {
+                        boolean wasEnabled = virtualKeyOverlay.isEnabled();
+                        virtualKeyOverlay.applyLayoutPreset(which - 1);
+                        if (!wasEnabled) {
+                            showStreamToast(getString(R.string.stream_toast_vkeys_on));
+                        }
+                    }
+                    updateStreamMenuSettingStates();
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     private void showBackgroundDurationDialog() {

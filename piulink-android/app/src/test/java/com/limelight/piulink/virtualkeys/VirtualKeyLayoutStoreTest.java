@@ -2,7 +2,9 @@ package com.limelight.piulink.virtualkeys;
 
 import org.junit.Test;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -93,5 +95,68 @@ public class VirtualKeyLayoutStoreTest {
             }
         }
         assertTrue(foundScrollPad);
+    }
+
+    @Test
+    public void layoutPresetsAreDistinctAndSerializable() {
+        assertEquals(4, VirtualKeyLayoutStore.getLayoutPresetCount());
+        assertEquals(4, VirtualKeyLayoutStore.getLayoutPresetNames().length);
+        String standard = VirtualKeyLayoutStore.serialize(
+                VirtualKeyLayoutStore.layoutForPreset(VirtualKeyLayoutStore.LAYOUT_PRESET_STANDARD));
+        assertEquals(VirtualKeyLayoutStore.serialize(VirtualKeyLayoutStore.defaultGamingLayout()), standard);
+
+        Set<String> serializedLayouts = new HashSet<>();
+        for (int preset = 0; preset < VirtualKeyLayoutStore.getLayoutPresetCount(); preset++) {
+            List<VirtualKeyItem> items = VirtualKeyLayoutStore.layoutForPreset(preset);
+            assertFalse(items.isEmpty());
+            assertFalse(VirtualKeyLayoutStore.getLayoutPresetName(preset).isEmpty());
+            String json = VirtualKeyLayoutStore.serialize(items);
+            assertEquals(items.size(), VirtualKeyLayoutStore.deserialize(json).size());
+            assertTrue("preset layouts should be distinct", serializedLayouts.add(json));
+        }
+        assertFalse(VirtualKeyLayoutStore.getLayoutPresetName(99).isEmpty());
+        assertEquals(VirtualKeyLayoutStore.defaultGamingLayout().get(0).label,
+                VirtualKeyLayoutStore.layoutForPreset(VirtualKeyLayoutStore.LAYOUT_PRESET_STANDARD)
+                        .get(0).label);
+    }
+
+    @Test
+    public void compactPresetShrinksControlsButKeepsThemUsable() {
+        List<VirtualKeyItem> standard = VirtualKeyLayoutStore.layoutForPreset(
+                VirtualKeyLayoutStore.LAYOUT_PRESET_STANDARD);
+        List<VirtualKeyItem> compact = VirtualKeyLayoutStore.layoutForPreset(
+                VirtualKeyLayoutStore.LAYOUT_PRESET_COMPACT);
+        assertEquals(standard.size(), compact.size());
+        for (int i = 0; i < standard.size(); i++) {
+            VirtualKeyItem base = standard.get(i);
+            VirtualKeyItem small = compact.get(i);
+            assertEquals(base.type, small.type);
+            assertTrue(small.sizeDp < base.sizeDp);
+            assertTrue(small.sizeDp >= VirtualKeyItem.MIN_SIZE_DP);
+            assertTrue(small.xPercent >= VirtualKeyItem.MIN_PERCENT);
+            assertTrue(small.xPercent <= VirtualKeyItem.MAX_PERCENT);
+            assertTrue(small.yPercent >= VirtualKeyItem.MIN_PERCENT);
+            assertTrue(small.yPercent <= VirtualKeyItem.MAX_PERCENT);
+        }
+    }
+
+    @Test
+    public void arrowAndLeftHandedPresetsChangeTheExpectedControls() {
+        VirtualKeyItem standardFirst = VirtualKeyLayoutStore.defaultGamingLayout().get(0);
+        VirtualKeyItem arrowFirst = VirtualKeyLayoutStore.layoutForPreset(
+                VirtualKeyLayoutStore.LAYOUT_PRESET_ARROW).get(0);
+        assertEquals(VirtualKeyItem.TYPE_ARROW_WHEEL, arrowFirst.type);
+        assertEquals("方向", arrowFirst.label);
+        assertEquals(standardFirst.xPercent, arrowFirst.xPercent, 0.001f);
+        assertEquals(standardFirst.yPercent, arrowFirst.yPercent, 0.001f);
+
+        List<VirtualKeyItem> standard = VirtualKeyLayoutStore.layoutForPreset(
+                VirtualKeyLayoutStore.LAYOUT_PRESET_STANDARD);
+        List<VirtualKeyItem> leftHanded = VirtualKeyLayoutStore.layoutForPreset(
+                VirtualKeyLayoutStore.LAYOUT_PRESET_LEFT_HANDED);
+        for (int i = 0; i < standard.size(); i++) {
+            assertEquals(1f - standard.get(i).xPercent, leftHanded.get(i).xPercent, 0.001f);
+            assertEquals(standard.get(i).yPercent, leftHanded.get(i).yPercent, 0.001f);
+        }
     }
 }

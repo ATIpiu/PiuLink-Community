@@ -274,6 +274,12 @@ public class VirtualController {
         Toast.makeText(context, R.string.stream_osc_layout_reset, Toast.LENGTH_SHORT).show();
     }
 
+    public void applyLayoutPreset(int presetIndex) {
+        currentMode = ControllerMode.Active;
+        VirtualControllerConfigurationLoader.applyLayoutPreset(this, context, presetIndex);
+        show();
+    }
+
     Handler getHandler() {
         return handler;
     }

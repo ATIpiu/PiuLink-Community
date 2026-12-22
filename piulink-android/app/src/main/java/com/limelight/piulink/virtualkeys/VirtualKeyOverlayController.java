@@ -109,6 +109,20 @@ public final class VirtualKeyOverlayController {
         syncVisibility();
     }
 
+    public void applyLayoutPreset(int presetIndex) {
+        if (!enabled) {
+            enabled = true;
+            VirtualKeyLayoutStore.setEnabled(activity, true);
+        }
+        releaseAllInputs();
+        items.clear();
+        items.addAll(VirtualKeyLayoutStore.layoutForPreset(presetIndex));
+        selectedId = null;
+        VirtualKeyLayoutStore.saveLayout(activity, items);
+        rebuildViews();
+        syncVisibility();
+    }
+
     public void setHiddenForSystem(boolean hidden) {
         if (this.hiddenForSystem == hidden) {
             return;
