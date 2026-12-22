@@ -272,8 +272,48 @@ void WaitForPidsToExit(const std::vector<DWORD>& pids, DWORD timeoutMs) {
     }
 }
 
+bool IsCompanionExecutable(const Role& role, const wchar_t* exeName) {
+    if (&role == &roles[1]) {
+        return _wcsicmp(exeName, L"PiuLink.Client.Rust.exe") == 0 ||
+               _wcsicmp(exeName, L"PiuLink.Client.exe") == 0 ||
+               _wcsicmp(exeName, L"PiuLink-Stream-Rust.exe") == 0 ||
+               _wcsicmp(exeName, L"piulink-direct.exe") == 0 ||
+               _wcsicmp(exeName, L"piulink.exe") == 0;
+    }
+    return _wcsicmp(exeName, L"PiuLink.Host.exe") == 0 ||
+           _wcsicmp(exeName, L"piulink-stream-host.exe") == 0 ||
+           _wcsicmp(exeName, L"piulink-web-host.exe") == 0 ||
+           _wcsicmp(exeName, L"piulink-direct.exe") == 0;
+}
+
+std::vector<DWORD> CollectRoleCompanionPids(const Role& role) {
+    std::vector<DWORD> pids;
+    const auto roleFolder = InstalledRoleFolder(role);
+    if (roleFolder.empty()) return pids;
+    const auto folderPrefix = roleFolder + L"\\";
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return pids;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (!IsCompanionExecutable(role, entry.szExeFile)) continue;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        if (!process) continue;
+        wchar_t path[32768];
+        DWORD length = ARRAYSIZE(path);
+        if (QueryFullProcessImageNameW(process, 0, path, &length) &&
+            length >= folderPrefix.size() &&
+            _wcsnicmp(path, folderPrefix.c_str(), folderPrefix.size()) == 0) {
+            pids.push_back(entry.th32ProcessID);
+        }
+        CloseHandle(process);
+    }
+    CloseHandle(snapshot);
+    return pids;
+}
+
 void CloseRunningRole(const Role& role) {
-    auto pids = CollectSessionPids(role);
+    auto pids = CollectRoleCompanionPids(role);
     if (pids.empty()) return;
 
     if (&role == &roles[0] && GetFileAttributesW(role.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -287,13 +327,13 @@ void CloseRunningRole(const Role& role) {
             CloseHandle(pi.hProcess);
         }
         WaitForPidsToExit(pids, 2500);
-        pids = CollectSessionPids(role);
+        pids = CollectRoleCompanionPids(role);
     }
 
     if (!pids.empty()) {
         EnumWindows(PostCloseMatchingWindow, reinterpret_cast<LPARAM>(&pids));
         WaitForPidsToExit(pids, 1500);
-        pids = CollectSessionPids(role);
+        pids = CollectRoleCompanionPids(role);
     }
 
     for (DWORD pid : pids) {
@@ -424,14 +464,17 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
         if (pkg.fExecute && !wcscmp(pkg.wzPackageId, L"Host"))
             removingHost = pkg.action == BOOTSTRAPPER_ACTION_STATE_UNINSTALL;
         if (!pkg.fExecute || (pkg.action != BOOTSTRAPPER_ACTION_STATE_INSTALL &&
-            pkg.action != BOOTSTRAPPER_ACTION_STATE_REPAIR && pkg.action != BOOTSTRAPPER_ACTION_STATE_MINOR_UPGRADE))
+            pkg.action != BOOTSTRAPPER_ACTION_STATE_REPAIR &&
+            pkg.action != BOOTSTRAPPER_ACTION_STATE_MINOR_UPGRADE &&
+            pkg.action != BOOTSTRAPPER_ACTION_STATE_UNINSTALL))
             return S_OK;
         for (auto& role : roles) {
             if (wcscmp(pkg.wzPackageId, role.package) != 0) continue;
             const DWORD pid = RunningInThisSession(role);
-            role.resume = pid != 0;
-            if (pid) {
-                Log(role, L"was running", pid);
+            role.resume = (pid != 0) && (pkg.action != BOOTSTRAPPER_ACTION_STATE_UNINSTALL);
+            const auto allPids = CollectRoleCompanionPids(role);
+            if (pid || !allPids.empty()) {
+                Log(role, L"was running", pid ? pid : allPids.front());
                 CloseRunningRole(role);
                 Log(role, L"closed before upgrade", RunningInThisSession(role));
             }

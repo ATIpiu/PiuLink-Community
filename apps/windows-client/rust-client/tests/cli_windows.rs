@@ -69,14 +69,14 @@ fn saved_profiles_keep_the_legacy_json_contract_and_private_fields() {
     let save = json_output(
         local.run(
             &["save-host", "客厅", "--target-stdin", "--json"],
-            Some(b"localhost\r\n"),
+            Some(b"192.0.2.10\r\n"),
         ),
         0,
     );
     let id = save["id"].as_str().unwrap();
     assert_eq!(
         save,
-        json!({"id": id, "name": "客厅", "address": "localhost"})
+        json!({"id": id, "name": "客厅", "address": "192.0.2.10"})
     );
 
     let path = local.hosts_file();

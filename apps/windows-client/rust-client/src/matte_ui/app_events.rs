@@ -1045,15 +1045,24 @@ pub(super) fn handle_ui_event(
                             }
                         }
                         UiEvent::UpdateOpened(result) => {
-                            let mut s = state.write();
-                            s.update_busy = false;
-                            s.update_status = match result {
-                                Ok(()) => "已打开安装程序，请按向导完成升级。".into(),
-                                Err(err) => {
-                                    s.prepared_update = None;
-                                    err
-                                }
-                            };
+                            let should_exit = result.is_ok();
+                            {
+                                let mut s = state.write();
+                                s.update_busy = false;
+                                s.update_status = match result {
+                                    Ok(()) => "已打开安装程序，客户端将自动退出以完成升级…".into(),
+                                    Err(err) => {
+                                        s.prepared_update = None;
+                                        err
+                                    }
+                                };
+                            }
+                            if should_exit {
+                                std::thread::spawn(|| {
+                                    std::thread::sleep(std::time::Duration::from_millis(500));
+                                    std::process::exit(0);
+                                });
+                            }
                         }
                         UiEvent::UpdatePrepared(res) => {
                             let mut s = state.write();
