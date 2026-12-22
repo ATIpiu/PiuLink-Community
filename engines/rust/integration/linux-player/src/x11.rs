@@ -313,6 +313,7 @@ pub fn probe_x11() -> X11ProbeReport {
 #[derive(Clone, Debug)]
 pub enum WindowEvent {
     CloseRequested,
+    FocusOut,
     Resized { width: usize, height: usize },
     Hotkey(PlayerHotkey),
     Key {
@@ -639,6 +640,7 @@ impl X11Window {
                 }
                 FOCUS_OUT => {
                     self.ungrab_pointer();
+                    out.push(WindowEvent::FocusOut);
                 }
                 KEY_PRESS | KEY_RELEASE => {
                     let ke = unsafe { &mut *(&mut raw as *mut XEventRaw as *mut XKeyEvent) };

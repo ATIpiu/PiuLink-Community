@@ -340,7 +340,11 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 }
 
 - (void)applyConfig {
-    self.hidden = !self.config.visible && !self.editing;
+    BOOL shouldHide = !self.config.visible && !self.editing;
+    if (shouldHide && !self.hidden) {
+        [self releaseAllKeys];
+    }
+    self.hidden = shouldHide;
     _padContainer.transform = CGAffineTransformMakeScale(self.config.scale, self.config.scale);
     _padContainer.alpha = self.editing ? MAX(self.config.opacity, 0.55) : self.config.opacity;
     _scaleSlider.value = (float)self.config.scale;

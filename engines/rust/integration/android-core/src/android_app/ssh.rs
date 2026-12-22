@@ -211,12 +211,22 @@ pub fn connect_shell(
                         match msg {
                             Some(ChannelMsg::Data { data }) => {
                                 if let Ok(mut buf) = out_buf_clone.lock() {
+                                    const MAX_SSH_OUT_BUF: usize = 2 * 1024 * 1024;
                                     buf.extend_from_slice(&data);
+                                    if buf.len() > MAX_SSH_OUT_BUF {
+                                        let excess = buf.len() - MAX_SSH_OUT_BUF;
+                                        buf.drain(..excess);
+                                    }
                                 }
                             }
                             Some(ChannelMsg::ExtendedData { data, .. }) => {
                                 if let Ok(mut buf) = out_buf_clone.lock() {
+                                    const MAX_SSH_OUT_BUF: usize = 2 * 1024 * 1024;
                                     buf.extend_from_slice(&data);
+                                    if buf.len() > MAX_SSH_OUT_BUF {
+                                        let excess = buf.len() - MAX_SSH_OUT_BUF;
+                                        buf.drain(..excess);
+                                    }
                                 }
                             }
                             Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {

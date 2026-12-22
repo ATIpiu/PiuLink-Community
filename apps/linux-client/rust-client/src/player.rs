@@ -387,21 +387,44 @@ impl PlayerManager {
         out
     }
 
-    pub fn stop(&self, session_id: &str) -> Result<bool> {
-        let removed = {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(session_id)
-        };
-        let Some(mut entry) = removed else {
-            return Ok(false);
-        };
-        // Reap outside the lock: wait() can block (D-state child) and would
-        // otherwise stall every other sessions-lock user.
+    fn stop_entry_gracefully(mut entry: ManagedChild) {
+        // Send IPC stop first so the player tears down the remote stream and cleans up cleanly.
+        #[cfg(unix)]
+        if let Ok(mut guard) = entry.ipc_stream.lock() {
+            if let Some(ref mut stream) = *guard {
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(150)));
+                let _ = stream.write_all(b"{\"command\":\"stop\"}\n");
+                let _ = stream.flush();
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(_)) = entry.child.try_wait() {
+                if let Some(path) = entry.ipc_socket_path.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         let _ = entry.child.kill();
         let _ = entry.child.wait();
         if let Some(path) = entry.ipc_socket_path.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    pub fn stop(&self, session_id: &str) -> Result<bool> {
+        let removed = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(session_id)
+        };
+        let Some(entry) = removed else {
+            return Ok(false);
+        };
+        // Reap outside the lock: wait() can block (D-state child) and would
+        // otherwise stall every other sessions-lock user.
+        Self::stop_entry_gracefully(entry);
         Ok(true)
     }
 
@@ -410,12 +433,8 @@ impl PlayerManager {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             guard.drain().collect()
         };
-        for (_, mut entry) in drained {
-            let _ = entry.child.kill();
-            let _ = entry.child.wait();
-            if let Some(path) = entry.ipc_socket_path.take() {
-                let _ = std::fs::remove_file(path);
-            }
+        for (_, entry) in drained {
+            Self::stop_entry_gracefully(entry);
         }
     }
 }

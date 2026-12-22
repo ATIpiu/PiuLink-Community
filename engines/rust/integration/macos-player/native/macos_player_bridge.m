@@ -1,4 +1,6 @@
 #import <AudioToolbox/AudioToolbox.h>
+#import <AudioUnit/AudioUnit.h>
+#import <CoreAudio/CoreAudio.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -1405,45 +1407,145 @@ int32_t pl_gamepads_poll(PLGamepadState *out_buf, int32_t max_count, bool swap_f
 }
 
 // -----------------------------------------------------------------------------
-// CoreAudio AudioQueue Low-Latency PCM Playout
+// CoreAudio AudioUnit Pull-Based Low-Latency PCM Playout
 // -----------------------------------------------------------------------------
 
-#define PL_AUDIO_BUFFERS 24
-#define PL_AUDIO_BUF_BYTES 16384
+// Internal fallback ring capacity for legacy push callers (power of 2, supports 7.1 60ms frames).
+#define PL_AUDIO_FALLBACK_RING_SAMPLES (1u << 17) // 131072 i16 samples
+#define PL_AUDIO_FALLBACK_RING_MASK (PL_AUDIO_FALLBACK_RING_SAMPLES - 1u)
+
+typedef void (*PLAudioPullCallback)(void *ctx, int16_t *out_pcm, uint32_t sample_count);
 
 typedef struct PLAudioHandle {
-    AudioQueueRef queue;
-    AudioQueueBufferRef buffers[PL_AUDIO_BUFFERS];
-    bool in_use[PL_AUDIO_BUFFERS];
-    pthread_mutex_t lock;
+    AudioComponentInstance unit;
+    uint32_t sample_rate;
+    uint32_t channels;
+    PLAudioPullCallback pull_cb;
+    void *pull_ctx;
+    _Atomic bool reopen_requested;
+    bool listener_registered;
     bool started;
+    // Fallback SPSC ring when created via legacy pl_audio_create/pl_audio_play_pcm.
+    int16_t *fallback_ring;
+    _Atomic uint64_t fb_write;
+    _Atomic uint64_t fb_read;
 } PLAudioHandle;
 
-static void pl_audio_callback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer) {
-    (void)inAQ;
-    PLAudioHandle *h = (PLAudioHandle *)inUserData;
-    if (!h) return;
-    pthread_mutex_lock(&h->lock);
-    for (int i = 0; i < PL_AUDIO_BUFFERS; i++) {
-        if (h->buffers[i] == inBuffer) {
-            h->in_use[i] = false;
-            break;
-        }
+static OSStatus pl_audio_device_changed(AudioObjectID inObjectID,
+                                        UInt32 inNumberAddresses,
+                                        const AudioObjectPropertyAddress *inAddresses,
+                                        void *inClientData) {
+    (void)inObjectID;
+    (void)inNumberAddresses;
+    (void)inAddresses;
+    PLAudioHandle *h = (PLAudioHandle *)inClientData;
+    if (h) {
+        // Real-time / HAL listener rule: only set an atomic flag, never dispose/stop here.
+        atomic_store_explicit(&h->reopen_requested, true, memory_order_release);
     }
-    pthread_mutex_unlock(&h->lock);
+    return noErr;
 }
 
-PLAudioHandle *pl_audio_create(uint32_t sample_rate, uint32_t channels) {
+static void pl_audio_fallback_pull(void *ctx, int16_t *out_pcm, uint32_t sample_count) {
+    PLAudioHandle *h = (PLAudioHandle *)ctx;
+    if (!h || !h->fallback_ring || sample_count == 0) {
+        if (out_pcm && sample_count > 0) {
+            memset(out_pcm, 0, sample_count * sizeof(int16_t));
+        }
+        return;
+    }
+    uint64_t w = atomic_load_explicit(&h->fb_write, memory_order_acquire);
+    uint64_t r = atomic_load_explicit(&h->fb_read, memory_order_relaxed);
+    uint64_t avail = w - r;
+    uint32_t to_read = (avail < (uint64_t)sample_count) ? (uint32_t)avail : sample_count;
+    for (uint32_t i = 0; i < to_read; i++) {
+        out_pcm[i] = h->fallback_ring[(r + i) & PL_AUDIO_FALLBACK_RING_MASK];
+    }
+    if (to_read < sample_count) {
+        memset(out_pcm + to_read, 0, (sample_count - to_read) * sizeof(int16_t));
+    }
+    atomic_store_explicit(&h->fb_read, r + to_read, memory_order_release);
+}
+
+static OSStatus pl_audio_render_callback(void *inRefCon,
+                                         AudioUnitRenderActionFlags *ioActionFlags,
+                                         const AudioTimeStamp *inTimeStamp,
+                                         UInt32 inBusNumber,
+                                         UInt32 inNumberFrames,
+                                         AudioBufferList *ioData) {
+    (void)ioActionFlags;
+    (void)inTimeStamp;
+    (void)inBusNumber;
+    PLAudioHandle *h = (PLAudioHandle *)inRefCon;
+    if (!ioData || ioData->mNumberBuffers == 0) {
+        return noErr;
+    }
+    AudioBuffer *buf = &ioData->mBuffers[0];
+    if (!buf->mData) {
+        return noErr;
+    }
+    uint32_t channels = h ? h->channels : 2;
+    uint32_t max_samples = buf->mDataByteSize / (uint32_t)sizeof(int16_t);
+    uint32_t req_samples = inNumberFrames * channels;
+    uint32_t sample_count = (req_samples <= max_samples) ? req_samples : max_samples;
+    if (h && h->pull_cb && sample_count > 0) {
+        h->pull_cb(h->pull_ctx, (int16_t *)buf->mData, sample_count);
+        if (sample_count < max_samples) {
+            memset(((int16_t *)buf->mData) + sample_count, 0, (max_samples - sample_count) * sizeof(int16_t));
+        }
+    } else {
+        memset(buf->mData, 0, buf->mDataByteSize);
+    }
+    return noErr;
+}
+
+PLAudioHandle *pl_audio_create_pull(uint32_t sample_rate,
+                                    uint32_t channels,
+                                    PLAudioPullCallback cb,
+                                    void *ctx) {
     if (sample_rate == 0) sample_rate = 48000;
     if (channels == 0 || channels > 8) channels = 2;
 
     PLAudioHandle *h = (PLAudioHandle *)calloc(1, sizeof(PLAudioHandle));
     if (!h) return NULL;
-    pthread_mutex_init(&h->lock, NULL);
+    h->sample_rate = sample_rate;
+    h->channels = channels;
+    h->pull_cb = cb;
+    h->pull_ctx = ctx;
+    atomic_init(&h->reopen_requested, false);
+    atomic_init(&h->fb_write, 0);
+    atomic_init(&h->fb_read, 0);
+
+    AudioComponentDescription desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.componentType = kAudioUnitType_Output;
+    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+
+    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+    if (!comp) {
+        free(h);
+        return NULL;
+    }
+
+    if (AudioComponentInstanceNew(comp, &h->unit) != noErr || !h->unit) {
+        free(h);
+        return NULL;
+    }
+
+    // Query hardware output sample rate so the Rust AudioPlayoutRing can resample accurately.
+    AudioStreamBasicDescription hw_fmt;
+    memset(&hw_fmt, 0, sizeof(hw_fmt));
+    UInt32 hw_size = sizeof(hw_fmt);
+    if (AudioUnitGetProperty(h->unit, kAudioUnitProperty_StreamFormat,
+                             kAudioUnitScope_Output, 0, &hw_fmt, &hw_size) == noErr &&
+        hw_fmt.mSampleRate >= 8000.0 && hw_fmt.mSampleRate <= 768000.0) {
+        h->sample_rate = (uint32_t)(hw_fmt.mSampleRate + 0.5);
+    }
 
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
-    fmt.mSampleRate = (Float64)sample_rate;
+    fmt.mSampleRate = (Float64)h->sample_rate;
     fmt.mFormatID = kAudioFormatLinearPCM;
     fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
     fmt.mFramesPerPacket = 1;
@@ -1452,72 +1554,131 @@ PLAudioHandle *pl_audio_create(uint32_t sample_rate, uint32_t channels) {
     fmt.mBytesPerFrame = channels * 2;
     fmt.mBytesPerPacket = fmt.mBytesPerFrame;
 
-    OSStatus st = AudioQueueNewOutput(&fmt, pl_audio_callback, h, NULL, NULL, 0, &h->queue);
-    if (st != noErr || !h->queue) {
-        pthread_mutex_destroy(&h->lock);
+    OSStatus st = AudioUnitSetProperty(h->unit, kAudioUnitProperty_StreamFormat,
+                                       kAudioUnitScope_Input, 0, &fmt, sizeof(fmt));
+    if (st != noErr) {
+        AudioComponentInstanceDispose(h->unit);
         free(h);
         return NULL;
     }
 
-    for (int i = 0; i < PL_AUDIO_BUFFERS; i++) {
-        if (AudioQueueAllocateBuffer(h->queue, PL_AUDIO_BUF_BYTES, &h->buffers[i]) != noErr) {
-            AudioQueueDispose(h->queue, true);
-            pthread_mutex_destroy(&h->lock);
-            free(h);
-            return NULL;
-        }
-        h->in_use[i] = false;
+    AURenderCallbackStruct input;
+    memset(&input, 0, sizeof(input));
+    input.inputProc = pl_audio_render_callback;
+    input.inputProcRefCon = h;
+    st = AudioUnitSetProperty(h->unit, kAudioUnitProperty_SetRenderCallback,
+                              kAudioUnitScope_Input, 0, &input, sizeof(input));
+    if (st != noErr) {
+        AudioComponentInstanceDispose(h->unit);
+        free(h);
+        return NULL;
     }
 
-    AudioQueueStart(h->queue, NULL);
+    st = AudioUnitInitialize(h->unit);
+    if (st != noErr) {
+        AudioComponentInstanceDispose(h->unit);
+        free(h);
+        return NULL;
+    }
+
+    AudioObjectPropertyAddress prop_addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &prop_addr,
+                                       pl_audio_device_changed, h) == noErr) {
+        h->listener_registered = true;
+    }
+
+    st = AudioOutputUnitStart(h->unit);
+    if (st != noErr) {
+        if (h->listener_registered) {
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &prop_addr,
+                                              pl_audio_device_changed, h);
+            h->listener_registered = false;
+        }
+        AudioUnitUninitialize(h->unit);
+        AudioComponentInstanceDispose(h->unit);
+        free(h);
+        return NULL;
+    }
     h->started = true;
     return h;
 }
 
+PLAudioHandle *pl_audio_create(uint32_t sample_rate, uint32_t channels) {
+    int16_t *ring = (int16_t *)calloc(PL_AUDIO_FALLBACK_RING_SAMPLES, sizeof(int16_t));
+    if (!ring) return NULL;
+    PLAudioHandle *h = pl_audio_create_pull(sample_rate, channels, pl_audio_fallback_pull, NULL);
+    if (!h) {
+        free(ring);
+        return NULL;
+    }
+    h->fallback_ring = ring;
+    h->pull_ctx = h;
+    return h;
+}
+
+uint32_t pl_audio_get_sample_rate(PLAudioHandle *h) {
+    return h ? h->sample_rate : 0;
+}
+
+bool pl_audio_take_reopen_requested(PLAudioHandle *h) {
+    if (!h) return false;
+    return atomic_exchange_explicit(&h->reopen_requested, false, memory_order_acq_rel);
+}
+
 int32_t pl_audio_play_pcm(PLAudioHandle *h, const int16_t *pcm, uint32_t sample_count) {
-    if (!h || !h->queue || !pcm || sample_count == 0) return 0;
-    uint32_t byte_len = sample_count * 2;
-    if (byte_len > PL_AUDIO_BUF_BYTES) {
-        byte_len = PL_AUDIO_BUF_BYTES;
+    if (!h || !h->unit) return -1;
+    if (!pcm || sample_count == 0) return 0;
+    if (atomic_load_explicit(&h->reopen_requested, memory_order_acquire)) {
+        return -2;
     }
+    if (!h->fallback_ring) return 0;
 
-    pthread_mutex_lock(&h->lock);
-    int slot = -1;
-    for (int i = 0; i < PL_AUDIO_BUFFERS; i++) {
-        if (!h->in_use[i]) {
-            slot = i;
-            h->in_use[i] = true;
-            break;
-        }
+    uint64_t w = atomic_load_explicit(&h->fb_write, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&h->fb_read, memory_order_acquire);
+    uint64_t used = w - r;
+    if ((uint64_t)sample_count > PL_AUDIO_FALLBACK_RING_SAMPLES) {
+        sample_count = PL_AUDIO_FALLBACK_RING_SAMPLES;
     }
-    pthread_mutex_unlock(&h->lock);
-
-    if (slot < 0) {
-        // Queue momentarily full; drop packet to keep latency low
+    // Keep ring bounded without truncating individual 7.1 60ms frames.
+    if (used + sample_count > PL_AUDIO_FALLBACK_RING_SAMPLES) {
         return 0;
     }
-
-    AudioQueueBufferRef buf = h->buffers[slot];
-    memcpy(buf->mAudioData, pcm, byte_len);
-    buf->mAudioDataByteSize = byte_len;
-    OSStatus st = AudioQueueEnqueueBuffer(h->queue, buf, 0, NULL);
-    if (st != noErr) {
-        pthread_mutex_lock(&h->lock);
-        h->in_use[slot] = false;
-        pthread_mutex_unlock(&h->lock);
-        return -1;
+    for (uint32_t i = 0; i < sample_count; i++) {
+        h->fallback_ring[(w + i) & PL_AUDIO_FALLBACK_RING_MASK] = pcm[i];
     }
+    atomic_store_explicit(&h->fb_write, w + sample_count, memory_order_release);
     return 0;
 }
 
 void pl_audio_destroy(PLAudioHandle *h) {
     if (!h) return;
-    if (h->queue) {
-        AudioQueueStop(h->queue, true);
-        AudioQueueDispose(h->queue, true);
-        h->queue = NULL;
+    if (h->listener_registered) {
+        AudioObjectPropertyAddress prop_addr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        };
+        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &prop_addr,
+                                          pl_audio_device_changed, h);
+        h->listener_registered = false;
     }
-    pthread_mutex_destroy(&h->lock);
+    if (h->unit) {
+        if (h->started) {
+            AudioOutputUnitStop(h->unit);
+            h->started = false;
+        }
+        AudioUnitUninitialize(h->unit);
+        AudioComponentInstanceDispose(h->unit);
+        h->unit = NULL;
+    }
+    if (h->fallback_ring) {
+        free(h->fallback_ring);
+        h->fallback_ring = NULL;
+    }
     free(h);
 }
 

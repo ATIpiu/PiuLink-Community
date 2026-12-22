@@ -554,7 +554,7 @@ pub fn announcement_item_id(title: &str, body: &str) -> String {
     hex_lower(&hasher.finalize()[..12])
 }
 
-fn valid_announcement_text(title: &str, body: &str) -> Option<AnnouncementItem> {
+fn valid_announcement_text(id: Option<&str>, title: &str, body: &str) -> Option<AnnouncementItem> {
     let title = title.trim();
     let body = body.trim();
     if title.is_empty() || body.is_empty() {
@@ -563,8 +563,13 @@ fn valid_announcement_text(title: &str, body: &str) -> Option<AnnouncementItem> 
     if title.chars().count() > 100 || body.chars().count() > 600 {
         return None;
     }
+    let resolved_id = id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 64)
+        .map(str::to_string)
+        .unwrap_or_else(|| announcement_item_id(title, body));
     Some(AnnouncementItem {
-        id: announcement_item_id(title, body),
+        id: resolved_id,
         title: title.to_string(),
         body: body.to_string(),
     })
@@ -626,12 +631,13 @@ pub fn parse_announcements_json(raw: &str, lang: &str) -> Result<Vec<Announcemen
             None
         };
 
+        let explicit_id = entry.get("id").and_then(|v| v.as_str());
         if let Some(loc) = chosen {
             if let (Some(t), Some(b)) = (
                 loc.get("title").and_then(|v| v.as_str()),
                 loc.get("body").and_then(|v| v.as_str()),
             ) {
-                if let Some(item) = valid_announcement_text(t, b) {
+                if let Some(item) = valid_announcement_text(explicit_id, t, b) {
                     out.push(item);
                     continue;
                 }
@@ -645,7 +651,7 @@ pub fn parse_announcements_json(raw: &str, lang: &str) -> Result<Vec<Announcemen
             if !is_zh && (contains_han(t) || contains_han(b)) {
                 continue;
             }
-            if let Some(item) = valid_announcement_text(t, b) {
+            if let Some(item) = valid_announcement_text(explicit_id, t, b) {
                 out.push(item);
             }
         }
@@ -658,9 +664,17 @@ pub fn fetch_announcements(lang: &str) -> Result<Vec<AnnouncementItem>, String> 
     for url in [ANNOUNCEMENTS_URL, ANNOUNCEMENTS_FALLBACK_URL] {
         match read_url(url, ANNOUNCEMENTS_BYTE_LIMIT) {
             Ok(bytes) => {
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| format!("invalid utf-8 from {url}"))?;
-                return parse_announcements_json(text, lang);
+                let text = match std::str::from_utf8(&bytes) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        errors.push(format!("{url}: invalid utf-8"));
+                        continue;
+                    }
+                };
+                match parse_announcements_json(text, lang) {
+                    Ok(items) => return Ok(items),
+                    Err(err) => errors.push(format!("{url}: {err}")),
+                }
             }
             Err(err) => errors.push(format!("{url}: {err}")),
         }
@@ -1111,6 +1125,24 @@ mod tests {
         let tw = parse_announcements_json(sample, "zh-TW").unwrap();
         assert_eq!(tw.len(), 1);
         assert_eq!(tw[0].title, "PiuLink 0.7.1 發布");
+
+        let sample_with_id = r#"{
+            "version": 1,
+            "items": [
+                {
+                    "id": "rel-v0.7.1",
+                    "title": "PiuLink 0.7.1 发布",
+                    "body": "中文内容",
+                    "locales": {
+                        "en": { "title": "PiuLink 0.7.1 Released", "body": "English body" }
+                    }
+                }
+            ]
+        }"#;
+        let zh_id = parse_announcements_json(sample_with_id, "zh-CN").unwrap();
+        let en_id = parse_announcements_json(sample_with_id, "en-US").unwrap();
+        assert_eq!(zh_id[0].id, "rel-v0.7.1");
+        assert_eq!(en_id[0].id, "rel-v0.7.1");
 
         assert!(is_newer_version("0.7.1", "0.7.0"));
         assert!(is_newer_version("v0.8.0", "0.7.1"));

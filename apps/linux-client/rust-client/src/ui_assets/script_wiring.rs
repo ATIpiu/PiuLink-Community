@@ -888,13 +888,17 @@ pub(super) fn render_script_wiring() -> String {
     const stack = document.getElementById('pl-notices-stack');
     if (!stack || typeof api !== 'function') return;
     let state = {{ announcements: [], update: null }};
-    const escHtml = (s) => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const escHtml = (s) => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+    const safeHttpsUrl = (u) => {{
+      const s = String(u || '').trim();
+      return s.startsWith('https://') ? s : 'https://blog.atipiu.org/piulink/';
+    }};
     function render() {{
       const parts = [];
       if (state.update && state.update.version) {{
         const v = escHtml(state.update.version);
         const cur = escHtml(state.update.currentVersion || '');
-        const url = escHtml(state.update.url || 'https://blog.atipiu.org/piulink/');
+        const url = escHtml(safeHttpsUrl(state.update.url));
         parts.push(
           `<div class="p-update-banner" role="status">` +
             `<div class="p-notice-copy">` +

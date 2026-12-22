@@ -196,7 +196,11 @@ pub(super) fn negotiate<'a>(
         fps: mode.fps,
         codec: &settings.video_codec,
         bitrate_kbps: startup_bitrate(settings, mode, peer.ip()),
-        bitrate_ceiling_kbps: settings.bitrate_kbps.max(120_000).min(150_000),
+        bitrate_ceiling_kbps: if settings.auto_bitrate {
+            settings.bitrate_kbps.max(120_000).min(150_000)
+        } else {
+            settings.bitrate_kbps
+        },
         audio_channels: channels,
         display_mode: &settings.display_mode,
         desktop_mouse_mode: settings.desktop_mouse_mode,

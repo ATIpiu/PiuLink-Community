@@ -3,6 +3,9 @@ package com.limelight.piulink;
 import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.Build;
 import android.util.Base64;
 
 import com.limelight.LimeLog;
@@ -76,6 +79,13 @@ public final class RemoteMicrophone {
             if (requestedBackend != null && !requestedBackend.isEmpty()) {
                 params.put("requestedBackend", requestedBackend);
             }
+            // AND-2: When Bluetooth A2DP/LE Audio output is active, prefer the built-in mic
+            // so Android does not downgrade the headset from A2DP stereo to HFP/SCO mono.
+            int preferredInputDeviceId = findPreferredBuiltinMicIdForBluetoothOutput(context);
+            if (preferredInputDeviceId != 0) {
+                params.put("preferredInputDeviceId", preferredInputDeviceId);
+                params.put("useVoiceCommunication", false);
+            }
             JSONObject started = PiuLinkRustBridge.invoke("micStart", params);
             String id = started.getString("sessionId");
             rustSessionId = id;
@@ -123,6 +133,35 @@ public final class RemoteMicrophone {
                 listener.onStopped(this, message);
             }
         }
+    }
+
+    private static int findPreferredBuiltinMicIdForBluetoothOutput(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return 0;
+        }
+        AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) {
+            return 0;
+        }
+        boolean btA2dpActive = false;
+        for (AudioDeviceInfo out : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            int type = out.getType();
+            if (type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                    || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                        && type == AudioDeviceInfo.TYPE_BLE_HEADSET)) {
+                btA2dpActive = true;
+                break;
+            }
+        }
+        if (!btA2dpActive) {
+            return 0;
+        }
+        for (AudioDeviceInfo in : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+            if (in.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
+                return in.getId();
+            }
+        }
+        return 0;
     }
 
     private static int mapReasonToMessage(String reason) {

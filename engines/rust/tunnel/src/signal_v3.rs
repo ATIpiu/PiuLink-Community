@@ -662,11 +662,11 @@ impl SignalV3Client {
                         }
                         let had_events = !batch.events.is_empty();
                         for (seq, env) in batch.events {
-                            if !env.verify(&this.key, &this.id, peer_role) {
-                                continue;
-                            }
                             if seq > after_seq {
                                 after_seq = seq;
+                            }
+                            if !env.verify(&this.key, &this.id, peer_role) {
+                                continue;
                             }
                             if env.seq <= last_peer_env_seq {
                                 continue;

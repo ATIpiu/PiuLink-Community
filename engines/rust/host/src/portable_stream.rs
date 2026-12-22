@@ -275,7 +275,7 @@ impl PortableStream {
                         && o.hdr == 0
                         && o.chroma == 0
                         && matches!(o.codec, 0 | 1)
-                        && o.channels == 2
+                        && matches!(o.channels, 2 | 6 | 8)
                         && matches!(o.packet_duration, 5 | 10 | 20)
                         && (256..=1472).contains(&o.packet_size)
                         && (0..=255).contains(&o.fec_min)
@@ -338,11 +338,15 @@ impl PortableStream {
                 Codec::Avc
             },
         )?;
+        let audio_channels = offer.channels as u8;
+        let audio_bitrate_bps = negotiated_audio_bitrate_bps(audio_channels);
+        let audio_frame_bytes =
+            48u32 * offer.packet_duration as u32 * u32::from(audio_channels) * 2;
         let mut audio = portable_audio_packet::Packetizer::new(
             self.key,
             self.key_id,
             offer.packet_duration as u32,
-            128_000,
+            audio_bitrate_bps,
         )?;
         let capture = ChildGuard(platform.spawn_ffmpeg_annexb(&VideoCaptureRequest {
             width: offer.width as u32,
@@ -363,6 +367,8 @@ impl PortableStream {
                     "error",
                     "-f",
                     "pulse",
+                    "-fragment_size",
+                    &audio_frame_bytes.to_string(),
                     "-i",
                     &monitor,
                     "-map",
@@ -370,7 +376,7 @@ impl PortableStream {
                     "-ar",
                     "48000",
                     "-ac",
-                    "2",
+                    &audio_channels.to_string(),
                     "-c:a",
                     "libopus",
                     "-application",
@@ -380,7 +386,7 @@ impl PortableStream {
                     "-frame_duration",
                     &offer.packet_duration.to_string(),
                     "-b:a",
-                    "128k",
+                    &format!("{}k", audio_bitrate_bps / 1000),
                     "-f",
                     "data",
                     "-flush_packets",
@@ -470,6 +476,14 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+fn negotiated_audio_bitrate_bps(channels: u8) -> u32 {
+    match channels {
+        6 => 256_000,
+        8 => 384_000,
+        _ => 128_000,
     }
 }
 
@@ -612,6 +626,13 @@ mod audio_send_tests {
         ] {
             send_audio_packet_with_retry(&stop, || Err(io::Error::from(kind))).unwrap();
         }
+    }
+
+    #[test]
+    fn negotiated_audio_bitrate_scales_with_channel_layout() {
+        assert_eq!(negotiated_audio_bitrate_bps(2), 128_000);
+        assert_eq!(negotiated_audio_bitrate_bps(6), 256_000);
+        assert_eq!(negotiated_audio_bitrate_bps(8), 384_000);
     }
 
     #[test]

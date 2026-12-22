@@ -118,7 +118,8 @@ impl AsyncUdpSocket for Socket {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         match self.tx.try_send(transmit.contents.to_vec()) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(io::ErrorKind::WouldBlock.into()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::NotConnected.into()),
         }
     }

@@ -245,7 +245,13 @@ pub(super) fn run_video_loop(
                     dec_last_submit_ms.store(now_ms, Ordering::Release);
                     let output_advanced = match video_sink.decoded_frame_count() {
                         Some(count) => {
-                            let advanced = prev_output_count.map_or(count > 0, |prev| count > prev);
+                            let advanced = prev_output_count.map_or(count > 0, |prev| {
+                                if count < prev {
+                                    count > 0
+                                } else {
+                                    count > prev
+                                }
+                            });
                             prev_output_count = Some(count);
                             advanced
                         }
@@ -568,7 +574,23 @@ pub(super) fn run_audio_loop(
     #[cfg(target_os = "android")]
     unsafe {
         // THREAD_PRIORITY_AUDIO (-16): keep audio UDP receive thread ahead of video decode / power throttling.
-        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -16);
+        if libc::setpriority(libc::PRIO_PROCESS, 0, -16) != 0 {
+            let err = io::Error::last_os_error();
+            eprintln!("PiuLink audio receiver: setpriority(-16) failed: {err}");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // Best-effort nice boost for the audio UDP receive thread (fails silently with EPERM if unprivileged).
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // Thread-scoped user-interactive QoS for low-jitter audio receive without requiring root.
+        let _ = libc::pthread_set_qos_class_self_np(
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+            0,
+        );
     }
 
     let Some(mut audio_sink) = platform::bridge().and_then(|b| b.open_audio_sink(default_pcm_len)) else {

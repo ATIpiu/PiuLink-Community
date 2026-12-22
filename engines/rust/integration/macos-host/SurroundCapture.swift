@@ -1,3 +1,4 @@
+import AVFoundation
 import AudioToolbox
 import CoreAudio
 import Darwin
@@ -14,6 +15,7 @@ enum SurroundCapture {
         let device: AudioObjectID
         let stream: AudioObjectID
         let uid: String
+        let sampleRate: Double
         let order: [Int]
     }
 
@@ -85,6 +87,24 @@ enum SurroundCapture {
         let watchStdin = fstat(STDIN_FILENO, &stdinStat) == 0 && (stdinStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO)
         var nextCheck = ProcessInfo.processInfo.systemUptime
         var samples = [Float](repeating: 0, count: channels * 960)
+        var resampler: AVAudioConverter?
+        var resampledSamples = [Float]()
+        if abs(route.sampleRate - 48_000) > 1.0 {
+            guard let srcFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: route.sampleRate,
+                channels: AVAudioChannelCount(channels),
+                interleaved: true
+            ), let dstFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 48_000,
+                channels: AVAudioChannelCount(channels),
+                interleaved: true
+            ), let conv = AVAudioConverter(from: srcFmt, to: dstFmt) else {
+                throw Failure(message: "Unable to create surround resampler from \(route.sampleRate) Hz to 48000 Hz.")
+            }
+            resampler = conv
+        }
         while !buffer.isStopped {
             if watchStdin {
                 var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
@@ -114,6 +134,44 @@ enum SurroundCapture {
             let count = try buffer.take(into: &samples)
             if count == 0 {
                 Thread.sleep(forTimeInterval: 0.005)
+            } else if let resampler {
+                let inFrames = count / channels
+                guard let inBuf = AVAudioPCMBuffer(pcmFormat: resampler.inputFormat, frameCapacity: AVAudioFrameCount(inFrames)),
+                      let inData = inBuf.floatChannelData else { continue }
+                inBuf.frameLength = AVAudioFrameCount(inFrames)
+                samples.withUnsafeBufferPointer { src in
+                    inData[0].update(from: src.baseAddress!, count: count)
+                }
+                let ratio = max(1.0, 48_000.0 / max(1.0, route.sampleRate))
+                let outCap = AVAudioFrameCount(ceil(Double(inFrames) * ratio) + 64)
+                guard let outBuf = AVAudioPCMBuffer(pcmFormat: resampler.outputFormat, frameCapacity: outCap) else { continue }
+                var provided = false
+                var convError: NSError?
+                let status = resampler.convert(to: outBuf, error: &convError) { _, outStatus in
+                    if provided {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    provided = true
+                    outStatus.pointee = .haveData
+                    return inBuf
+                }
+                if status == .error {
+                    throw Failure(message: "Surround resample failed: \(convError?.localizedDescription ?? "unknown").")
+                }
+                let outSamples = Int(outBuf.frameLength) * channels
+                if outSamples > 0, let outData = outBuf.floatChannelData {
+                    if resampledSamples.count < outSamples {
+                        resampledSamples = [Float](repeating: 0, count: outSamples)
+                    }
+                    resampledSamples.withUnsafeMutableBufferPointer { dst in
+                        dst.baseAddress!.update(from: outData[0], count: outSamples)
+                    }
+                    try resampledSamples.withUnsafeBytes {
+                        try writePCM(UnsafeRawBufferPointer(start: $0.baseAddress, count: outSamples * MemoryLayout<Float>.size),
+                                     buffer: buffer)
+                    }
+                }
             } else {
                 try samples.withUnsafeBytes {
                     try writePCM(UnsafeRawBufferPointer(start: $0.baseAddress, count: count * MemoryLayout<Float>.size),
@@ -198,22 +256,45 @@ enum SurroundCapture {
         return excluded
     }
 
+    private static func configuredSinkDevice() -> AudioObjectID? {
+        guard let raw = ProcessInfo.processInfo.environment["PIULINK_AUDIO_SINK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw.caseInsensitiveCompare("default") != .orderedSame else { return nil }
+        for device in objects(system, kAudioHardwarePropertyDevices) ?? [] {
+            let uid = string(device, kAudioDevicePropertyDeviceUID)
+            let name = string(device, kAudioObjectPropertyName)
+            if uid == raw || name == raw ||
+                (name?.localizedCaseInsensitiveCompare(raw) == .orderedSame) {
+                if let streams = objects(device, kAudioDevicePropertyStreams, scope: output), !streams.isEmpty {
+                    return device
+                }
+            }
+        }
+        return nil
+    }
+
     private static func route() -> Route? {
-        guard let device = property(system, kAudioHardwarePropertyDefaultOutputDevice, initial: kAudioObjectUnknown),
-              device != kAudioObjectUnknown,
+        let device = configuredSinkDevice()
+            ?? property(system, kAudioHardwarePropertyDefaultOutputDevice, initial: kAudioObjectUnknown)
+        guard let device, device != kAudioObjectUnknown,
               let uid = string(device, kAudioDevicePropertyDeviceUID), !uid.isEmpty,
-              let streams = objects(device, kAudioDevicePropertyStreams, scope: output), streams.count == 1,
-              let stream = streams.first,
-              let format = property(stream, kAudioStreamPropertyVirtualFormat, initial: AudioStreamBasicDescription()),
-              isFloatPCM(format), let labels = channelLabels(device), let order = gameStreamOrder(labels),
-              format.mChannelsPerFrame == labels.count else { return nil }
-        return Route(device: device, stream: stream, uid: uid, order: order)
+              let streams = objects(device, kAudioDevicePropertyStreams, scope: output), !streams.isEmpty,
+              let labels = channelLabels(device), let order = gameStreamOrder(labels) else { return nil }
+        // Support multi-stream DAC/HDMI/virtual outputs by selecting the matching surround stream.
+        guard let match = streams.lazy.compactMap({ stream -> (AudioObjectID, AudioStreamBasicDescription)? in
+            guard let format = property(stream, kAudioStreamPropertyVirtualFormat, initial: AudioStreamBasicDescription()),
+                  isFloatPCM(format), format.mChannelsPerFrame == labels.count else { return nil }
+            return (stream, format)
+        }).first else { return nil }
+        return Route(device: device, stream: match.0, uid: uid, sampleRate: match.1.mSampleRate, order: order)
     }
 
     private static func isFloatPCM(_ format: AudioStreamBasicDescription) -> Bool {
         let flags = format.mFormatFlags
         let planar = flags & kAudioFormatFlagIsNonInterleaved != 0
-        return format.mFormatID == kAudioFormatLinearPCM && format.mSampleRate == 48_000 &&
+        return format.mFormatID == kAudioFormatLinearPCM &&
+            (8_000...768_000).contains(format.mSampleRate) &&
             (format.mChannelsPerFrame == 6 || format.mChannelsPerFrame == 8) &&
             format.mBitsPerChannel == 32 && format.mFramesPerPacket == 1 &&
             format.mBytesPerFrame == (planar ? 4 : 4 * format.mChannelsPerFrame) &&
@@ -273,7 +354,7 @@ enum SurroundCapture {
     }
 
     private final class PCMBuffer: @unchecked Sendable {
-        private static let frameCapacity = 8192
+        private static let frameCapacity = 16_384
         private static let frameMask = frameCapacity - 1
 
         private let sourceChannels: Int

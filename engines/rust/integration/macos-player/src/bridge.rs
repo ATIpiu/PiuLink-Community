@@ -2,6 +2,7 @@ use crate::native::{CoreAudioOutput, VtDecoder};
 use piulink_client_engine::{
     net_utils::stage_name,
     platform::{AudioSink, ClientPlatformBridge, VideoSink},
+    playout_ring::AudioPlayoutRing,
     receive::{BUFFER_TYPE_PICDATA, BUFFER_TYPE_PPS, BUFFER_TYPE_SPS, BUFFER_TYPE_VPS},
 };
 use serde::Serialize;
@@ -296,14 +297,69 @@ impl VideoSink for MacVideoSink {
 }
 
 struct MacAudioSink {
+    headless: bool,
+    sample_rate: u32,
+    channels: u32,
+    ring: Arc<AudioPlayoutRing>,
     output: Option<CoreAudioOutput>,
+    next_reopen_at: Option<std::time::Instant>,
+    reopen_backoff: std::time::Duration,
     packets_played: Arc<AtomicU64>,
+}
+
+impl MacAudioSink {
+    fn try_open_output(&mut self) {
+        if self.headless {
+            return;
+        }
+        match CoreAudioOutput::open_pull(
+            self.sample_rate,
+            self.channels,
+            Arc::clone(&self.ring),
+        ) {
+            Ok(out) => {
+                let actual = out.actual_sample_rate();
+                if actual > 0 {
+                    self.ring.set_sample_rates(self.sample_rate, actual);
+                }
+                self.output = Some(out);
+                self.next_reopen_at = None;
+                self.reopen_backoff = std::time::Duration::from_millis(250);
+            }
+            Err(err) => {
+                eprintln!("PiuLinkStream: CoreAudio open failed ({err}), will retry");
+                self.output = None;
+                self.next_reopen_at = Some(std::time::Instant::now() + self.reopen_backoff);
+                self.reopen_backoff = (self.reopen_backoff * 2)
+                    .min(std::time::Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 impl AudioSink for MacAudioSink {
     fn play_sample(&mut self, pcm: &[i16]) {
-        if let Some(ref mut out) = self.output {
-            out.play_pcm(pcm);
+        if !self.headless {
+            let needs_reopen = self
+                .output
+                .as_ref()
+                .is_some_and(|out| out.take_reopen_requested());
+            if needs_reopen {
+                eprintln!("PiuLinkStream: CoreAudio default output changed, reopening AudioUnit");
+                self.output = None;
+                self.ring.clear();
+                self.next_reopen_at = None;
+                self.reopen_backoff = std::time::Duration::from_millis(250);
+            }
+            if self.output.is_none() {
+                let due = self
+                    .next_reopen_at
+                    .is_none_or(|at| std::time::Instant::now() >= at);
+                if due {
+                    self.try_open_output();
+                }
+            }
+            self.ring.push(pcm);
         }
         self.packets_played.fetch_add(1, Ordering::Relaxed);
     }
@@ -411,23 +467,21 @@ impl ClientPlatformBridge for MacPlatformBridge {
     fn ar_cleanup(&self) {}
 
     fn open_audio_sink(&self, _default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
-        let output = if self.headless {
-            None
-        } else {
-            let rate = self.audio_sample_rate.load(Ordering::Acquire);
-            let channels = self.audio_channels.load(Ordering::Acquire);
-            match CoreAudioOutput::open(rate, channels) {
-                Ok(out) => Some(out),
-                Err(err) => {
-                    eprintln!("PiuLinkStream: CoreAudio unavailable ({err}), using silent sink");
-                    None
-                }
-            }
-        };
-        Some(Box::new(MacAudioSink {
-            output,
+        let rate = self.audio_sample_rate.load(Ordering::Acquire);
+        let channels = self.audio_channels.load(Ordering::Acquire);
+        let ring = Arc::new(AudioPlayoutRing::new(rate, rate, channels as usize));
+        let mut sink = MacAudioSink {
+            headless: self.headless,
+            sample_rate: rate,
+            channels,
+            ring,
+            output: None,
+            next_reopen_at: None,
+            reopen_backoff: std::time::Duration::from_millis(250),
             packets_played: Arc::clone(&self.audio_packets_played),
-        }))
+        };
+        sink.try_open_output();
+        Some(Box::new(sink))
     }
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    net_iface::{encode_dns_a_query, parse_dns_a_response, windows_physical_addresses},
+    net_iface::{encode_dns_a_query, parse_dns_a_response},
     Role,
 };
 use std::{
@@ -509,7 +509,7 @@ async fn resilient_udp_survives_icmp_port_unreachable() {
 #[cfg(windows)]
 #[test]
 fn windows_physical_addresses_excludes_virtual_adapters() {
-    let addrs = windows_physical_addresses();
+    let addrs = crate::net_iface::windows_physical_addresses();
     for (name, ip, if_index) in addrs.ipv4 {
         assert!(physical(&name), "unexpected virtual adapter: {name}");
         assert!(usable(IpAddr::V4(ip)), "unexpected unusable IP: {ip}");

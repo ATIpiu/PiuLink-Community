@@ -1,8 +1,10 @@
 //! Safe Rust FFI wrappers around `native/macos_player_bridge.m`
-//! (VideoToolbox + CoreAudio AudioQueue + Cocoa/IOSurface + GameController + IOKit).
+//! (VideoToolbox + CoreAudio AudioUnit + Cocoa/IOSurface + GameController + IOKit).
 
+use piulink_client_engine::playout_ring::AudioPlayoutRing;
 use serde::Serialize;
 use std::ffi::CString;
+use std::sync::Arc;
 
 pub const CODEC_H264: i32 = 1;
 pub const CODEC_HEVC: i32 = 2;
@@ -94,6 +96,14 @@ mod ffi {
         pub fn pl_vt_destroy(dec: *mut c_void);
 
         pub fn pl_audio_create(sample_rate: u32, channels: u32) -> *mut c_void;
+        pub fn pl_audio_create_pull(
+            sample_rate: u32,
+            channels: u32,
+            cb: Option<unsafe extern "C" fn(*mut c_void, *mut i16, u32)>,
+            ctx: *mut c_void,
+        ) -> *mut c_void;
+        pub fn pl_audio_get_sample_rate(audio: *mut c_void) -> u32;
+        pub fn pl_audio_take_reopen_requested(audio: *mut c_void) -> bool;
         pub fn pl_audio_play_pcm(
             audio: *mut c_void,
             pcm: *const i16,
@@ -466,8 +476,24 @@ impl Drop for VtDecoder {
     }
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn audio_pull_trampoline(
+    ctx: *mut std::ffi::c_void,
+    out_pcm: *mut i16,
+    sample_count: u32,
+) {
+    if ctx.is_null() || out_pcm.is_null() || sample_count == 0 {
+        return;
+    }
+    let ring = &*(ctx as *const Arc<AudioPlayoutRing>);
+    let out = std::slice::from_raw_parts_mut(out_pcm, sample_count as usize);
+    ring.pop_into(out);
+}
+
 pub struct CoreAudioOutput {
     raw: usize,
+    pull_ctx: usize,
+    sample_rate: u32,
 }
 
 unsafe impl Send for CoreAudioOutput {}
@@ -478,9 +504,14 @@ impl CoreAudioOutput {
         {
             let ptr = unsafe { ffi::pl_audio_create(sample_rate, channels) };
             if ptr.is_null() {
-                return Err("failed to create CoreAudio AudioQueue".into());
+                return Err("failed to create CoreAudio AudioUnit".into());
             }
-            Ok(Self { raw: ptr as usize })
+            let actual = unsafe { ffi::pl_audio_get_sample_rate(ptr) };
+            Ok(Self {
+                raw: ptr as usize,
+                pull_ctx: 0,
+                sample_rate: if actual > 0 { actual } else { sample_rate },
+            })
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -489,32 +520,94 @@ impl CoreAudioOutput {
         }
     }
 
-    pub fn play_pcm(&mut self, pcm: &[i16]) {
+    pub fn open_pull(
+        sample_rate: u32,
+        channels: u32,
+        ring: Arc<AudioPlayoutRing>,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let boxed = Box::into_raw(Box::new(ring));
+            let ptr = unsafe {
+                ffi::pl_audio_create_pull(
+                    sample_rate,
+                    channels,
+                    Some(audio_pull_trampoline),
+                    boxed as *mut std::ffi::c_void,
+                )
+            };
+            if ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(boxed));
+                }
+                return Err("failed to create CoreAudio pull AudioUnit".into());
+            }
+            let actual = unsafe { ffi::pl_audio_get_sample_rate(ptr) };
+            Ok(Self {
+                raw: ptr as usize,
+                pull_ctx: boxed as usize,
+                sample_rate: if actual > 0 { actual } else { sample_rate },
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (sample_rate, channels, ring);
+            Err("CoreAudio is only supported on macOS".into())
+        }
+    }
+
+    pub fn actual_sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn take_reopen_requested(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.raw != 0 {
+            return unsafe {
+                ffi::pl_audio_take_reopen_requested(self.raw as *mut std::ffi::c_void)
+            };
+        }
+        false
+    }
+
+    pub fn play_pcm(&mut self, pcm: &[i16]) -> Result<(), i32> {
         #[cfg(target_os = "macos")]
         if self.raw != 0 && !pcm.is_empty() {
-            unsafe {
+            let rc = unsafe {
                 ffi::pl_audio_play_pcm(
                     self.raw as *mut std::ffi::c_void,
                     pcm.as_ptr(),
                     pcm.len() as u32,
-                );
+                )
+            };
+            if rc != 0 {
+                return Err(rc);
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = pcm;
         }
+        Ok(())
     }
 }
 
 impl Drop for CoreAudioOutput {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        if self.raw != 0 {
-            unsafe {
-                ffi::pl_audio_destroy(self.raw as *mut std::ffi::c_void);
+        {
+            if self.raw != 0 {
+                unsafe {
+                    ffi::pl_audio_destroy(self.raw as *mut std::ffi::c_void);
+                }
+                self.raw = 0;
             }
-            self.raw = 0;
+            if self.pull_ctx != 0 {
+                unsafe {
+                    drop(Box::from_raw(self.pull_ctx as *mut Arc<AudioPlayoutRing>));
+                }
+                self.pull_ctx = 0;
+            }
         }
     }
 }

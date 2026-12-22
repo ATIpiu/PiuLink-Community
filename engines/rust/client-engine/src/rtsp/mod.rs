@@ -296,12 +296,14 @@ pub fn negotiate(
 }
 
 fn clamp_packet_size(requested_packet_size: i32, local_route: bool, video_encrypted: bool) -> i32 {
+    // Keep LAN UDP packets safely under Ethernet (1500B) and PPPoE (1492B) MTU
+    // even with IPv6 (40B) + UDP (8B) headers: 1408 + 48 = 1456 <= 1492.
     let max_packet_size = if !local_route {
         1024
     } else if video_encrypted {
-        1472 + 32
+        1408 + 32
     } else {
-        1472
+        1408
     };
     (requested_packet_size & !15).clamp(512, max_packet_size)
 }
@@ -313,13 +315,14 @@ mod unit_tests {
 
     #[test]
     fn clamp_packet_size_enforces_host_bounds_and_alignment() {
-        // Encrypted LAN allows up to 1504 so packetSize after 32B header subtraction is <= 1472.
-        assert_eq!(clamp_packet_size(9000, true, true), 1504);
-        assert_eq!(clamp_packet_size(1504, true, true), 1504);
+        // Encrypted LAN allows up to 1440 so packetSize after 32B header subtraction is <= 1408,
+        // fitting safely inside PPPoE (1492B) and Ethernet (1500B) MTU even over IPv6.
+        assert_eq!(clamp_packet_size(9000, true, true), 1440);
+        assert_eq!(clamp_packet_size(1440, true, true), 1440);
         assert_eq!(clamp_packet_size(1392, true, true), 1392);
-        // Unencrypted LAN caps directly at 1472.
-        assert_eq!(clamp_packet_size(9000, true, false), 1472);
-        assert_eq!(clamp_packet_size(1504, true, false), 1472);
+        // Unencrypted LAN caps directly at 1408.
+        assert_eq!(clamp_packet_size(9000, true, false), 1408);
+        assert_eq!(clamp_packet_size(1440, true, false), 1408);
         // Non-LAN / overlay routes cap at 1024.
         assert_eq!(clamp_packet_size(1392, false, true), 1024);
         assert_eq!(clamp_packet_size(9000, false, false), 1024);
@@ -334,8 +337,12 @@ mod unit_tests {
         let tailscale = IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2));
         let easytier = IpAddr::V4(Ipv4Addr::new(10, 126, 126, 5));
         let zerotier = IpAddr::V4(Ipv4Addr::new(10, 144, 0, 10));
+        let openvpn = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 6));
+        let wireguard = IpAddr::V4(Ipv4Addr::new(10, 66, 66, 2));
+        let clash_tun = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10));
+        let public_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
-        for ip in [tailscale, easytier, zerotier] {
+        for ip in [tailscale, easytier, zerotier, openvpn, wireguard, clash_tun, public_ip] {
             assert!(!is_local_lan_route(0, ip));
             assert!(!is_local_lan_route(-1, ip));
         }

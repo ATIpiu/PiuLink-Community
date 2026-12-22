@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import CoreMedia
 import Darwin
 import Foundation
@@ -88,12 +89,88 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     }
 }
 
+private func selectPreferredInputDevice() -> AVCaptureDevice? {
+    let defaultDevice = AVCaptureDevice.default(for: .audio)
+    var defaultID = AudioDeviceID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var defaultAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    let gotDefault = AudioObjectGetPropertyData(system, &defaultAddr, 0, nil, &size, &defaultID) == noErr
+        && defaultID != kAudioObjectUnknown
+    guard gotDefault else { return defaultDevice }
+
+    func transportType(_ id: AudioDeviceID) -> UInt32? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var tSize = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &addr, 0, nil, &tSize, &transport) == noErr ? transport : nil
+    }
+
+    let isBluetooth: Bool
+    if let t = transportType(defaultID) {
+        isBluetooth = (t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE)
+    } else {
+        isBluetooth = false
+    }
+    guard isBluetooth else { return defaultDevice }
+
+    // Prefer built-in mic over Bluetooth HFP/SCO to avoid dropping A2DP stereo output quality.
+    var devicesAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var listSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &devicesAddr, 0, nil, &listSize) == noErr,
+          listSize > 0, listSize <= 16_384, listSize % 4 == 0 else {
+        return defaultDevice
+    }
+    var ids = [AudioDeviceID](repeating: 0, count: Int(listSize / 4))
+    let status = ids.withUnsafeMutableBytes { bytes in
+        AudioObjectGetPropertyData(system, &devicesAddr, 0, nil, &listSize, bytes.baseAddress!)
+    }
+    guard status == noErr else { return defaultDevice }
+
+    for id in ids.prefix(Int(listSize / 4)) {
+        guard transportType(id) == kAudioDeviceTransportTypeBuiltIn else { continue }
+        var streamAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var streamSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize) == noErr,
+              streamSize > 0 else { continue }
+        var uidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rawUID: Unmanaged<CFString>?
+        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &uidSize, &rawUID) == noErr,
+              let uid = rawUID?.takeRetainedValue() as String?,
+              let builtIn = AVCaptureDevice(uniqueID: uid) else { continue }
+        fputs("MicrophoneCapture: avoiding Bluetooth HFP downgrade; using built-in mic (\(uid))\n", stderr)
+        return builtIn
+    }
+    return defaultDevice
+}
+
 #if !PIULINK_CAPTURE_TEST
 @main enum Capture {
     static func main() async {
         guard CommandLine.arguments.count == 1,
               await AVCaptureDevice.requestAccess(for: .audio) else { exit(2) }
-        guard let device = AVCaptureDevice.default(for: .audio) else {
+        guard let device = selectPreferredInputDevice() else {
             fputs("MicrophoneCapture: no default audio input device available\n", stderr)
             exit(3)
         }

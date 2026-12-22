@@ -85,6 +85,7 @@ type hostPoll struct {
 	until        time.Time
 	publicDirect string
 	busy         bool
+	seq          uint64
 }
 
 var punches = punchState{
@@ -287,7 +288,8 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		peerHeader := r.Header.Get("X-PiuLink-Peer")
 		s.Lock()
 		flushed := s.pruneLocked(now)
-		s.hosts[room] = hostPoll{cert: req.Cert, until: now.Add(pollTTL), publicDirect: status, busy: busy}
+		pollSeq := s.hosts[room].seq + 1
+		s.hosts[room] = hostPoll{cert: req.Cert, until: now.Add(pollTTL), publicDirect: status, busy: busy, seq: pollSeq}
 		if busy {
 			s.Unlock()
 			s.emitAudits(flushed)
@@ -329,7 +331,9 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		s.Lock()
 		flushedAfter := s.pruneLocked(nowAfter)
 		if d.online(room) {
-			s.hosts[room] = hostPoll{cert: req.Cert, until: nowAfter.Add(hostPollBaseTTL), publicDirect: status, busy: false}
+			if cur, exists := s.hosts[room]; !exists || cur.seq == pollSeq {
+				s.hosts[room] = hostPoll{cert: req.Cert, until: nowAfter.Add(hostPollBaseTTL), publicDirect: status, busy: false, seq: pollSeq}
+			}
 			if next := s.nextOfferLocked(room, nowAfter); next != nil {
 				next.lastOffered = nowAfter
 				next.recordHostOfferDelivered(peerHeader, nowAfter)

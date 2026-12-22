@@ -4970,17 +4970,17 @@ struct StreamPage {
           Text('⌃')
             .fontSize(13)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#94B7FF')
+            .fontColor('#334155')
           Text('快捷键')
             .fontSize(11.5)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#F0F4FF')
+            .fontColor('#1E293B')
         }
         .height(28)
         .padding({ left: 12, right: 12 })
         .borderRadius(14)
-        .backgroundColor('#E6181F2E')
-        .border({ width: 1, color: '#2C374B' })
+        .backgroundColor('#F4F5F7FB')
+        .border({ width: 1, color: '#1A0F172A' })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => {
           this.bottomBarCollapsed = false;
@@ -4997,14 +4997,14 @@ struct StreamPage {
         Text('↕')
           .fontSize(14)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#94B7FF')
+          .fontColor('#334155')
           .width(28)
           .height(30)
           .margin({ left: 6 })
           .textAlign(TextAlign.Center)
-          .borderRadius(8)
-          .backgroundColor('#20365A')
-          .border({ width: 1, color: '#4494B7FF' })
+          .borderRadius(9)
+          .backgroundColor('#FFFFFF')
+          .border({ width: 1, color: '#1F0F172A' })
           .gesture(
             PanGesture({ direction: PanDirection.Vertical })
               .onActionStart(() => {
@@ -5031,13 +5031,13 @@ struct StreamPage {
               Text(preset.label)
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#F0F4FF')
+                .fontColor('#1E293B')
                 .height(30)
                 .padding({ left: 10, right: 10 })
                 .textAlign(TextAlign.Center)
-                .borderRadius(8)
-                .backgroundColor('#222C3E')
-                .border({ width: 1, color: '#2C374B' })
+                .borderRadius(9)
+                .backgroundColor('#FFFFFF')
+                .border({ width: 1, color: '#1F0F172A' })
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
                 .onClick(() => {
                   this.sendKeysWithStickyModifiers(preset.keys);
@@ -5053,14 +5053,14 @@ struct StreamPage {
                 Text(shortcut.name)
                   .fontSize(12)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor('#F0F4FF')
+                  .fontColor('#1E293B')
               }
               .height(30)
               .padding({ left: 10, right: 10 })
               .alignItems(VerticalAlign.Center)
-              .borderRadius(8)
-              .backgroundColor('#20365A')
-              .border({ width: 1, color: '#4494B7FF' })
+              .borderRadius(9)
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#1F0F172A' })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
                 if (this.stickyCtrl || this.stickyAlt || this.stickyShift || this.stickyWin) {
@@ -5076,13 +5076,13 @@ struct StreamPage {
               Text(custom.label)
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
+                .fontColor('#1D4ED8')
                 .height(30)
                 .padding({ left: 10, right: 10 })
                 .textAlign(TextAlign.Center)
-                .borderRadius(8)
-                .backgroundColor('#2A416E')
-                .border({ width: 1, color: '#6694B7FF' })
+                .borderRadius(9)
+                .backgroundColor('#EFF6FF')
+                .border({ width: 1, color: '#522563EB' })
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
                 .onClick(() => {
                   this.sendKeysWithStickyModifiers(custom.keys);
@@ -5099,13 +5099,13 @@ struct StreamPage {
             Text('+')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#94B7FF')
+              .fontColor('#334155')
               .width(30)
               .height(30)
               .textAlign(TextAlign.Center)
-              .borderRadius(8)
-              .backgroundColor('#20365A')
-              .border({ width: 1, color: '#4494B7FF' })
+              .borderRadius(9)
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#1F0F172A' })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
                 this.openAddBottomShortcutDialog();
@@ -5114,15 +5114,16 @@ struct StreamPage {
             Text('⋯')
               .fontSize(13)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#B1BDD1')
+              .fontColor('#334155')
               .width(30)
               .height(30)
               .textAlign(TextAlign.Center)
-              .borderRadius(8)
-              .backgroundColor('#222C3E')
-              .border({ width: 1, color: '#2C374B' })
+              .borderRadius(9)
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#1F0F172A' })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
+                this.clearStickyModifiers();
                 this.showShortcutEditor();
               })
 
@@ -5130,15 +5131,16 @@ struct StreamPage {
             Text('⌄')
               .fontSize(14)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#B1BDD1')
+              .fontColor('#334155')
               .width(30)
               .height(30)
               .textAlign(TextAlign.Center)
-              .borderRadius(8)
-              .backgroundColor('#222C3E')
-              .border({ width: 1, color: '#2C374B' })
+              .borderRadius(9)
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#1F0F172A' })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
+                this.clearStickyModifiers();
                 this.bottomBarCollapsed = true;
               })
           }
@@ -5152,8 +5154,8 @@ struct StreamPage {
       }
       .width('100%')
       .padding({ bottom: Math.max(0, this.bottomBarOffsetY) })
-      .backgroundColor('#181F2E')
-      .border({ width: { top: 1 }, color: '#2C374B' })
+      .backgroundColor('#F4F5F7FB')
+      .border({ width: { top: 1 }, color: '#1A0F172A' })
       .hitTestBehavior(HitTestMode.Block)
     }
   }
@@ -5163,13 +5165,13 @@ struct StreamPage {
     Text(label)
       .fontSize(11.5)
       .fontWeight(active ? FontWeight.Bold : FontWeight.Medium)
-      .fontColor(active ? '#FFFFFF' : '#94B7FF')
+      .fontColor(active ? '#FFFFFF' : '#1E293B')
       .height(30)
       .padding({ left: 9, right: 9 })
       .textAlign(TextAlign.Center)
-      .borderRadius(8)
-      .backgroundColor(active ? '#3261E7' : '#1E2A40')
-      .border({ width: 1, color: active ? '#94B7FF' : '#35486B' })
+      .borderRadius(9)
+      .backgroundColor(active ? '#2563EB' : '#FFFFFF')
+      .border({ width: 1, color: active ? '#1D4ED8' : '#1F0F172A' })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
       .onClick(() => {
         onTap();

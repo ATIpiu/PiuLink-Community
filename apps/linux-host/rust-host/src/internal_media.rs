@@ -17,6 +17,7 @@ pub enum MediaMode {
         monitor: String,
         frame_duration_ms: u32,
         bitrate_bps: u32,
+        channels: u8,
     },
     Video {
         width: u32,
@@ -43,6 +44,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<MediaMode> {
     let mut input = String::new();
     let mut frame_duration_ms = 5u32;
     let mut audio_bitrate_bps = 128_000u32;
+    let mut audio_channels = 2u8;
     let mut width = 1280u32;
     let mut height = 720u32;
     let mut fps = 30u32;
@@ -130,6 +132,12 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<MediaMode> {
                     i += 1;
                 }
             }
+            "-ac" => {
+                if let Some(val) = args.get(i + 1).and_then(|v| v.parse::<u8>().ok()) {
+                    audio_channels = val;
+                    i += 1;
+                }
+            }
             "-b:a" => {
                 if let Some(val) = args.get(i + 1) {
                     if let Some(k) = val.strip_suffix('k') {
@@ -156,6 +164,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<MediaMode> {
             },
             frame_duration_ms: frame_duration_ms.clamp(5, 60),
             bitrate_bps: audio_bitrate_bps.clamp(16_000, 512_000),
+            channels: audio_channels.clamp(1, 8),
         })
     } else if format == "x11grab" || format == "lavfi" {
         Ok(MediaMode::Video {
@@ -178,7 +187,8 @@ pub fn run_ffmpeg_compat(args: &[String]) -> Result<()> {
             monitor,
             frame_duration_ms,
             bitrate_bps,
-        } => run_audio_stream(&monitor, frame_duration_ms, bitrate_bps),
+            channels,
+        } => run_audio_stream(&monitor, frame_duration_ms, bitrate_bps, channels),
         MediaMode::Video {
             width,
             height,
@@ -386,11 +396,57 @@ fn advance_silence_deadline(next_due: &mut Instant, now: Instant, period: Durati
     next_due.saturating_duration_since(now)
 }
 
+fn next_reconnect_backoff(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_secs(5))
+}
+
+fn surround_channel_mapping(channels: u8) -> (i32, i32, [u8; 8]) {
+    match channels {
+        // 5.1 Vorbis order: FL, FC, FR, RL, RR, LFE
+        6 => (4, 2, [0, 4, 1, 2, 3, 5, 0, 0]),
+        // 7.1 Vorbis order: FL, FC, FR, RL, RR, SL, SR, LFE
+        8 => (5, 3, [0, 6, 1, 2, 3, 4, 5, 7]),
+        // Fallback generic uncoupled mapping
+        n => (i32::from(n), 0, [0, 1, 2, 3, 4, 5, 6, 7]),
+    }
+}
+
 #[cfg(unix)]
-fn run_audio_stream(monitor: &str, frame_duration_ms: u32, bitrate_bps: u32) -> Result<()> {
+fn resolve_default_sink_monitor() -> Option<String> {
+    let output = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .arg("get-default-sink")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sink = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if sink.is_empty() {
+        return None;
+    }
+    if sink.ends_with(".monitor") {
+        Some(sink)
+    } else {
+        Some(format!("{sink}.monitor"))
+    }
+}
+
+#[cfg(unix)]
+fn run_audio_stream(
+    monitor: &str,
+    frame_duration_ms: u32,
+    bitrate_bps: u32,
+    channels: u8,
+) -> Result<()> {
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::mem::transmute;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
 
     const RTLD_LAZY: c_int = 1;
     const RTLD_LOCAL: c_int = 0;
@@ -407,7 +463,25 @@ fn run_audio_stream(monitor: &str, frame_duration_ms: u32, bitrate_bps: u32) -> 
         channels: u8,
     }
 
+    #[repr(C)]
+    struct PaBufferAttr {
+        maxlength: u32,
+        tlength: u32,
+        prebuf: u32,
+        minreq: u32,
+        fragsize: u32,
+    }
+
     type OpusEncoderCreateFn = unsafe extern "C" fn(i32, c_int, c_int, *mut c_int) -> *mut c_void;
+    type OpusMsEncoderCreateFn = unsafe extern "C" fn(
+        i32,
+        c_int,
+        c_int,
+        c_int,
+        *const u8,
+        c_int,
+        *mut c_int,
+    ) -> *mut c_void;
     type OpusEncoderCtlIntFn = unsafe extern "C" fn(*mut c_void, c_int, i32) -> c_int;
     type OpusEncodeFn = unsafe extern "C" fn(*mut c_void, *const i16, c_int, *mut u8, i32) -> i32;
     type OpusPacketPadFn = unsafe extern "C" fn(*mut u8, i32, i32) -> c_int;
@@ -421,106 +495,276 @@ fn run_audio_stream(monitor: &str, frame_duration_ms: u32, bitrate_bps: u32) -> 
         *const c_char,
         *const PaSampleSpec,
         *const c_void,
-        *const c_void,
+        *const PaBufferAttr,
         *mut c_int,
     ) -> *mut c_void;
     type PaSimpleReadFn = unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut c_int) -> c_int;
     type PaSimpleFreeFn = unsafe extern "C" fn(*mut c_void);
 
+    let channels = channels.clamp(1, 8);
     let opus_bytes = ((bitrate_bps / 8_000) * frame_duration_ms) as usize;
     let frame_samples = (48 * frame_duration_ms) as usize; // 48kHz per channel
-    let mut pcm = vec![0i16; frame_samples * 2];
+    let pcm_len = frame_samples * usize::from(channels);
+    let frame_bytes = (pcm_len * std::mem::size_of::<i16>()) as u32;
     let mut encoded = vec![0u8; opus_bytes.max(128)];
     let period = Duration::from_millis(u64::from(frame_duration_ms));
+
+    unsafe fn load_sym(lib: *mut c_void, name: &std::ffi::CStr) -> Result<*mut c_void> {
+        let ptr = libc::dlsym(lib, name.as_ptr());
+        if ptr.is_null() {
+            bail!("missing required symbol {:?} in dynamic library", name);
+        }
+        Ok(ptr)
+    }
 
     unsafe {
         let opus_lib = libc::dlopen(c"libopus.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
         if opus_lib.is_null() {
             bail!("libopus.so.0 not available");
         }
-        let create: OpusEncoderCreateFn =
-            transmute(libc::dlsym(opus_lib, c"opus_encoder_create".as_ptr()));
-        let ctl: OpusEncoderCtlIntFn =
-            transmute(libc::dlsym(opus_lib, c"opus_encoder_ctl".as_ptr()));
-        let encode: OpusEncodeFn = transmute(libc::dlsym(opus_lib, c"opus_encode".as_ptr()));
-        let pad: OpusPacketPadFn = transmute(libc::dlsym(opus_lib, c"opus_packet_pad".as_ptr()));
-        let destroy: OpusEncoderDestroyFn =
-            transmute(libc::dlsym(opus_lib, c"opus_encoder_destroy".as_ptr()));
+        let pad: OpusPacketPadFn = transmute(load_sym(opus_lib, c"opus_packet_pad")?);
 
+        let use_multistream = channels > 2;
         let mut err: c_int = 0;
-        let enc = create(48_000, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &mut err);
-        if enc.is_null() || err != 0 {
-            bail!("opus_encoder_create failed with code {err}");
-        }
+        let (enc, ctl, encode, destroy): (
+            *mut c_void,
+            OpusEncoderCtlIntFn,
+            OpusEncodeFn,
+            OpusEncoderDestroyFn,
+        ) = if use_multistream {
+            let ms_create: OpusMsEncoderCreateFn =
+                transmute(load_sym(opus_lib, c"opus_multistream_encoder_create")?);
+            let ms_ctl: OpusEncoderCtlIntFn =
+                transmute(load_sym(opus_lib, c"opus_multistream_encoder_ctl")?);
+            let ms_encode: OpusEncodeFn =
+                transmute(load_sym(opus_lib, c"opus_multistream_encode")?);
+            let ms_destroy: OpusEncoderDestroyFn =
+                transmute(load_sym(opus_lib, c"opus_multistream_encoder_destroy")?);
+            let (streams, coupled, mapping) = surround_channel_mapping(channels);
+            let handle = ms_create(
+                48_000,
+                c_int::from(channels),
+                streams,
+                coupled,
+                mapping.as_ptr(),
+                OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+                &mut err,
+            );
+            if handle.is_null() || err != 0 {
+                bail!("opus_multistream_encoder_create failed with code {err}");
+            }
+            (handle, ms_ctl, ms_encode, ms_destroy)
+        } else {
+            let create: OpusEncoderCreateFn =
+                transmute(load_sym(opus_lib, c"opus_encoder_create")?);
+            let st_ctl: OpusEncoderCtlIntFn = transmute(load_sym(opus_lib, c"opus_encoder_ctl")?);
+            let st_encode: OpusEncodeFn = transmute(load_sym(opus_lib, c"opus_encode")?);
+            let st_destroy: OpusEncoderDestroyFn =
+                transmute(load_sym(opus_lib, c"opus_encoder_destroy")?);
+            let handle = create(
+                48_000,
+                c_int::from(channels),
+                OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+                &mut err,
+            );
+            if handle.is_null() || err != 0 {
+                bail!("opus_encoder_create failed with code {err}");
+            }
+            (handle, st_ctl, st_encode, st_destroy)
+        };
         ctl(enc, OPUS_SET_VBR_REQUEST, 0);
         ctl(enc, OPUS_SET_BITRATE_REQUEST, bitrate_bps as i32);
 
-        // Optional PulseAudio / PipeWire-Pulse capture.
-        let mut pa_handle: *mut c_void = null_mut();
-        let mut pa_read_fn: Option<PaSimpleReadFn> = None;
-        let mut pa_free_fn: Option<PaSimpleFreeFn> = None;
+        // Optional PulseAudio / PipeWire-Pulse capture on a dedicated reader thread
+        // with explicit monitor selection, bounded buffering, reconnect backoff, and
+        // silence keepalive on module-suspend-on-idle.
         let pa_lib = libc::dlopen(c"libpulse-simple.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
-        if !pa_lib.is_null() {
+        let pa_fns: Option<(PaSimpleNewFn, PaSimpleReadFn, PaSimpleFreeFn)> = if !pa_lib.is_null() {
             let pa_new_ptr = libc::dlsym(pa_lib, c"pa_simple_new".as_ptr());
             let pa_read_ptr = libc::dlsym(pa_lib, c"pa_simple_read".as_ptr());
             let pa_free_ptr = libc::dlsym(pa_lib, c"pa_simple_free".as_ptr());
             if !pa_new_ptr.is_null() && !pa_read_ptr.is_null() && !pa_free_ptr.is_null() {
-                let pa_new: PaSimpleNewFn = transmute(pa_new_ptr);
-                let spec = PaSampleSpec {
-                    format: PA_SAMPLE_S16LE,
-                    rate: 48_000,
-                    channels: 2,
-                };
-                let dev_c = if monitor == "@DEFAULT_MONITOR@" || monitor.is_empty() {
-                    None
-                } else {
-                    CString::new(monitor).ok()
-                };
-                let mut pa_err: c_int = 0;
-                pa_handle = pa_new(
-                    null(),
-                    c"PiuLink Host".as_ptr(),
-                    PA_STREAM_RECORD,
-                    dev_c.as_ref().map_or(null(), |c| c.as_ptr()),
-                    c"Desktop Audio".as_ptr(),
-                    &spec,
-                    null(),
-                    null(),
-                    &mut pa_err,
-                );
-                if !pa_handle.is_null() {
-                    pa_read_fn = Some(transmute(pa_read_ptr));
-                    pa_free_fn = Some(transmute(pa_free_ptr));
-                }
+                Some((
+                    transmute(pa_new_ptr),
+                    transmute(pa_read_ptr),
+                    transmute(pa_free_ptr),
+                ))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(2);
+        let reader_thread = if let Some((pa_new, pa_read, pa_free)) = pa_fns {
+            let stop_flag = Arc::clone(&stop);
+            let requested_monitor = monitor.to_string();
+            let pa_new_addr = pa_new as usize;
+            let pa_read_addr = pa_read as usize;
+            let pa_free_addr = pa_free as usize;
+            std::thread::Builder::new()
+                .name("piulink-pulse-capture".to_string())
+                .spawn(move || {
+                    let pa_new: PaSimpleNewFn = unsafe { transmute(pa_new_addr) };
+                    let pa_read: PaSimpleReadFn = unsafe { transmute(pa_read_addr) };
+                    let pa_free: PaSimpleFreeFn = unsafe { transmute(pa_free_addr) };
+                    let spec = PaSampleSpec {
+                        format: PA_SAMPLE_S16LE,
+                        rate: 48_000,
+                        channels,
+                    };
+                    let attr = PaBufferAttr {
+                        maxlength: frame_bytes.saturating_mul(6),
+                        tlength: u32::MAX,
+                        prebuf: u32::MAX,
+                        minreq: u32::MAX,
+                        fragsize: frame_bytes,
+                    };
+                    let open_monitor = || -> *mut c_void {
+                        let explicit_default = requested_monitor.is_empty()
+                            || requested_monitor == "@DEFAULT_MONITOR@";
+                        let primary = if explicit_default {
+                            c"@DEFAULT_MONITOR@".to_owned()
+                        } else {
+                            match CString::new(requested_monitor.as_str()) {
+                                Ok(c) => c,
+                                Err(_) => c"@DEFAULT_MONITOR@".to_owned(),
+                            }
+                        };
+                        let mut pa_err: c_int = 0;
+                        let h = unsafe {
+                            pa_new(
+                                null(),
+                                c"PiuLink Host".as_ptr(),
+                                PA_STREAM_RECORD,
+                                primary.as_ptr(),
+                                c"Desktop Audio".as_ptr(),
+                                &spec,
+                                null(),
+                                &attr,
+                                &mut pa_err,
+                            )
+                        };
+                        if !h.is_null() {
+                            return h;
+                        }
+                        if explicit_default {
+                            if let Some(resolved) = resolve_default_sink_monitor() {
+                                if let Ok(dev_c) = CString::new(resolved) {
+                                    let mut fb_err: c_int = 0;
+                                    let fb = unsafe {
+                                        pa_new(
+                                            null(),
+                                            c"PiuLink Host".as_ptr(),
+                                            PA_STREAM_RECORD,
+                                            dev_c.as_ptr(),
+                                            c"Desktop Audio".as_ptr(),
+                                            &spec,
+                                            null(),
+                                            &attr,
+                                            &mut fb_err,
+                                        )
+                                    };
+                                    if !fb.is_null() {
+                                        return fb;
+                                    }
+                                }
+                            }
+                        }
+                        std::ptr::null_mut()
+                    };
+
+                    let mut pa_handle = open_monitor();
+                    let mut backoff = Duration::from_millis(500);
+                    let mut next_retry = Instant::now() + backoff;
+                    let mut buf = vec![0i16; pcm_len];
+
+                    while !stop_flag.load(Ordering::Acquire) {
+                        if pa_handle.is_null() {
+                            let now = Instant::now();
+                            if now < next_retry {
+                                let wait = (next_retry - now).min(Duration::from_millis(50));
+                                std::thread::sleep(wait);
+                                continue;
+                            }
+                            pa_handle = open_monitor();
+                            if pa_handle.is_null() {
+                                backoff = next_reconnect_backoff(backoff);
+                                next_retry = Instant::now() + backoff;
+                                continue;
+                            }
+                            backoff = Duration::from_millis(500);
+                        }
+
+                        let mut pa_err: c_int = 0;
+                        let rc = unsafe {
+                            pa_read(
+                                pa_handle,
+                                buf.as_mut_ptr().cast(),
+                                frame_bytes as usize,
+                                &mut pa_err,
+                            )
+                        };
+                        if rc < 0 {
+                            unsafe {
+                                pa_free(pa_handle);
+                            }
+                            pa_handle = std::ptr::null_mut();
+                            backoff = Duration::from_millis(500);
+                            next_retry = Instant::now() + backoff;
+                            continue;
+                        }
+                        if tx.send(buf.clone()).is_err() {
+                            break;
+                        }
+                    }
+
+                    if !pa_handle.is_null() {
+                        unsafe {
+                            pa_free(pa_handle);
+                        }
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+
+        let silence = vec![0i16; pcm_len];
         let mut stdout = io::stdout().lock();
         let mut next_due = Instant::now();
         loop {
-            if let (Some(read_fn), false) = (pa_read_fn, pa_handle.is_null()) {
-                let mut pa_err: c_int = 0;
-                if read_fn(
-                    pa_handle,
-                    pcm.as_mut_ptr().cast(),
-                    pcm.len() * std::mem::size_of::<i16>(),
-                    &mut pa_err,
-                ) < 0
-                {
-                    pcm.fill(0);
-                    if let Some(free_fn) = pa_free_fn {
-                        free_fn(pa_handle);
-                    }
-                    pa_handle = null_mut();
+            match rx.recv_timeout(period) {
+                Ok(frame) => {
                     next_due = Instant::now();
+                    let written = encode(
+                        enc,
+                        frame.as_ptr(),
+                        frame_samples as c_int,
+                        encoded.as_mut_ptr(),
+                        opus_bytes as i32,
+                    );
+                    if written > 0 {
+                        let w = written as usize;
+                        if w < opus_bytes {
+                            let _ = pad(encoded.as_mut_ptr(), written, opus_bytes as i32);
+                        }
+                        if stdout.write_all(&encoded[..opus_bytes]).is_err()
+                            || stdout.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    continue;
                 }
-            } else {
-                pcm.fill(0);
+                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
             }
 
             let written = encode(
                 enc,
-                pcm.as_ptr(),
+                silence.as_ptr(),
                 frame_samples as c_int,
                 encoded.as_mut_ptr(),
                 opus_bytes as i32,
@@ -535,16 +779,16 @@ fn run_audio_stream(monitor: &str, frame_duration_ms: u32, bitrate_bps: u32) -> 
                 }
             }
 
-            if pa_handle.is_null() {
-                let rem = advance_silence_deadline(&mut next_due, Instant::now(), period);
-                if !rem.is_zero() {
-                    std::thread::sleep(rem);
-                }
+            let rem = advance_silence_deadline(&mut next_due, Instant::now(), period);
+            if !rem.is_zero() {
+                std::thread::sleep(rem);
             }
         }
 
-        if let (Some(free_fn), false) = (pa_free_fn, pa_handle.is_null()) {
-            free_fn(pa_handle);
+        stop.store(true, Ordering::Release);
+        drop(rx);
+        if let Some(handle) = reader_thread {
+            let _ = handle.join();
         }
         destroy(enc);
     }
@@ -552,7 +796,12 @@ fn run_audio_stream(monitor: &str, frame_duration_ms: u32, bitrate_bps: u32) -> 
 }
 
 #[cfg(not(unix))]
-fn run_audio_stream(_monitor: &str, _frame_duration_ms: u32, _bitrate_bps: u32) -> Result<()> {
+fn run_audio_stream(
+    _monitor: &str,
+    _frame_duration_ms: u32,
+    _bitrate_bps: u32,
+    _channels: u8,
+) -> Result<()> {
     bail!("internal Linux audio capture requires Unix")
 }
 
@@ -779,6 +1028,32 @@ mod tests {
                 monitor: "@DEFAULT_MONITOR@".into(),
                 frame_duration_ms: 10,
                 bitrate_bps: 128_000,
+                channels: 2,
+            }
+        );
+
+        let surround_args: Vec<String> = [
+            "-f",
+            "pulse",
+            "-i",
+            "my_sink.monitor",
+            "-ac",
+            "6",
+            "-frame_duration",
+            "20",
+            "-b:a",
+            "256k",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            parse_ffmpeg_args(&surround_args).unwrap(),
+            MediaMode::Audio {
+                monitor: "my_sink.monitor".into(),
+                frame_duration_ms: 20,
+                bitrate_bps: 256_000,
+                channels: 6,
             }
         );
 
@@ -867,5 +1142,31 @@ mod tests {
             period
         );
         assert_eq!(next_due, stalled_now + period);
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_and_caps_at_5s() {
+        assert_eq!(
+            next_reconnect_backoff(Duration::from_millis(500)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_reconnect_backoff(Duration::from_secs(3)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_reconnect_backoff(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn surround_channel_mapping_matches_vorbis_order() {
+        let (streams, coupled, map) = surround_channel_mapping(6);
+        assert_eq!((streams, coupled), (4, 2));
+        assert_eq!(&map[..6], &[0, 4, 1, 2, 3, 5]);
+        let (streams8, coupled8, map8) = surround_channel_mapping(8);
+        assert_eq!((streams8, coupled8), (5, 3));
+        assert_eq!(&map8[..8], &[0, 6, 1, 2, 3, 4, 5, 7]);
     }
 }

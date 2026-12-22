@@ -50,8 +50,8 @@ function clamp(value: number, min: number, max: number): number {
 export function normalizeVirtualWasdConfig(raw?: Partial<VirtualWasdConfig>): VirtualWasdConfig {
   const def = defaultVirtualWasdConfig();
   return {
-    leftVp: typeof raw?.leftVp === 'number' && Number.isFinite(raw.leftVp) ? clamp(raw.leftVp, 0, 800) : def.leftVp,
-    bottomVp: typeof raw?.bottomVp === 'number' && Number.isFinite(raw.bottomVp) ? clamp(raw.bottomVp, 0, 500) : def.bottomVp,
+    leftVp: typeof raw?.leftVp === 'number' && Number.isFinite(raw.leftVp) ? clamp(raw.leftVp, 0, 1600) : def.leftVp,
+    bottomVp: typeof raw?.bottomVp === 'number' && Number.isFinite(raw.bottomVp) ? clamp(raw.bottomVp, 0, 1200) : def.bottomVp,
     scale: typeof raw?.scale === 'number' && Number.isFinite(raw.scale) ? clamp(raw.scale, MIN_SCALE, MAX_SCALE) : def.scale,
     opacity: typeof raw?.opacity === 'number' && Number.isFinite(raw.opacity) ? clamp(raw.opacity, MIN_OPACITY, MAX_OPACITY) : def.opacity,
   };
@@ -264,8 +264,8 @@ export struct VirtualWasdOverlay {
     if (event.type === TouchType.Move) {
       const dx = t.windowX - this.dragStartX;
       const dy = t.windowY - this.dragStartY;
-      this.draftLeftVp = clamp(Math.round(this.dragOriginLeftVp + dx), 0, 800);
-      this.draftBottomVp = clamp(Math.round(this.dragOriginBottomVp - dy), 0, 500);
+      this.draftLeftVp = clamp(Math.round(this.dragOriginLeftVp + dx), 0, 1600);
+      this.draftBottomVp = clamp(Math.round(this.dragOriginBottomVp - dy), 0, 1200);
       return;
     }
     if (event.type === TouchType.Up || event.type === TouchType.Cancel) {

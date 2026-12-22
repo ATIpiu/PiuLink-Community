@@ -30,11 +30,11 @@ mod imp {
     const AAUDIO_DIRECTION_INPUT: i32 = 1;
     const AAUDIO_INPUT_PRESET_GENERIC: i32 = 1;
     const AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION: i32 = 7;
+    const AAUDIO_INPUT_PRESET_UNPROCESSED: i32 = 9;
     #[allow(dead_code)]
     const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
     const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
     const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
-    #[allow(dead_code)]
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_FORMAT_PCM_I16: i32 = 1;
     const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
@@ -50,8 +50,11 @@ mod imp {
         *mut c_void,
         i32,
     ) -> i32;
+    type AAudioErrorCallback = unsafe extern "C" fn(*mut AAudioStream, *mut c_void, i32);
     type FnSetDataCallback =
         unsafe extern "C" fn(*mut AAudioStreamBuilder, AAudioDataCallback, *mut c_void);
+    type FnSetErrorCallback =
+        unsafe extern "C" fn(*mut AAudioStreamBuilder, AAudioErrorCallback, *mut c_void);
     type FnCreateStreamBuilder = unsafe extern "C" fn(*mut *mut AAudioStreamBuilder) -> i32;
     type FnSetInt = unsafe extern "C" fn(*mut AAudioStreamBuilder, i32);
     type FnOpenStream =
@@ -71,11 +74,13 @@ mod imp {
         set_format: FnSetInt,
         set_sample_rate: FnSetInt,
         set_channel_count: FnSetInt,
+        set_device_id: Option<FnSetInt>,
         set_input_preset: Option<FnSetInt>,
         set_usage: Option<FnSetInt>,
         set_content_type: Option<FnSetInt>,
         set_buffer_capacity_in_frames: Option<FnSetInt>,
         set_data_callback: Option<FnSetDataCallback>,
+        set_error_callback: Option<FnSetErrorCallback>,
         open_stream: FnOpenStream,
         delete_builder: FnDeleteBuilder,
         request_start: FnStreamControl,
@@ -87,6 +92,8 @@ mod imp {
         get_channel_count: FnStreamGetInt,
         get_format: Option<FnStreamGetInt>,
         get_frames_per_burst: FnStreamGetInt,
+        get_xrun_count: Option<FnStreamGetInt>,
+        get_buffer_capacity_in_frames: Option<FnStreamGetInt>,
         set_buffer_size_in_frames: FnStreamSetInt,
     }
 
@@ -151,6 +158,10 @@ mod imp {
                     set_format: load_sym(handle, b"AAudioStreamBuilder_setFormat\0", &mut loaded)?,
                     set_sample_rate: load_sym(handle, b"AAudioStreamBuilder_setSampleRate\0", &mut loaded)?,
                     set_channel_count: load_sym(handle, b"AAudioStreamBuilder_setChannelCount\0", &mut loaded)?,
+                    set_device_id: load_optional_sym(
+                        handle,
+                        b"AAudioStreamBuilder_setDeviceId\0",
+                    ),
                     set_input_preset: load_optional_sym(
                         handle,
                         b"AAudioStreamBuilder_setInputPreset\0",
@@ -171,6 +182,10 @@ mod imp {
                         handle,
                         b"AAudioStreamBuilder_setDataCallback\0",
                     ),
+                    set_error_callback: load_optional_sym(
+                        handle,
+                        b"AAudioStreamBuilder_setErrorCallback\0",
+                    ),
                     open_stream: load_sym(handle, b"AAudioStreamBuilder_openStream\0", &mut loaded)?,
                     delete_builder: load_sym(handle, b"AAudioStreamBuilder_delete\0", &mut loaded)?,
                     request_start: load_sym(handle, b"AAudioStream_requestStart\0", &mut loaded)?,
@@ -182,6 +197,11 @@ mod imp {
                     get_channel_count: load_sym(handle, b"AAudioStream_getChannelCount\0", &mut loaded)?,
                     get_format: load_optional_sym(handle, b"AAudioStream_getFormat\0"),
                     get_frames_per_burst: load_sym(handle, b"AAudioStream_getFramesPerBurst\0", &mut loaded)?,
+                    get_xrun_count: load_optional_sym(handle, b"AAudioStream_getXRunCount\0"),
+                    get_buffer_capacity_in_frames: load_optional_sym(
+                        handle,
+                        b"AAudioStream_getBufferCapacityInFrames\0",
+                    ),
                     set_buffer_size_in_frames: load_sym(handle, b"AAudioStream_setBufferSizeInFrames\0", &mut loaded)?,
                 })
             })();
@@ -210,23 +230,30 @@ mod imp {
     }
 
     /// True lock-free Single-Producer Single-Consumer (SPSC) PCM ring buffer with
-    /// adaptive jitter buffer (AJB) and phase-continuous micro-resampling (±1.5%-2.5%).
-    /// Zero Mutex, zero allocations, zero try_lock() glitches on Android's RT audio callback thread.
+    /// adaptive jitter buffer (AJB), arbitrary sample-rate conversion, and smooth
+    /// first-order proportional micro-resampling.
+    /// Zero Mutex, zero allocations, zero syscalls (`clock_gettime`) on Android's RT callback thread.
     const RING_CAP: usize = 65_536; // power-of-2: ~682 ms stereo @ 48 kHz
     const RING_MASK: usize = RING_CAP - 1;
-    const RESAMPLE_UNIT_Q16: u32 = 65_536;
-    const RESAMPLE_SLOW_Q16: u32 = 64_553; // -1.5% stretch to ride out jitter dips
-    const RESAMPLE_VERY_SLOW_Q16: u32 = 63_898; // -2.5% emergency stretch near underrun
-    const RESAMPLE_FAST_Q16: u32 = 66_519; // +1.5% smooth catch-up on backlog / clock drift
+    const RESAMPLE_UNIT_Q16: f64 = 65_536.0;
+    const DRIFT_MAX_REGULAR: f64 = 0.008; // ±0.8% smooth proportional drift clamp
+    const DRIFT_URGENT_SLOW: f64 = -0.015; // -1.5% stretch near underrun
+    const DRIFT_SMOOTH_ALPHA: f64 = 0.06; // first-order smoothing per callback
 
     struct LockFreeAudioRing {
         buf: Box<[std::cell::UnsafeCell<i16>; RING_CAP]>,
-        head: std::sync::atomic::AtomicUsize, // consumer (AAudio callback) reads/writes
-        tail: std::sync::atomic::AtomicUsize, // producer (UDP audio thread) reads/writes
+        head: std::sync::atomic::AtomicUsize, // consumer reads/writes; producer may CAS-advance on hard overflow
+        tail: std::sync::atomic::AtomicUsize, // producer reads/writes
         primed: std::sync::atomic::AtomicBool,
         needs_fade_in: std::sync::atomic::AtomicBool,
+        muted: std::sync::atomic::AtomicBool,
+        clear_requested: std::sync::atomic::AtomicBool,
+        // AND-4: Single-writer underrun signaling (RT callback only increments underrun_seq).
+        underrun_seq: std::sync::atomic::AtomicU64,
+        seen_underrun_seq: std::sync::atomic::AtomicU64,
         channels: usize,
-        sample_rate: usize,
+        src_rate: usize,
+        dst_rate: std::sync::atomic::AtomicUsize,
         base_prime_samples: std::sync::atomic::AtomicUsize,
         target_cushion_samples: std::sync::atomic::AtomicUsize,
         burst_samples: std::sync::atomic::AtomicUsize,
@@ -239,6 +266,7 @@ mod imp {
         started_at: Instant,
         // Consumer-only resampling state (accessed exclusively by AAudio callback thread).
         frac_q16: std::cell::UnsafeCell<u32>,
+        smoothed_drift: std::cell::UnsafeCell<f64>,
         prev_frame: std::cell::UnsafeCell<[i16; 2]>,
     }
 
@@ -246,8 +274,9 @@ mod imp {
     unsafe impl Sync for LockFreeAudioRing {}
 
     impl LockFreeAudioRing {
-        fn new(sample_rate: i32, channels: usize) -> Self {
-            let sr = sample_rate.max(8000) as usize;
+        fn new(src_rate: i32, dst_rate: i32, channels: usize, base_ms: usize) -> Self {
+            let sr = src_rate.max(8000) as usize;
+            let dr = dst_rate.max(8000) as usize;
             let ch = channels.max(1);
             let mut vec = Vec::with_capacity(RING_CAP);
             for _ in 0..RING_CAP {
@@ -258,15 +287,20 @@ mod imp {
                 .try_into()
                 .unwrap_or_else(|_| unreachable!());
             let align = |samples: usize| (samples / ch) * ch;
-            let base = align(((sr * 85 / 1000) * ch).min(RING_CAP / 3));
+            let base = align(((sr * base_ms / 1000) * ch).min(RING_CAP / 3));
             Self {
                 buf: boxed,
                 head: std::sync::atomic::AtomicUsize::new(0),
                 tail: std::sync::atomic::AtomicUsize::new(0),
                 primed: std::sync::atomic::AtomicBool::new(false),
                 needs_fade_in: std::sync::atomic::AtomicBool::new(true),
+                muted: std::sync::atomic::AtomicBool::new(false),
+                clear_requested: std::sync::atomic::AtomicBool::new(false),
+                underrun_seq: std::sync::atomic::AtomicU64::new(0),
+                seen_underrun_seq: std::sync::atomic::AtomicU64::new(0),
                 channels: ch,
-                sample_rate: sr,
+                src_rate: sr,
+                dst_rate: std::sync::atomic::AtomicUsize::new(dr),
                 base_prime_samples: std::sync::atomic::AtomicUsize::new(base),
                 target_cushion_samples: std::sync::atomic::AtomicUsize::new(base),
                 burst_samples: std::sync::atomic::AtomicUsize::new(align((sr * 20 / 1000) * ch)),
@@ -278,6 +312,7 @@ mod imp {
                 hard_cap_samples: align(RING_CAP.saturating_sub(4096)),
                 started_at: Instant::now(),
                 frac_q16: std::cell::UnsafeCell::new(0),
+                smoothed_drift: std::cell::UnsafeCell::new(0.0),
                 prev_frame: std::cell::UnsafeCell::new([0i16; 2]),
             }
         }
@@ -285,7 +320,29 @@ mod imp {
         #[inline]
         fn ms_to_samples(&self, ms: usize) -> usize {
             let ch = self.channels.max(1);
-            ((self.sample_rate * ms / 1000) * ch / ch) * ch
+            (self.src_rate * ms / 1000) * ch
+        }
+
+        fn set_dst_rate(&self, dst_rate: i32) {
+            if dst_rate >= 8000 {
+                self.dst_rate
+                    .store(dst_rate as usize, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        fn request_clear(&self) {
+            use std::sync::atomic::Ordering;
+            self.clear_requested.store(true, Ordering::Release);
+            self.primed.store(false, Ordering::Release);
+            self.needs_fade_in.store(true, Ordering::Release);
+        }
+
+        fn set_muted(&self, muted: bool) {
+            use std::sync::atomic::Ordering;
+            self.muted.store(muted, Ordering::Release);
+            if muted {
+                self.request_clear();
+            }
         }
 
         fn recompute_target(&self) {
@@ -309,9 +366,9 @@ mod imp {
             let ch = self.channels.max(1);
             let burst = (burst_frames as usize).saturating_mul(ch);
             self.burst_samples.store(burst, Ordering::Release);
-            let extra_35ms = self.ms_to_samples(35);
+            let extra_20ms = self.ms_to_samples(20);
             let max_base = self.ms_to_samples(140).min(RING_CAP / 3);
-            let base_target = burst.saturating_add(extra_35ms).min(max_base);
+            let base_target = burst.saturating_add(extra_20ms).min(max_base);
             let _ = self.base_prime_samples.fetch_max(base_target, Ordering::Release);
             self.recompute_target();
         }
@@ -320,11 +377,25 @@ mod imp {
         fn push(&self, pcm: &[i16]) {
             use std::sync::atomic::Ordering;
             let now_us = self.started_at.elapsed().as_micros() as u64;
+            let now_ms = now_us / 1000;
+
+            // AND-4: Single-writer consumption of underrun_seq reported by RT callback.
+            let u_seq = self.underrun_seq.load(Ordering::Acquire);
+            let seen = self.seen_underrun_seq.load(Ordering::Relaxed);
+            if u_seq != seen {
+                self.seen_underrun_seq.store(u_seq, Ordering::Relaxed);
+                self.last_underrun_ms.store(now_ms, Ordering::Relaxed);
+                let delta = u_seq.saturating_sub(seen).min(3) as usize;
+                let cur = self.underrun_boost_ms.load(Ordering::Relaxed);
+                let next = cur.saturating_add(25 * delta).min(90);
+                self.underrun_boost_ms.store(next, Ordering::Relaxed);
+            }
+
             let prev_us = self.last_push_us.swap(now_us, Ordering::Relaxed);
             if prev_us > 0 && now_us > prev_us {
                 let delta_us = now_us - prev_us;
                 let expected_us =
-                    ((pcm.len() / self.channels.max(1)) as u64 * 1_000_000) / self.sample_rate as u64;
+                    ((pcm.len() / self.channels.max(1)) as u64 * 1_000_000) / self.src_rate as u64;
                 // Ignore long idle gaps (> 500 ms) so silence pauses don't inflate jitter.
                 if delta_us < 500_000 {
                     let diff = delta_us.abs_diff(expected_us);
@@ -340,7 +411,6 @@ mod imp {
             }
 
             // Gently decay underrun boost after 25s of clean playback (5 ms every 10s).
-            let now_ms = now_us / 1000;
             let boost = self.underrun_boost_ms.load(Ordering::Relaxed);
             if boost > 0 {
                 let last_u = self.last_underrun_ms.load(Ordering::Relaxed);
@@ -357,15 +427,54 @@ mod imp {
 
             let mut head = self.head.load(Ordering::Acquire);
             let mut tail = self.tail.load(Ordering::Relaxed);
-            let avail = tail.wrapping_sub(head);
-
-            // Last-resort overflow guard (well above consumer's trim_trigger).
-            if avail >= self.hard_cap_samples {
+            if self.clear_requested.load(Ordering::Acquire) {
+                self.head.store(tail, Ordering::Release);
+                head = tail;
+                self.clear_requested.store(false, Ordering::Release);
+            }
+            if self.muted.load(Ordering::Acquire) {
                 return;
             }
+
+            let aligned_len = (pcm.len() / self.channels) * self.channels;
+            if aligned_len == 0 {
+                return;
+            }
+            let mut avail = tail.wrapping_sub(head);
+
+            // AND-10: On hard-cap overflow, drop OLDEST samples (advance head via CAS)
+            // instead of discarding the freshest incoming audio.
+            if avail.saturating_add(aligned_len) > self.hard_cap_samples {
+                let overflow = avail.saturating_add(aligned_len) - self.hard_cap_samples;
+                let drop_count = ((overflow + self.channels - 1) / self.channels) * self.channels;
+                loop {
+                    let cur_head = self.head.load(Ordering::Acquire);
+                    let cur_avail = tail.wrapping_sub(cur_head);
+                    if cur_avail.saturating_add(aligned_len) <= self.hard_cap_samples {
+                        head = cur_head;
+                        break;
+                    }
+                    let advance = drop_count.min(cur_avail);
+                    let new_head = cur_head.wrapping_add(advance);
+                    match self.head.compare_exchange_weak(
+                        cur_head,
+                        new_head,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            head = new_head;
+                            break;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                avail = tail.wrapping_sub(head);
+            }
+
             let free = RING_CAP.saturating_sub(avail).saturating_sub(self.channels);
             // Always write whole frames (multiple of channels) so L/R can never swap.
-            let to_write = ((pcm.len().min(free)) / self.channels) * self.channels;
+            let to_write = ((aligned_len.min(free)) / self.channels) * self.channels;
             for &sample in &pcm[..to_write] {
                 unsafe {
                     *self.buf[tail & RING_MASK].get() = sample;
@@ -386,21 +495,10 @@ mod imp {
         }
 
         #[inline]
-        fn record_underrun(&self) {
-            use std::sync::atomic::Ordering;
-            let now_ms = self.started_at.elapsed().as_millis() as u64;
-            self.last_underrun_ms.store(now_ms, Ordering::Relaxed);
-            let cur = self.underrun_boost_ms.load(Ordering::Relaxed);
-            let next = cur.saturating_add(25).min(90);
-            self.underrun_boost_ms.store(next, Ordering::Relaxed);
-            self.recompute_target();
-        }
-
-        #[inline]
         fn pop_into(&self, out: &mut [i16]) {
             use std::sync::atomic::Ordering;
             let ch = self.channels.max(1);
-            if !self.primed.load(Ordering::Acquire) {
+            if self.muted.load(Ordering::Acquire) || !self.primed.load(Ordering::Acquire) {
                 out.fill(0);
                 return;
             }
@@ -419,48 +517,79 @@ mod imp {
                 if skip > 0 {
                     crossfade_old_head = Some(head);
                     head = head.wrapping_add(skip);
-                    unsafe {
-                        *self.frac_q16.get() = 0;
-                    }
                 }
             }
 
             let remaining = tail.wrapping_sub(head);
             if remaining == 0 {
                 out.fill(0);
+                // AND-11: Clear prev_frame on underrun re-prime.
+                unsafe {
+                    *self.prev_frame.get() = [0i16; 2];
+                    *self.frac_q16.get() = 0;
+                    *self.smoothed_drift.get() = 0.0;
+                }
                 self.primed.store(false, Ordering::Release);
-                self.record_underrun();
+                // AND-4: RT callback ONLY increments underrun_seq (zero clock_gettime, zero target write).
+                self.underrun_seq.fetch_add(1, Ordering::Release);
                 return;
             }
 
-            // Decide micro-resampling ratio based on buffer cushion vs adaptive target:
-            // - Inside deadband [target - 15ms, target + 35ms]: exact 1:1 passthrough.
-            // - Below deadband: gentle -1.5% / -2.5% stretch to absorb jitter dips without silence.
-            // - Above deadband: gentle +1.5% catch-up to drain excess latency & cancel clock drift.
-            let low_thresh = target.saturating_sub(self.ms_to_samples(15));
+            // AND-3: Snapshot crossfade_old_head samples BEFORE advancing self.head.
+            let mut xfade_buf = [0i16; 32 * 8];
+            let mut xfade_frames = 0usize;
+            if let Some(mut old_h) = crossfade_old_head {
+                let max_xfade = (out.len() / ch).min(32);
+                if ch <= 8 && max_xfade > 0 {
+                    for f in 0..max_xfade {
+                        for c in 0..ch {
+                            xfade_buf[f * ch + c] = unsafe { *self.buf[old_h & RING_MASK].get() };
+                            old_h = old_h.wrapping_add(1);
+                        }
+                    }
+                    xfade_frames = max_xfade;
+                }
+            }
+
+            // AND-5: Smooth proportional deadzone (±3ms) + first-order exponential smoothing
+            // (alpha = 0.06 per callback), regular drift clamp ±0.8%, urgent underrun -1.5%.
+            let deadzone_samples = self.ms_to_samples(3) as f64;
             let crit_thresh = self
                 .burst_samples
                 .load(Ordering::Relaxed)
                 .saturating_add(self.ms_to_samples(10));
-            let high_thresh = target.saturating_add(self.ms_to_samples(35));
-
-            let step_q16 = if crossfade_old_head.is_some() || ch > 2 {
-                RESAMPLE_UNIT_Q16
+            let err = remaining as f64 - target as f64;
+            let desired_drift = if crossfade_old_head.is_some() || ch > 2 {
+                0.0
             } else if remaining < crit_thresh {
-                RESAMPLE_VERY_SLOW_Q16
-            } else if remaining < low_thresh {
-                RESAMPLE_SLOW_Q16
-            } else if remaining > high_thresh {
-                RESAMPLE_FAST_Q16
+                DRIFT_URGENT_SLOW
+            } else if err.abs() <= deadzone_samples {
+                0.0
             } else {
-                RESAMPLE_UNIT_Q16
-            };
+                let span = self.ms_to_samples(60).max(1) as f64;
+                ((err - err.signum() * deadzone_samples) / span) * DRIFT_MAX_REGULAR
+            }
+            .clamp(DRIFT_URGENT_SLOW, DRIFT_MAX_REGULAR);
+
+            let prev_drift = unsafe { *self.smoothed_drift.get() };
+            let next_drift = prev_drift + DRIFT_SMOOTH_ALPHA * (desired_drift - prev_drift);
+            unsafe {
+                *self.smoothed_drift.get() = next_drift;
+            }
+
+            // AND-8: Arbitrary sample-rate ratio (src_rate / dst_rate) * (1.0 + drift).
+            let dst_rate = self.dst_rate.load(Ordering::Relaxed).max(8000);
+            let nominal_ratio = (self.src_rate as f64) / (dst_rate as f64);
+            let step_q16 = ((nominal_ratio * (1.0 + next_drift) * RESAMPLE_UNIT_Q16)
+                .round()
+                .clamp(1.0, (4.0 * RESAMPLE_UNIT_Q16) - 1.0)) as u32;
 
             let out_frames = out.len() / ch;
             let to_read: usize;
 
-            if step_q16 == RESAMPLE_UNIT_Q16 && unsafe { *self.frac_q16.get() } == 0 {
-                // Fast bit-exact 1:1 path.
+            let frac_cur = unsafe { *self.frac_q16.get() };
+            if step_q16 == 65_536 && frac_cur == 0 && src_dst_exact(self.src_rate, dst_rate) {
+                // Fast bit-exact 1:1 path when rates match and phase is aligned.
                 to_read = (out.len().min(remaining) / ch) * ch;
                 for slot in &mut out[..to_read] {
                     *slot = unsafe { *self.buf[head & RING_MASK].get() };
@@ -473,8 +602,9 @@ mod imp {
                     }
                 }
             } else {
-                // Phase-continuous linear micro-resampling (supports mono & stereo).
-                let mut frac = unsafe { *self.frac_q16.get() };
+                // Phase-continuous linear micro-resampling (supports mono & stereo and arbitrary rates).
+                // Preserves frac_q16 smoothly instead of hard-resetting to 0 when returning to 1:1.
+                let mut frac = frac_cur;
                 let prev = unsafe { &mut *self.prev_frame.get() };
                 let mut produced_frames = 0usize;
                 for f in 0..out_frames {
@@ -482,14 +612,15 @@ mod imp {
                     if rem_frames == 0 {
                         break;
                     }
-                    // Current frame at `head`, previous frame in `prev`:
-                    // interpolate between `prev` (weight 1 - frac) and `cur` (weight frac).
                     let w1 = frac as i32;
-                    let w0 = (RESAMPLE_UNIT_Q16 - frac) as i32;
-                    for c in 0..ch {
+                    let w0 = 65_536 - w1;
+                    for c in 0..ch.min(2) {
                         let cur_s = unsafe { *self.buf[(head + c) & RING_MASK].get() } as i32;
                         let prev_s = prev[c] as i32;
                         out[f * ch + c] = ((prev_s * w0 + cur_s * w1) >> 16) as i16;
+                    }
+                    for c in 2..ch {
+                        out[f * ch + c] = unsafe { *self.buf[(head + c) & RING_MASK].get() };
                     }
                     produced_frames = f + 1;
                     let next_pos = frac + step_q16;
@@ -499,34 +630,32 @@ mod imp {
                         if tail.wrapping_sub(head) < ch {
                             break;
                         }
-                        for c in 0..ch {
+                        for c in 0..ch.min(2) {
                             prev[c] = unsafe { *self.buf[(head + c) & RING_MASK].get() };
                         }
                         head = head.wrapping_add(ch);
                     }
                 }
                 unsafe {
-                    *self.frac_q16.get() = if step_q16 == RESAMPLE_UNIT_Q16 { 0 } else { frac };
+                    *self.frac_q16.get() = frac;
                 }
                 to_read = produced_frames * ch;
             }
+            // AND-3: Advance self.head strictly AFTER reading both crossfade_old_head and new frames.
             self.head.store(head, Ordering::Release);
 
             // Crossfade first 32 frames (~0.67 ms) when trimming extreme backlog to prevent click.
-            if let Some(mut old_h) = crossfade_old_head {
-                let xfade_frames = (to_read / ch).min(32);
-                if xfade_frames > 0 {
-                    for f in 0..xfade_frames {
-                        let new_w = (f + 1) as i32;
-                        let old_w = (xfade_frames - 1 - f) as i32;
-                        let denom = xfade_frames as i32;
-                        for c in 0..ch {
-                            let idx = f * ch + c;
-                            let old_s = unsafe { *self.buf[old_h & RING_MASK].get() } as i32;
-                            old_h = old_h.wrapping_add(1);
-                            let new_s = out[idx] as i32;
-                            out[idx] = ((old_s * old_w + new_s * new_w) / denom) as i16;
-                        }
+            if xfade_frames > 0 {
+                let actual_xfade = (to_read / ch).min(xfade_frames);
+                let denom = actual_xfade as i32;
+                for f in 0..actual_xfade {
+                    let new_w = (f + 1) as i32;
+                    let old_w = (actual_xfade - 1 - f) as i32;
+                    for c in 0..ch {
+                        let idx = f * ch + c;
+                        let old_s = xfade_buf[idx] as i32;
+                        let new_s = out[idx] as i32;
+                        out[idx] = ((old_s * old_w + new_s * new_w) / denom) as i16;
                     }
                 }
             } else if self.needs_fade_in.swap(false, Ordering::Relaxed) {
@@ -544,7 +673,7 @@ mod imp {
 
             if to_read < out.len() {
                 // Per-channel smooth fade-out on the remaining silence tail to prevent click,
-                // clear `primed` so the ring rebuilds its cushion, and step up AJB boost.
+                // clear `primed` and `prev_frame` (AND-11), and signal underrun_seq (AND-4).
                 let mut last_frame = [0i32; 8];
                 if to_read >= ch {
                     for c in 0..ch.min(8) {
@@ -566,18 +695,39 @@ mod imp {
                     tail_slice[fade_frames * ch..].fill(0);
                 }
                 unsafe {
+                    *self.prev_frame.get() = [0i16; 2];
                     *self.frac_q16.get() = 0;
+                    *self.smoothed_drift.get() = 0.0;
                 }
                 self.primed.store(false, Ordering::Release);
-                self.record_underrun();
+                self.underrun_seq.fetch_add(1, Ordering::Release);
             }
         }
+    }
+
+    #[inline]
+    fn src_dst_exact(src_rate: usize, dst_rate: usize) -> bool {
+        src_rate == dst_rate
     }
 
     struct CallbackContext {
         ring: LockFreeAudioRing,
         channels: usize,
         format: std::sync::atomic::AtomicI32,
+        // AND-1: Error callback ONLY sets this flag — never calls stop/close inside NDK callback.
+        disconnected: std::sync::atomic::AtomicBool,
+    }
+
+    unsafe extern "C" fn aaudio_error_callback(
+        _stream: *mut AAudioStream,
+        user_data: *mut c_void,
+        _error: i32,
+    ) {
+        if !user_data.is_null() {
+            let ctx = &*(user_data as *const CallbackContext);
+            ctx.disconnected
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     unsafe extern "C" fn aaudio_output_callback(
@@ -619,9 +769,15 @@ mod imp {
         api: &'static AAudioApi,
         stream: *mut AAudioStream,
         channel_count: usize,
+        src_sample_rate: i32,
         sample_rate: i32,
         frames_per_burst: i32,
         started: bool,
+        muted: bool,
+        is_bluetooth: bool,
+        force_perf_mode_none: bool,
+        last_xrun_count: i32,
+        xrun_check_counter: u32,
         next_reopen_at: Option<Instant>,
         reopen_backoff_ms: u64,
         callback_ctx: Option<Box<CallbackContext>>,
@@ -632,12 +788,14 @@ mod imp {
     impl AAudioSink {
         fn open_raw_stream(
             api: &'static AAudioApi,
-            sample_rate: i32,
+            src_sample_rate: i32,
             channel_count: i32,
+            is_bluetooth: bool,
+            force_perf_mode_none: bool,
         ) -> Result<(*mut AAudioStream, i32, usize, i32, Option<Box<CallbackContext>>), String> {
-            if sample_rate <= 0 || channel_count <= 0 || channel_count > 2 {
+            if src_sample_rate <= 0 || channel_count <= 0 || channel_count > 2 {
                 return Err(format!(
-                    "AAudio unsupported format: rate={sample_rate}, channels={channel_count}"
+                    "AAudio unsupported format: rate={src_sample_rate}, channels={channel_count}"
                 ));
             }
             unsafe {
@@ -650,7 +808,7 @@ mod imp {
                 (api.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
                 (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
                 (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
-                (api.set_sample_rate)(builder, sample_rate);
+                (api.set_sample_rate)(builder, src_sample_rate);
                 (api.set_channel_count)(builder, channel_count);
                 if let Some(set_usage) = api.set_usage {
                     set_usage(builder, AAUDIO_USAGE_GAME);
@@ -659,22 +817,39 @@ mod imp {
                     set_ct(builder, AAUDIO_CONTENT_TYPE_MOVIE);
                 }
 
+                // AND-6: Tiered target latency & performance mode.
+                // Prefer LOW_LATENCY on wired/speaker unless XRun fallback triggered; use NONE on Bluetooth.
+                let use_low_latency = !is_bluetooth && !force_perf_mode_none;
+                let perf_mode = if use_low_latency {
+                    AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+                } else {
+                    AAUDIO_PERFORMANCE_MODE_NONE
+                };
+                let base_cushion_ms = if is_bluetooth { 80 } else { 35 };
+                (api.set_performance_mode)(builder, perf_mode);
+
                 let mut callback_ctx: Option<Box<CallbackContext>> = None;
-                // Use PERFORMANCE_MODE_NONE (standard shared mixer) even with data callback:
-                // LOW_LATENCY triggers MMAP/FastMixer xruns and crackling on phones/tablets with
-                // Dolby/Spatial Audio or Bluetooth headsets.
-                (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
                 if let Some(set_cb) = api.set_data_callback {
                     let mut boxed = Box::new(CallbackContext {
-                        ring: LockFreeAudioRing::new(sample_rate, channel_count as usize),
+                        ring: LockFreeAudioRing::new(
+                            src_sample_rate,
+                            src_sample_rate,
+                            channel_count as usize,
+                            base_cushion_ms,
+                        ),
                         channels: channel_count as usize,
                         format: std::sync::atomic::AtomicI32::new(AAUDIO_FORMAT_PCM_I16),
+                        disconnected: std::sync::atomic::AtomicBool::new(false),
                     });
                     let ptr = &mut *boxed as *mut CallbackContext as *mut c_void;
                     set_cb(builder, aaudio_output_callback, ptr);
+                    // AND-1: Register error callback pointing at CallbackContext.
+                    if let Some(set_err_cb) = api.set_error_callback {
+                        set_err_cb(builder, aaudio_error_callback, ptr);
+                    }
                     callback_ctx = Some(boxed);
                 } else if let Some(set_capacity) = api.set_buffer_capacity_in_frames {
-                    let requested_capacity = (sample_rate / 5).max(9600);
+                    let requested_capacity = (src_sample_rate / 5).max(9600);
                     (set_capacity)(builder, requested_capacity);
                 }
 
@@ -696,11 +871,13 @@ mod imp {
                 } else {
                     0
                 };
-                if actual_rate != sample_rate || actual_channels != channel_count as usize {
+                // AND-8: Do NOT reject non-48kHz output streams (e.g., 44100 Hz on some ROMs/BT HALs).
+                // Pass actual_rate into the ring resampler ratio (src_rate / actual_rate).
+                if actual_rate <= 0 || actual_channels != channel_count as usize {
                     let _ = (api.close)(stream);
                     return Err(format!(
                         "AAudio format mismatch: requested {}Hz/{}ch, got {}Hz/{}ch",
-                        sample_rate, channel_count, actual_rate, actual_channels_raw
+                        src_sample_rate, channel_count, actual_rate, actual_channels_raw
                     ));
                 }
                 let format_ok = if callback_ctx.is_some() {
@@ -718,18 +895,19 @@ mod imp {
                 if let Some(ref ctx) = callback_ctx {
                     ctx.format
                         .store(actual_format, std::sync::atomic::Ordering::Release);
+                    ctx.ring.set_dst_rate(actual_rate);
                     ctx.ring.configure_for_burst(burst);
                 }
                 if callback_ctx.is_none() {
                     let target_buffer_frames = if burst > 0 {
-                        burst.saturating_mul(8).max(sample_rate / 20)
+                        burst.saturating_mul(8).max(actual_rate / 20)
                     } else {
-                        (sample_rate / 20).max(2400)
+                        (actual_rate / 20).max(2400)
                     };
                     let _ = (api.set_buffer_size_in_frames)(stream, target_buffer_frames);
                 } else if burst > 0 {
-                    // 4x burst buffer in NONE shared mixer mode prevents mixer xruns on phones/BT.
-                    let _ = (api.set_buffer_size_in_frames)(stream, burst.saturating_mul(4));
+                    let mult = if use_low_latency { 2 } else { 4 };
+                    let _ = (api.set_buffer_size_in_frames)(stream, burst.saturating_mul(mult));
                 }
 
                 Ok((stream, actual_rate, actual_channels, burst, callback_ctx))
@@ -737,6 +915,14 @@ mod imp {
         }
 
         pub fn open(sample_rate: i32, channel_count: i32) -> Result<Self, String> {
+            Self::open_with_profile(sample_rate, channel_count, false)
+        }
+
+        pub fn open_with_profile(
+            sample_rate: i32,
+            channel_count: i32,
+            is_bluetooth: bool,
+        ) -> Result<Self, String> {
             let Some(api) = init_api().0.as_ref() else {
                 return Err(init_api()
                     .1
@@ -745,18 +931,42 @@ mod imp {
                     .unwrap_or_else(|| "AAudio unavailable".into()));
             };
             let (stream, actual_rate, actual_channels, burst, callback_ctx) =
-                Self::open_raw_stream(api, sample_rate, channel_count)?;
+                Self::open_raw_stream(api, sample_rate, channel_count, is_bluetooth, false)?;
+            let last_xrun_count = api
+                .get_xrun_count
+                .map(|f| unsafe { f(stream) }.max(0))
+                .unwrap_or(0);
             Ok(Self {
                 api,
                 stream,
                 channel_count: actual_channels,
+                src_sample_rate: sample_rate,
                 sample_rate: actual_rate,
                 frames_per_burst: burst,
                 started: false,
+                muted: false,
+                is_bluetooth,
+                force_perf_mode_none: false,
+                last_xrun_count,
+                xrun_check_counter: 0,
                 next_reopen_at: None,
                 reopen_backoff_ms: 200,
                 callback_ctx,
             })
+        }
+
+        /// AND-12: Instant mute/clear flush without closing the AAudio stream.
+        pub fn clear(&self) {
+            if let Some(ref ctx) = self.callback_ctx {
+                ctx.ring.request_clear();
+            }
+        }
+
+        pub fn set_muted(&mut self, muted: bool) {
+            self.muted = muted;
+            if let Some(ref ctx) = self.callback_ctx {
+                ctx.ring.set_muted(muted);
+            }
         }
 
         pub fn start(&mut self) -> Result<(), String> {
@@ -805,13 +1015,28 @@ mod imp {
                     return false;
                 }
             }
-            match Self::open_raw_stream(self.api, self.sample_rate, self.channel_count as i32) {
+            match Self::open_raw_stream(
+                self.api,
+                self.src_sample_rate,
+                self.channel_count as i32,
+                self.is_bluetooth,
+                self.force_perf_mode_none,
+            ) {
                 Ok((stream, actual_rate, actual_channels, burst, callback_ctx)) => {
                     self.stream = stream;
                     self.sample_rate = actual_rate;
                     self.channel_count = actual_channels;
                     self.frames_per_burst = burst;
+                    if let Some(ref ctx) = callback_ctx {
+                        ctx.ring.set_muted(self.muted);
+                    }
                     self.callback_ctx = callback_ctx;
+                    self.last_xrun_count = self
+                        .api
+                        .get_xrun_count
+                        .map(|f| unsafe { f(stream) }.max(0))
+                        .unwrap_or(0);
+                    self.xrun_check_counter = 0;
                     self.started = false;
                     if self.start().is_ok() {
                         self.next_reopen_at = None;
@@ -865,8 +1090,53 @@ mod imp {
 
     impl AudioSink for AAudioSink {
         fn play_sample(&mut self, pcm: &[i16]) {
+            // AND-1: Check disconnected flag set by AAudio error callback; close stream
+            // (flushing old CallbackContext) and schedule/run exponential-backoff reopen.
+            if self
+                .callback_ctx
+                .as_ref()
+                .is_some_and(|c| c.disconnected.load(std::sync::atomic::Ordering::Acquire))
+            {
+                self.close_stream();
+                self.next_reopen_at = Some(Instant::now());
+            }
             if self.stream.is_null() && !self.try_reopen_if_due() {
                 return;
+            }
+            // AND-6: Periodically monitor XRuns; expand buffer or fall back to PERFORMANCE_MODE_NONE.
+            if !self.stream.is_null() && self.callback_ctx.is_some() {
+                self.xrun_check_counter = self.xrun_check_counter.wrapping_add(1);
+                if self.xrun_check_counter % 64 == 0 {
+                    if let Some(get_xruns) = self.api.get_xrun_count {
+                        let xruns = unsafe { get_xruns(self.stream) };
+                        if xruns > self.last_xrun_count {
+                            let delta = xruns - self.last_xrun_count;
+                            self.last_xrun_count = xruns;
+                            if self.frames_per_burst > 0 {
+                                let cap = self
+                                    .api
+                                    .get_buffer_capacity_in_frames
+                                    .map(|f| unsafe { f(self.stream) })
+                                    .unwrap_or(self.frames_per_burst.saturating_mul(8));
+                                let expanded = self.frames_per_burst.saturating_mul(6).min(cap);
+                                if expanded > 0 {
+                                    unsafe {
+                                        let _ = (self.api.set_buffer_size_in_frames)(
+                                            self.stream,
+                                            expanded,
+                                        );
+                                    }
+                                }
+                            }
+                            if delta >= 4 && !self.force_perf_mode_none && !self.is_bluetooth {
+                                self.force_perf_mode_none = true;
+                                self.close_stream();
+                                self.next_reopen_at = Some(Instant::now());
+                                return;
+                            }
+                        }
+                    }
+                }
             }
             // Lock-free SPSC jitter ring push when AAudio callback mode is active.
             if let Some(ref ctx) = self.callback_ctx {
@@ -920,6 +1190,7 @@ mod imp {
     pub struct AAudioInput {
         api: &'static AAudioApi,
         stream: *mut AAudioStream,
+        actual_sample_rate: i32,
         started: bool,
     }
 
@@ -927,6 +1198,18 @@ mod imp {
 
     impl AAudioInput {
         pub fn open(sample_rate: i32, channel_count: i32) -> Result<Self, String> {
+            Self::open_with_options(sample_rate, channel_count, None, false)
+        }
+
+        /// AND-2: Prefer GENERIC (or UNPROCESSED) over VOICE_COMMUNICATION so Bluetooth
+        /// headphones remain in A2DP stereo instead of collapsing to HFP/SCO mono.
+        /// Only use VOICE_COMMUNICATION when speakerphone AEC is explicitly requested.
+        pub fn open_with_options(
+            sample_rate: i32,
+            channel_count: i32,
+            device_id: Option<i32>,
+            use_voice_comm: bool,
+        ) -> Result<Self, String> {
             let (api_opt, caps) = init_api();
             let api = api_opt.as_ref().ok_or_else(|| {
                 caps.error
@@ -936,15 +1219,27 @@ mod imp {
             if api.read.is_none() {
                 return Err("AAudioStream_read symbol unavailable".into());
             }
-            for preset in [
-                AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION,
-                AAUDIO_INPUT_PRESET_GENERIC,
-            ] {
-                if let Ok(stream) = Self::open_with_preset(api, sample_rate, channel_count, preset)
+            let presets: &[i32] = if use_voice_comm {
+                &[
+                    AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION,
+                    AAUDIO_INPUT_PRESET_GENERIC,
+                ]
+            } else {
+                &[
+                    AAUDIO_INPUT_PRESET_GENERIC,
+                    AAUDIO_INPUT_PRESET_UNPROCESSED,
+                    AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION,
+                ]
+            };
+            for &preset in presets {
+                if let Ok(stream) =
+                    Self::open_with_preset(api, sample_rate, channel_count, preset, device_id)
                 {
+                    let actual_sample_rate = unsafe { (api.get_sample_rate)(stream) };
                     return Ok(Self {
                         api,
                         stream,
+                        actual_sample_rate,
                         started: false,
                     });
                 }
@@ -952,11 +1247,16 @@ mod imp {
             Err("AAudio input stream failed to open".into())
         }
 
+        pub fn sample_rate(&self) -> i32 {
+            self.actual_sample_rate
+        }
+
         fn open_with_preset(
             api: &'static AAudioApi,
             sample_rate: i32,
             channel_count: i32,
             preset: i32,
+            device_id: Option<i32>,
         ) -> Result<*mut AAudioStream, String> {
             unsafe {
                 let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
@@ -970,6 +1270,11 @@ mod imp {
                 (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
                 (api.set_sample_rate)(builder, sample_rate);
                 (api.set_channel_count)(builder, channel_count);
+                if let (Some(id), Some(set_dev)) = (device_id, api.set_device_id) {
+                    if id > 0 {
+                        set_dev(builder, id);
+                    }
+                }
                 if let Some(set_preset) = api.set_input_preset {
                     set_preset(builder, preset);
                 }
@@ -1056,11 +1361,23 @@ mod imp {
             Err("AAudio is only available on Android".into())
         }
 
+        pub fn open_with_profile(
+            _sample_rate: i32,
+            _channel_count: i32,
+            _is_bluetooth: bool,
+        ) -> Result<Self, String> {
+            Err("AAudio is only available on Android".into())
+        }
+
         pub fn start(&mut self) -> Result<(), String> {
             Err("AAudio is only available on Android".into())
         }
 
         pub fn stop(&mut self) {}
+
+        pub fn clear(&self) {}
+
+        pub fn set_muted(&mut self, _muted: bool) {}
     }
 
     impl AudioSink for AAudioSink {
@@ -1072,6 +1389,17 @@ mod imp {
     impl AAudioInput {
         pub fn open(_sample_rate: i32, _channel_count: i32) -> Result<Self, String> {
             Err("AAudio is only available on Android".into())
+        }
+        pub fn open_with_options(
+            _sample_rate: i32,
+            _channel_count: i32,
+            _device_id: Option<i32>,
+            _use_voice_comm: bool,
+        ) -> Result<Self, String> {
+            Err("AAudio is only available on Android".into())
+        }
+        pub fn sample_rate(&self) -> i32 {
+            0
         }
         pub fn start(&mut self) -> Result<(), String> {
             Err("AAudio is only available on Android".into())

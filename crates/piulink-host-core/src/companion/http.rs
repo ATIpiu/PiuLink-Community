@@ -468,8 +468,14 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         ) {
                             let detail = err.to_string();
                             if device_id_trimmed.is_some() {
-                                // A specific monitor was requested; do not silently drop the
-                                // selected display ID to None. Return a re-selectable error.
+                                // A specific monitor was requested; roll back any exclusive
+                                // topology mutation before returning a re-selectable error.
+                                if req.exclusive_display.unwrap_or(false) {
+                                    let _ = crate::display_topology::restore_available_physical_displays();
+                                    *ctx.exclusive_display
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = false;
+                                }
                                 let _ = crate::stream_admin::abort_stream_prepared(
                                     host_fp,
                                     &request_id,
@@ -505,6 +511,12 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                                 mode_str.as_deref(),
                                 false,
                             ) {
+                                if req.exclusive_display.unwrap_or(false) {
+                                    let _ = crate::display_topology::restore_available_physical_displays();
+                                    *ctx.exclusive_display
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = false;
+                                }
                                 let _ = crate::stream_admin::abort_stream_prepared(
                                     host_fp,
                                     &request_id,
@@ -540,6 +552,12 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     write_json_response(reader.into_inner(), 200, &body)
                 }
                 Err(err) => {
+                    if req.exclusive_display.unwrap_or(false) {
+                        let _ = crate::display_topology::restore_available_physical_displays();
+                        *ctx.exclusive_display
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
+                    }
                     if let Some(fp) = peer_fp {
                         let _ =
                             crate::stream_admin::abort_stream_prepared(host_fp, &request_id, fp);

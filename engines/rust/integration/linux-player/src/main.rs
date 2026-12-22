@@ -300,6 +300,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut bar_hovered = false;
     let mut hovered_action: Option<FloatingBarAction> = None;
     let mut local_press_consumed = false;
+    let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
 
     loop {
         // Check remote/engine termination
@@ -420,6 +421,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                 let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
                 match ev {
                     WindowEvent::CloseRequested => quit = true,
+                    WindowEvent::FocusOut => {
+                        for vk in held_keys.drain() {
+                            session::send_keyboard_input(vk, KEY_ACTION_UP, 0, 0);
+                        }
+                    }
                     WindowEvent::Resized { .. } => {}
                     WindowEvent::Hotkey(hk) => match hk {
                         PlayerHotkey::Quit => quit = true,
@@ -461,8 +467,17 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         action,
                         modifiers,
                     } => {
-                        if !view_only {
-                            session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                        if action == KEY_ACTION_DOWN {
+                            if !view_only {
+                                held_keys.insert(vk_moonlight);
+                                session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                            }
+                        } else {
+                            // Always release previously pressed keys even if view_only was toggled.
+                            let was_held = held_keys.remove(&vk_moonlight);
+                            if !view_only || was_held {
+                                session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                            }
                         }
                     }
                     WindowEvent::MouseButton { button, action, x, y } => {

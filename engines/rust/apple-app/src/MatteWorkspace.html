@@ -3046,9 +3046,30 @@ document.addEventListener('keydown', event => {
         if (!data || data.version !== 1 || !Array.isArray(data.items)) continue;
         const items = [];
         for (const entry of data.items.slice(0, 3)) {
-          if (!entry || typeof entry.title !== 'string' || typeof entry.body !== 'string') continue;
-          const id = itemId(entry.title, entry.body);
-          if (!dismissed.includes(id)) items.push({ id, title: entry.title, body: entry.body });
+          if (!entry) continue;
+          const lang = (navigator.language || 'zh-CN').toLowerCase();
+          const isZh = lang.startsWith('zh');
+          const isTw = lang.includes('hant') || lang.startsWith('zh-tw') || lang.startsWith('zh-hk') || lang.startsWith('zh-mo');
+          let title = typeof entry.title === 'string' ? entry.title : '';
+          let body = typeof entry.body === 'string' ? entry.body : '';
+          if (entry.locales && typeof entry.locales === 'object') {
+            const keys = Object.keys(entry.locales);
+            let k = '';
+            if (isTw) k = keys.find(x => ['zh-tw', 'zh-hk', 'zh-hant'].includes(x.toLowerCase().replace(/_/g, '-'))) || '';
+            else if (!isZh) {
+              const base = lang.split('-')[0];
+              k = keys.find(x => x.toLowerCase().replace(/_/g, '-') === lang || x.toLowerCase().replace(/_/g, '-') === base) || keys.find(x => x.toLowerCase() === 'en') || '';
+            }
+            if (k && entry.locales[k] && typeof entry.locales[k].title === 'string' && typeof entry.locales[k].body === 'string') {
+              title = entry.locales[k].title;
+              body = entry.locales[k].body;
+            }
+          }
+          if (!title || !body) continue;
+          const id = (typeof entry.id === 'string' && entry.id.trim().length > 0 && entry.id.trim().length <= 64)
+            ? entry.id.trim()
+            : itemId(title, body);
+          if (!dismissed.includes(id)) items.push({ id, title, body });
         }
         appleAnnouncements = items;
         repaintHome();

@@ -1030,6 +1030,19 @@ pub(super) fn handle_ui_event(
                                 .filter(|it| !dismissed.contains(&it.id))
                                 .collect();
                         }
+                        UiEvent::BackgroundUpdateChecked(rel) => {
+                            let mut s = state.write();
+                            // Never clobber an in-flight manual check/download or an already verified update package.
+                            if s.update_busy || s.prepared_update.is_some() {
+                                return;
+                            }
+                            s.update_status = format!(
+                                "发现新版本 {}（{:.1} MB）",
+                                rel.version,
+                                rel.bytes as f64 / 1_048_576.0
+                            );
+                            s.update_release = Some(rel);
+                        }
                         UiEvent::UpdateChecked(res) => {
                             let mut s = state.write();
                             s.update_busy = false;

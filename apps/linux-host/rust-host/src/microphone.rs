@@ -238,70 +238,19 @@ impl MicrophoneManager {
     /// with a bounded 2-second timeout, returning an actionable error when `pactl` is
     /// missing or the audio daemon is unreachable.
     pub fn probe_live_status(&self) -> Result<MicrophoneStatus> {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        let mut cmd = Command::new("pactl");
-        cmd.args(["list", "short", "sources"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| classify_audio_tool_spawn_error("pactl", &e))?;
-
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let out_reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(ref mut pipe) = stdout {
-                let _ = pipe.read_to_string(&mut buf);
-            }
-            buf
-        });
-        let err_reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(ref mut pipe) = stderr {
-                let _ = pipe.read_to_string(&mut buf);
-            }
-            buf
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let out = out_reader.join().unwrap_or_default();
-                    let err_out = err_reader.join().unwrap_or_default();
-                    if status.success() {
-                        return Ok(self.status_from_pactl(&out));
-                    }
-                    return Err(classify_pactl_failure(
-                        "list short sources",
-                        status.code(),
-                        &err_out,
-                    ));
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_reader.join();
-                    let _ = err_reader.join();
-                    bail!("PulseAudio/PipeWire daemon timed out while running 'pactl list short sources'.");
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_reader.join();
-                    let _ = err_reader.join();
-                    bail!("Failed to wait for 'pactl list short sources': {e}");
-                }
-            }
+        let (status, out, err_out) = run_pactl_with_timeout(
+            &["list", "short", "sources"],
+            std::time::Duration::from_secs(2),
+            "list short sources",
+        )?;
+        if status.success() {
+            return Ok(self.status_from_pactl(&out));
         }
+        Err(classify_pactl_failure(
+            "list short sources",
+            status.code(),
+            &err_out,
+        ))
     }
 
     /// Queries the live PulseAudio / PipeWire server via `pactl list short sources`
@@ -417,6 +366,7 @@ pub struct LinuxMicrophoneOutput {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
     device_name: String,
+    loaded_module_ids: Vec<String>,
 }
 
 fn classify_audio_tool_spawn_error(tool: &str, err: &std::io::Error) -> anyhow::Error {
@@ -515,8 +465,61 @@ fn spawn_and_verify_pacat(
     Ok((child, stdin))
 }
 
+fn parse_loaded_module_id(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn unload_modules_reverse(module_ids: &[String]) {
+    for id in module_ids.iter().rev() {
+        let action = format!("unload-module {id}");
+        let _ = run_pactl_with_timeout(
+            &["unload-module", id.as_str()],
+            std::time::Duration::from_secs(2),
+            &action,
+        );
+    }
+}
+
+/// Best-effort sweep of orphaned PiuLink virtual audio modules left behind by an unclean exit.
+pub fn sweep_orphaned_audio_modules() -> usize {
+    let Ok((status, out, _err)) = run_pactl_with_timeout(
+        &["list", "short", "modules"],
+        std::time::Duration::from_secs(2),
+        "list short modules",
+    ) else {
+        return 0;
+    };
+    if !status.success() {
+        return 0;
+    }
+    let cmds = plan_sweep_orphaned_modules(&out);
+    let mut unloaded = 0usize;
+    for cmd in cmds {
+        if cmd.program == "pactl" && cmd.args.len() == 2 {
+            let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+            let action = cmd.args.join(" ");
+            if let Ok((st, _, _)) = run_pactl_with_timeout(
+                &arg_refs,
+                std::time::Duration::from_secs(2),
+                &action,
+            ) {
+                if st.success() {
+                    unloaded += 1;
+                }
+            }
+        }
+    }
+    unloaded
+}
+
 fn pactl_runtime_env_overrides() -> Vec<(&'static str, String)> {
-    let mut envs = Vec::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut envs = vec![("LC_ALL", "C".to_string())];
     if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
         #[cfg(unix)]
         {
@@ -604,7 +607,10 @@ impl LinuxMicrophoneOutput {
 
         let init_deadline = Instant::now() + Duration::from_secs(5);
         let status = manager.probe_live_status()?;
+        let mut loaded_module_ids = Vec::new();
         if !status.supported {
+            // Sweep any orphaned PiuLink virtual audio modules before loading fresh ones.
+            let _ = sweep_orphaned_audio_modules();
             for cmd in manager.plan_setup_commands() {
                 if cmd.program == "pactl" {
                     let remaining = init_deadline
@@ -612,9 +618,16 @@ impl LinuxMicrophoneOutput {
                         .max(Duration::from_millis(100));
                     let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
                     let action = cmd.args.join(" ");
-                    let (status, _out, stderr) =
-                        run_pactl_with_timeout(&arg_refs, remaining, &action)?;
+                    let res = run_pactl_with_timeout(&arg_refs, remaining, &action);
+                    let (status, out, stderr) = match res {
+                        Ok(tuple) => tuple,
+                        Err(err) => {
+                            unload_modules_reverse(&loaded_module_ids);
+                            return Err(err);
+                        }
+                    };
                     if !status.success() {
+                        unload_modules_reverse(&loaded_module_ids);
                         let stderr = stderr.trim().to_string();
                         if is_daemon_unreachable_stderr(&stderr) {
                             return Err(classify_pactl_failure(
@@ -636,9 +649,15 @@ impl LinuxMicrophoneOutput {
                             "Failed to create PulseAudio/PipeWire virtual microphone sink/source via 'pactl {action}'{code_str}{detail}."
                         );
                     }
+                    if cmd.args.first().map(String::as_str) == Some("load-module") {
+                        if let Some(id) = parse_loaded_module_id(&out) {
+                            loaded_module_ids.push(id);
+                        }
+                    }
                 }
             }
             if !manager.probe_live_status()?.supported {
+                unload_modules_reverse(&loaded_module_ids);
                 bail!(
                     "Failed to create PulseAudio/PipeWire virtual microphone source '{}': source is still unavailable after setup.",
                     manager.state().source_name
@@ -648,11 +667,18 @@ impl LinuxMicrophoneOutput {
 
         let pacat = manager.plan_pacat_command();
         let (child, stdin) =
-            spawn_and_verify_pacat(&pacat.program, &pacat.args, Duration::from_millis(25))?;
+            match spawn_and_verify_pacat(&pacat.program, &pacat.args, Duration::from_millis(25)) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    unload_modules_reverse(&loaded_module_ids);
+                    return Err(err);
+                }
+            };
         Ok(Self {
             child,
             stdin: Some(stdin),
             device_name: DEFAULT_MIC_DESCRIPTION.replace('_', " "),
+            loaded_module_ids,
         })
     }
 
@@ -678,6 +704,9 @@ impl Drop for LinuxMicrophoneOutput {
         self.stdin.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if !self.loaded_module_ids.is_empty() {
+            unload_modules_reverse(&self.loaded_module_ids);
+        }
     }
 }
 
@@ -745,5 +774,19 @@ mod tests {
         let exited_msg = exited.expect_err("immediate exit must fail").to_string();
         assert!(exited_msg.contains("exited immediately"), "unexpected: {exited_msg}");
         assert!(exited_msg.contains("pacat-boom"), "unexpected: {exited_msg}");
+    }
+
+    #[test]
+    fn parses_loaded_module_id_and_forces_c_locale_env() {
+        assert_eq!(parse_loaded_module_id("42\n"), Some("42".to_string()));
+        assert_eq!(parse_loaded_module_id("  108  "), Some("108".to_string()));
+        assert_eq!(parse_loaded_module_id(""), None);
+        assert_eq!(parse_loaded_module_id("Failure: No entity\n"), None);
+
+        let envs = pactl_runtime_env_overrides();
+        assert!(
+            envs.iter().any(|(k, v)| *k == "LC_ALL" && v == "C"),
+            "expected LC_ALL=C override in {envs:?}"
+        );
     }
 }

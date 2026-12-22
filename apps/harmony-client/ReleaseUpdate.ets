@@ -17,6 +17,8 @@ const hashPattern = /^[a-f0-9]{64}$/;
 const sigPattern = /^[a-f0-9]{128}$/;
 const allowedRedirectHosts: string[] = [
   'piulink.atipiu.org',
+  'blog.atipiu.org',
+  'atipiu.github.io',
   '47.93.41.226',
   'raw.githubusercontent.com',
   'github.com',
@@ -143,7 +145,10 @@ export function announcementId(title: string, body: string): string {
   return (h >>> 0).toString(16);
 }
 
-export async function fetchAnnouncements(): Promise<AnnouncementItem[]> {
+export async function fetchAnnouncements(lang: string = 'zh-CN'): Promise<AnnouncementItem[]> {
+  const norm = (lang || 'zh-CN').trim().toLowerCase().replace(/_/g, '-');
+  const isZh = norm.length === 0 || norm.startsWith('zh');
+  const isZhTw = norm.includes('hant') || norm.startsWith('zh-tw') || norm.startsWith('zh-hk') || norm.startsWith('zh-mo');
   for (const url of announcementUrls) {
     try {
       const res = await get(url, 16 * 1024, '', 5000, 5000);
@@ -152,10 +157,39 @@ export async function fetchAnnouncements(): Promise<AnnouncementItem[]> {
       if (root['version'] !== 1 || !Array.isArray(root['items'])) continue;
       const items: AnnouncementItem[] = [];
       for (const raw of (root['items'] as Array<Record<string, Object>>).slice(0, 3)) {
-        const title = String(raw['title'] || '').trim();
-        const body = String(raw['body'] || '').trim();
-        if (title.length > 0 && body.length > 0) {
-          items.push({ id: announcementId(title, body), title, body });
+        const locales = raw['locales'] as Record<string, Record<string, Object>> | undefined;
+        let chosenTitle = String(raw['title'] || '').trim();
+        let chosenBody = String(raw['body'] || '').trim();
+        if (locales && typeof locales === 'object') {
+          const keys = Object.keys(locales);
+          let matchedKey = '';
+          if (isZhTw) {
+            matchedKey = keys.find((k) => {
+              const kl = k.toLowerCase().replace(/_/g, '-');
+              return kl === 'zh-tw' || kl === 'zh-hk' || kl === 'zh-hant';
+            }) || '';
+          } else if (!isZh) {
+            const base = norm.split('-')[0];
+            matchedKey = keys.find((k) => {
+              const kl = k.toLowerCase().replace(/_/g, '-');
+              return kl === norm || kl === base;
+            }) || keys.find((k) => k.toLowerCase() === 'en') || '';
+          }
+          if (matchedKey && locales[matchedKey]) {
+            const locTitle = String(locales[matchedKey]['title'] || '').trim();
+            const locBody = String(locales[matchedKey]['body'] || '').trim();
+            if (locTitle.length > 0 && locBody.length > 0) {
+              chosenTitle = locTitle;
+              chosenBody = locBody;
+            }
+          }
+        }
+        if (chosenTitle.length > 0 && chosenBody.length > 0) {
+          const explicitId = typeof raw['id'] === 'string' ? raw['id'].trim() : '';
+          const id = (explicitId.length > 0 && explicitId.length <= 64)
+            ? explicitId
+            : announcementId(chosenTitle, chosenBody);
+          items.push({ id, title: chosenTitle, body: chosenBody });
         }
       }
       return items;

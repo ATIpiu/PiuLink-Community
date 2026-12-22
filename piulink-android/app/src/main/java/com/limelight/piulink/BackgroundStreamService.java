@@ -5,8 +5,12 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -24,6 +28,15 @@ public final class BackgroundStreamService extends Service {
     private static final int NOTIFICATION_ID = 48014; // 48012 belongs to FileReceiveService.
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable timeout;
+    private boolean noisyReceiverRegistered;
+    private final BroadcastReceiver becomingNoisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                LimeLog.info("BackgroundStreamService: audio becoming noisy (output disconnected)");
+            }
+        }
+    };
 
     @Override public void onCreate() {
         super.onCreate();
@@ -32,6 +45,15 @@ public final class BackgroundStreamService extends Service {
                     getString(R.string.background_stream_channel), NotificationManager.IMPORTANCE_LOW);
             channel.setDescription(getString(R.string.background_stream_channel_summary));
             getSystemService(NotificationManager.class).createNotificationChannel(channel);
+        }
+        if (!noisyReceiverRegistered) {
+            IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(becomingNoisyReceiver, filter);
+            }
+            noisyReceiverRegistered = true;
         }
     }
 
@@ -81,6 +103,12 @@ public final class BackgroundStreamService extends Service {
 
     @Override public void onDestroy() {
         if (timeout != null) handler.removeCallbacks(timeout);
+        if (noisyReceiverRegistered) {
+            try {
+                unregisterReceiver(becomingNoisyReceiver);
+            } catch (IllegalArgumentException ignored) { }
+            noisyReceiverRegistered = false;
+        }
         super.onDestroy();
     }
 

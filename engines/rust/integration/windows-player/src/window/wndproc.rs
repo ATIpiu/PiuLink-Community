@@ -489,11 +489,7 @@ unsafe fn wndproc_inner(
                 None
             } else if wparam == VK_ESCAPE as usize && !state.playing.get() {
                 Some(HotkeyAction::Close)
-            } else if code == b'Z'
-                && modifiers & 7 == 7
-                && state.playing.get()
-                && !state.absolute.get()
-            {
+            } else if code == b'Z' && modifiers & 7 == 7 && state.playing.get() {
                 Some(HotkeyAction::Release)
             } else if code == b'O' && modifiers & 7 == 7 && state.playing.get() {
                 Some(HotkeyAction::OpenMenu)

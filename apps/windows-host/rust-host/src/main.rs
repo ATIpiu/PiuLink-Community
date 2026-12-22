@@ -1077,6 +1077,8 @@ fn main() -> ExitCode {
         }
         return ExitCode::from(cli::run_cli(&raw_args[1..]));
     }
+    #[cfg(windows)]
+    piulink_host_core::microphone::recover_pending_default_capture_endpoints();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

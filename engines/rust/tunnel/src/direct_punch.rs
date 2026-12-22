@@ -411,7 +411,24 @@ impl DirectPunchConfig {
 }
 
 fn bind_std_tokio_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
-    let std_sock = std::net::UdpSocket::bind(addr)?;
+    let std_sock = if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        sock.set_only_v6(false)?;
+        let _ = sock.set_recv_buffer_size(4 << 20);
+        let _ = sock.set_send_buffer_size(4 << 20);
+        sock.bind(&addr.into())?;
+        std::net::UdpSocket::from(sock)
+    } else {
+        let s = std::net::UdpSocket::bind(addr)?;
+        let sock_ref = socket2::SockRef::from(&s);
+        let _ = sock_ref.set_recv_buffer_size(4 << 20);
+        let _ = sock_ref.set_send_buffer_size(4 << 20);
+        s
+    };
     crate::net_iface::disable_udp_connreset(&std_sock);
     std_sock.set_nonblocking(true)?;
     UdpSocket::from_std(std_sock)
@@ -497,21 +514,39 @@ pub async fn establish_direct_p2p(
     let all_v6 = peer_candidates.iter().all(|a| a.is_ipv6());
     let has_v4 = peer_candidates.iter().any(|a| a.is_ipv4());
     let has_v6 = peer_candidates.iter().any(|a| a.is_ipv6());
-    let peer_candidates: Vec<SocketAddr> = if has_v4 && has_v6 {
-        // Single-family UDP socket cannot send to both families unless dual-stack is enabled;
-        // keep IPv4 candidates when binding V4 so send_to never silently fails on IPv6 targets.
-        peer_candidates.into_iter().filter(|a| a.is_ipv4()).collect()
+    let (peer_candidates, bind_ip) = if has_v4 && has_v6 {
+        // Prefer a dual-stack IPv6 socket so native IPv6 and IPv4 candidates race together
+        // (essential on 5G/CGNAT + home IPv6 dual-stack networks).
+        let mapped: Vec<SocketAddr> = peer_candidates
+            .iter()
+            .map(|a| match a {
+                SocketAddr::V4(v4) => SocketAddr::V6(std::net::SocketAddrV6::new(
+                    v4.ip().to_ipv6_mapped(),
+                    v4.port(),
+                    0,
+                    0,
+                )),
+                SocketAddr::V6(_) => *a,
+            })
+            .collect();
+        (mapped, IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED))
     } else {
-        peer_candidates
-    };
-    let bind_ip = match (all_v6, all_loopback) {
-        (false, true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        (false, false) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        (true, true) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        (true, false) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        let bind_ip = match (all_v6, all_loopback) {
+            (false, true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            (false, false) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            (true, true) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            (true, false) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        };
+        (peer_candidates, bind_ip)
     };
 
-    let punch_sock = Arc::new(bind_preferred_udp(bind_ip, cfg.preferred_local_port).await?);
+    let punch_sock = match bind_preferred_udp(bind_ip, cfg.preferred_local_port).await {
+        Ok(sock) => Arc::new(sock),
+        Err(_) if has_v4 && has_v6 => {
+            Arc::new(bind_preferred_udp(IpAddr::V4(Ipv4Addr::UNSPECIFIED), cfg.preferred_local_port).await?)
+        }
+        Err(err) => return Err(err),
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     let won_notify = Arc::new(Notify::new());
@@ -571,8 +606,9 @@ pub async fn establish_direct_p2p(
                     candidates: rx_local_cands.clone(),
                 };
                 let _ = rx_sock.send_to(&resp.encode(), src).await;
-            } else if pkt.subtype == PUNCH_SUBTYPE_RESPONSE {
-                let is_ack44 = pkt.seq == PUNCH_REPLY_ACK_TYPE;
+            } else if pkt.subtype == PUNCH_SUBTYPE_RESPONSE || pkt.subtype == PUNCH_REPLY_ACK_TYPE {
+                // Only treat an explicit 0x44 subtype as ACK44; never confuse rolling packet seq == 0x44 (68) with ACK.
+                let is_ack44 = pkt.subtype == PUNCH_REPLY_ACK_TYPE;
                 let rtt = rx_sent
                     .lock()
                     .ok()

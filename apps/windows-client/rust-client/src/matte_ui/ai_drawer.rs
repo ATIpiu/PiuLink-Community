@@ -497,7 +497,10 @@ pub(super) fn AiAssistDrawer(mut state: Signal<MatteUiState>) -> Element {
                                 state.write().ai_input = e.value();
                             },
                             onkeydown: move |e| {
-                                if e.key() == Key::Enter && !e.modifiers().shift() {
+                                if e.key() == Key::Enter
+                                    && !e.modifiers().shift()
+                                    && !e.is_composing()
+                                {
                                     e.prevent_default();
                                     let text = state.read().ai_input.clone();
                                     spawn_send_ai_message(state, text);

@@ -76,8 +76,15 @@ impl IdrBackoff {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy)]
+struct NdkDecoderConfig {
+    video_format: i32,
+    width: i32,
+    height: i32,
+}
+
+#[cfg(unix)]
 struct SharedNdkVideoSink {
-    decoder: Arc<NdkVideoDecoder>,
     start_instant: std::time::Instant,
     keyframe_backoff: NdkKeyframeBackoff,
 }
@@ -94,11 +101,24 @@ impl VideoSink for SharedNdkVideoSink {
         receive_time_ms: i64,
         enqueue_time_ms: i64,
     ) -> i32 {
+        if NDK_SURFACE_DETACHED.load(Ordering::Acquire) {
+            return 0;
+        }
+        if NDK_REATTACH_NEEDS_IDR.swap(false, Ordering::AcqRel) {
+            return -1;
+        }
+        let Some(decoder) = ACTIVE_NDK_VIDEO_DECODER
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| Arc::clone(&s.decoder)))
+        else {
+            return 0;
+        };
         // Moonlight unit_type: 1=SPS, 2=PPS, 3=VPS -> AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG (2)
-        // frame_type: 2=IDR -> AMEDIACODEC_BUFFER_FLAG_KEY_FRAME (1)
+        // client-engine FRAME_TYPE_IDR = 1 -> AMEDIACODEC_BUFFER_FLAG_KEY_FRAME (1)
         let flags: u32 = if (1..=3).contains(&unit_type) {
             2
-        } else if frame_type == 2 {
+        } else if frame_type == 1 {
             1
         } else {
             0
@@ -118,7 +138,7 @@ impl VideoSink for SharedNdkVideoSink {
         // lock contention against this input thread.
         let now = std::time::Instant::now();
         let output_frames = get_ndk_decoded_frames();
-        match self.decoder.queue_nalu(data, pts_us, flags, 12_000) {
+        match decoder.queue_nalu(data, pts_us, flags, 12_000) {
             Ok(true) => {
                 self.keyframe_backoff
                     .on_queue_result(true, is_video_frame, output_frames, now);
@@ -149,6 +169,9 @@ impl VideoSink for SharedNdkVideoSink {
     }
 
     fn decoded_frame_count(&self) -> Option<u64> {
+        if NDK_SURFACE_DETACHED.load(Ordering::Acquire) {
+            return None;
+        }
         Some(get_ndk_decoded_frames())
     }
 }
@@ -160,6 +183,8 @@ static ACTIVE_AAUDIO_SINK: Mutex<Option<Arc<Mutex<Option<AAudioSink>>>>> = Mutex
 
 static NDK_VIDEO_ENABLED: AtomicBool = AtomicBool::new(true);
 static NDK_VIDEO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NDK_SURFACE_DETACHED: AtomicBool = AtomicBool::new(false);
+static NDK_REATTACH_NEEDS_IDR: AtomicBool = AtomicBool::new(false);
 static NDK_DECODED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static RUST_BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 #[cfg(unix)]
@@ -185,6 +210,37 @@ impl ActiveNdkSession {
 static PENDING_NATIVE_WINDOW: Mutex<Option<NativeWindowHandle>> = Mutex::new(None);
 #[cfg(unix)]
 static ACTIVE_NDK_VIDEO_DECODER: Mutex<Option<Arc<ActiveNdkSession>>> = Mutex::new(None);
+#[cfg(unix)]
+static LAST_NDK_CONFIG: Mutex<Option<NdkDecoderConfig>> = Mutex::new(None);
+
+#[cfg(unix)]
+fn start_ndk_drain_thread(session: &Arc<ActiveNdkSession>) {
+    let mut th_guard = session.drain_thread.lock().unwrap_or_else(|e| e.into_inner());
+    if th_guard.is_none() {
+        let dec = Arc::clone(&session.decoder);
+        let stop = Arc::clone(&session.drain_stop);
+        let handle = std::thread::Builder::new()
+            .name("piulink-ndk-out".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let t0 = std::time::Instant::now();
+                    let rendered = dec.drain_output(true, 4_000);
+                    if rendered > 0 {
+                        note_ndk_unit_stats(
+                            0,
+                            false,
+                            rendered as u64,
+                            false,
+                            t0.elapsed().as_micros() as u64,
+                        );
+                        note_ndk_frames_rendered(rendered as u64);
+                    }
+                }
+            })
+            .ok();
+        *th_guard = handle;
+    }
+}
 
 pub fn register_rust_bridge_class(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) {
     if RUST_BRIDGE_CLASS.get().is_none() {
@@ -419,6 +475,36 @@ pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObje
     let raw_surface = surface.as_raw() as *mut std::ffi::c_void;
     match unsafe { NativeWindowHandle::from_surface(raw_env, raw_surface) } {
         Ok(win) => {
+            let reattach_cfg = if NDK_SURFACE_DETACHED.load(Ordering::Acquire) {
+                LAST_NDK_CONFIG.lock().ok().and_then(|g| *g)
+            } else {
+                None
+            };
+            if let Some(cfg) = reattach_cfg {
+                let mime = mime_from_video_format(cfg.video_format);
+                if let Ok(mut dec) = NdkVideoDecoder::new(mime, cfg.width, cfg.height, Some(win)) {
+                    if dec.start().is_ok() {
+                        let session = Arc::new(ActiveNdkSession {
+                            decoder: Arc::new(dec),
+                            drain_stop: Arc::new(AtomicBool::new(false)),
+                            drain_thread: Mutex::new(None),
+                        });
+                        start_ndk_drain_thread(&session);
+                        let prev = ACTIVE_NDK_VIDEO_DECODER
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.replace(session));
+                        if let Some(old) = prev {
+                            old.stop_drain();
+                        }
+                        NDK_VIDEO_ACTIVE.store(true, Ordering::SeqCst);
+                        NDK_SURFACE_DETACHED.store(false, Ordering::Release);
+                        NDK_REATTACH_NEEDS_IDR.store(true, Ordering::Release);
+                        return true;
+                    }
+                }
+                return false;
+            }
             if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
                 *guard = Some(win);
             }
@@ -439,6 +525,13 @@ pub fn detach_stream_surface() {
         if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
             *guard = None;
         }
+        let has_active_stream = LAST_NDK_CONFIG
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
+        if has_active_stream {
+            NDK_SURFACE_DETACHED.store(true, Ordering::Release);
+        }
         let prev = ACTIVE_NDK_VIDEO_DECODER
             .lock()
             .ok()
@@ -446,9 +539,16 @@ pub fn detach_stream_surface() {
         if let Some(session) = prev {
             session.stop_drain();
         }
+        if !has_active_stream {
+            NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+            NDK_DECODED_FRAMES.store(0, Ordering::SeqCst);
+        }
     }
-    NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
-    NDK_DECODED_FRAMES.store(0, Ordering::SeqCst);
+    #[cfg(not(unix))]
+    {
+        NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+        NDK_DECODED_FRAMES.store(0, Ordering::SeqCst);
+    }
 }
 
 fn mime_from_video_format(video_format: i32) -> &'static str {
@@ -658,6 +758,15 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                         if let Some(old) = prev {
                             old.stop_drain();
                         }
+                        if let Ok(mut cfg) = LAST_NDK_CONFIG.lock() {
+                            *cfg = Some(NdkDecoderConfig {
+                                video_format,
+                                width,
+                                height,
+                            });
+                        }
+                        NDK_SURFACE_DETACHED.store(false, Ordering::Release);
+                        NDK_REATTACH_NEEDS_IDR.store(false, Ordering::Release);
                         NDK_DECODED_FRAMES.store(0, Ordering::SeqCst);
                         ndk_telemetry().lock().unwrap_or_else(|e| e.into_inner()).reset(
                             width.max(0) as u32,
@@ -691,31 +800,7 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         #[cfg(unix)]
         if is_ndk_video_active() {
             if let Some(session) = ACTIVE_NDK_VIDEO_DECODER.lock().ok().and_then(|g| g.clone()) {
-                let mut th_guard = session.drain_thread.lock().unwrap_or_else(|e| e.into_inner());
-                if th_guard.is_none() {
-                    let dec = Arc::clone(&session.decoder);
-                    let stop = Arc::clone(&session.drain_stop);
-                    let handle = std::thread::Builder::new()
-                        .name("piulink-ndk-out".into())
-                        .spawn(move || {
-                            while !stop.load(Ordering::Relaxed) {
-                                let t0 = std::time::Instant::now();
-                                let rendered = dec.drain_output(true, 4_000);
-                                if rendered > 0 {
-                                    note_ndk_unit_stats(
-                                        0,
-                                        false,
-                                        rendered as u64,
-                                        false,
-                                        t0.elapsed().as_micros() as u64,
-                                    );
-                                    note_ndk_frames_rendered(rendered as u64);
-                                }
-                            }
-                        })
-                        .ok();
-                    *th_guard = handle;
-                }
+                start_ndk_drain_thread(&session);
                 return;
             }
             NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
@@ -725,6 +810,11 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
     fn dr_stop(&self) {
         #[cfg(unix)]
         if is_ndk_video_active() {
+            if let Ok(mut cfg) = LAST_NDK_CONFIG.lock() {
+                *cfg = None;
+            }
+            NDK_SURFACE_DETACHED.store(false, Ordering::Release);
+            NDK_REATTACH_NEEDS_IDR.store(false, Ordering::Release);
             let prev = ACTIVE_NDK_VIDEO_DECODER
                 .lock()
                 .ok()
@@ -733,6 +823,7 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                 session.stop_drain();
             }
             NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+            NDK_DECODED_FRAMES.store(0, Ordering::SeqCst);
             return;
         }
         dr_stop();
@@ -740,6 +831,11 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
     fn dr_cleanup(&self) {
         #[cfg(unix)]
         if is_ndk_video_active() {
+            if let Ok(mut cfg) = LAST_NDK_CONFIG.lock() {
+                *cfg = None;
+            }
+            NDK_SURFACE_DETACHED.store(false, Ordering::Release);
+            NDK_REATTACH_NEEDS_IDR.store(false, Ordering::Release);
             detach_stream_surface();
             return;
         }
@@ -748,9 +844,8 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
     fn open_video_sink(&self) -> Option<Box<dyn VideoSink>> {
         #[cfg(unix)]
         if is_ndk_video_active() {
-            if let Some(session) = ACTIVE_NDK_VIDEO_DECODER.lock().ok().and_then(|g| g.clone()) {
+            if ACTIVE_NDK_VIDEO_DECODER.lock().ok().is_some_and(|g| g.is_some()) {
                 return Some(Box::new(SharedNdkVideoSink {
-                    decoder: Arc::clone(&session.decoder),
                     start_instant: std::time::Instant::now(),
                     keyframe_backoff: NdkKeyframeBackoff::new(get_ndk_decoded_frames()),
                 }));

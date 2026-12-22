@@ -540,11 +540,9 @@ async fn write_source_udp(
             let client = proxy.client.lock().ok().and_then(|v| *v);
             if let Some(dest) = client {
                 if let Err(err) = proxy.socket.send_to(&payload, dest).await {
-                    let is_refused_or_reset = matches!(
-                        err.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                    ) || matches!(err.raw_os_error(), Some(10054 | 10061));
-                    if is_refused_or_reset {
+                    let is_refused = err.kind() == io::ErrorKind::ConnectionRefused
+                        || err.raw_os_error() == Some(10061);
+                    if is_refused {
                         if let Ok(mut guard) = proxy.client.lock() {
                             if *guard == Some(dest) {
                                 *guard = None;
