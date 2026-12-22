@@ -4,9 +4,12 @@
 //! `action: "textFocus"` right after a remote tap to decide whether the phone
 //! soft keyboard should open. This module implements that probe for Windows.
 
+#[cfg(windows)]
 use std::sync::mpsc;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(450);
 
 /// Returns true when the foreground control currently has text input focus.
@@ -105,15 +108,18 @@ mod platform {
         let Ok(control_type) = element.CurrentControlType() else {
             return false;
         };
-        let is_text_host = control_type == UIA_GroupControlTypeId
+        let kind = if control_type == UIA_EditControlTypeId {
+            super::UiaControlKind::Edit
+        } else if control_type == UIA_DocumentControlTypeId {
+            super::UiaControlKind::Document
+        } else if control_type == UIA_GroupControlTypeId
             || control_type == UIA_PaneControlTypeId
-            || control_type == UIA_CustomControlTypeId;
-        if control_type != UIA_EditControlTypeId
-            && control_type != UIA_DocumentControlTypeId
-            && !is_text_host
+            || control_type == UIA_CustomControlTypeId
         {
+            super::UiaControlKind::TextHost
+        } else {
             return false;
-        }
+        };
         let enabled = element.CurrentIsEnabled().map(BOOL::as_bool).unwrap_or(false);
         let focusable = element
             .CurrentIsKeyboardFocusable()
@@ -122,28 +128,34 @@ mod platform {
         if !enabled || !focusable {
             return false;
         }
-        if control_type == UIA_EditControlTypeId {
-            return value_pattern_read_only(element) != Some(true);
-        }
-        if control_type == UIA_DocumentControlTypeId {
-            return value_pattern_read_only(element) == Some(false);
-        }
-        if is_text_host {
+        let aria_properties = element
+            .CurrentAriaProperties()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let value_read_only = match kind {
+            super::UiaControlKind::Edit | super::UiaControlKind::Document => {
+                value_pattern_read_only(element)
+            }
+            super::UiaControlKind::TextHost => None,
+        };
+        let (class_name, has_text) = if matches!(kind, super::UiaControlKind::TextHost) {
             let class_name = element
                 .CurrentClassName()
                 .map(|value| value.to_string())
                 .unwrap_or_default();
-            let aria_properties = element
-                .CurrentAriaProperties()
-                .map(|value| value.to_string())
-                .unwrap_or_default();
-            return super::editable_group_surface(
-                &class_name,
-                &aria_properties,
-                has_text_pattern(element),
-            );
-        }
-        false
+            (class_name, has_text_pattern(element))
+        } else {
+            (String::new(), false)
+        };
+        super::classify_uia_focus_editable(
+            kind,
+            enabled,
+            focusable,
+            value_read_only,
+            &class_name,
+            &aria_properties,
+            has_text,
+        )
     }
 
     unsafe fn has_text_pattern(element: &IUIAutomationElement) -> bool {
@@ -161,6 +173,37 @@ mod platform {
         let pattern: IUIAutomationValuePattern = unknown.cast().ok()?;
         let read_only = pattern.CurrentIsReadOnly().ok()?;
         Some(read_only.as_bool())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UiaControlKind {
+    Edit,
+    Document,
+    TextHost,
+}
+
+fn classify_uia_focus_editable(
+    kind: UiaControlKind,
+    enabled: bool,
+    focusable: bool,
+    value_read_only: Option<bool>,
+    class_name: &str,
+    aria_properties: &str,
+    has_text_pattern: bool,
+) -> bool {
+    if !enabled || !focusable {
+        return false;
+    }
+    if aria_property_is(aria_properties, "readonly", "true") {
+        return false;
+    }
+    match kind {
+        UiaControlKind::Edit => value_read_only != Some(true),
+        UiaControlKind::Document => value_read_only == Some(false),
+        UiaControlKind::TextHost => {
+            editable_group_surface(class_name, aria_properties, has_text_pattern)
+        }
     }
 }
 
@@ -229,5 +272,103 @@ mod tests {
         ));
         assert!(!editable_group_surface("ProseMirror", "multiline=true", false));
         assert!(!editable_group_surface("SomePanel", "expanded=false", true));
+    }
+
+    #[test]
+    fn edit_and_document_respect_readonly_enabled_and_focusable() {
+        // Editable Edit (ValuePattern reports writable or absent)
+        assert!(classify_uia_focus_editable(
+            UiaControlKind::Edit,
+            true,
+            true,
+            Some(false),
+            "",
+            "",
+            false,
+        ));
+        assert!(classify_uia_focus_editable(
+            UiaControlKind::Edit,
+            true,
+            true,
+            None,
+            "",
+            "",
+            false,
+        ));
+        // Read-only Edit via ValuePattern or ARIA must NOT trigger soft keyboard (B276)
+        assert!(!classify_uia_focus_editable(
+            UiaControlKind::Edit,
+            true,
+            true,
+            Some(true),
+            "",
+            "",
+            false,
+        ));
+        assert!(!classify_uia_focus_editable(
+            UiaControlKind::Edit,
+            true,
+            true,
+            None,
+            "",
+            "readonly=true",
+            false,
+        ));
+        // Disabled or non-focusable Edit must NOT trigger soft keyboard
+        assert!(!classify_uia_focus_editable(
+            UiaControlKind::Edit,
+            false,
+            true,
+            Some(false),
+            "",
+            "",
+            false,
+        ));
+        assert!(!classify_uia_focus_editable(
+            UiaControlKind::Edit,
+            true,
+            false,
+            Some(false),
+            "",
+            "",
+            false,
+        ));
+        // Document requires explicit writable ValuePattern and non-readonly ARIA
+        assert!(classify_uia_focus_editable(
+            UiaControlKind::Document,
+            true,
+            true,
+            Some(false),
+            "",
+            "",
+            false,
+        ));
+        assert!(!classify_uia_focus_editable(
+            UiaControlKind::Document,
+            true,
+            true,
+            Some(true),
+            "",
+            "",
+            false,
+        ));
+        assert!(!classify_uia_focus_editable(
+            UiaControlKind::Document,
+            true,
+            true,
+            Some(false),
+            "",
+            "readonly=true",
+            false,
+        ));
+        assert!(!classify_uia_focus_editable(
+            UiaControlKind::Document,
+            true,
+            true,
+            None,
+            "",
+            "",
+            false,
+        ));
     }
 }

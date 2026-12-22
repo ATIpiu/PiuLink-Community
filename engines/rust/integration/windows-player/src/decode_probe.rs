@@ -12,9 +12,11 @@ use windows::{
     },
 };
 
-pub const DECODE_PROBE_SCHEMA_VERSION: u32 = 1;
+pub const DECODE_PROBE_SCHEMA_VERSION: u32 = 2;
 pub const BUDGET_UTILIZATION_RATIO: f64 = 0.6;
 pub const DEFAULT_PROBE_SAMPLES: usize = 7;
+pub const MIN_RECOMMENDED_SAMPLES: usize = 3;
+pub const MIN_RECOMMENDED_SUCCESS_RATE: f64 = 0.85;
 
 pub const BACKEND_D3D11VA: &str = "d3d11va";
 pub const BACKEND_SOFTWARE: &str = "software";
@@ -117,6 +119,28 @@ pub struct GpuIdentity {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DecodeProbeSampleStats {
+    pub attempted_samples: usize,
+    pub succeeded_samples: usize,
+    pub median_decode_ms: Option<f64>,
+    pub max_decode_ms: Option<f64>,
+}
+
+impl DecodeProbeSampleStats {
+    pub fn success_rate(&self) -> f64 {
+        if self.attempted_samples == 0 {
+            0.0
+        } else {
+            self.succeeded_samples as f64 / self.attempted_samples as f64
+        }
+    }
+
+    pub fn is_stable(&self) -> bool {
+        is_reliable_sample_set(self.attempted_samples, self.succeeded_samples)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CodecTierResult {
     pub gpu_name: String,
     pub driver_version: String,
@@ -125,7 +149,11 @@ pub struct CodecTierResult {
     pub target_fps: u16,
     /// One of `"d3d11va"`, `"software"`, or `"unavailable"`.
     pub backend: String,
+    pub attempted_samples: usize,
+    pub succeeded_samples: usize,
     pub median_decode_ms: Option<f64>,
+    pub max_decode_ms: Option<f64>,
+    pub unstable: bool,
     pub recommended: bool,
 }
 
@@ -139,19 +167,55 @@ impl CodecTierResult {
         backend: impl Into<String>,
         median_decode_ms: Option<f64>,
     ) -> Self {
+        let succeeded_samples = if median_decode_ms.is_some() {
+            DEFAULT_PROBE_SAMPLES
+        } else {
+            0
+        };
+        let stats = DecodeProbeSampleStats {
+            attempted_samples: DEFAULT_PROBE_SAMPLES,
+            succeeded_samples,
+            median_decode_ms,
+            max_decode_ms: median_decode_ms,
+        };
+        Self::from_samples(
+            gpu_name,
+            driver_version,
+            codec,
+            resolution,
+            target_fps,
+            backend,
+            &stats,
+        )
+    }
+
+    pub fn from_samples(
+        gpu_name: impl Into<String>,
+        driver_version: impl Into<String>,
+        codec: ProbeCodec,
+        resolution: ProbeResolution,
+        target_fps: u16,
+        backend: impl Into<String>,
+        stats: &DecodeProbeSampleStats,
+    ) -> Self {
         let backend = backend.into();
-        let recommended = is_within_budget(median_decode_ms, target_fps)
-            && backend != BACKEND_UNAVAILABLE;
-        Self {
+        let unstable = stats.succeeded_samples > 0 && !stats.is_stable();
+        let mut result = Self {
             gpu_name: gpu_name.into(),
             driver_version: driver_version.into(),
             codec,
             resolution,
             target_fps,
             backend,
-            median_decode_ms,
-            recommended,
-        }
+            attempted_samples: stats.attempted_samples,
+            succeeded_samples: stats.succeeded_samples,
+            median_decode_ms: stats.median_decode_ms,
+            max_decode_ms: stats.max_decode_ms,
+            unstable,
+            recommended: false,
+        };
+        result.recommended = is_tier_recommended(&result, target_fps);
+        result
     }
 }
 
@@ -215,7 +279,32 @@ pub fn is_within_budget(median_decode_ms: Option<f64>, target_fps: u16) -> bool 
     ms.is_finite() && ms >= 0.0 && ms <= recommended_budget_ms(target_fps)
 }
 
-/// Picks the highest tier meeting `median_decode_ms <= frame_budget_ms * 0.6`.
+pub fn is_reliable_sample_set(attempted_samples: usize, succeeded_samples: usize) -> bool {
+    if attempted_samples < MIN_RECOMMENDED_SAMPLES || succeeded_samples < MIN_RECOMMENDED_SAMPLES {
+        return false;
+    }
+    if succeeded_samples > attempted_samples {
+        return false;
+    }
+    (succeeded_samples as f64 / attempted_samples as f64) >= MIN_RECOMMENDED_SUCCESS_RATE
+}
+
+pub fn is_tail_within_budget(max_decode_ms: Option<f64>, target_fps: u16) -> bool {
+    match max_decode_ms {
+        None => true,
+        Some(ms) => ms.is_finite() && ms >= 0.0 && ms <= frame_budget_ms(target_fps),
+    }
+}
+
+pub fn is_tier_recommended(tier: &CodecTierResult, target_fps: u16) -> bool {
+    tier.backend != BACKEND_UNAVAILABLE
+        && is_reliable_sample_set(tier.attempted_samples, tier.succeeded_samples)
+        && is_within_budget(tier.median_decode_ms, target_fps)
+        && is_tail_within_budget(tier.max_decode_ms, target_fps)
+}
+
+/// Picks the highest reliable tier meeting `median_decode_ms <= frame_budget_ms * 0.6`
+/// and `max_decode_ms <= frame_budget_ms`.
 /// Preference order:
 /// 1. Resolution: `4K` -> `1080p` -> `720p`
 /// 2. Codec: `AV1` -> `HEVC` -> `H.264`
@@ -227,9 +316,7 @@ pub fn recommended_tier(
 ) -> Option<&CodecTierResult> {
     results
         .iter()
-        .filter(|tier| {
-            tier.backend != BACKEND_UNAVAILABLE && is_within_budget(tier.median_decode_ms, target_fps)
-        })
+        .filter(|tier| is_tier_recommended(tier, target_fps))
         .max_by(|a, b| {
             let backend_rank = |backend: &str| match backend {
                 BACKEND_D3D11VA => 2u8,
@@ -330,20 +417,28 @@ pub fn median_ms(mut values: Vec<f64>) -> Option<f64> {
 }
 
 /// Runs warmup frame `0` (excluded from timing), then measures `samples` runs
-/// (`1..=samples`) and returns the median decode duration in milliseconds.
-///
-/// Returns `None` if `samples == 0`, warmup frame `0` returns `false`, or no
-/// measured run succeeds.
-pub fn measure_decode_median_ms<F>(samples: usize, mut decode_fn: F) -> Option<f64>
+/// (`1..=samples`) and returns sample reliability counts plus median and tail
+/// (max) decode latency in milliseconds.
+pub fn measure_decode_samples<F>(samples: usize, mut decode_fn: F) -> DecodeProbeSampleStats
 where
     F: FnMut(usize) -> bool,
 {
     if samples == 0 {
-        return None;
+        return DecodeProbeSampleStats {
+            attempted_samples: 0,
+            succeeded_samples: 0,
+            median_decode_ms: None,
+            max_decode_ms: None,
+        };
     }
     // Skip cold warmup frame 0 (shader/decoder pipeline init latency).
     if !decode_fn(0) {
-        return None;
+        return DecodeProbeSampleStats {
+            attempted_samples: samples,
+            succeeded_samples: 0,
+            median_decode_ms: None,
+            max_decode_ms: None,
+        };
     }
     let mut durations_ms = Vec::with_capacity(samples);
     for frame_index in 1..=samples {
@@ -352,7 +447,36 @@ where
             durations_ms.push(start.elapsed().as_secs_f64() * 1000.0);
         }
     }
-    median_ms(durations_ms)
+    let succeeded_samples = durations_ms.len();
+    let max_decode_ms = durations_ms
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .max_by(f64::total_cmp);
+    let median_decode_ms = median_ms(durations_ms);
+    DecodeProbeSampleStats {
+        attempted_samples: samples,
+        succeeded_samples,
+        median_decode_ms,
+        max_decode_ms,
+    }
+}
+
+/// Runs warmup frame `0` (excluded from timing), then measures `samples` runs
+/// (`1..=samples`) and returns the median decode duration in milliseconds only
+/// when the measured sample set meets the reliability threshold.
+///
+/// Returns `None` if `samples == 0`, warmup frame `0` returns `false`, or the
+/// success rate / sample count is below the reliability threshold.
+pub fn measure_decode_median_ms<F>(samples: usize, decode_fn: F) -> Option<f64>
+where
+    F: FnMut(usize) -> bool,
+{
+    let stats = measure_decode_samples(samples, decode_fn);
+    if !stats.is_stable() {
+        return None;
+    }
+    stats.median_decode_ms
 }
 
 /// Probes whether the current system can open a hardware (`"d3d11va"`), software
@@ -591,6 +715,81 @@ mod tests {
         assert_eq!(measure_decode_median_ms(0, |_| true), None);
         assert_eq!(measure_decode_median_ms(3, |idx| idx != 0), None);
         assert_eq!(measure_decode_median_ms(3, |idx| idx == 0), None);
+    }
+
+    #[test]
+    fn unstable_tier_with_one_of_seven_success_is_not_recommended() {
+        // 60 fps => 10.0 ms recommended median budget, 16.67 ms frame budget.
+        let flaky_4k = CodecTierResult::from_samples(
+            "GPU",
+            "1.0",
+            ProbeCodec::Av1,
+            ProbeResolution::Uhd4k,
+            60,
+            BACKEND_D3D11VA,
+            &DecodeProbeSampleStats {
+                attempted_samples: 7,
+                succeeded_samples: 1,
+                median_decode_ms: Some(8.0),
+                max_decode_ms: Some(8.0),
+            },
+        );
+        let stable_1080p = CodecTierResult::from_samples(
+            "GPU",
+            "1.0",
+            ProbeCodec::Hevc,
+            ProbeResolution::P1080,
+            60,
+            BACKEND_D3D11VA,
+            &DecodeProbeSampleStats {
+                attempted_samples: 7,
+                succeeded_samples: 7,
+                median_decode_ms: Some(8.0),
+                max_decode_ms: Some(9.5),
+            },
+        );
+
+        assert!(flaky_4k.unstable);
+        assert!(!flaky_4k.recommended);
+        assert!(!stable_1080p.unstable);
+        assert!(stable_1080p.recommended);
+        assert_eq!(
+            recommended_tier(&[flaky_4k, stable_1080p.clone()], 60),
+            Some(&stable_1080p)
+        );
+    }
+
+    #[test]
+    fn measure_decode_samples_rejects_partial_failure_in_median_wrapper() {
+        let stats = measure_decode_samples(7, |idx| idx == 0 || idx == 3);
+        assert_eq!(stats.attempted_samples, 7);
+        assert_eq!(stats.succeeded_samples, 1);
+        assert!(stats.median_decode_ms.is_some());
+        assert!(stats.max_decode_ms.is_some());
+        assert!(!stats.is_stable());
+
+        assert_eq!(measure_decode_median_ms(7, |idx| idx == 0 || idx == 3), None);
+    }
+
+    #[test]
+    fn tail_latency_spike_above_frame_budget_blocks_recommendation() {
+        let spiky = CodecTierResult::from_samples(
+            "GPU",
+            "1.0",
+            ProbeCodec::Hevc,
+            ProbeResolution::Uhd4k,
+            60,
+            BACKEND_D3D11VA,
+            &DecodeProbeSampleStats {
+                attempted_samples: 7,
+                succeeded_samples: 7,
+                median_decode_ms: Some(8.0),
+                max_decode_ms: Some(25.0),
+            },
+        );
+        assert!(!spiky.unstable);
+        assert!(!spiky.recommended);
+        assert_eq!(recommended_tier(&[spiky], 60), None);
     }
 
     #[test]
