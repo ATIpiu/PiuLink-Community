@@ -2074,11 +2074,17 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(200));
 
         // Slot freed during grace window: non-IDR frame is preserved instead of dropped.
+        // Avoid sleep(2ms) here because default Windows timer granularity (15.6ms)
+        // exceeds the 5ms non-IDR grace window on CI runners.
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let ready_consumer = Arc::clone(&ready);
         let consumer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(2));
+            ready_consumer.wait();
+            std::thread::yield_now();
             let popped = rx.recv().unwrap();
             (rx, popped)
         });
+        ready.wait();
         assert_eq!(
             enqueue_decode_unit(
                 &tx,
