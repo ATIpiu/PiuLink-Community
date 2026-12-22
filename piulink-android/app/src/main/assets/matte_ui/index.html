@@ -844,6 +844,13 @@ html, body {
 @media (min-width: 640px) {
   #p-overlay { align-items: center; padding: 24px; }
 }
+#p-overlay.p-centered-modal {
+  align-items: center;
+  padding: 12px 10px;
+}
+@media (min-width: 640px) {
+  #p-overlay.p-centered-modal { padding: 24px; }
+}
 #p-modal {
   width: 100%;
   max-width: 470px;
@@ -864,6 +871,12 @@ html, body {
 }
 @media (min-width: 640px) {
   #p-modal { animation: pl-modal-card-in var(--pl-dur-modal) var(--pl-ease-spring) both; }
+}
+#p-overlay.p-centered-modal #p-modal {
+  position: relative;
+  top: 0;
+  max-height: calc(100vh - 24px);
+  animation: pl-modal-card-in var(--pl-dur-modal) var(--pl-ease-spring) both;
 }
 #piulink-app.p-solid #p-modal { background: var(--piu-solid-modal); -webkit-backdrop-filter: none; backdrop-filter: none; }
 .p-modal-group {
@@ -1491,7 +1504,73 @@ const state = {
   toastTimer: null,
   customPortDraftEnabled: null,
   customPortDraftValue: '',
+  imeHeightPx: 0,
+  nativeInsetsKnown: false,
 };
+
+const CENTERED_MODAL_KINDS = ['edit_remark', 'auto_unlock'];
+let centeredModalLayoutRaf = 0;
+
+function isCenteredModal(kind) {
+  return CENTERED_MODAL_KINDS.includes(kind);
+}
+
+function getModalKeyboardGeometry() {
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  const vv = window.visualViewport;
+  const viewTop = vv ? Math.max(0, vv.offsetTop) : 0;
+  const viewBottom = vv ? Math.min(vh, viewTop + vv.height) : vh;
+  const vvShrink = Math.max(0, vh - viewBottom);
+  const nativeIme = state.nativeInsetsKnown ? Math.max(0, Number(state.imeHeightPx) || 0) : 0;
+  const ime = Math.max(nativeIme, vvShrink);
+  const keyboardOpen = ime > 40;
+  const keyboardTop = keyboardOpen ? Math.min(viewBottom, vh - ime) : vh;
+  return { vh, viewBottom, ime, keyboardOpen, keyboardTop };
+}
+
+function syncCenteredModalLayout() {
+  const overlay = document.getElementById('p-overlay');
+  const modal = document.getElementById('p-modal');
+  if (!overlay || !modal) return;
+  if (!isCenteredModal(state.modal) || overlay.style.display === 'none') {
+    modal.style.top = '';
+    modal.style.maxHeight = '';
+    return;
+  }
+  const geo = getModalKeyboardGeometry();
+  const safeTop = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-top')) || 0;
+  const topLimit = Math.max(12, safeTop + 8);
+  const bottomGap = 12;
+  const bottomLimit = geo.keyboardTop - bottomGap;
+
+  // Measure the normal centered position before applying any keyboard offset.
+  modal.style.top = '0px';
+  modal.style.maxHeight = '';
+  if (geo.keyboardOpen) {
+    modal.style.maxHeight = Math.max(0, bottomLimit - topLimit) + 'px';
+  }
+
+  const modalHeight = modal.offsetHeight;
+  const baseTop = modal.offsetTop;
+  const baseBottom = baseTop + modalHeight;
+  if (!geo.keyboardOpen) {
+    modal.style.top = '';
+    return;
+  }
+
+  const desiredShift = Math.max(0, baseBottom - bottomLimit);
+  const maxShift = Math.max(0, baseTop - topLimit);
+  const shift = Math.min(desiredShift, maxShift);
+  modal.style.top = shift > 0.5 ? (-Math.round(shift)) + 'px' : '';
+}
+
+function scheduleCenteredModalLayout() {
+  if (centeredModalLayoutRaf) cancelAnimationFrame(centeredModalLayoutRaf);
+  centeredModalLayoutRaf = requestAnimationFrame(() => {
+    centeredModalLayoutRaf = 0;
+    syncCenteredModalLayout();
+  });
+}
 
 function esc(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
@@ -1527,9 +1606,17 @@ function communityStripHtml() {
     </div>`;
 }
 
-window.onInsetsChanged = function(topPx, bottomPx) {
+window.onInsetsChanged = function(topPx, bottomPx, imePx) {
   document.documentElement.style.setProperty('--safe-top', Math.max(0, topPx) + 'px');
   document.documentElement.style.setProperty('--safe-bottom', Math.max(0, bottomPx) + 'px');
+  if (arguments.length >= 3) {
+    state.nativeInsetsKnown = true;
+    state.imeHeightPx = Math.max(0, Number(imePx) || 0);
+  }
+  if (isCenteredModal(state.modal)) {
+    syncCenteredModalLayout();
+    scheduleCenteredModalLayout();
+  }
 };
 
 window.onComputersUpdated = function(jsonStr) {
@@ -2043,7 +2130,7 @@ function applyModalMotion(overlay, modal, navDir) {
   } else if (navDir === 'back') {
     modal.classList.add('pl-page-back');
   } else {
-    modal.classList.add(window.innerWidth >= 640 ? 'pl-modal-card' : 'pl-sheet');
+    modal.classList.add((window.innerWidth >= 640 || isCenteredModal(state.modal)) ? 'pl-modal-card' : 'pl-sheet');
   }
 }
 
@@ -2080,11 +2167,13 @@ function closeModal() {
   const overlay = document.getElementById('p-overlay');
   const modal = document.getElementById('p-modal');
   if (overlay) {
-    overlay.classList.remove('pl-modal-backdrop');
+    overlay.classList.remove('pl-modal-backdrop', 'p-centered-modal');
     overlay.style.display = 'none';
   }
   if (modal) {
     modal.classList.remove('pl-sheet', 'pl-modal-card', 'pl-page-forward', 'pl-page-back');
+    modal.style.top = '';
+    modal.style.maxHeight = '';
   }
 }
 
@@ -2104,6 +2193,24 @@ function closeModal() {
     });
   }
 })();
+
+function refreshCenteredModalViewport() {
+  if (isCenteredModal(state.modal)) scheduleCenteredModalLayout();
+}
+window.addEventListener('resize', refreshCenteredModalViewport);
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', refreshCenteredModalViewport);
+  window.visualViewport.addEventListener('scroll', refreshCenteredModalViewport);
+}
+document.addEventListener('focusin', function() {
+  if (!isCenteredModal(state.modal)) return;
+  setTimeout(scheduleCenteredModalLayout, 80);
+  setTimeout(scheduleCenteredModalLayout, 320);
+});
+document.addEventListener('focusout', function() {
+  if (!isCenteredModal(state.modal)) return;
+  setTimeout(scheduleCenteredModalLayout, 80);
+});
 
 function closeModalBackdrop(e) {
   if (e.target.id === 'p-overlay' && state.modal !== 'pairing') closeModal();
@@ -2315,10 +2422,14 @@ function renderModal() {
   const modal = document.getElementById('p-modal');
   syncModalClasses();
   if (!state.modal) {
+    overlay.classList.remove('p-centered-modal');
     overlay.style.display = 'none';
     return;
   }
+  overlay.classList.toggle('p-centered-modal', isCenteredModal(state.modal));
   overlay.style.display = 'flex';
+  modal.style.top = '';
+  modal.style.maxHeight = '';
   const d = state.devices.find(x => x.uuid === state.actionUuid) || activeDevice();
 
   if (state.modal === 'new_conn') {
@@ -2495,6 +2606,8 @@ function renderModal() {
         <button class="p-btn p-secondary" type="button" onclick="openModal('device_actions')">取消</button>
         <button class="p-btn p-primary" type="button" onclick="saveRemark()">保存</button>
       </div>`;
+    syncCenteredModalLayout();
+    scheduleCenteredModalLayout();
     return;
   }
 
@@ -2521,6 +2634,8 @@ function renderModal() {
         <button class="p-btn p-secondary" type="button" onclick="openModal('${esc(backTarget)}')">取消</button>
         <button class="p-btn p-primary" type="button" onclick="saveAutoUnlock()">保存</button>
       </div>`;
+    syncCenteredModalLayout();
+    scheduleCenteredModalLayout();
     return;
   }
 
