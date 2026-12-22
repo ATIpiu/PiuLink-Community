@@ -10,6 +10,11 @@
             android:title="@string/title_smart_display"
             android:summary="@string/summary_smart_display"
             android:defaultValue="true" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_global_default_virtual_screen"
+            android:title="@string/settings_default_virtual_screen"
+            android:summary="@string/settings_default_virtual_screen_summary"
+            android:defaultValue="false" />
         <com.limelight.preferences.TvListPreference
             android:key="list_resolution"
             android:title="@string/title_resolution_list"

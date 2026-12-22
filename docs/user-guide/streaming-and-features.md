@@ -1,13 +1,13 @@
 # 串流控制、进阶功能与各端设置全表
 
-> **说明**：所有设置项、默认值与状态标签均基于 PiuLink 最新全端纯 Rust 源码（`554f6afc / 9dc53630`）逐端实证整理。  
+> **说明**：所有设置项、默认值与状态标签均基于 PiuLink 最新全端纯 Rust 源码（`v0.7.0 (全平台统一版本)`）逐端实证整理。  
 > 状态标签：`✅ 正式支持` · `🧪 公开预览` · `⚠️ 部分支持/有限制` · `🚧 占位/未实装` · `❌ 暂不支持`
 
 ---
 
 ## 一、全端核心能力对比矩阵
 
-| 功能维度 | Windows (`0.2.332`) | macOS (`0.1.50`) | Linux (`0.2.13`) | Android (`0.3.413`) | iOS (`0.1.29` 预览) | HarmonyOS (`0.1.31` 预览) |
+| 功能维度 | Windows (`0.7.0`) | macOS (`0.7.0`) | Linux (`0.7.0`) | Android (`0.7.0`) | iOS (`0.7.0` 预览) | HarmonyOS (`0.7.0` 预览) |
 | --- | --- | --- | --- | --- | --- | --- |
 | **被控端 Host** | ✅ 正式支持（`PiuLinkRustStream`） | ✅ 支持（macOS 13+，纯 Rust `PiuLinkHost`） | ✅ 支持（`desktop`/`niri`/`headless`） | ❌ 纯控制端 | ❌ 纯控制端 | ❌ 纯控制端 |
 | **硬件解码 / 编码** | ✅ NVENC / AMF / QSV / 软编；控制端原生 D3D11VA HEVC RExt 4:4:4（免付费 HEVC 扩展） | ✅ 纯 Rust `PiuLinkStream` VideoToolbox（H.264/HEVC/4:4:4/15+ Apple Silicon HDR）+ SVT-AV1 CPU 软编 | ✅ VA-API 硬解（需 `/dev/dri/renderD128`） | ✅ 纯 Rust NDK `AMediaCodec` 异步低延迟硬解（H.264/HEVC/AV1）+ 无锁 SPSC AAudio | ✅ VideoToolbox + 共享 Rust 引擎优先（SDR H.264/HEVC） | ✅ 系统硬解（真机待验）+ 超分/SDR→HDR |
@@ -23,7 +23,7 @@
 
 ---
 
-## 二、Windows 端（`0.2.332`）完整设置与快捷键
+## 二、Windows 端（`0.7.0`）完整设置与快捷键
 
 统一工作台 `PiuLink.Client.Rust.exe` 点击顶部设置进入 **设置驾驶舱**，分为 **「本机被控中心」** 与 **「客户端偏好」** 两大作用域。
 
@@ -76,7 +76,7 @@
 
 ---
 
-## 三、macOS 端（`0.1.50` 纯 Rust）设置与边界
+## 三、macOS 端（`0.7.0` 纯 Rust）设置与边界
 
 - **纯 Rust 架构**：主壳 `piulink-mac`（Cocoa + WKWebView）、播放器 `PiuLinkStream`（VideoToolbox + CoreAudio + Cocoa）、主机 `PiuLinkHost`（ScreenCaptureKit + VideoToolbox + SVT-AV1 + CoreAudio）、隧道 `piulink-direct`，零 `.NET / Avalonia / Qt / FFmpeg` 依赖。
 - **控制端**：外观（默认 `light` 浅色、雾面玻璃 `true`、减少动效 `false`）；单主机偏好支持自定义分辨率与 **`match_client` 自适应客户端分辨率**、自动码率（`balanced`）、全屏、VSync、编码 `auto`、**3 态性能 HUD（关 / 简单 / 详细）**、**macOS 剪贴板默认关闭（需显式开启）**、手柄死区 `7%`；串流控制栏内置快捷组合键、隐私屏（隐藏被控端）、Companion mTLS 双向文件传输与 `PiuLinkMicrophoneCapture` 麦克风回传。
@@ -84,7 +84,7 @@
 
 ---
 
-## 四、Linux 端（`0.2.13`）设置与边界
+## 四、Linux 端（`0.7.0`）设置与边界
 
 - **控制端（GTK3 + WebKit2GTK，播放器需 X11/XWayland）**：默认 `1920×1080` / `60 FPS` / `20000 Kbps`、编码 `auto`、声道 `stereo`、帧节奏 `balanced`、HDR `false`（禁与 H.264 同开）；支持多行打洞服务器并发竞速、多窗口串流、SSH 终端管理；已接入 Companion mTLS **双向文件传输（上传 + 远程目录浏览下载）** 与 **串流内会话控制栏**（隐私屏、断开锁屏、快捷组合键与自定义快捷键、码率/静音/仅观看/全屏/文件传输入口）。剪贴板需 `wl-clipboard` / `xclip` / `xsel`。
 - **被控端（`piulink-linux-host`）**：会话模式 `desktop`（默认）| `niri` | `headless`（默认 `1920×1080`，`≤32MP`）；端口 `48989`（`1024–65514`）；`access-password`（已弃用 4 位 PIN）；`public-direct`（默认 `false`）；虚拟手柄 `auto` / `xone` / `ds5` / `switch` / `off`；虚拟麦克风默认关（`pactl` 16kHz mono）；`loginctl` 自动解锁与 `systemd-inhibit` 防休眠；OpenSSH 公钥审批。
@@ -93,7 +93,7 @@
 
 ## 五、移动端与 TV 端设置亮点
 
-### 1. Android / Android TV（`0.3.413` ✅ 纯 Rust 正式支持）
+### 1. Android / Android TV（`0.7.0` ✅ 纯 Rust 正式支持）
 - **纯 Rust 核心升级**：移除全部 32.24 MiB 遗留 C `jni/` 与 OkHttp/JSch/BouncyCastle/JmDNS/JCodec 依赖，所有协议、加密、文件传输、终端（`russh` + `piulink-terminal-v1`）、麦克风与输入状态机均由 Rust `libmoonlight-core.so` 处理；音频改用 **AAudio 无锁 SPSC 环形缓冲回调**（平滑淡出防断续），视频采用 **NDK `AMediaCodec` 独立异步排空低延迟硬解**，`arm64-v8a` APK 体积压缩至 ~`5.93 MiB`。
 - **8 大设置分组**：`帧率与码率`（默认 `1920×1080` / `60 FPS` / 自动码率 `balanced` / 丢包保画质 `true` / 帧同步默认 `latency` / 码率 `0.5–150 Mbps`；**显示器、分辨率与帧率已统一收敛到串流内「屏幕设置」并按电脑分别记忆**，`0.3.413+` 已移除旧版「解锁所有可用帧数」开关）、`触控与双指手势`（默认触控板 `1×`、原生 10 点多点触控、虚拟右摇杆控鼠标视角、侧边/底部快捷栏、外接键盘 Esc 透传、键盘拦截无障碍）、`音频`、`实体手柄`（X360/DS4/DS5 USB-IP、陀螺仪、设备震动回退、USB 驱动）、`虚拟手柄`（含自定义虚拟按键层 `virtualkeys`）、`外观与画中画`（PiP、后台保活默认 15 分钟、P2P 后台保活）、`主机与网络`（麦克风后端、**自定义打洞服务器列表**、锁屏自动解锁、SOPS）、`编码、HDR 与超级屏幕`（编码/HDR/完整色彩/性能浮层/检查更新/查看日志与诊断回执上传）。
 - **平板超级屏竖屏偏好**：在 Android 平板上可到「设置 → 画面」打开「超级屏优先竖屏（1440 × 2160）」（默认关闭），再启动超级屏。Windows Host 提供 1440 × 2160、60 Hz 档位时客户端优先选用，没有该档位时沿用可用分辨率（仅旋转平板不会给电脑增加显示模式）。串流中切换超级屏若当前解码器无法切换到竖屏高度，按提示确认重连即可；关闭竖屏偏好后下次进入超级屏按原有设置选档。

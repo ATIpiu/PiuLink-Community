@@ -10,6 +10,8 @@
     <string name="settings_quick_bitrate_auto">Auto</string>
     <string name="settings_quick_bitrate_fixed">Fixed</string>
     <string name="settings_quick_smart_display">Smart Super Display</string>
+    <string name="settings_default_virtual_screen">Default to Virtual Screen (Super Screen)</string>
+    <string name="settings_default_virtual_screen_summary">When on, connections default to the virtual Super Screen; when off, connections default to the physical display.</string>
     <string name="settings_portrait_super_screen">Prefer portrait Super Screen (1440 × 2160)</string>
     <string name="settings_quick_resolution">Resolution</string>
     <string name="settings_quick_fps">Frame rate</string>

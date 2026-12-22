@@ -10,6 +10,8 @@
     <string name="settings_quick_bitrate_auto">自动码率</string>
     <string name="settings_quick_bitrate_fixed">固定码率</string>
     <string name="settings_quick_smart_display">智能超级屏</string>
+    <string name="settings_default_virtual_screen">全局默认使用虚拟屏</string>
+    <string name="settings_default_virtual_screen_summary">开启后连接任意电脑时默认使用虚拟屏（超级屏）；关闭后默认使用实体显示器。</string>
     <string name="settings_portrait_super_screen">超级屏优先竖屏（1440 × 2160）</string>
     <string name="settings_quick_resolution">分辨率</string>
     <string name="settings_quick_fps">帧率</string>

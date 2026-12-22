@@ -716,6 +716,7 @@ public final class MatteHomeController {
                 obj.put("bitrateKbps", bitrate);
                 obj.put("autoBitrate", prefs.getBoolean("checkbox_auto_bitrate", true));
                 obj.put("smartDisplay", prefs.getBoolean("checkbox_smart_display", true));
+                obj.put("defaultVirtualScreen", MonitorSelection.isGlobalDefaultVirtualScreen(activity));
                 obj.put("trackpad", prefs.getBoolean("checkbox_touchscreen_trackpad", true));
                 obj.put("absMouse", prefs.getBoolean("checkbox_absolute_mouse_mode", false));
                 obj.put("localCursor", prefs.getBoolean("checkbox_local_cursor", false));
@@ -795,6 +796,8 @@ public final class MatteHomeController {
                 case PREF_REDUCED_MOTION:
                     editor.putBoolean(key, Boolean.parseBoolean(val));
                     break;
+                case MonitorSelection.PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN:
+                    MonitorSelection.setGlobalDefaultVirtualScreen(activity, Boolean.parseBoolean(val));
                 default:
                     return;
             }

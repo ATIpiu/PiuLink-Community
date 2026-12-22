@@ -2435,7 +2435,7 @@ function renderModal() {
         <div class="p-modal-group">
           <button class="p-list-item" type="button" onclick="openModal('quality')">
             ${ico('sliders', 19)}
-            <span><strong>画面与流畅度</strong><small>${esc(s.resolution)} · ${esc(s.fps)} FPS · ${Math.round(s.bitrateKbps/1000)} Mbps</small></span>
+            <span><strong>画面与流畅度</strong><small>${esc(s.resolution)} · ${esc(s.fps)} FPS · ${Math.round(s.bitrateKbps/1000)} Mbps · ${s.defaultVirtualScreen ? '默认虚拟屏' : '默认实体屏'}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openModal('input')">
@@ -2610,6 +2610,10 @@ function renderModal() {
       </div>
       <div class="p-modal-body">
         <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div><div>全局默认使用虚拟屏</div><small>开启后连接任意电脑时默认使用虚拟屏（超级屏）；关闭后默认使用实体显示器</small></div>
+            <input class="p-switch" type="checkbox" ${s.defaultVirtualScreen ? 'checked' : ''} onchange="setPref('checkbox_global_default_virtual_screen', this.checked)">
+          </div>
           <div class="p-setting-row">
             <div><div>目标分辨率</div></div>
             <select id="q-res-select" onchange="onQualityResSelect(this.value)">
