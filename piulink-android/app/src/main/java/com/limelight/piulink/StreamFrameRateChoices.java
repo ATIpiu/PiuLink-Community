@@ -10,6 +10,7 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.IntPredicate;
 
@@ -19,6 +20,7 @@ import java.util.function.IntPredicate;
 public final class StreamFrameRateChoices {
     private static final int[] FALLBACK_RATES = {24, 30, 45, 60, 90, 120, 144, 165, 180, 200, 240};
     private static final String CACHE_PREFIX = "piulink_stream_fps_choices:";
+    private static final String LAST_STREAM_KEY = CACHE_PREFIX + "last";
 
     public interface Support {
         boolean supports(int width, int height, int fps);
@@ -45,7 +47,7 @@ public final class StreamFrameRateChoices {
                 addUnique(result, fps);
             }
             addUnique(result, currentFps);
-            java.util.Collections.sort(result);
+            Collections.sort(result);
         }
         return result;
     }
@@ -60,6 +62,26 @@ public final class StreamFrameRateChoices {
         return result;
     }
 
+    /**
+     * Choices for the live in-stream picker. It uses the exact same filtering and fallback rules
+     * as the settings page, and publishes the confirmed list so both UIs stay in sync.
+     */
+    public static List<Integer> forStream(Activity activity, int width, int height, int currentFps,
+                                          Support support) {
+        List<Integer> result = supported(width, height, currentFps, support);
+        if (result.size() <= 1) {
+            // Match forSettings(): do not collapse the picker to the current rate only when
+            // codec capability probing is unavailable or reports a single candidate.
+            result = candidates(width, height, currentFps);
+            if (!result.contains(currentFps)) {
+                result.add(currentFps);
+                Collections.sort(result);
+            }
+        }
+        rememberStreamChoices(activity, width, height, result);
+        return result;
+    }
+
     public static List<Integer> forSettings(Activity activity, PreferenceConfiguration prefs) {
         if (activity == null || prefs == null || prefs.width <= 0 || prefs.height <= 0) {
             return new ArrayList<>();
@@ -68,11 +90,18 @@ public final class StreamFrameRateChoices {
         // Prefer the exact list produced by the most recent stream at this size and codec mode.
         List<Integer> cached = cachedRates(activity, prefs);
         if (!cached.isEmpty()) {
-            if (!cached.contains(currentFps)) {
-                cached.add(currentFps);
-                java.util.Collections.sort(cached);
-            }
+            ensureCurrentRate(cached, currentFps);
             return cached;
+        }
+        if (prefs.smartDisplay) {
+            // Smart mode resolves to the Host display's actual size at connect time, which is not
+            // known when the settings page renders. Reuse the last stream's confirmed list so the
+            // settings page and in-stream panel show the same rates.
+            List<Integer> lastStream = lastStreamRates(activity);
+            if (!lastStream.isEmpty()) {
+                ensureCurrentRate(lastStream, currentFps);
+                return lastStream;
+            }
         }
         IntPredicate decoderSupport = MediaCodecDecoderRenderer.settingsLiveFrameRateSupport(
                 activity, prefs, prefs.width, prefs.height);
@@ -81,7 +110,8 @@ public final class StreamFrameRateChoices {
         if (result.size() <= 1) {
             // Capability probing can fail on devices with unusual codec metadata. Keep the
             // candidate list usable instead of reducing the row to the current value only.
-            return candidates(prefs.width, prefs.height, currentFps);
+            result = candidates(prefs.width, prefs.height, currentFps);
+            ensureCurrentRate(result, currentFps);
         }
         return result;
     }
@@ -97,14 +127,37 @@ public final class StreamFrameRateChoices {
             serialized.append(fps);
         }
         if (serialized.length() == 0) return;
+        String store = serialized.toString();
+        String format = videoFormat(context);
         PreferenceManager.getDefaultSharedPreferences(context).edit()
-                .putString(cacheKey(context, width, height), serialized.toString()).apply();
+                .putString(cacheKey(format, width, height), store)
+                .putString(LAST_STREAM_KEY, format + "|" + width + "|" + height + "|" + store)
+                .apply();
     }
 
     private static List<Integer> cachedRates(Context context, PreferenceConfiguration prefs) {
-        List<Integer> result = new ArrayList<>();
         SharedPreferences prefsStore = PreferenceManager.getDefaultSharedPreferences(context);
-        String raw = prefsStore.getString(cacheKey(context, prefs.width, prefs.height), "");
+        return parseRates(prefsStore.getString(cacheKey(context, prefs.width, prefs.height), ""));
+    }
+
+    private static List<Integer> lastStreamRates(Context context) {
+        SharedPreferences prefsStore = PreferenceManager.getDefaultSharedPreferences(context);
+        String raw = prefsStore.getString(LAST_STREAM_KEY, "");
+        if (raw == null || raw.isEmpty()) return new ArrayList<>();
+        String[] parts = raw.split("\\|", -1);
+        if (parts.length < 4 || !videoFormat(context).equals(parts[0])) return new ArrayList<>();
+        try {
+            if (Integer.parseInt(parts[1]) <= 0 || Integer.parseInt(parts[2]) <= 0) {
+                return new ArrayList<>();
+            }
+        } catch (NumberFormatException ignored) {
+            return new ArrayList<>();
+        }
+        return parseRates(parts[3]);
+    }
+
+    private static List<Integer> parseRates(String raw) {
+        List<Integer> result = new ArrayList<>();
         if (raw == null || raw.isEmpty()) return result;
         try {
             for (String part : raw.split(",")) {
@@ -117,10 +170,24 @@ public final class StreamFrameRateChoices {
         return result;
     }
 
-    private static String cacheKey(Context context, int width, int height) {
-        String format = PreferenceManager.getDefaultSharedPreferences(context)
+    private static void ensureCurrentRate(List<Integer> rates, int currentFps) {
+        if (!rates.contains(currentFps)) {
+            rates.add(currentFps);
+            Collections.sort(rates);
+        }
+    }
+
+    private static String videoFormat(Context context) {
+        return PreferenceManager.getDefaultSharedPreferences(context)
                 .getString("video_format", "auto");
+    }
+
+    private static String cacheKey(String format, int width, int height) {
         return CACHE_PREFIX + format + ":" + width + "x" + height;
+    }
+
+    private static String cacheKey(Context context, int width, int height) {
+        return cacheKey(videoFormat(context), width, height);
     }
 
     private static void addUnique(List<Integer> values, int fps) {

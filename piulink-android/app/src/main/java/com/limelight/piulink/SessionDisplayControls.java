@@ -980,41 +980,59 @@ public final class SessionDisplayControls {
         int displayHz = current.optInt("fps"), videoFps = video.optInt("fps");
         int currentWidth = current.optInt("width"), currentHeight = current.optInt("height");
         if (modes.length() == 0) {
-            label(activity.getString(R.string.screen_video_resize_decoder));
+            label(activity.getString(R.string.screen_desktop_resize_unavailable));
             return null;
         }
-        int[] candidates = new int[4 * modes.length()];
-        java.util.Map<String, Integer> bestHzBySize = new java.util.HashMap<>();
+        // Keep one entry per resolution in Host order. The old filter required an exact
+        // current-refresh match, which hid every other mode when the monitor used different
+        // refresh rates per resolution and surfaced a misleading "decoder" message.
+        java.util.Map<String, int[]> sizes = new java.util.LinkedHashMap<>();
         for (int i = 0; i < modes.length(); i++) {
             JSONObject item = modes.optJSONObject(i);
             if (item == null) continue;
             int width = item.optInt("width"), height = item.optInt("height"), hz = item.optInt("fps");
             if (width <= 0 || height <= 0 || hz <= 0) continue;
             String sizeKey = width + "x" + height;
-            Integer existing = bestHzBySize.get(sizeKey);
-            if (existing == null || Math.abs(hz - displayHz) < Math.abs(existing - displayHz)
-                    || (Math.abs(hz - displayHz) == Math.abs(existing - displayHz) && hz > existing)) {
-                bestHzBySize.put(sizeKey, hz);
-            }
+            if (!sizes.containsKey(sizeKey)) sizes.put(sizeKey, new int[]{width, height});
         }
-        for (int i = 0; i < modes.length(); i++) {
-            JSONObject item = modes.optJSONObject(i);
-            if (item == null) continue;
-            int width = item.optInt("width"), height = item.optInt("height"), hz = item.optInt("fps");
-            int offset = 4 * i;
+        if (sizes.size() <= 1) {
+            label(activity.getString(R.string.screen_desktop_resize_unavailable));
+            return null;
+        }
+        int videoW = video.optInt("width"), videoH = video.optInt("height");
+        boolean probeReliable = streamMode.supports(videoW, videoH, videoFps)
+                || streamMode.supports(currentWidth, currentHeight, videoFps);
+        int[] candidates = new int[4 * sizes.size()];
+        int index = 0;
+        for (int[] size : sizes.values()) {
+            int width = size[0], height = size[1];
+            boolean decoderSupports = probeReliable
+                    ? (width == currentWidth && height == currentHeight)
+                            || streamMode.supports(width, height, videoFps)
+                    : true;
+            int offset = 4 * index++;
             candidates[offset] = width;
             candidates[offset + 1] = height;
-            Integer chosenHz = bestHzBySize.get(width + "x" + height);
-            boolean primaryForSize = chosenHz != null && chosenHz == hz;
-            candidates[offset + 2] = primaryForSize ? displayHz : hz;
-            if (width > 0 && height > 0 && primaryForSize && streamMode.supports(width, height, videoFps)) {
-                candidates[offset + 3] = 1;
-            }
+            // AndroidSessionDisplayPolicy expects the current display refresh marker so it
+            // keeps all unique resolutions; resizing below preserves the encoded FPS instead
+            // of forcing the desktop refresh rate onto the stream.
+            candidates[offset + 2] = displayHz;
+            candidates[offset + 3] = decoderSupports ? 1 : 0;
         }
         int[] choices = AndroidSessionDisplayPolicy.resolutions(currentWidth, currentHeight, displayHz,
-                video.optInt("width"), video.optInt("height"), candidates);
-        if (choices.length == 1) {
-            label(activity.getString(R.string.screen_video_resize_decoder));
+                videoW, videoH, candidates);
+        if ((choices.length - 1) / 2 <= 1) {
+            // Match the settings page: when live decoder probing only confirms the current
+            // size (or adaptive-playback metadata is incomplete), keep all Host display modes
+            // selectable instead of hiding the whole resolution row.
+            for (int offset = 3; offset < candidates.length; offset += 4) {
+                candidates[offset] = 1;
+            }
+            choices = AndroidSessionDisplayPolicy.resolutions(currentWidth, currentHeight, displayHz,
+                    videoW, videoH, candidates);
+        }
+        if ((choices.length - 1) / 2 <= 1) {
+            label(activity.getString(R.string.screen_desktop_resize_unavailable));
             return null;
         }
         int checked = choices[0];
@@ -1022,17 +1040,17 @@ public final class SessionDisplayControls {
         for (int offset = choices.length - 2; offset > 0; offset -= 2) {
             labels.add(formatResolutionSpec(choices[offset], choices[offset + 1]));
         }
-        int vidW = video.optInt("width"), vidH = video.optInt("height");
         String readout = (currentWidth > 0 && currentHeight > 0)
                 ? (currentWidth + " × " + currentHeight)
-                : (vidW > 0 && vidH > 0 ? (vidW + " × " + vidH) : "—");
+                : (videoW > 0 && videoH > 0 ? (videoW + " × " + videoH) : "—");
+        final int targetFps = videoFps;
+        final int[] visibleChoices = choices;
         return buildBentoModeTile(R.string.stream_session_resolution, readout, R.string.stream_session_resolution_explained,
                 R.drawable.ic_computer, labels, checked < 0 ? -1 : labels.size() - 1 - checked, which -> {
-                    int offset = choices.length - 2 - 2 * which;
-                    int nextW = choices[offset], nextH = choices[offset + 1];
-                    Integer matchedHz = bestHzBySize.get(nextW + "x" + nextH);
+                    int offset = visibleChoices.length - 2 - 2 * which;
+                    int nextW = visibleChoices[offset], nextH = visibleChoices[offset + 1];
                     request(action, key, -1, activity.getString(R.string.stream_session_resolution_changing),
-                            new DisplayInventoryClient.Mode(nextW, nextH, matchedHz != null ? matchedHz : displayHz));
+                            new DisplayInventoryClient.Mode(nextW, nextH, targetFps));
                 });
     }
 
@@ -1065,14 +1083,13 @@ public final class SessionDisplayControls {
         if (video == null || key.length() != 64) return null;
         int width = video.optInt("width"), height = video.optInt("height"), current = video.optInt("fps");
         if (width <= 0 || height <= 0 || current <= 0) return null;
-        List<Integer> rates = StreamFrameRateChoices.supported(width, height, current,
+        List<Integer> rates = StreamFrameRateChoices.forStream(activity, width, height, current,
                 (w, h, fps) -> streamMode.supports(w, h, fps));
         List<String> labels = new ArrayList<>();
         for (int fps : rates) {
             labels.add(activity.getString(R.string.stream_mode_fps, fps));
         }
         if (rates.isEmpty()) return null;
-        StreamFrameRateChoices.rememberStreamChoices(activity, width, height, rates);
         return buildBentoModeTile(R.string.session_fps, current + " FPS",
                 R.string.stream_device_frame_rate_explained, R.drawable.ic_stream_clock, labels, rates.indexOf(current),
                 which -> request("stream-mode", key, -1, activity.getString(R.string.stream_device_frame_rate_changing),
