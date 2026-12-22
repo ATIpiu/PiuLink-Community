@@ -44,6 +44,11 @@
     <string name="stream_hot_apply_badge">Live · No Disconnect</string>
     <string name="stream_badge_live_streaming">● Live</string>
     <string name="stream_section_display_options">Display &amp; Desktop</string>
+    <string name="stream_ui_offset_title">Menu position</string>
+    <string name="stream_ui_offset_summary">Shift the stream menu to avoid notch or punch-hole cutouts</string>
+    <string name="stream_ui_offset_center">Centered</string>
+    <string name="stream_ui_offset_left">Left %1$d dp</string>
+    <string name="stream_ui_offset_right">Right %1$d dp</string>
     <string name="stream_section_pointer_touch">Pointer &amp; Touch</string>
     <string name="stream_section_keyboard">Keyboard &amp; Clipboard</string>
     <string name="stream_section_shortcuts">Shortcuts &amp; Overlays</string>

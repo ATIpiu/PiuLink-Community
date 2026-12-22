@@ -44,6 +44,11 @@
     <string name="stream_hot_apply_badge">实时热生效 · 不断连</string>
     <string name="stream_badge_live_streaming">● 当前串流</string>
     <string name="stream_section_display_options">显示与桌面</string>
+    <string name="stream_ui_offset_title">界面调整</string>
+    <string name="stream_ui_offset_summary">微调串流菜单位置，避让刘海屏或挖孔屏遮挡</string>
+    <string name="stream_ui_offset_center">居中</string>
+    <string name="stream_ui_offset_left">左移 %1$d dp</string>
+    <string name="stream_ui_offset_right">右移 %1$d dp</string>
     <string name="stream_section_pointer_touch">指针与触控</string>
     <string name="stream_section_keyboard">键盘与剪贴板</string>
     <string name="stream_section_shortcuts">虚拟按键与快捷栏</string>

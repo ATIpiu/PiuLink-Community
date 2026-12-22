@@ -36,6 +36,9 @@ public enum StreamLayout {
     public static final String LEFT_HANDLE_HIDDEN = "stream.layout.leftHandleHidden";
     public static final String HANDLE_AUTO_DIM = "stream.layout.handleAutoDim";
     public static final String BAR_COLLAPSED = "stream.layout.barCollapsed";
+    public static final String DRAWER_OFFSET = "stream.layout.drawerOffsetDp";
+    public static final int DRAWER_OFFSET_MIN_DP = -80;
+    public static final int DRAWER_OFFSET_MAX_DP = 80;
     public static final String ORIENTATION_MODE = "stream.orientation.mode";
     public static final int ORIENTATION_SYSTEM_AUTO = 0;
     public static final int ORIENTATION_LANDSCAPE = 1;
@@ -87,5 +90,16 @@ public enum StreamLayout {
 
     public static int orientationMode(SharedPreferences prefs) {
         return prefs.getInt(ORIENTATION_MODE, ORIENTATION_STREAM_DEFAULT);
+    }
+
+    public static int drawerOffsetDp(SharedPreferences prefs) {
+        return Math.max(DRAWER_OFFSET_MIN_DP,
+                Math.min(DRAWER_OFFSET_MAX_DP, prefs.getInt(DRAWER_OFFSET, 0)));
+    }
+
+    public static void writeDrawerOffsetDp(SharedPreferences prefs, int valueDp) {
+        int clamped = Math.max(DRAWER_OFFSET_MIN_DP,
+                Math.min(DRAWER_OFFSET_MAX_DP, valueDp));
+        prefs.edit().putInt(DRAWER_OFFSET, clamped).apply();
     }
 }

@@ -277,6 +277,11 @@ PerformanceOverlayView performanceOverlayView;
     View streamMenuHandle;
     View streamOverlayScrim;
     LinearLayout streamMenuPanel;
+    private int streamMenuWindowWidth;
+    private int streamMenuBaseLeftPx;
+    private int streamMenuDrawerWidthPx;
+    private android.widget.SeekBar streamUiOffsetSlider;
+    private TextView streamUiOffsetValue;
     private View.OnLayoutChangeListener overlayDecorLayoutListener;
     private int lastResponsiveOverlayWidth;
     private int lastResponsiveOverlayHeight;
@@ -3300,6 +3305,10 @@ PerformanceOverlayView performanceOverlayView;
         drawerParams.setMarginStart(drawerMargin);
         drawerParams.setMarginEnd(0);
         streamMenuPanel.setLayoutParams(drawerParams);
+        streamMenuWindowWidth = windowWidth;
+        streamMenuBaseLeftPx = drawerMargin;
+        streamMenuDrawerWidthPx = drawerWidth;
+        applyStreamMenuOffset(false);
 
         FrameLayout.LayoutParams rightParams = (FrameLayout.LayoutParams)
                 shortcutRail.getLayoutParams();
@@ -3397,6 +3406,114 @@ PerformanceOverlayView performanceOverlayView;
             child.setLayoutParams(params);
             if (child instanceof TextView) ((TextView) child).setTextSize(rightWidthDp < 175 ? 11f : 13f);
         }
+    }
+
+    private int resolveStreamMenuOffsetPx() {
+        if (layoutPrefs == null || streamMenuPanel == null) return 0;
+        int requested = dpToPixels(StreamLayout.drawerOffsetDp(layoutPrefs));
+        int baseLeft = streamMenuBaseLeftPx > 0 ? streamMenuBaseLeftPx : dpToPixels(16);
+        int drawerWidth = streamMenuDrawerWidthPx > 0 ? streamMenuDrawerWidthPx
+                : streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(340);
+        int windowWidth = streamMenuWindowWidth > 0 ? streamMenuWindowWidth
+                : getResources().getDisplayMetrics().widthPixels;
+        int minimum = -baseLeft;
+        int maximum = Math.max(minimum, windowWidth - baseLeft - drawerWidth);
+        return Math.max(minimum, Math.min(maximum, requested));
+    }
+
+    private void applyStreamMenuOffset(boolean animate) {
+        if (streamMenuPanel == null) return;
+        int offset = resolveStreamMenuOffsetPx();
+        streamMenuPanel.animate().cancel();
+        if (streamMenuOpen && animate) {
+            streamMenuPanel.animate().translationX(offset).setDuration(140).start();
+        } else {
+            streamMenuPanel.setTranslationX(offset);
+        }
+    }
+
+    private void applyRequestedStreamMenuOffset(int offsetDp) {
+        if (layoutPrefs == null || streamMenuPanel == null) return;
+        StreamLayout.writeDrawerOffsetDp(layoutPrefs, offsetDp);
+        streamMenuPanel.animate().cancel();
+        streamMenuPanel.setTranslationX(resolveStreamMenuOffsetPx());
+    }
+
+    private void updateStreamUiOffsetLabel(int offsetDp) {
+        if (streamUiOffsetValue == null) return;
+        String text = offsetDp > 0
+                ? getString(R.string.stream_ui_offset_right, offsetDp)
+                : offsetDp < 0
+                        ? getString(R.string.stream_ui_offset_left, -offsetDp)
+                        : getString(R.string.stream_ui_offset_center);
+        streamUiOffsetValue.setText(text);
+        if (streamUiOffsetSlider != null) {
+            streamUiOffsetSlider.setContentDescription(getString(R.string.stream_ui_offset_title) + " · " + text);
+        }
+    }
+
+    private void addStreamUiOffsetRow(LinearLayout card) {
+        if (card.getChildCount() > 0) GameStreamBentoUiHelper.addDivider(this, card);
+        final int current = layoutPrefs == null ? 0 : StreamLayout.drawerOffsetDp(layoutPrefs);
+        LinearLayout block = new LinearLayout(this);
+        block.setOrientation(LinearLayout.VERTICAL);
+        block.setPadding(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(8));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText(R.string.stream_ui_offset_title);
+        title.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
+        title.setTextSize(13.5f);
+        title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        streamUiOffsetValue = new TextView(this);
+        streamUiOffsetValue.setTextColor(0xFFAEE3EC);
+        streamUiOffsetValue.setTextSize(12f);
+        streamUiOffsetValue.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        header.addView(streamUiOffsetValue, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        block.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView summary = new TextView(this);
+        summary.setText(R.string.stream_ui_offset_summary);
+        summary.setTextColor(0xFF8EA7AB);
+        summary.setTextSize(11f);
+        summary.setPadding(0, dpToPixels(2), 0, dpToPixels(2));
+        block.addView(summary, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        android.widget.SeekBar seek = new android.widget.SeekBar(this);
+        seek.setMax(StreamLayout.DRAWER_OFFSET_MAX_DP - StreamLayout.DRAWER_OFFSET_MIN_DP);
+        seek.setProgress(current - StreamLayout.DRAWER_OFFSET_MIN_DP);
+        seek.setProgressTintList(android.content.res.ColorStateList.valueOf(0xFF8EC5D0));
+        seek.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x33526B70));
+        seek.setThumbTintList(android.content.res.ColorStateList.valueOf(0xFFAEE3EC));
+        seek.setSplitTrack(false);
+        seek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                int offsetDp = StreamLayout.DRAWER_OFFSET_MIN_DP + progress;
+                updateStreamUiOffsetLabel(offsetDp);
+                applyRequestedStreamMenuOffset(offsetDp);
+            }
+
+            @Override
+            public void onStartTrackingTouch(android.widget.SeekBar bar) { }
+
+            @Override
+            public void onStopTrackingTouch(android.widget.SeekBar bar) { }
+        });
+        block.addView(seek, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        card.addView(block, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        streamUiOffsetSlider = seek;
+        updateStreamUiOffsetLabel(current);
     }
 
     private static int clampPixels(int value, int minimum, int maximum) {
@@ -4598,6 +4715,7 @@ PerformanceOverlayView performanceOverlayView;
             });
             GameStreamBentoUiHelper.addChipRow(this, screenOptionsCard, "界面浮层",
                     com.limelight.piulink.StreamHelpPopover.OVERLAY_UI, overlayChips);
+            addStreamUiOffsetRow(screenOptionsCard);
         }
         if (television) {
             TextView display = addStreamBentoRow(screenOptionsCard, R.drawable.ic_computer, R.string.quick_switch_screen,
@@ -5982,6 +6100,7 @@ private String hudModeKey(int mode) {
         }
         syncKeyboardOwner();
         int travel = -((streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(360)) + dpToPixels(24));
+        int restingOffset = resolveStreamMenuOffsetPx();
         android.view.animation.Interpolator drawerEase = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
                 ? new android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
                 : new DecelerateInterpolator();
@@ -5989,8 +6108,8 @@ private String hudModeKey(int mode) {
             if (shortcutRailOpen) setShortcutRailOpen(false, false);
             streamMenuHandle.setVisibility(View.GONE);
             streamMenuPanel.setVisibility(View.VISIBLE);
-            streamMenuPanel.setTranslationX(animate ? travel : 0);
-            streamMenuPanel.animate().translationX(0).setDuration(animate ? 220 : 0)
+            streamMenuPanel.setTranslationX(animate ? travel : restingOffset);
+            streamMenuPanel.animate().translationX(restingOffset).setDuration(animate ? 220 : 0)
                     .setInterpolator(drawerEase).start();
             attachStreamDisplayControls();
             revealStreamMenuTab(!streamMenuPanel.isInTouchMode());
@@ -6004,7 +6123,7 @@ private String hudModeKey(int mode) {
             streamMenuPanel.animate().translationX(travel).setDuration(180)
                     .setInterpolator(drawerEase).withEndAction(() -> {
                         streamMenuPanel.setVisibility(View.GONE);
-                        streamMenuPanel.setTranslationX(0);
+                        streamMenuPanel.setTranslationX(resolveStreamMenuOffsetPx());
                         if (!isHidingOverlays && !StreamLayout.leftHandleHidden(layoutPrefs)) {
                             streamMenuHandle.setVisibility(View.VISIBLE);
                             scheduleEdgeHandleIdleDim();
@@ -6013,7 +6132,7 @@ private String hudModeKey(int mode) {
         }
         else {
             streamMenuPanel.setVisibility(View.GONE);
-            streamMenuPanel.setTranslationX(0);
+            streamMenuPanel.setTranslationX(restingOffset);
             if (!isHidingOverlays && !StreamLayout.leftHandleHidden(layoutPrefs)) {
                 streamMenuHandle.setVisibility(View.VISIBLE);
                 scheduleEdgeHandleIdleDim();

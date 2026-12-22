@@ -44,6 +44,11 @@
     <string name="stream_hot_apply_badge">即時熱生效 · 不斷線</string>
     <string name="stream_badge_live_streaming">● 目前串流</string>
     <string name="stream_section_display_options">顯示與桌面</string>
+    <string name="stream_ui_offset_title">介面調整</string>
+    <string name="stream_ui_offset_summary">微調串流選單位置，避開瀏海或挖孔遮擋</string>
+    <string name="stream_ui_offset_center">置中</string>
+    <string name="stream_ui_offset_left">左移 %1$d dp</string>
+    <string name="stream_ui_offset_right">右移 %1$d dp</string>
     <string name="stream_section_pointer_touch">指標與觸控</string>
     <string name="stream_section_keyboard">鍵盤與剪貼簿</string>
     <string name="stream_section_shortcuts">虛擬按鍵與快捷列</string>
