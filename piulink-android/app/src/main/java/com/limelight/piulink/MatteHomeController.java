@@ -113,8 +113,8 @@ public final class MatteHomeController {
     private String activePairingJson;
     private volatile boolean noticesInFlight;
     private long lastNoticesFetchMs;
-    private String lastAnnouncementsJson = "[]";
-    private String lastUpdateJson = "null";
+    private volatile String lastAnnouncementsJson = "[]";
+    private volatile String lastUpdateJson = "null";
 
     @SuppressLint("SetJavaScriptEnabled")
     public MatteHomeController(Activity activity, Callbacks callbacks) {
@@ -381,16 +381,20 @@ public final class MatteHomeController {
 
     private void pushAnnouncements(String json) {
         runOnUi(() -> {
+            String fresh = filterCachedAnnouncementsJson(json);
+            lastAnnouncementsJson = fresh;
             if (pageLoaded) {
-                evalJs("if(window.onAnnouncementsUpdated)window.onAnnouncementsUpdated(" + jsQuote(json) + ");");
+                evalJs("if(window.onAnnouncementsUpdated)window.onAnnouncementsUpdated(" + jsQuote(fresh) + ");");
             }
         });
     }
 
     private void pushUpdateAvailable(String json) {
         runOnUi(() -> {
+            String fresh = filterUpdatePayloadJson(json);
+            lastUpdateJson = fresh;
             if (pageLoaded) {
-                evalJs("if(window.onUpdateAvailable)window.onUpdateAvailable(" + jsQuote(json) + ");");
+                evalJs("if(window.onUpdateAvailable)window.onUpdateAvailable(" + jsQuote(fresh) + ");");
             }
         });
     }
@@ -435,6 +439,45 @@ public final class MatteHomeController {
         }
     }
 
+    private String filterCachedAnnouncementsJson(String json) {
+        if (json == null || json.trim().isEmpty()) return "[]";
+        try {
+            SharedPreferences prefs = activity.getSharedPreferences(PREF_ANNOUNCEMENTS, android.content.Context.MODE_PRIVATE);
+            java.util.Set<String> dismissed = prefs.getStringSet(PREF_DISMISSED_ANNOUNCEMENTS, java.util.Collections.emptySet());
+            JSONArray arr = new JSONArray(json);
+            JSONArray filtered = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                String id = item.optString("id", "").trim();
+                if (dismissed != null && !id.isEmpty() && dismissed.contains(id)) {
+                    continue;
+                }
+                filtered.put(item);
+            }
+            return filtered.toString();
+        } catch (Exception ignored) {
+            return "[]";
+        }
+    }
+
+    private String filterUpdatePayloadJson(String json) {
+        if (json == null || "null".equals(json) || json.trim().isEmpty()) return "null";
+        try {
+            JSONObject payload = new JSONObject(json);
+            String version = payload.optString("version", "").trim();
+            if (version.isEmpty()) return "null";
+            SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+            String skipped = prefs.getString(PREF_SKIPPED_UPDATE_VERSION, "").trim();
+            if (version.equalsIgnoreCase(skipped)) {
+                return "null";
+            }
+            return payload.toString();
+        } catch (Exception ignored) {
+            return "null";
+        }
+    }
+
     private void refreshNoticesAsync(boolean force) {
         long now = android.os.SystemClock.elapsedRealtime();
         if (noticesInFlight || (!force && lastNoticesFetchMs > 0 && now - lastNoticesFetchMs < 60_000L)) {
@@ -461,8 +504,7 @@ public final class MatteHomeController {
                         if (code >= 200 && code < 300 && !body.isEmpty() && body.length() <= ANNOUNCEMENT_BYTE_LIMIT) {
                             String filtered = filterAnnouncementsJson(body);
                             if (filtered != null) {
-                                lastAnnouncementsJson = filtered;
-                                pushAnnouncements(lastAnnouncementsJson);
+                                pushAnnouncements(filtered);
                                 break;
                             }
                         }
@@ -474,6 +516,7 @@ public final class MatteHomeController {
                 // 2) Signed channel update check with skip-version support
                 try {
                     String updateRaw = NativeTunnel.checkUpdate(BuildConfig.UPDATE_CHANNEL, BuildConfig.VERSION_NAME);
+                    String updatePayloadJson = "null";
                     if (updateRaw != null && !"null".equals(updateRaw) && !updateRaw.trim().isEmpty()) {
                         JSONObject release = new JSONObject(updateRaw);
                         String latestVer = release.optString("version", "").trim();
@@ -485,14 +528,10 @@ public final class MatteHomeController {
                             payload.put("currentVersion", BuildConfig.VERSION_NAME);
                             payload.put("channel", BuildConfig.UPDATE_CHANNEL);
                             payload.put("url", release.optString("url", ""));
-                            lastUpdateJson = payload.toString();
-                        } else {
-                            lastUpdateJson = "null";
+                            updatePayloadJson = payload.toString();
                         }
-                    } else {
-                        lastUpdateJson = "null";
                     }
-                    pushUpdateAvailable(lastUpdateJson);
+                    pushUpdateAvailable(updatePayloadJson);
                 } catch (Exception err) {
                     LimeLog.warning("MatteHome update check failed: " + err.getMessage());
                 }
@@ -1007,19 +1046,9 @@ public final class MatteHomeController {
                     prefs.getStringSet(PREF_DISMISSED_ANNOUNCEMENTS, java.util.Collections.emptySet()));
             next.add(id.trim());
             prefs.edit().putStringSet(PREF_DISMISSED_ANNOUNCEMENTS, next).apply();
-            try {
-                JSONArray arr = new JSONArray(lastAnnouncementsJson);
-                JSONArray filtered = new JSONArray();
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject item = arr.optJSONObject(i);
-                    if (item != null && !id.trim().equals(item.optString("id"))) {
-                        filtered.put(item);
-                    }
-                }
-                lastAnnouncementsJson = filtered.toString();
-                pushAnnouncements(lastAnnouncementsJson);
-            } catch (Exception ignored) {
-            }
+            String filtered = filterCachedAnnouncementsJson(lastAnnouncementsJson);
+            lastAnnouncementsJson = filtered;
+            pushAnnouncements(filtered);
         }
 
         @JavascriptInterface

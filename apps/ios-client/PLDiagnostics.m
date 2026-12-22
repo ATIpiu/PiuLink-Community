@@ -271,8 +271,9 @@ static NSString *sanitizeDiagnosticDescription(NSString *input) {
         [clean appendFormat:@"%C", ch];
     }
     NSArray<NSArray<NSString *> *> *rules = @[
-        @[@"(?i)(?:https?|piulink)://[^\\s\"'<>]+", @"[url]"],
-        @[@"(?i)\\b(password|passwd|pwd|secret|token|permit|pin|authorization)\\s*([:=])\\s*[^\\s,;\"'&]+", @"$1$2[redacted]"],
+        @[@"(?i)(?:https?|piulink|rtsp|ws|wss)://[^\\s\"'<>]+", @"[url]"],
+        @[@"(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{8,}", @"Bearer [redacted]"],
+        @[@"(?i)\\b(password|passwd|pwd|secret|token|permit|pin|authorization|invite|apikey|api_key)\\s*([:=])\\s*[^\\s,;\"'&]+", @"$1$2[redacted]"],
         @[@"\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?\\b", @"[ip]"],
         @[@"(?i)\\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\\b", @"[ip]"],
         @[@"(?:/Users/|/var/mobile/|/private/var/)[^\\s\"']+", @"[path]"],

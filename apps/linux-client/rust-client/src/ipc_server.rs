@@ -1263,10 +1263,11 @@ fn dispatch_api(
                 .to_string();
             if !id.is_empty() {
                 let notices_path = state.paths.data_dir.join("notices-state.json");
-                let mut saved: Value = std::fs::read_to_string(&notices_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({}));
+                let mut saved: Value = match std::fs::read_to_string(&notices_path) {
+                    Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+                    Err(e) => return Err(e.into()),
+                };
                 let mut dismissed: Vec<String> = saved
                     .get("dismissedAnnouncementIds")
                     .and_then(Value::as_array)
@@ -1282,9 +1283,9 @@ fn dispatch_api(
                 }
                 saved["dismissedAnnouncementIds"] = json!(dismissed);
                 if let Some(parent) = notices_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    std::fs::create_dir_all(parent)?;
                 }
-                let _ = std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?);
+                std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?)?;
             }
             Ok(json!({ "ok": true }))
         }
@@ -1297,15 +1298,16 @@ fn dispatch_api(
                 .to_string();
             if !version.is_empty() {
                 let notices_path = state.paths.data_dir.join("notices-state.json");
-                let mut saved: Value = std::fs::read_to_string(&notices_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({}));
+                let mut saved: Value = match std::fs::read_to_string(&notices_path) {
+                    Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+                    Err(e) => return Err(e.into()),
+                };
                 saved["skippedUpdateVersion"] = json!(version);
                 if let Some(parent) = notices_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    std::fs::create_dir_all(parent)?;
                 }
-                let _ = std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?);
+                std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?)?;
             }
             Ok(json!({ "ok": true }))
         }

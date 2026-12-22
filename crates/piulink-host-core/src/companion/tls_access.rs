@@ -1,6 +1,7 @@
 use super::context::CompanionContext;
 use super::server::{read_framed_json, write_framed_json};
 use super::types::*;
+use crate::access_authority::PasswordVerifyError;
 use crate::tls_identity::compute_cert_sha256_upper;
 use rustls::{ServerConnection, StreamOwned};
 use std::io::{ErrorKind, Read};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 pub(super) fn handle_device_access_tls(
     tls: &mut StreamOwned<ServerConnection, TcpStream>,
-    _peer_ip: IpAddr,
+    peer_ip: IpAddr,
     ctx: &CompanionContext,
 ) -> std::io::Result<()> {
     let Some(peer_cert) = tls.conn.peer_certificates().and_then(|c| c.first()).cloned() else {
@@ -67,22 +68,29 @@ pub(super) fn handle_device_access_tls(
                 auth.has_password()
             };
             if has_password && !password.is_empty() {
+                let peer_key = if peer_ip.is_loopback() {
+                    format!("fp:{peer_fp}")
+                } else {
+                    format!("ip:{peer_ip}")
+                };
                 let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if auth.verify_password(password) {
-                    let _ = auth.clear_pending_approval_for_peer(&peer_fp);
-                    // Password verification authorizes this connection without granting
-                    // permanent trust; trust can only be enabled manually in Paired Devices.
-                    match auth.register_device(&peer_fp, device_name, false) {
-                        Ok(()) => ("Authorized", "password", Some(permit_hex)),
-                        Err(err) => {
-                            eprintln!(
-                                "[piulink-companion] failed to persist password-authorized device {peer_fp}: {err:#}"
-                            );
-                            ("Unavailable", "password", None)
+                match auth.verify_password_for_peer(&peer_key, password) {
+                    Ok(()) => {
+                        let _ = auth.clear_pending_approval_for_peer(&peer_fp);
+                        // Password verification authorizes this connection without granting
+                        // permanent trust; trust can only be enabled manually in Paired Devices.
+                        match auth.register_device(&peer_fp, device_name, false) {
+                            Ok(()) => ("Authorized", "password", Some(permit_hex)),
+                            Err(err) => {
+                                eprintln!(
+                                    "[piulink-companion] failed to persist password-authorized device {peer_fp}: {err:#}"
+                                );
+                                ("Unavailable", "password", None)
+                            }
                         }
                     }
-                } else {
-                    ("PasswordRejected", "password", None)
+                    Err(PasswordVerifyError::RateLimited) => ("RateLimited", "password", None),
+                    Err(_) => ("PasswordRejected", "password", None),
                 }
             } else if request_approval {
                 if let Some(cb) = &ctx.approval_callback {

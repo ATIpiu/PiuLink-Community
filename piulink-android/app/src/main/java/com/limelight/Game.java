@@ -2674,7 +2674,10 @@ PerformanceOverlayView performanceOverlayView;
                 return;
             }
             streamView.requestFocus();
-            inputManager.showSoftInput(streamView, automatic ? InputMethodManager.SHOW_IMPLICIT : 0);
+            // Use explicit flag (0) for confirmed editable-field taps: SHOW_IMPLICIT is
+            // silently ignored by several Android/OEM IMEs after manual dismissal or when
+            // re-tapping an already-focused text box.
+            inputManager.showSoftInput(streamView, 0);
         }, 100);
     }
 

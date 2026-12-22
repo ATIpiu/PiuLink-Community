@@ -349,6 +349,7 @@ pub(crate) fn read_event_driven(
         report(REPORT_ZERO_FILL);
         return OK;
     }
+    report(REPORT_TIMEOUT_SKIP);
     TIMEOUT
 }
 

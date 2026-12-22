@@ -643,15 +643,15 @@ fn run() -> Result<()> {
         let stop_approve = stop.clone();
         let auth_approve = shared_authority.clone();
         std::thread::spawn(move || {
-            let mut last_prompted: Option<uuid::Uuid> = None;
+            let mut tracker = approval_dialog::ApprovalPromptTracker::new();
             while !stop_approve.load(std::sync::atomic::Ordering::Relaxed) {
                 let pending = auth_approve
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .pending_approval();
                 if let Some(req) = pending {
-                    if last_prompted != Some(req.id) {
-                        last_prompted = Some(req.id);
+                    let now = std::time::Instant::now();
+                    if tracker.should_prompt(req.id, now) {
                         let (dev_name, dev_fp) = match req.label.rsplit_once(" (") {
                             Some((name, rest)) => (
                                 name.trim().to_string(),
@@ -662,7 +662,7 @@ fn run() -> Result<()> {
                         let auth_check = auth_approve.clone();
                         let stop_check = stop_approve.clone();
                         let req_id = req.id;
-                        if let Some(decision) = approval_dialog::prompt_windows_owner_approval_cancellable(
+                        let outcome = approval_dialog::prompt_windows_owner_approval_with_outcome(
                             &dev_name,
                             &dev_fp,
                             move || {
@@ -676,7 +676,10 @@ fn run() -> Result<()> {
                                     .map(|p| p.id)
                                     != Some(req_id)
                             },
-                        ) {
+                        );
+                        tracker.record_outcome(req_id, outcome, std::time::Instant::now());
+                        if let approval_dialog::ApprovalPromptOutcome::Decision(decision) = outcome
+                        {
                             let mut auth = auth_approve.lock().unwrap_or_else(|e| e.into_inner());
                             match decision {
                                 piulink_host_core::companion::ApprovalDecision::Deny => {
@@ -690,7 +693,7 @@ fn run() -> Result<()> {
                         }
                     }
                 } else {
-                    last_prompted = None;
+                    tracker.clear();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }

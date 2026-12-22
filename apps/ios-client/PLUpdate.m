@@ -20,23 +20,87 @@ static char PLReleaseUpdateAssociationKey;
 @property(nonatomic, copy) NSString *confirmedVersion;
 @property(nonatomic, copy) NSString *confirmedSha256;
 @property(nonatomic, assign) BOOL inFlight;
+@property(nonatomic, strong) NSURL *pendingShareURL;
+@property(nonatomic, copy) NSString *pendingMessage;
+@property(nonatomic, assign) NSInteger presentRetryCount;
 @end
 
 @implementation PLReleaseUpdate
 - (void)releaseOwnerBinding {
     self.inFlight = NO;
+    self.pendingShareURL = nil;
+    self.pendingMessage = nil;
+    self.presentRetryCount = 0;
     UIViewController *owner = self.owner;
     if (owner && objc_getAssociatedObject(owner, &PLReleaseUpdateAssociationKey) == self) {
         objc_setAssociatedObject(owner, &PLReleaseUpdateAssociationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
-- (void)message:(NSString *)text {
-    [self releaseOwnerBinding];
+- (UIViewController *)topPresenter {
+    UIViewController *presenter = self.owner;
+    if (!presenter.viewIfLoaded.window) return nil;
+    while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) {
+        presenter = presenter.presentedViewController;
+    }
+    return presenter;
+}
+- (void)presentControllerWhenReady:(UIViewController *)vc configurePopover:(BOOL)configurePopover {
     UIViewController *owner = self.owner;
-    if (!owner.viewIfLoaded.window || owner.presentedViewController) return;
+    if (!owner.viewIfLoaded.window) {
+        [self releaseOwnerBinding];
+        return;
+    }
+    UIViewController *presenter = [self topPresenter];
+    UIViewController *transitioning = presenter.presentedViewController;
+    if (!transitioning && (presenter.isBeingPresented || presenter.isBeingDismissed)) {
+        transitioning = presenter;
+    }
+    if (transitioning && self.presentRetryCount < 8) {
+        self.presentRetryCount += 1;
+        __weak typeof(self) weakSelf = self;
+        void (^retry)(void) = ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (strongSelf.pendingShareURL) {
+                    NSURL *url = strongSelf.pendingShareURL;
+                    [strongSelf presentShareURL:url];
+                } else if (strongSelf.pendingMessage.length) {
+                    NSString *msg = strongSelf.pendingMessage;
+                    [strongSelf message:msg];
+                }
+            });
+        };
+        id<UIViewControllerTransitionCoordinator> coordinator = transitioning.transitionCoordinator;
+        if (coordinator && [coordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) { retry(); }]) {
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
+        return;
+    }
+    if (!presenter || transitioning) {
+        [self releaseOwnerBinding];
+        return;
+    }
+    if (configurePopover) {
+        vc.popoverPresentationController.sourceView = presenter.view;
+        vc.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds), CGRectGetMidY(presenter.view.bounds), 1, 1);
+    }
+    [self releaseOwnerBinding];
+    [presenter presentViewController:vc animated:YES completion:nil];
+}
+- (void)presentShareURL:(NSURL *)file {
+    self.pendingShareURL = file;
+    self.pendingMessage = nil;
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
+    [self presentControllerWhenReady:share configurePopover:YES];
+}
+- (void)message:(NSString *)text {
+    self.pendingMessage = text;
+    self.pendingShareURL = nil;
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"软件更新" message:text preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [owner presentViewController:a animated:YES completion:nil];
+    [self presentControllerWhenReady:a configurePopover:NO];
 }
 - (void)prepare:(NSURL *)seed {
     NSURL *cache = [[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"PiuLinkUpdates"];
@@ -66,14 +130,8 @@ static char PLReleaseUpdateAssociationKey;
             self.inFlight = NO;
             NSString *path = [result[@"path"] isKindOfClass:NSString.class] ? result[@"path"] : nil;
             if (!path.length) { [self message:error.localizedDescription ?: @"无法准备 IPA。"]; return; }
-            [self releaseOwnerBinding];
-            UIViewController *owner = self.owner;
-            if (!owner.viewIfLoaded.window || owner.presentedViewController) return;
             NSURL *file = [NSURL fileURLWithPath:path];
-            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
-            share.popoverPresentationController.sourceView = owner.view;
-            share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(owner.view.bounds), CGRectGetMidY(owner.view.bounds), 1, 1);
-            [owner presentViewController:share animated:YES completion:nil];
+            [self presentShareURL:file];
         });
     });
 }

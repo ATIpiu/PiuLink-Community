@@ -178,6 +178,8 @@ pub struct InputConfig {
     #[serde(default)]
     pub reverse_file_transfer: bool,
     #[serde(default)]
+    pub allow_ephemeral_port_fallback: bool,
+    #[serde(default)]
     pub default_gateway_v4: Option<String>,
 }
 
@@ -229,7 +231,7 @@ impl Config {
             default_gateway_v4,
             startup_timeout: Duration::ZERO,
             idle_timeout: Duration::ZERO,
-            allow_ephemeral_port_fallback: false,
+            allow_ephemeral_port_fallback: input.allow_ephemeral_port_fallback,
             allow_loopback_test: false,
         }
     }
@@ -1293,6 +1295,7 @@ mod tests {
                 tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
                 reverse_file_transfer: false,
+                allow_ephemeral_port_fallback: false,
                 default_gateway_v4: None,
             },
             false,
@@ -1314,6 +1317,7 @@ mod tests {
                 tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
                 reverse_file_transfer: false,
+                allow_ephemeral_port_fallback: false,
                 default_gateway_v4: None,
             },
             false,
@@ -1527,6 +1531,7 @@ mod tests {
                     tcp_ports: Vec::new(),
                     udp_ports: Vec::new(),
                     reverse_file_transfer: false,
+                    allow_ephemeral_port_fallback: false,
                     default_gateway_v4: None,
                 },
                 true,
@@ -1550,10 +1555,27 @@ mod tests {
         });
         let parsed: InputConfig = serde_json::from_value(json).expect("InputConfig with gateway");
         let cfg = Config::from_input(parsed, true, 0);
+        assert!(!cfg.allow_ephemeral_port_fallback);
         assert_eq!(
             cfg.default_gateway_v4,
             Some(std::net::Ipv4Addr::new(192, 168, 1, 1))
         );
+        let fallback_json = serde_json::json!({
+            "role": "source",
+            "clientId": "source",
+            "allowEphemeralPortFallback": true,
+            "lease": {
+                "serviceBase": "https://47.93.41.226:8443/piulink/",
+                "leaseId": "0123456789abcdef0123456789abcdef",
+                "ticket": "a".repeat(64),
+                "transportKey": URL_SAFE_NO_PAD.encode([7u8; 32]),
+                "sourceClientId": "source",
+                "hostClientId": "host"
+            }
+        });
+        let fallback_parsed: InputConfig =
+            serde_json::from_value(fallback_json).expect("InputConfig with fallback");
+        assert!(Config::from_input(fallback_parsed, true, 0).allow_ephemeral_port_fallback);
         let bad_json = serde_json::json!({
             "role": "source",
             "clientId": "source",

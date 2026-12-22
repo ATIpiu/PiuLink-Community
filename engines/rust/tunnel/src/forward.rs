@@ -272,8 +272,9 @@ pub async fn start_forwarders(
         Role::Host => {
             let mut file_port = 0u16;
             if reverse_transfer {
-                let reverse_listener = TcpListener::bind((listen_ip, 0)).await?;
-                file_port = reverse_listener.local_addr()?.port();
+                let (reverse_listener, allocated_port) =
+                    bind_ephemeral_tcp_listener(listen_ip, cfg.reverse_file_target_port).await?;
+                file_port = allocated_port;
                 tokio::spawn(accept_local_tcp(
                     reverse_listener,
                     FILE_TRANSFER_PORT,

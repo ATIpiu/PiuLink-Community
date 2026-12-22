@@ -20,6 +20,18 @@ pub fn parse_mac_address(mac: &str) -> Result<[u8; 6]> {
         bytes[i] = u8::from_str_radix(slice, 16)
             .with_context(|| format!("invalid hex byte '{}' in MAC '{}'", slice, mac))?;
     }
+    if bytes == [0u8; 6] {
+        bail!(
+            "invalid MAC address '{}': all-zero address is not allowed for WoL",
+            mac
+        );
+    }
+    if bytes == [0xFFu8; 6] {
+        bail!(
+            "invalid MAC address '{}': broadcast address is not allowed for WoL",
+            mac
+        );
+    }
     Ok(bytes)
 }
 
@@ -116,5 +128,28 @@ mod tests {
         .unwrap();
         assert_eq!(sent, WOL_PACKET_LEN);
         assert_eq!(attempted, addrs);
+    }
+
+    #[test]
+    fn parse_mac_rejects_all_zero_and_broadcast_addresses() {
+        for zero in ["00:00:00:00:00:00", "00-00-00-00-00-00", "000000000000"] {
+            let err = parse_mac_address(zero).unwrap_err();
+            assert!(
+                err.to_string().contains("all-zero"),
+                "unexpected error for {zero}: {err}"
+            );
+        }
+        for bcast in [
+            "ff:ff:ff:ff:ff:ff",
+            "FF:FF:FF:FF:FF:FF",
+            "FF-FF-FF-FF-FF-FF",
+            "ffffffffffff",
+        ] {
+            let err = parse_mac_address(bcast).unwrap_err();
+            assert!(
+                err.to_string().contains("broadcast"),
+                "unexpected error for {bcast}: {err}"
+            );
+        }
     }
 }

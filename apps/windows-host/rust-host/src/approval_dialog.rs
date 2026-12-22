@@ -134,17 +134,102 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalPromptOutcome {
+    Decision(ApprovalDecision),
+    Cancelled,
+    WindowFailed,
+}
+
+const WINDOW_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub struct ApprovalPromptTracker {
+    last_prompted: Option<uuid::Uuid>,
+    retry_after: Option<std::time::Instant>,
+}
+
+impl Default for ApprovalPromptTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApprovalPromptTracker {
+    pub fn new() -> Self {
+        Self {
+            last_prompted: None,
+            retry_after: None,
+        }
+    }
+
+    pub fn should_prompt(&self, req_id: uuid::Uuid, now: std::time::Instant) -> bool {
+        if self.last_prompted == Some(req_id) {
+            return false;
+        }
+        self.retry_after.is_none_or(|t| now >= t)
+    }
+
+    pub fn record_outcome(
+        &mut self,
+        req_id: uuid::Uuid,
+        outcome: ApprovalPromptOutcome,
+        now: std::time::Instant,
+    ) {
+        match outcome {
+            ApprovalPromptOutcome::Decision(_) | ApprovalPromptOutcome::Cancelled => {
+                self.last_prompted = Some(req_id);
+                self.retry_after = None;
+            }
+            ApprovalPromptOutcome::WindowFailed => {
+                // Do not permanently suppress retries on transient window creation failure
+                // (e.g. lock screen or Session 0 desktop unavailable).
+                self.last_prompted = None;
+                self.retry_after = Some(now + WINDOW_RETRY_BACKOFF);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.last_prompted = None;
+        self.retry_after = None;
+    }
+}
+
+fn keydown_decision(vk: u16) -> Option<ApprovalDecision> {
+    match vk {
+        // Bare Enter must not approve incoming connections because the topmost dialog
+        // can steal focus while the user is typing in another window.
+        VK_ESCAPE => Some(ApprovalDecision::Deny),
+        _ => None,
+    }
+}
+
 #[allow(dead_code)]
 pub fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> ApprovalDecision {
     prompt_windows_owner_approval_cancellable(device_name, device_fp, || false)
         .unwrap_or(ApprovalDecision::Deny)
 }
 
+#[allow(dead_code)]
 pub fn prompt_windows_owner_approval_cancellable<F>(
     device_name: &str,
     device_fp: &str,
     should_cancel: F,
 ) -> Option<ApprovalDecision>
+where
+    F: Fn() -> bool + 'static,
+{
+    match prompt_windows_owner_approval_with_outcome(device_name, device_fp, should_cancel) {
+        ApprovalPromptOutcome::Decision(decision) => Some(decision),
+        ApprovalPromptOutcome::Cancelled | ApprovalPromptOutcome::WindowFailed => None,
+    }
+}
+
+pub fn prompt_windows_owner_approval_with_outcome<F>(
+    device_name: &str,
+    device_fp: &str,
+    should_cancel: F,
+) -> ApprovalPromptOutcome
 where
     F: Fn() -> bool + 'static,
 {
@@ -249,7 +334,7 @@ where
             null_mut(),
         );
         if hwnd.is_null() {
-            return None;
+            return ApprovalPromptOutcome::WindowFailed;
         }
 
         let state_ptr: *mut DialogState = &mut *state;
@@ -287,9 +372,9 @@ where
     }
 
     if state.cancelled {
-        None
+        ApprovalPromptOutcome::Cancelled
     } else {
-        Some(state.decision)
+        ApprovalPromptOutcome::Decision(state.decision)
     }
 }
 
@@ -655,12 +740,8 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             let mut should_destroy = false;
             if let Some(state) = get_state(hwnd) {
-                let vk = wparam as u16;
-                if vk == VK_RETURN {
-                    state.decision = ApprovalDecision::AllowOnce;
-                    should_destroy = true;
-                } else if vk == VK_ESCAPE {
-                    state.decision = ApprovalDecision::Deny;
+                if let Some(decision) = keydown_decision(wparam as u16) {
+                    state.decision = decision;
                     should_destroy = true;
                 }
             }
@@ -692,5 +773,48 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_enter_does_not_approve_connection() {
+        assert_eq!(keydown_decision(VK_RETURN), None);
+        assert_eq!(keydown_decision(VK_ESCAPE), Some(ApprovalDecision::Deny));
+    }
+
+    #[test]
+    fn window_creation_failure_retries_after_backoff() {
+        let mut tracker = ApprovalPromptTracker::new();
+        let req_id = uuid::Uuid::new_v4();
+        let t0 = std::time::Instant::now();
+
+        assert!(tracker.should_prompt(req_id, t0));
+        tracker.record_outcome(req_id, ApprovalPromptOutcome::WindowFailed, t0);
+        assert!(!tracker.should_prompt(req_id, t0));
+        assert!(tracker.should_prompt(req_id, t0 + WINDOW_RETRY_BACKOFF));
+    }
+
+    #[test]
+    fn decision_and_cancel_suppress_same_request_until_cleared() {
+        let mut tracker = ApprovalPromptTracker::new();
+        let req_id = uuid::Uuid::new_v4();
+        let t0 = std::time::Instant::now();
+
+        tracker.record_outcome(
+            req_id,
+            ApprovalPromptOutcome::Decision(ApprovalDecision::Deny),
+            t0,
+        );
+        assert!(!tracker.should_prompt(req_id, t0 + std::time::Duration::from_secs(300)));
+
+        tracker.clear();
+        assert!(tracker.should_prompt(req_id, t0 + std::time::Duration::from_secs(300)));
+
+        tracker.record_outcome(req_id, ApprovalPromptOutcome::Cancelled, t0);
+        assert!(!tracker.should_prompt(req_id, t0 + std::time::Duration::from_secs(300)));
     }
 }

@@ -453,6 +453,7 @@ pub fn start_invite(
             tcp_ports: Vec::new(),
             udp_ports: Vec::new(),
             reverse_file_transfer: false,
+            allow_ephemeral_port_fallback: false,
             default_gateway_v4: None,
         },
         true,
