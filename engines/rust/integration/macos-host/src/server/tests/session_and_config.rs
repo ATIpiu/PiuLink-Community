@@ -15,7 +15,11 @@ fn live_stream_mode_requires_current_output_session_and_supported_mac_limits() {
     let peer = crate::identity::certificate(&peer.public_pem).unwrap();
     let mut host = fixture_host(identity, &profile);
     let capture = root.path().join("capture-fixture");
-    fs::write(&capture, "#!/bin/sh\nprintf '%s\\n' '[{\"id\":12,\"width\":1920,\"height\":1080,\"main\":true}]'\n").unwrap();
+    fs::write(
+        &capture,
+        "#!/bin/sh\nif [ \"$1\" = \"--display-modes\" ]; then\n  printf '%s\\n' '{\"displayId\":12,\"current\":{\"id\":1,\"width\":1920,\"height\":1080,\"pixelWidth\":1920,\"pixelHeight\":1080,\"refreshRate\":60.0},\"modes\":[{\"id\":1,\"width\":1920,\"height\":1080,\"pixelWidth\":1920,\"pixelHeight\":1080,\"refreshRate\":60.0}]}'\nelse\n  printf '%s\\n' '[{\"id\":12,\"width\":1920,\"height\":1080,\"main\":true}]'\nfi\n",
+    )
+    .unwrap();
     fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
     host.sessions = Sessions::new(
         capture,
@@ -342,7 +346,7 @@ fn disabling_a_device_preserves_its_id_but_revokes_tls_trust_until_enabled() {
         .unwrap();
     assert_eq!(
         disabled,
-        [json!({"id": id, "name": "Test device", "enabled": false})]
+        [json!({"id": id, "name": "Test device", "enabled": false, "fingerprint": device["fingerprint"]})]
     );
     assert!(!host.identity.authorized(client_cert.as_ref()).unwrap());
     assert!(asset(&host, "?appid=1", Some(client_cert.as_ref()))
@@ -577,16 +581,17 @@ fn capture_probe_enables_only_verified_codec_profiles() {
     let mut description = String::new();
     support.describe(&mut description);
     assert_eq!(description, "sprop-parameter-sets=AAAAAU\n");
+    // Software AV1 is disabled by default on macOS (unless PIULINK_MACOS_ENABLE_SW_AV1=1).
     let av1 = codec_support(b"h264 av1\n");
-    assert_eq!(av1.flags(), 0x10001);
+    assert_eq!(av1.flags(), 0x1);
     assert_eq!(
         codec_support(b"h264 hevc hevc-main10 av1\n").flags(),
-        0x10301
+        0x301
     );
     assert_eq!(av1.max_hevc_luma(), 0);
     description.clear();
     av1.describe(&mut description);
-    assert_eq!(description, "a=rtpmap:98 AV1/90000\n");
+    assert_eq!(description, "");
 }
 
 #[test]

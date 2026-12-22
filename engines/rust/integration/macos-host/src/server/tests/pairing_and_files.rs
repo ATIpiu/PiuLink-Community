@@ -54,7 +54,7 @@ fn revoke_remembered_trust_keeps_the_pinned_client_and_clears_its_prepared_acces
     }
     assert_eq!(
         host.device_access_command("device-access", "").unwrap()["trustedDevices"],
-        json!([{"fingerprint": fingerprint, "name": "Fixture client"}]),
+        json!([{"fingerprint": fingerprint, "certFingerprint": hex::encode_upper(owner), "name": "Fixture client"}]),
     );
     let updated = host
         .device_access_command("device-access-revoke-trust", &fingerprint)

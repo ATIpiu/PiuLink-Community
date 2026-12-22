@@ -201,7 +201,7 @@ fn inactive_selected_display_rejects_launch_before_opening_session() {
         b"paired",
         local.into(),
         local.into(),
-        Query::new(),
+        Query::from([("mode".into(), "1920x1080x60".into())]),
         LaunchApplication::Open(Application::desktop()),
         None,
     );
