@@ -72,6 +72,9 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let host_daemon_connected = s.local_host.host_daemon_connected;
     let host_companion_listening = s.local_host.companion_listening;
     let host_display_ready = s.local_host.display_ready;
+    let host_vdd_installed = s.local_host.vdd_installed;
+    let host_vdd_enabled = s.local_host.vdd_enabled;
+    let host_vdd_status = s.local_host.vdd_status.clone();
     let host_error = s.local_host_error.clone();
     let client_error = s.error.clone();
     let host_port_display = if s.local_host.host_port == 0 {
@@ -83,7 +86,11 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let host_busy = s.local_host_busy;
     let svc_not_installed = host_svc_state.as_deref() == Some("NotInstalled");
     let svc_running_port_down = host_svc_running && !host_port_listening;
-    let diag_has_issue = (host_installed && (!host_ready || !host_daemon_connected))
+    // MttVDD can crash and leave its device node disabled (Code 22) while the
+    // PiuLinkRustStream service and port stay healthy. Treat that as a self-check
+    // issue so Super Screen / virtual-display failures are surfaced and recoverable.
+    let vdd_unavailable = host_installed && host_vdd_installed && !host_vdd_enabled;
+    let diag_has_issue = (host_installed && (!host_ready || !host_daemon_connected || vdd_unavailable))
         || !client_error.is_empty()
         || !host_error.is_empty();
     let diag_banner_cls = if diag_has_issue { "p-banner is-warning" } else { "p-banner is-success" };
@@ -96,6 +103,10 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
         format!("异常：PiuLinkRustStream 服务虽在运行，但串流引擎未监听本机端口 {host_port_display}（可能启动异常或端口被占用），请点击「重启串流服务」或查看被控端日志。")
     } else if host_installed && !host_display_ready {
         "异常：未检测到物理显示器且未安装虚拟屏幕驱动（MttVDD），无法采集桌面画面。".to_string()
+    } else if vdd_unavailable {
+        format!(
+            "异常：虚拟显示驱动已安装但当前未启用或已停止工作（状态：{host_vdd_status}）。常见于驱动崩溃后被 Windows 禁用，超级屏与附加虚拟屏将不可用；请点击下方「重建虚拟显示」，或查看被控端日志。"
+        )
     } else if host_installed && !host_ready {
         format!(
             "异常：本机被控端串流服务未就绪（SCM 状态：{}，端口 {host_port_display}），请重启服务或查看被控端日志。",
@@ -148,6 +159,15 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
         "就绪"
     } else {
         "无可用物理屏/虚拟屏"
+    };
+    let diag_vdd_text = if !host_installed {
+        "不适用".to_string()
+    } else if !host_vdd_installed {
+        "未安装".to_string()
+    } else if host_vdd_enabled {
+        format!("已启用（{host_vdd_status}）")
+    } else {
+        format!("异常：已安装但未启用（{host_vdd_status}）")
     };
     let diag_enabled_text = if host_enabled { "已开启" } else { "未开启" };
     drop(s);
@@ -255,6 +275,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                         div { class: "p-note", "引擎端口监听：{diag_port_text}" }
                                         div { class: "p-note", "宿主守护 (PiuLink.Host)：{diag_daemon_text}" }
                                         div { class: "p-note", "显示采集：{diag_display_text}" }
+                                        div { class: "p-note", "虚拟显示驱动：{diag_vdd_text}" }
                                         div { class: "p-note", "远程邀请开关：{diag_enabled_text}" }
                                     }
                                     div { class: "p-inline-actions", style: "margin-top: 12px; flex-wrap: wrap;",
@@ -304,6 +325,17 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                     spawn_host_action(state, "startHostDaemon", "已尝试启动宿主守护进程");
                                                 },
                                                 "启动宿主守护"
+                                            }
+                                        }
+                                        if vdd_unavailable {
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-primary v6-sm",
+                                                disabled: host_busy,
+                                                onclick: move |_| {
+                                                    spawn_host_action(state, "createVdd", "已尝试重建/启用虚拟显示驱动");
+                                                },
+                                                "重建虚拟显示"
                                             }
                                         }
                                         if host_installed {
