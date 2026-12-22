@@ -32,7 +32,7 @@ public final class StreamViewport {
     private float width, height, left, top, right, bottom;
     private float zoom = 1f, manualX, manualY;
     private float caretX = Float.NaN, caretY = Float.NaN, pointerX = Float.NaN, pointerY = Float.NaN;
-    private boolean keyboard, centerCaret = true, keepKeyboardZoom;
+    private boolean keyboard, centerCaret = true, keepKeyboardZoom, zoomLocked;
     public float scale = 1f, x, y;
 
     public StreamViewport() {
@@ -41,6 +41,8 @@ public final class StreamViewport {
     }
 
     public boolean isZoomed() { return zoom > 1f; }
+
+    public void setZoomLocked(boolean locked) { zoomLocked = locked; }
 
     public void setKeepKeyboardZoom(boolean keep) {
         if (keepKeyboardZoom == keep) return;
@@ -99,6 +101,7 @@ public final class StreamViewport {
     }
 
     public void pinch(float factor, float anchorX, float anchorY) {
+        if (zoomLocked) return;
         if (state != null) {
             step(PINCH, factor, anchorX, anchorY, 0, 0, 0, false);
             return;

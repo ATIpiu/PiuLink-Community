@@ -39,6 +39,8 @@
     <string name="stream_toast_warnings_off">弱网提示 · 已关闭</string>
     <string name="stream_toast_vkeys_on">虚拟按键 · 已开启</string>
     <string name="stream_toast_vkeys_off">虚拟按键 · 已关闭</string>
+    <string name="stream_toast_zoom_lock_on">缩放锁定 · 已开启</string>
+    <string name="stream_toast_zoom_lock_off">缩放锁定 · 已关闭</string>
     <string name="stream_toast_pip_on">自动画中画 · 已开启</string>
     <string name="stream_toast_pip_off">自动画中画 · 已关闭</string>
     <string name="stream_toast_mic_on">远程麦克风 · 已开启</string>

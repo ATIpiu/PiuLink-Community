@@ -45,6 +45,7 @@ public final class StreamRightDockConfig {
     public static final String FN_MIC = "mic";
     public static final String FN_MOUSE_MODE = "mouse_mode";
     public static final String FN_GAME_LOOK = "game_look";
+    public static final String FN_ZOOM_LOCK = "zoom_lock";
     public static final String FN_VIRTUAL_WASD = "virtual_wasd";
     public static final String FN_EDIT_CONTROLS = "edit_controls";
     public static final String FN_MENU = "menu";
@@ -203,6 +204,7 @@ public final class StreamRightDockConfig {
             new FunctionSpec(FN_MIC, "mic", "远端麦克风", "Remote microphone", "开启或停止麦克风", "Toggle microphone"),
             new FunctionSpec(FN_MOUSE_MODE, "mouse", "触控模式", "Touch mode", "切换触控板/直触", "Toggle trackpad/direct"),
             new FunctionSpec(FN_GAME_LOOK, "camera_look", "游戏视角", "Game camera", "滑动旋转3D视角", "Drag to turn 3D camera"),
+            new FunctionSpec(FN_ZOOM_LOCK, "lock", "缩放锁定", "Zoom lock", "开启后禁止双指缩放画面", "Block pinch-to-zoom"),
             new FunctionSpec(FN_VIRTUAL_WASD, "gamepad", "虚拟按键", "Virtual WASD", "开关WASD轮盘与按键", "Toggle WASD overlay"),
             new FunctionSpec(FN_EDIT_CONTROLS, "edit_layout", "布局编辑", "Edit controls", "拖动缩放虚拟按键", "Drag & resize controls"),
             new FunctionSpec(FN_MENU, "menu", "串流菜单", "Stream menu", "打开左侧菜单", "Open stream menu"),

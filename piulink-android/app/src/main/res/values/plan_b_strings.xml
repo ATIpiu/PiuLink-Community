@@ -39,6 +39,8 @@
     <string name="stream_toast_warnings_off">Network alerts · Off</string>
     <string name="stream_toast_vkeys_on">Virtual keys · On</string>
     <string name="stream_toast_vkeys_off">Virtual keys · Off</string>
+    <string name="stream_toast_zoom_lock_on">Zoom lock · On</string>
+    <string name="stream_toast_zoom_lock_off">Zoom lock · Off</string>
     <string name="stream_toast_pip_on">Auto PiP · On</string>
     <string name="stream_toast_pip_off">Auto PiP · Off</string>
     <string name="stream_toast_mic_on">Microphone · Active</string>

@@ -365,6 +365,7 @@ PerformanceOverlayView performanceOverlayView;
     private TextView gameLookMenuButton;
     com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
     boolean gameLookMode;
+    boolean zoomLocked;
     private int gameLookPointerId = MotionEvent.INVALID_POINTER_ID;
     private float gameLookLastX;
     private float gameLookLastY;
@@ -3575,6 +3576,10 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private void applyVideoModeOnUi(int width, int height, int fps) {
+        applyVideoModeOnUi(width, height, fps, lastCaptureWidth, lastCaptureHeight);
+    }
+
+    private void applyVideoModeOnUi(int width, int height, int fps, int captureWidth, int captureHeight) {
         if (isFinishing() || isDestroyed() || width <= 0 || height <= 0) return;
         if (prefConfig.width != width || prefConfig.height != height) {
             boolean orientationChanged = PreferenceConfiguration.usePortraitStream(prefConfig.width, prefConfig.height, television)
@@ -3590,7 +3595,7 @@ PerformanceOverlayView performanceOverlayView;
         }
         int effectiveFps = fps > 0 ? fps : prefConfig.fps;
         if (prefConfig.fps != effectiveFps) applyLiveFrameRate(effectiveFps);
-        onLiveCaptureChanged(lastCaptureWidth, lastCaptureHeight);
+        onLiveCaptureChanged(captureWidth, captureHeight);
         updateAutoBitrateForVideoMode(width, height, effectiveFps);
         scheduleInviteBitrateRestore();
     }
@@ -4321,6 +4326,14 @@ PerformanceOverlayView performanceOverlayView;
         showStreamToast(getString(enabled ? R.string.stream_toast_game_look_on : R.string.stream_toast_game_look_off));
         refreshRightDock();
         updateStreamMenuSettingStates();
+    }
+
+    void setZoomLocked(boolean enabled) {
+        if (this.zoomLocked == enabled) return;
+        this.zoomLocked = enabled;
+        viewport.setZoomLocked(enabled);
+        showStreamToast(getString(enabled ? R.string.stream_toast_zoom_lock_on : R.string.stream_toast_zoom_lock_off));
+        refreshRightDock();
     }
 
     private boolean handleGameLookTouch(MotionEvent event) {
@@ -6038,7 +6051,9 @@ PerformanceOverlayView performanceOverlayView;
             public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
                 getIntent().putExtra(EXTRA_SUPER_SCREEN, superScreen);
                 if (width > 0 && height > 0) {
-                    applyVideoModeOnUi(width, height, fps);
+                    // A Super Screen switch does not emit a separate captureChanged call;
+                    // refresh touch/cursor mapping with the confirmed new capture size.
+                    applyVideoModeOnUi(width, height, fps, width, height);
                     showStreamToast(getString(R.string.stream_toast_display_applied, width, height));
                 }
                 if (fps > 0) {
