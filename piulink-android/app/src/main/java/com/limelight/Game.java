@@ -340,6 +340,13 @@ PerformanceOverlayView performanceOverlayView;
     private static final float GAME_LOOK_SENSITIVITY = 1.6f;
     private TextView performanceMenuButton;
     private com.limelight.piulink.StreamHudSegmentedPicker hudSegmentedPicker;
+    private GameStreamBentoUiHelper.BentoFeatureTile hostScreenOffTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile lockOnDisconnectTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile localCursorTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile gameLookTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile pipTile;
+    private final TextView[] codecPills = new TextView[4];
+    private TextView codecTagView;
     private TextView pipMenuButton;
     private TextView backgroundDurationMenuButton;
     boolean streamMenuOpen;
@@ -2633,23 +2640,30 @@ PerformanceOverlayView performanceOverlayView;
 
     private void setupBottomShortcuts(LinearLayout keyboardCard) {
         SharedPreferences prefs = layoutPrefs;
-        android.widget.Switch toggle = addStreamBentoSwitch(keyboardCard, R.string.drawer_shortcuts, StreamLayout.barEnabled(prefs));
-        boolean twoRows = prefs.getBoolean(StreamLayout.TWO_ROWS, false);
+        SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
         usePcKeyboard = prefs.getBoolean(StreamLayout.PC, false);
-        android.widget.Switch keyboard = addStreamBentoSwitch(keyboardCard, R.string.use_pc_keyboard, usePcKeyboard);
-        keyboard.setOnCheckedChangeListener((button, enabled) -> {
-            usePcKeyboard = enabled;
-            prefs.edit().putBoolean(StreamLayout.PC, enabled).apply();
-        });
         bottomShortcutBar = findViewById(R.id.bottomShortcutBar);
         bottomShortcutBar.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (bottom - top != oldBottom - oldTop) updateBottomShortcuts();
         });
         bottomShortcutCollapsed = StreamLayout.barCollapsed(prefs);
         rebuildBottomShortcuts();
-        bottomShortcutsEnabled = toggle.isChecked();
+        bottomShortcutsEnabled = StreamLayout.barEnabled(prefs);
         updateBottomShortcuts();
-        toggle.setOnCheckedChangeListener((button, enabled) -> {
+
+        final GameStreamBentoUiHelper.BentoToggleChip[] kbChips = new GameStreamBentoUiHelper.BentoToggleChip[3];
+        kbChips[0] = new GameStreamBentoUiHelper.BentoToggleChip(
+                this, "⌨ 自动键盘", prefConfig.autoTextKeyboard, v -> {
+            boolean enabled = !kbChips[0].isActive();
+            kbChips[0].setActive(enabled);
+            prefConfig.autoTextKeyboard = enabled;
+            settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
+            showStreamToast(enabled ? "点文本框自动弹键盘 · 已开启" : "点文本框自动弹键盘 · 已关闭");
+        });
+        kbChips[1] = new GameStreamBentoUiHelper.BentoToggleChip(
+                this, "▤ 底部栏", bottomShortcutsEnabled, v -> {
+            boolean enabled = !kbChips[1].isActive();
+            kbChips[1].setActive(enabled);
             prefs.edit().putBoolean(StreamLayout.BAR, enabled).apply();
             bottomShortcutsEnabled = enabled;
             if (enabled) {
@@ -2657,7 +2671,17 @@ PerformanceOverlayView performanceOverlayView;
                 prefs.edit().putBoolean(StreamLayout.BAR_COLLAPSED, false).apply();
             }
             updateBottomShortcuts();
+            showStreamToast(enabled ? "底部快捷键栏 · 已显示" : "底部快捷键栏 · 已隐藏");
         });
+        kbChips[2] = new GameStreamBentoUiHelper.BentoToggleChip(
+                this, "⌨ PC键盘", usePcKeyboard, v -> {
+            boolean enabled = !kbChips[2].isActive();
+            kbChips[2].setActive(enabled);
+            usePcKeyboard = enabled;
+            prefs.edit().putBoolean(StreamLayout.PC, enabled).apply();
+            showStreamToast(enabled ? "已切换内置 PC 键盘" : "已切换系统输入法");
+        });
+        GameStreamBentoUiHelper.addChipRow(this, keyboardCard, "快捷开关", null, kbChips);
     }
 
     private boolean bottomShortcutCollapsed;
@@ -4525,34 +4549,56 @@ PerformanceOverlayView performanceOverlayView;
 
         LinearLayout screen = streamMenuPage(StreamMenuTab.SCREEN);
         streamDisplayContent = findViewById(R.id.streamMenuDisplayContent);
+        addCodecPickerCard(screen);
+        hostScreenOffTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this,
+                "隐私屏",
+                "熄灭主机屏幕",
+                hostScreenOffEnabled,
+                false,
+                com.limelight.piulink.StreamHelpPopover.PRIVACY_SCREEN,
+                v -> setHostScreenOffEnabled(!hostScreenOffEnabled));
+        hostScreenOffMenuButton = null;
+        GameStreamBentoUiHelper.addFeatureTilePair(this, screen, hostScreenOffTile, null, 0, 0, 6);
+
         LinearLayout screenOptionsCard = createStreamBentoSection(screen, R.string.stream_section_display_options);
         if (!television) {
             orientationMenuButton = addStreamBentoRow(screenOptionsCard, R.drawable.ic_computer,
                     R.string.stream_orientation_title, true, view -> showOrientationPickerDialog());
             refreshOrientationMenuLabel();
-            android.widget.Switch autoDimSwitch = addStreamBentoSwitch(screenOptionsCard, R.string.stream_handle_auto_dim, StreamLayout.handleAutoDim(layoutPrefs));
-            autoDimSwitch.setOnCheckedChangeListener((btn, enabled) -> {
-                layoutPrefs.edit().putBoolean(StreamLayout.HANDLE_AUTO_DIM, enabled).apply();
+
+            final GameStreamBentoUiHelper.BentoToggleChip[] overlayChips = new GameStreamBentoUiHelper.BentoToggleChip[3];
+            overlayChips[0] = new GameStreamBentoUiHelper.BentoToggleChip(
+                    this, "◐ 自动变暗", StreamLayout.handleAutoDim(layoutPrefs), v -> {
+                boolean next = !overlayChips[0].isActive();
+                overlayChips[0].setActive(next);
+                layoutPrefs.edit().putBoolean(StreamLayout.HANDLE_AUTO_DIM, next).apply();
                 scheduleEdgeHandleIdleDim();
+                showStreamToast(next ? "闲置自动变暗 · 已开启" : "闲置自动变暗 · 已关闭");
             });
-            android.widget.Switch hideLeftSwitch = addStreamBentoSwitch(screenOptionsCard, R.string.stream_hide_left_handle, StreamLayout.leftHandleHidden(layoutPrefs));
-            hideLeftSwitch.setOnCheckedChangeListener((btn, hidden) -> {
+            overlayChips[1] = new GameStreamBentoUiHelper.BentoToggleChip(
+                    this, "◉ 左悬浮球", !StreamLayout.leftHandleHidden(layoutPrefs), v -> {
+                boolean visible = !overlayChips[1].isActive();
+                overlayChips[1].setActive(visible);
+                boolean hidden = !visible;
                 layoutPrefs.edit().putBoolean(StreamLayout.LEFT_HANDLE_HIDDEN, hidden).apply();
                 if (!streamMenuOpen && streamMenuHandle != null) {
                     streamMenuHandle.setVisibility(hidden ? View.GONE : View.VISIBLE);
                 }
                 if (hidden) showStreamToast("左侧悬浮球已隐藏，按返回键可随时打开菜单");
+                else showStreamToast("左侧悬浮球 · 已显示");
             });
-            android.widget.Switch hideRightSwitch = addStreamBentoSwitch(screenOptionsCard, R.string.stream_hide_right_dock, !StreamLayout.rightDockEnabled(layoutPrefs));
-            hideRightSwitch.setOnCheckedChangeListener((btn, hidden) -> {
-                layoutPrefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, !hidden).apply();
+            overlayChips[2] = new GameStreamBentoUiHelper.BentoToggleChip(
+                    this, "▤ 右快捷栏", StreamLayout.rightDockEnabled(layoutPrefs), v -> {
+                boolean visible = !overlayChips[2].isActive();
+                overlayChips[2].setActive(visible);
+                layoutPrefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, visible).apply();
                 restoreShortcutRailVisibility();
+                showStreamToast(visible ? "右侧快捷栏 · 已显示" : "右侧快捷栏 · 已隐藏");
             });
+            GameStreamBentoUiHelper.addChipRow(this, screenOptionsCard, "界面浮层",
+                    com.limelight.piulink.StreamHelpPopover.OVERLAY_UI, overlayChips);
         }
-        hostScreenOffMenuButton = addStreamBentoSwitch(screenOptionsCard, R.string.stream_host_screen_off, hostScreenOffEnabled);
-        hostScreenOffMenuButton.setOnClickListener(v -> setHostScreenOffEnabled(!hostScreenOffEnabled));
-        lockOnDisconnectMenuButton = addStreamBentoSwitch(screenOptionsCard, R.string.stream_lock_on_disconnect, lockOnDisconnectEnabled);
-        lockOnDisconnectMenuButton.setOnClickListener(v -> setLockOnDisconnectEnabled(!lockOnDisconnectEnabled));
         if (television) {
             TextView display = addStreamBentoRow(screenOptionsCard, R.drawable.ic_computer, R.string.quick_switch_screen,
                     true, view -> revealStreamMonitors());
@@ -4574,24 +4620,39 @@ PerformanceOverlayView performanceOverlayView;
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Left Bento Column: Pointer & Touch (with direct 1-tap Trackpad / Direct Touch segmented pill)
-        streamPointerBentoCard = createStreamBentoSection(streamInputLeftCol, R.string.stream_section_pointer_touch);
+        streamPointerBentoCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, streamInputLeftCol, R.string.stream_section_pointer_touch,
+                com.limelight.piulink.StreamHelpPopover.TOUCH_MODE);
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
             addTouchModeSegmentedRow(streamPointerBentoCard);
+        }
+        localCursorTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "本地光标", "低延迟跟手指针", prefConfig.localCursor, true,
+                com.limelight.piulink.StreamHelpPopover.LOCAL_CURSOR,
+                v -> setLocalCursorEnabled(!prefConfig.localCursor));
+        localCursorMenuButton = null;
+        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
+            gameLookTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                    this, "3D 视角", "相对锁鼠转视角", gameLookMode, true,
+                    com.limelight.piulink.StreamHelpPopover.GAME_LOOK,
+                    v -> setGameLookMode(!gameLookMode));
+            gameLookMenuButton = null;
+            GameStreamBentoUiHelper.addFeatureTilePair(this, streamPointerBentoCard,
+                    localCursorTile, gameLookTile, 12, 2, 8);
             addStreamBentoRow(streamPointerBentoCard, R.drawable.ic_settings_touch,
                     R.string.stream_gesture_guide_title, true,
                     view -> com.limelight.piulink.StreamGesturesGuideDialog.show(this, prefConfig.touchscreenTrackpad));
             touchpadSpeedMenuButton = addStreamBentoRow(streamPointerBentoCard, R.drawable.ic_stream_cursor,
                     R.string.touchpad_pointer_speed, true, view -> showTouchpadSpeedDialog());
-        }
-        localCursorMenuButton = addStreamBentoSwitch(streamPointerBentoCard, R.string.title_checkbox_local_cursor, prefConfig.localCursor);
-        localCursorMenuButton.setOnClickListener(v -> setLocalCursorEnabled(!prefConfig.localCursor));
-        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
-            gameLookMenuButton = addStreamBentoSwitch(streamPointerBentoCard, R.string.stream_tool_game_look, gameLookMode);
-            gameLookMenuButton.setOnClickListener(v -> setGameLookMode(!gameLookMode));
             refreshTouchModeLabel();
+        } else {
+            GameStreamBentoUiHelper.addFeatureTilePair(this, streamPointerBentoCard,
+                    localCursorTile, null, 12, 8, 8);
         }
         if (UiHelper.isTouchscreenClient(this)) {
-            LinearLayout oscCard = createStreamBentoSection(streamInputLeftCol, R.string.stream_section_osc_gamepad);
+            LinearLayout oscCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                    this, streamInputLeftCol, R.string.stream_section_osc_gamepad,
+                    com.limelight.piulink.StreamHelpPopover.GAMEPAD);
             android.widget.Switch oscSwitch = addStreamBentoSwitch(oscCard, R.string.stream_section_osc_gamepad,
                     prefConfig.onscreenController && virtualController != null);
             oscSwitch.setOnCheckedChangeListener((button, enabled) -> setVirtualGamepadEnabled(enabled));
@@ -4617,7 +4678,12 @@ PerformanceOverlayView performanceOverlayView;
         }
 
         // Right Bento Column Top: Keyboard, Tools & Shortcuts merged into one clean card
-        LinearLayout keyboardCard = createStreamBentoSection(streamInputRightCol, R.string.stream_section_keyboard);
+        LinearLayout keyboardCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, streamInputRightCol, R.string.stream_section_keyboard,
+                com.limelight.piulink.StreamHelpPopover.AUTO_KEYBOARD);
+        if (usesBottomShortcuts()) {
+            setupBottomShortcuts(keyboardCard);
+        }
         addInputQuickActionPair(keyboardCard);
         addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.stream_send_ctrl_alt_del,
                 false, view -> sendCtrlAltDel());
@@ -4633,15 +4699,6 @@ PerformanceOverlayView performanceOverlayView;
                     showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
                 }
             });
-        }
-        if (usesBottomShortcuts()) {
-            SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
-            addStreamBentoSwitch(keyboardCard, R.string.auto_input_title, prefConfig.autoTextKeyboard)
-                    .setOnCheckedChangeListener((button, enabled) -> {
-                        prefConfig.autoTextKeyboard = enabled;
-                        settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
-                    });
-            setupBottomShortcuts(keyboardCard);
         }
 
         micBadge = findViewById(R.id.remoteMicBadge);
@@ -4662,7 +4719,9 @@ PerformanceOverlayView performanceOverlayView;
             showStreamMenu();
         });
         // Right Bento Column Bottom: Voice Input (with status detail neatly inside the card)
-        LinearLayout voiceCard = createStreamBentoSection(streamInputRightCol, R.string.stream_section_voice);
+        LinearLayout voiceCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, streamInputRightCol, R.string.stream_section_voice,
+                com.limelight.piulink.StreamHelpPopover.MIC);
         micButton = addStreamBentoSwitch(voiceCard, R.string.stream_mic_toggle, remoteMic != null);
         micButton.setOnClickListener(v -> { clickMicrophone(); updateMicControls(); });
         input.removeView(micDetail);
@@ -4680,23 +4739,56 @@ PerformanceOverlayView performanceOverlayView;
         hudSegmentedPicker = new com.limelight.piulink.StreamHudSegmentedPicker(
                 this, networkCard, hudMode, this::setHudMode);
         performanceMenuButton = null;
-        android.widget.Switch warnings = addStreamBentoSwitch(networkCard, R.string.stream_network_warnings, !prefConfig.disableWarnings);
-        warnings.setOnCheckedChangeListener((button, enabled) -> {
-            prefConfig.disableWarnings = !enabled;
-            layoutPrefs.edit().putBoolean("checkbox_disable_warnings", !enabled).apply();
-            updateConnectionWarning();
-            showStreamToast(getString(enabled ? R.string.stream_toast_warnings_on : R.string.stream_toast_warnings_off));
-        });
         String peer = getIntent().getStringExtra(EXTRA_HOST);
         if (NetHelper.isActiveNetworkVpn(this) && com.limelight.computers.DirectInviteTunnel.isEndpoint(peer)) {
             addStreamBentoRow(networkCard, R.drawable.ic_private_network, R.string.invite_vpn_choice_title, true,
                     v -> com.limelight.piulink.InviteVpnChoice.chooseInStream(this, () ->
                             Toast.makeText(this, R.string.invite_vpn_next_session, Toast.LENGTH_LONG).show()));
         }
-        LinearLayout bitrateCard = createStreamBentoSection(connection, R.string.stream_section_bitrate);
+
+        // 2-column Bento Feature Tiles: 弱网提醒 + 丢包保画质
+        final GameStreamBentoUiHelper.BentoFeatureTile[] connTiles = new GameStreamBentoUiHelper.BentoFeatureTile[2];
+        connTiles[0] = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "弱网提醒", "高丢包时横幅提示", !prefConfig.disableWarnings, false,
+                com.limelight.piulink.StreamHelpPopover.NET_WARN, v -> {
+            boolean enabled = !connTiles[0].isActive();
+            connTiles[0].setActive(enabled);
+            prefConfig.disableWarnings = !enabled;
+            layoutPrefs.edit().putBoolean("checkbox_disable_warnings", !enabled).apply();
+            updateConnectionWarning();
+            showStreamToast(getString(enabled ? R.string.stream_toast_warnings_on : R.string.stream_toast_warnings_off));
+        });
+        boolean holdQuality = "quality".equals(prefConfig.autoBitrateMode);
+        connTiles[1] = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "丢包保画质", "避免文字突然发糊", holdQuality, false,
+                com.limelight.piulink.StreamHelpPopover.HOLD_QUALITY, v -> {
+            boolean enabled = !connTiles[1].isActive();
+            connTiles[1].setActive(enabled);
+            String mode = enabled ? "quality" : "balanced";
+            prefConfig.autoBitrateMode = mode;
+            PreferenceConfiguration.setAutomaticBitrateMode(this, mode);
+            showStreamToast(enabled ? "丢包优先保画质 · 已开启" : "已切回均衡码率策略");
+        });
+        GameStreamBentoUiHelper.addFeatureTilePair(this, connection, connTiles[0], connTiles[1], 0, 0, 10);
+
+        LinearLayout bitrateCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, connection, R.string.stream_section_bitrate,
+                com.limelight.piulink.StreamHelpPopover.BITRATE);
         setupAdvancedStreamSettings(bitrateCard);
 
         LinearLayout session = streamMenuPage(StreamMenuTab.SESSION);
+        pipTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "自动画中画", "切后台自动缩成小窗", prefConfig.enablePip, false,
+                com.limelight.piulink.StreamHelpPopover.PIP,
+                v -> setPipEnabled(!prefConfig.enablePip));
+        pipMenuButton = null;
+        lockOnDisconnectTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "断连锁主机", "退出时自动 Win+L", lockOnDisconnectEnabled, false,
+                com.limelight.piulink.StreamHelpPopover.LOCK_DISCONNECT,
+                v -> setLockOnDisconnectEnabled(!lockOnDisconnectEnabled));
+        lockOnDisconnectMenuButton = null;
+        GameStreamBentoUiHelper.addFeatureTilePair(this, session, pipTile, lockOnDisconnectTile, 0, 4, 10);
+
         LinearLayout sessionCard = createStreamBentoSection(session, R.string.stream_section_session_pip);
         if (!television) {
             addStreamBentoRow(sessionCard, R.drawable.ic_computer, R.string.stream_file_transfer_title, true, view -> {
@@ -4704,10 +4796,11 @@ PerformanceOverlayView performanceOverlayView;
                 openInStreamFileTransfer();
             });
         }
-        pipMenuButton = addStreamBentoRow(sessionCard, R.drawable.ic_stream_pip, R.string.menu_auto_pip, false, view ->
-                setPipEnabled(!prefConfig.enablePip));
-        backgroundDurationMenuButton = addStreamBentoRow(sessionCard, R.drawable.ic_stream_clock,
-                R.string.background_stream_duration, true, view -> showBackgroundDurationDialog());
+        backgroundDurationMenuButton = GameStreamBentoUiHelper.addRowWithHelp(
+                this, sessionCard, R.drawable.ic_stream_clock,
+                R.string.background_stream_duration, true,
+                com.limelight.piulink.StreamHelpPopover.BG_KEEP,
+                view -> showBackgroundDurationDialog());
         addStreamBentoRow(sessionCard, R.drawable.ic_stream_minimize, R.string.menu_enter_pip, true, view -> {
             setStreamMenuOpen(false, false);
             enterBackgroundFromMenu();
@@ -4720,9 +4813,9 @@ PerformanceOverlayView performanceOverlayView;
         streamMenuExit = addStreamFooterExitPill(findViewById(R.id.streamMenuFooter), exitListener);
         if (streamMenuCompactExit != null) {
             android.graphics.drawable.GradientDrawable exitBg = new android.graphics.drawable.GradientDrawable();
-            exitBg.setColor(0x28FF5A5F);
+            exitBg.setColor(0x2ECF5F55);
             exitBg.setCornerRadius(dpToPixels(999));
-            exitBg.setStroke(Math.max(1, dpToPixels(1)), 0x55FF5A5F);
+            exitBg.setStroke(Math.max(1, dpToPixels(1)), 0x5CF87171);
             streamMenuCompactExit.setBackground(exitBg);
             streamMenuCompactExit.setOnClickListener(exitListener);
         }
@@ -4985,20 +5078,138 @@ PerformanceOverlayView performanceOverlayView;
         }, "in-stream-file-upload").start();
     }
 
+    private void addCodecPickerCard(LinearLayout parent) {
+        float density = getResources().getDisplayMetrics().density;
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundResource(R.drawable.bg_stream_bento_card);
+        card.setPadding(dpToPixels(12), dpToPixels(10), dpToPixels(12), dpToPixels(10));
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        headerRow.setPadding(dpToPixels(2), 0, dpToPixels(2), dpToPixels(7));
+
+        TextView label = new TextView(this);
+        label.setText("解码方式");
+        label.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
+        label.setTextSize(12f);
+        label.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        headerRow.addView(label, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView helpBadge = com.limelight.piulink.StreamHelpPopover.createBadge(
+                this, com.limelight.piulink.StreamHelpPopover.CODEC);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dpToPixels(18), dpToPixels(18));
+        badgeLp.setMarginStart(dpToPixels(6));
+        headerRow.addView(helpBadge, badgeLp);
+
+        View spacer = new View(this);
+        headerRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        codecTagView = new TextView(this);
+        codecTagView.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_ok));
+        codecTagView.setTextSize(11f);
+        codecTagView.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        headerRow.addView(codecTagView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        card.addView(headerRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setPadding(dpToPixels(3), dpToPixels(3), dpToPixels(3), dpToPixels(3));
+        track.setBackground(GameStreamBentoUiHelper.createInsetTrackDrawable(density, 11f));
+
+        final String[] labels = {"自动", "AV1", "HEVC", "H.264"};
+        final String[] prefValues = {"auto", "forceav1", "forceh265", "neverh265"};
+        final PreferenceConfiguration.FormatOption[] options = {
+                PreferenceConfiguration.FormatOption.AUTO,
+                PreferenceConfiguration.FormatOption.FORCE_AV1,
+                PreferenceConfiguration.FormatOption.FORCE_HEVC,
+                PreferenceConfiguration.FormatOption.FORCE_H264
+        };
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            TextView pill = new TextView(this);
+            pill.setText(labels[i]);
+            pill.setTextSize(12f);
+            pill.setSingleLine(true);
+            pill.setGravity(android.view.Gravity.CENTER);
+            pill.setClickable(true);
+            pill.setFocusable(true);
+            pill.setFocusableInTouchMode(false);
+            com.limelight.utils.FluidMotion.installPressSpring(pill, 0.96f);
+            pill.setOnClickListener(v -> {
+                prefConfig.videoFormat = options[idx];
+                android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                        .edit()
+                        .putString("video_format", prefValues[idx])
+                        .apply();
+                syncCodecPickerSelection();
+                showStreamToast("解码方式已设为 " + labels[idx] + "，下次重连生效");
+            });
+            codecPills[i] = pill;
+            track.addView(pill, new LinearLayout.LayoutParams(0, dpToPixels(30), 1f));
+        }
+
+        card.addView(track, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.bottomMargin = dpToPixels(10);
+        parent.addView(card, cardLp);
+        syncCodecPickerSelection();
+    }
+
+    private void syncCodecPickerSelection() {
+        float density = getResources().getDisplayMetrics().density;
+        int selectedIdx = 0;
+        if (prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_AV1) selectedIdx = 1;
+        else if (prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_HEVC) selectedIdx = 2;
+        else if (prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_H264) selectedIdx = 3;
+
+        int muted = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
+        for (int i = 0; i < codecPills.length; i++) {
+            TextView pill = codecPills[i];
+            if (pill == null) continue;
+            boolean active = (i == selectedIdx);
+            pill.setSelected(active);
+            if (active) {
+                pill.setTextColor(0xFF0D2024);
+                pill.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD));
+                pill.setBackground(GameStreamBentoUiHelper.createGlacierPillDrawable(density, 8f));
+            } else {
+                pill.setTextColor(muted);
+                pill.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+                pill.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            }
+        }
+        if (codecTagView != null) {
+            String[] tags = {"自动优选 · 硬解", "AV1 · 硬件解码", "HEVC · 硬件解码", "H.264 · 硬件解码"};
+            codecTagView.setText(tags[selectedIdx]);
+        }
+    }
+
     private void updateQuickTileVisual(TextView tile, boolean active) {
         if (tile == null) return;
         tile.setSelected(active);
-        tile.setTextColor(active ? android.graphics.Color.WHITE
+        tile.setTextColor(active ? 0xFFAEE3EC
                 : ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
         android.graphics.drawable.Drawable[] drawables = tile.getCompoundDrawablesRelative();
         if (drawables.length > 1 && drawables[1] != null) {
-            drawables[1].mutate().setTint(active ? android.graphics.Color.WHITE
+            drawables[1].mutate().setTint(active ? 0xFFAEE3EC
                     : ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
         }
     }
 
     private void updateStreamQuickTiles() {
-        updateQuickTileVisual(streamQuickPerfTile, prefConfig.enablePerfOverlay);
+        if (streamQuickPerfTile != null) {
+            streamQuickPerfTile.setText(hudMode == 2 ? "HUD·详" : hudMode == 1 ? "HUD·简" : "HUD·关");
+            updateQuickTileVisual(streamQuickPerfTile, hudMode > 0);
+        }
         if (streamQuickTouchTile != null) {
             boolean trackpad = prefConfig.touchscreenTrackpad;
             streamQuickTouchTile.setText(trackpad
@@ -5010,11 +5221,7 @@ PerformanceOverlayView performanceOverlayView;
 
     private void setupStreamMenuTabs(LinearLayout tabs) {
         float density = getResources().getDisplayMetrics().density;
-        android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
-        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_bento_card));
-        track.setCornerRadius(12f * density);
-        track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_bento_rim));
-        tabs.setBackground(track);
+        tabs.setBackground(GameStreamBentoUiHelper.createInsetTrackDrawable(density, 12f));
         int pad = dpToPixels(3);
         tabs.setPadding(pad, pad, pad, pad);
         for (StreamMenuTab tab : StreamMenuTab.values()) {
@@ -5064,18 +5271,16 @@ PerformanceOverlayView performanceOverlayView;
         boolean changed = selected != selectedStreamTab;
         selectedStreamTab = selected;
         float density = getResources().getDisplayMetrics().density;
-        int activeFill = 0xFF3261E7;
         int mutedColor = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             boolean active = tab == selected;
             TextView button = streamTabButtons[tab.ordinal()];
             button.setSelected(active);
-            button.setTextColor(active ? android.graphics.Color.WHITE : mutedColor);
+            button.setTextColor(active ? 0xFF0D2024 : mutedColor);
+            button.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                    active ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL));
             if (active) {
-                android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
-                pill.setColor(activeFill);
-                pill.setCornerRadius(9f * density);
-                button.setBackground(pill);
+                button.setBackground(GameStreamBentoUiHelper.createGlacierPillDrawable(density, 9f));
             } else {
                 button.setBackgroundColor(android.graphics.Color.TRANSPARENT);
             }
@@ -5141,11 +5346,7 @@ PerformanceOverlayView performanceOverlayView;
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.HORIZONTAL);
         container.setPadding(dpToPixels(3), dpToPixels(3), dpToPixels(3), dpToPixels(3));
-        android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
-        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_quick_tile));
-        track.setCornerRadius(11f * density);
-        track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_bento_rim));
-        container.setBackground(track);
+        container.setBackground(GameStreamBentoUiHelper.createInsetTrackDrawable(density, 11f));
 
         touchModeTrackpadPill = createSegmentPill(R.string.stream_touch_trackpad, v -> setTouchMode(true));
         touchModeDirectPill = createSegmentPill(R.string.stream_touch_direct, v -> setTouchMode(false));
@@ -5154,7 +5355,7 @@ PerformanceOverlayView performanceOverlayView;
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(8));
+        lp.setMargins(dpToPixels(12), dpToPixels(10), dpToPixels(12), dpToPixels(8));
         card.addView(container, lp);
     }
 
@@ -5253,19 +5454,17 @@ PerformanceOverlayView performanceOverlayView;
     private void refreshTouchModeLabel() {
         boolean trackpad = prefConfig.touchscreenTrackpad;
         float density = getResources().getDisplayMetrics().density;
-        int activeFill = 0xFF3261E7;
         int muted = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
         if (touchModeTrackpadPill != null && touchModeDirectPill != null) {
             TextView[] pills = {touchModeTrackpadPill, touchModeDirectPill};
             boolean[] states = {trackpad, !trackpad};
             for (int i = 0; i < 2; i++) {
                 pills[i].setSelected(states[i]);
-                pills[i].setTextColor(states[i] ? android.graphics.Color.WHITE : muted);
+                pills[i].setTextColor(states[i] ? 0xFF0D2024 : muted);
+                pills[i].setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                        states[i] ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL));
                 if (states[i]) {
-                    android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-                    bg.setColor(activeFill);
-                    bg.setCornerRadius(8f * density);
-                    pills[i].setBackground(bg);
+                    pills[i].setBackground(GameStreamBentoUiHelper.createGlacierPillDrawable(density, 8f));
                 } else {
                     pills[i].setBackgroundColor(android.graphics.Color.TRANSPARENT);
                 }
@@ -5705,19 +5904,27 @@ private String hudModeKey(int mode) {
     }
 
     void updateStreamMenuSettingStates() {
-        if (hostScreenOffMenuButton instanceof android.widget.Switch)
+        if (hostScreenOffTile != null) {
+            hostScreenOffTile.setActive(hostScreenOffEnabled);
+        } else if (hostScreenOffMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)hostScreenOffMenuButton).setChecked(hostScreenOffEnabled);
         else updateBooleanMenuButton(hostScreenOffMenuButton,
                 R.string.stream_host_screen_off, hostScreenOffEnabled);
-        if (lockOnDisconnectMenuButton instanceof android.widget.Switch)
+        if (lockOnDisconnectTile != null) {
+            lockOnDisconnectTile.setActive(lockOnDisconnectEnabled);
+        } else if (lockOnDisconnectMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)lockOnDisconnectMenuButton).setChecked(lockOnDisconnectEnabled);
         else updateBooleanMenuButton(lockOnDisconnectMenuButton,
                 R.string.stream_lock_on_disconnect, lockOnDisconnectEnabled);
-        if (localCursorMenuButton instanceof android.widget.Switch)
+        if (localCursorTile != null) {
+            localCursorTile.setActive(prefConfig.localCursor);
+        } else if (localCursorMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)localCursorMenuButton).setChecked(prefConfig.localCursor);
         else updateBooleanMenuButton(localCursorMenuButton,
                 R.string.title_checkbox_local_cursor, prefConfig.localCursor);
-        if (gameLookMenuButton instanceof android.widget.Switch)
+        if (gameLookTile != null) {
+            gameLookTile.setActive(gameLookMode);
+        } else if (gameLookMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)gameLookMenuButton).setChecked(gameLookMode);
         else updateBooleanMenuButton(gameLookMenuButton,
                 R.string.stream_tool_game_look, gameLookMode);
@@ -5735,8 +5942,12 @@ private String hudModeKey(int mode) {
             performanceMenuButton.setText(perfLabel);
             performanceMenuButton.setContentDescription(perfLabel);
         }
-        updateBooleanMenuButton(pipMenuButton,
-                R.string.menu_auto_pip, prefConfig.enablePip);
+        if (pipTile != null) {
+            pipTile.setActive(prefConfig.enablePip);
+        } else {
+            updateBooleanMenuButton(pipMenuButton,
+                    R.string.menu_auto_pip, prefConfig.enablePip);
+        }
         updateStreamQuickTiles();
         if (backgroundDurationMenuButton != null) {
             SharedPreferences preferences = android.preference.PreferenceManager

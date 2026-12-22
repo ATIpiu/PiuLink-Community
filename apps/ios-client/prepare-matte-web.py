@@ -231,20 +231,36 @@ function openModal(kind) {''', 1)
       <div class="p-modal-body p-flat-settings-body">
         ${activeTab === 'video' ? `
         <div class="p-flat-card">
-          <div class="p-flat-card-label">分辨率 · ${curRes === 'auto' ? '原生无损对齐' : esc(curRes)}</div>
-          ${pillRow([['auto','跟随主机'],['1920x1080','1080p'],['2560x1440','2K'],['3840x2160','4K'],['__custom__','自定义']], isCustomRes ? '__custom__' : curRes, 'setIosResolution')}
-          <div id="ios-custom-res-row" class="p-custom-res-row" style="display:${isCustomRes?'flex':'none'};">
+          <div style="display:grid;grid-template-columns:1.25fr 0.85fr;gap:8px;">
+            <div style="padding:8px 10px;border-radius:11px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.10);">
+              <div style="font-size:11px;opacity:.68;margin-bottom:4px;">分辨率</div>
+              <select aria-label="分辨率" style="width:100%;background:transparent;border:0;color:inherit;font-size:13px;font-weight:600;outline:none;" onchange="setIosResolution(this.value)">
+                <option value="auto" ${(!isCustomRes && curRes==='auto')?'selected':''}>跟随主机</option>
+                <option value="1920x1080" ${(!isCustomRes && curRes==='1920x1080')?'selected':''}>1080p</option>
+                <option value="2560x1440" ${(!isCustomRes && curRes==='2560x1440')?'selected':''}>2K (1440p)</option>
+                <option value="3840x2160" ${(!isCustomRes && curRes==='3840x2160')?'selected':''}>4K (2160p)</option>
+                <option value="__custom__" ${isCustomRes?'selected':''}>${isCustomRes ? esc(curRes) : '自定义...'}</option>
+              </select>
+            </div>
+            <div style="padding:8px 10px;border-radius:11px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.10);">
+              <div style="font-size:11px;opacity:.68;margin-bottom:4px;">${maxFps >= 120 ? '帧率 · ProMotion' : '帧率'}</div>
+              <select aria-label="目标帧率" style="width:100%;background:transparent;border:0;color:inherit;font-size:13px;font-weight:600;outline:none;" onchange="setIosFps(this.value)">
+                <option value="30" ${(!isCustomFps && curFps==='30')?'selected':''}>30 FPS</option>
+                <option value="60" ${(!isCustomFps && curFps==='60')?'selected':''}>60 FPS</option>
+                <option value="90" ${(!isCustomFps && curFps==='90')?'selected':''}>90 FPS</option>
+                <option value="120" ${(!isCustomFps && curFps==='120')?'selected':''}>120 FPS</option>
+                <option value="__custom__" ${isCustomFps?'selected':''}>${isCustomFps ? esc(curFps)+' FPS' : '自定义...'}</option>
+              </select>
+            </div>
+          </div>
+          <div id="ios-custom-res-row" class="p-custom-res-row" style="display:${isCustomRes?'flex':'none'};margin-top:8px;">
             <input id="ios-custom-res-w" class="p-custom-res-input" type="number" min="320" max="8192" step="2" value="${esc((curRes.includes('x') ? curRes.split('x')[0] : '1920'))}" placeholder="宽" />
             <span class="p-custom-res-sep">×</span>
             <input id="ios-custom-res-h" class="p-custom-res-input" type="number" min="240" max="8192" step="2" value="${esc((curRes.includes('x') ? curRes.split('x')[1] : '1080'))}" placeholder="高" />
             <button type="button" class="p-btn p-primary p-custom-res-apply" onclick="applyIosCustomResolution()">应用</button>
           </div>
           <div id="ios-custom-res-err" class="p-form-error" style="display:none;font-size:12px;margin-top:6px;"></div>
-        </div>
-        <div class="p-flat-card">
-          <div class="p-flat-card-label">${maxFps >= 120 ? 'ProMotion 帧率 (最高 120 FPS)' : '目标帧率 (FPS)'} · ${esc(curFps)} FPS</div>
-          ${pillRow([['30','30'],['60','60'],['90','90'],['120','120'],['__custom__','自定义']], isCustomFps ? '__custom__' : curFps, 'setIosFps')}
-          <div id="ios-custom-fps-row" class="p-custom-res-row" style="display:${isCustomFps?'flex':'none'};">
+          <div id="ios-custom-fps-row" class="p-custom-res-row" style="display:${isCustomFps?'flex':'none'};margin-top:8px;">
             <input id="ios-custom-fps-val" class="p-custom-res-input" type="number" min="24" max="240" step="1" value="${esc(curFps)}" placeholder="FPS (24–240)" />
             <span class="p-custom-res-sep">FPS</span>
             <button type="button" class="p-btn p-primary p-custom-res-apply" onclick="applyIosCustomFps()">应用</button>
@@ -252,19 +268,33 @@ function openModal(kind) {''', 1)
           <div id="ios-custom-fps-err" class="p-form-error" style="display:none;font-size:12px;margin-top:6px;"></div>
         </div>
         <div class="p-flat-card">
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>智能超级屏</div><div class="p-setting-sub">自动切换虚拟屏并熄灭被控端屏幕</div></div>
-            <input class="p-switch" type="checkbox" aria-label="智能超级屏" ${s.smartDisplay !== false ? 'checked' : ''} onchange="setPref('checkbox_smart_display', this.checked)">
+          <div class="p-flat-card-head">
+            <div class="p-flat-card-title"><span>显示模式</span><button type="button" class="p-help-btn" aria-label="显示模式说明" onclick="openIosHelp('displayMode')">?</button></div>
+            <span class="p-flat-card-tag">${s.smartDisplay !== false ? '超级屏' : '物理屏'}</span>
           </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>竖屏超级屏</div><div class="p-setting-sub">竖屏握持时匹配纵向虚拟桌面比例</div></div>
-            <input class="p-switch" type="checkbox" aria-label="竖屏超级屏" ${s.portraitSuperScreen ? 'checked' : ''} onchange="state.settings.portraitSuperScreen=this.checked; setPref('checkbox_portrait_super_screen', this.checked)">
+          <div class="p-bento-grid-2">
+            <div role="button" tabindex="0" class="p-bento-tile${s.smartDisplay !== false ? ' is-on' : ''}" onclick="toggleIosPrefTile('smartDisplay', 'checkbox_smart_display', ${s.smartDisplay === false ? 'true' : 'false'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="智能超级屏说明" onclick="event.stopPropagation(); openIosHelp('displayMode')">?</button>
+              </div>
+              <div class="p-bento-tile-title">智能超级屏</div>
+              <div class="p-bento-tile-sub">虚拟屏 · 熄主机屏</div>
+            </div>
+            <div role="button" tabindex="0" class="p-bento-tile${s.portraitSuperScreen ? ' is-on' : ''}" onclick="toggleIosPrefTile('portraitSuperScreen', 'checkbox_portrait_super_screen', ${s.portraitSuperScreen ? 'false' : 'true'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="隐私屏与竖屏超级屏说明" onclick="event.stopPropagation(); openIosHelp('privacy')">?</button>
+              </div>
+              <div class="p-bento-tile-title">竖屏超级屏</div>
+              <div class="p-bento-tile-sub">竖屏比例 · 熄屏</div>
+            </div>
           </div>
         </div>
         <div class="p-flat-card">
           <div class="p-setting-row" style="padding-bottom:8px;border-bottom:0">
-            <div class="p-setting-copy"><div>动态码率</div><div class="p-setting-sub">${s.autoBitrate !== false ? '按网络波动自动调节码率' : '使用下方固定视频码率'}</div></div>
-            <input class="p-switch" type="checkbox" aria-label="动态码率" ${s.autoBitrate !== false ? 'checked' : ''} onchange="setPref('checkbox_auto_bitrate', this.checked)">
+            <div class="p-setting-copy"><div class="p-flat-card-title"><span>动态码率</span><button type="button" class="p-help-btn" aria-label="动态码率说明" onclick="openIosHelp('bitrate')">?</button></div><div class="p-setting-sub">${s.autoBitrate !== false ? '按网络波动自动调节码率' : '使用下方固定视频码率'}</div></div>
+            <input class="p-switch" type="checkbox" aria-label="动态码率" ${s.autoBitrate !== false ? 'checked' : ''} onchange="state.settings.autoBitrate=this.checked; setPref('checkbox_auto_bitrate', this.checked); renderModal();">
           </div>
           ${s.autoBitrate !== false ? `
           <div style="margin-bottom:8px;">
@@ -276,8 +306,15 @@ function openModal(kind) {''', 1)
           </div>
         </div>
         <div class="p-flat-card">
-          <div class="p-flat-card-label">视频编码 · Metal / VideoToolbox 硬解</div>
-          ${pillRow([['auto','自动'],['forceav1','AV1'],['forceh265','HEVC'],['neverh265','H.264']], curCodec, 'setIosCodec')}
+          <div class="p-flat-card-head">
+            <div class="p-flat-card-title"><span>解码方式</span><button type="button" class="p-help-btn" aria-label="解码方式说明" onclick="openIosHelp('codec')">?</button></div>
+            <span class="p-flat-card-tag is-ok">${curCodec === 'auto' ? '自动 · 硬解' : '硬件解码'}</span>
+          </div>
+          <div class="p-flat-seg p-flat-seg-4">
+            ${[['auto','自动'],['forceav1','AV1'],['forceh265','HEVC'],['neverh265','H.264']].map(([val, lbl]) =>
+              `<button type="button" class="p-flat-seg-btn${curCodec === val ? ' is-active' : ''}" onclick="setIosCodec('${val}')">${lbl}</button>`
+            ).join('')}
+          </div>
         </div>
         <div class="p-flat-card p-flat-card-link">
           <button class="p-list-item" type="button" onclick="openModal('ios_advanced_video')">
@@ -287,25 +324,42 @@ function openModal(kind) {''', 1)
         </div>` : ''}
         ${activeTab === 'input' ? `
         <div class="p-flat-card">
-          <div class="p-flat-card-label">触控模式</div>
-          ${pillRow([['trackpad','触控板'],['direct','直接触控']], touchMode, 'setIosTouchMode')}
+          <div class="p-flat-card-head">
+            <div class="p-flat-card-title"><span>触控模式</span><button type="button" class="p-help-btn" aria-label="触控模式说明" onclick="openIosHelp('touchMode')">?</button></div>
+            <span class="p-flat-card-tag">${touchMode === 'direct' ? '直接点击' : '触控板'}</span>
+          </div>
+          <div class="p-flat-seg p-flat-seg-2">
+            ${[['trackpad','触控板模式'],['direct','直接点击']].map(([val, lbl]) =>
+              `<button type="button" class="p-flat-seg-btn${touchMode === val ? ' is-active' : ''}" onclick="setIosTouchMode('${val}')">${lbl}</button>`
+            ).join('')}
+          </div>
         </div>
         <div class="p-flat-card">
           <div class="p-flat-card-label">触控板指针速度</div>
           ${pillRow([['0.5','0.5×'],['0.75','0.75×'],['1.0','1.0×'],['1.25','1.25×'],['1.5','1.5×'],['2.0','2.0×']], curSpeed, 'setIosTouchpadSpeed')}
         </div>
         <div class="p-flat-card">
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>低延迟本地光标</div><div class="p-setting-sub">本地即时渲染指针，消除远程拖影</div></div>
-            <input class="p-switch" type="checkbox" aria-label="低延迟本地光标" ${s.localCursor ? 'checked' : ''} onchange="setPref('checkbox_local_cursor', this.checked)">
+          <div class="p-bento-grid-2" style="margin-bottom:8px;">
+            <div role="button" tabindex="0" class="p-bento-tile${s.localCursor ? ' is-on' : ''}" onclick="toggleIosPrefTile('localCursor', 'checkbox_local_cursor', ${s.localCursor ? 'false' : 'true'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="本地光标说明" onclick="event.stopPropagation(); openIosHelp('localCursor')">?</button>
+              </div>
+              <div class="p-bento-tile-title">本地光标</div>
+              <div class="p-bento-tile-sub">低延迟跟手指针</div>
+            </div>
+            <div role="button" tabindex="0" class="p-bento-tile${s.nativeMultiTouch ? ' is-on' : ''}" onclick="toggleIosPrefTile('nativeMultiTouch', 'checkbox_native_multi_touch', ${s.nativeMultiTouch ? 'false' : 'true'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="多点触控直通说明" onclick="event.stopPropagation(); openIosHelp('multiTouch')">?</button>
+              </div>
+              <div class="p-bento-tile-title">多点触控</div>
+              <div class="p-bento-tile-sub">直通缩放与手势</div>
+            </div>
           </div>
-          <div class="p-setting-row">
+          <div class="p-setting-row" style="border-bottom:0;padding-bottom:2px;">
             <div class="p-setting-copy"><div>外接蓝牙鼠标支持</div><div class="p-setting-sub">启用 iPadOS / iOS 外接鼠标指针透传</div></div>
-            <input class="p-switch" type="checkbox" aria-label="外接蓝牙鼠标支持" ${s.btMouseSupport ? 'checked' : ''} onchange="setPref('checkbox_bt_mouse_support', this.checked)">
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>原生多点触控直通</div><div class="p-setting-sub">直接向被控端透传多指触控事件（支持双指缩放与手势）</div></div>
-            <input class="p-switch" type="checkbox" aria-label="原生多点触控直通" ${s.nativeMultiTouch ? 'checked' : ''} onchange="state.settings.nativeMultiTouch=this.checked; setPref('checkbox_native_multi_touch', this.checked)">
+            <input class="p-switch" type="checkbox" aria-label="外接蓝牙鼠标支持" ${s.btMouseSupport ? 'checked' : ''} onchange="state.settings.btMouseSupport=this.checked; setPref('checkbox_bt_mouse_support', this.checked)">
           </div>
         </div>
         <div class="p-flat-card p-flat-card-link">
@@ -359,23 +413,33 @@ function openModal(kind) {''', 1)
         </div>
         <div class="p-divider-label">后台与网络</div>
         <div class="p-flat-card">
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>后台画中画 (PiP)</div><div class="p-setting-sub">切到其他 App 时以小窗保持不断连</div></div>
-            <input class="p-switch" type="checkbox" aria-label="后台画中画" ${s.pictureInPicture !== false ? 'checked' : ''} onchange="setPref('checkbox_picture_in_picture', this.checked)">
+          <div class="p-bento-grid-2" style="margin-bottom:10px;">
+            <div role="button" tabindex="0" class="p-bento-tile${s.pictureInPicture !== false ? ' is-on' : ''}" onclick="toggleIosPrefTile('pictureInPicture', 'checkbox_picture_in_picture', ${s.pictureInPicture === false ? 'true' : 'false'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="后台画中画说明" onclick="event.stopPropagation(); openIosHelp('pip')">?</button>
+              </div>
+              <div class="p-bento-tile-title">自动画中画</div>
+              <div class="p-bento-tile-sub">切后台缩成小窗不断连</div>
+            </div>
+            <div role="button" tabindex="0" class="p-bento-tile${s.directInviteNetwork !== false ? ' is-on' : ''}" onclick="toggleIosPrefTile('directInviteNetwork', 'checkbox_direct_invite_network', ${s.directInviteNetwork === false ? 'true' : 'false'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="直连网络优化说明" onclick="event.stopPropagation(); openIosHelp('directNet')">?</button>
+              </div>
+              <div class="p-bento-tile-title">直连优化</div>
+              <div class="p-bento-tile-sub">优先 P2P 低延迟路线</div>
+            </div>
           </div>
           <div class="p-setting-row">
-            <div class="p-setting-copy"><div>后台自动断开时间</div></div>
-            <select aria-label="后台自动断开时间" onchange="setPref('list_background_timeout', this.value)">
+            <div class="p-setting-copy"><div class="p-flat-card-title"><span>后台自动断开时间</span><button type="button" class="p-help-btn" aria-label="后台保活说明" onclick="openIosHelp('bgKeep')">?</button></div></div>
+            <select aria-label="后台自动断开时间" onchange="state.settings.backgroundTimeout=this.value; setPref('list_background_timeout', this.value)">
               <option value="5" ${curBgTimeout==='5'?'selected':''}>5 分钟</option>
               <option value="10" ${curBgTimeout==='10'?'selected':''}>10 分钟</option>
               <option value="15" ${curBgTimeout==='15'?'selected':''}>15 分钟</option>
               <option value="30" ${curBgTimeout==='30'?'selected':''}>30 分钟</option>
               <option value="0" ${curBgTimeout==='0'?'selected':''}>始终保持</option>
             </select>
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>直连网络优化</div><div class="p-setting-sub">优先尝试 P2P 直连邀请路线降低延迟</div></div>
-            <input class="p-switch" type="checkbox" aria-label="直连网络优化" ${s.directInviteNetwork !== false ? 'checked' : ''} onchange="setPref('checkbox_direct_invite_network', this.checked)">
           </div>
           <div class="p-setting-row">
             <div class="p-setting-copy"><div>默认连接端口</div></div>
@@ -444,30 +508,51 @@ function openModal(kind) {''', 1)
       </div>
       <div class="p-modal-body p-flat-settings-body">
         <div class="p-flat-card">
-          <div class="p-flat-card-label">画面流畅度模式</div>
-          ${pillRow([['low_latency','低延迟优先'],['smooth','丝滑帧步调']], s.framePacing ? 'smooth' : 'low_latency', 'setIosFramePacing')}
+          <div class="p-flat-card-head">
+            <div class="p-flat-card-title"><span>画面流畅度模式</span><button type="button" class="p-help-btn" aria-label="画面流畅度说明" onclick="openIosHelp('framePacing')">?</button></div>
+          </div>
+          <div class="p-flat-seg p-flat-seg-2">
+            ${[['low_latency','低延迟优先'],['smooth','丝滑帧步调']].map(([val, lbl]) =>
+              `<button type="button" class="p-flat-seg-btn${(s.framePacing ? 'smooth' : 'low_latency') === val ? ' is-active' : ''}" onclick="setIosFramePacing('${val}')">${lbl}</button>`
+            ).join('')}
+          </div>
         </div>
         <div class="p-flat-card">
-          <div class="p-flat-card-label">色彩范围</div>
+          <div class="p-flat-card-head">
+            <div class="p-flat-card-title"><span>色彩范围</span><button type="button" class="p-help-btn" aria-label="色彩范围说明" onclick="openIosHelp('colorRange')">?</button></div>
+          </div>
           ${pillRow([['auto','自动'],['limited','受限 16–235'],['full','完整 0–255']], s.colorRange || 'auto', 'setIosColorRange')}
         </div>
         <div class="p-flat-card">
-          <div class="p-setting-row">
+          <div class="p-bento-grid-2" style="margin-bottom:10px;">
+            <div role="button" tabindex="0" class="p-bento-tile${s.holdLossQuality !== false ? ' is-on' : ''}" onclick="toggleIosPrefTile('holdLossQuality', 'checkbox_hold_loss_quality', ${s.holdLossQuality === false ? 'true' : 'false'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="丢包保画质说明" onclick="event.stopPropagation(); openIosHelp('holdQuality')">?</button>
+              </div>
+              <div class="p-bento-tile-title">丢包保画质</div>
+              <div class="p-bento-tile-sub">避免文字突然发糊</div>
+            </div>
+            <div role="button" tabindex="0" class="p-bento-tile${s.saveMeteredData ? ' is-on' : ''}" onclick="toggleIosPrefTile('saveMeteredData', 'checkbox_save_metered_data', ${s.saveMeteredData ? 'false' : 'true'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="计费省流量说明" onclick="event.stopPropagation(); openIosHelp('meteredData')">?</button>
+              </div>
+              <div class="p-bento-tile-title">计费省流量</div>
+              <div class="p-bento-tile-sub">蜂窝网络限制码率</div>
+            </div>
+          </div>
+          <div class="p-setting-row" style="border-bottom:0;padding-bottom:2px;">
             <div class="p-setting-copy"><div>启用 HDR（10bit）</div><div class="p-setting-sub">需主机显卡与设备屏幕同时支持</div></div>
-            <input class="p-switch" type="checkbox" aria-label="启用 HDR" ${s.hdr ? 'checked' : ''} onchange="setPref('checkbox_enable_hdr', this.checked)">
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>丢包时优先保画质</div><div class="p-setting-sub">弱网短时丢包时避免文字突然发糊</div></div>
-            <input class="p-switch" type="checkbox" aria-label="丢包时优先保画质" ${s.holdLossQuality !== false ? 'checked' : ''} onchange="setPref('checkbox_hold_loss_quality', this.checked)">
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>在计费网络上节省流量</div><div class="p-setting-sub">使用 4G/5G 蜂窝网络时限制自动码率上限</div></div>
-            <input class="p-switch" type="checkbox" aria-label="在计费网络上节省流量" ${s.saveMeteredData ? 'checked' : ''} onchange="setPref('checkbox_save_metered_data', this.checked)">
+            <input class="p-switch" type="checkbox" aria-label="启用 HDR" ${s.hdr ? 'checked' : ''} onchange="state.settings.hdr=this.checked; setPref('checkbox_enable_hdr', this.checked)">
           </div>
         </div>
         <div class="p-flat-card">
-          <div class="p-flat-card-label">性能信息浮层 (HUD)</div>
-          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px;">
+          <div class="p-flat-card-head">
+            <div class="p-flat-card-title"><span>性能信息浮层 (HUD)</span><button type="button" class="p-help-btn" aria-label="HUD 三档说明" onclick="openIosHelp('hud')">?</button></div>
+            <span class="p-flat-card-tag">${(s.hudMode || (s.perfOverlay ? 'simple' : 'off')) === 'detailed' ? '详细 · REC' : (s.hudMode || (s.perfOverlay ? 'simple' : 'off')) === 'simple' ? '简洁模式' : '已关闭'}</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:4px;">
             ${[
               ['off', '关闭', '纯净画面', '<div style="height:26px;border-radius:6px;background:rgba(14,21,27,.85);border:1px solid rgba(255,255,255,.12);display:flex;align-items:center;justify-content:center;margin-bottom:6px;"><span style="width:18px;height:2px;border-radius:2px;background:rgba(184,203,217,.35);"></span></div>'],
               ['simple', '简洁', 'FPS · 延迟', '<div style="height:26px;border-radius:6px;background:rgba(14,21,27,.85);border:1px solid rgba(255,255,255,.12);padding:4px;margin-bottom:6px;"><span style="display:block;width:62%;height:5px;border-radius:3px;background:#8EC5D0;"></span></div>'],
@@ -475,13 +560,13 @@ function openModal(kind) {''', 1)
             ].map(([val, lbl, sub, preview]) => {
               const curHud = s.hudMode || (s.perfOverlay ? 'simple' : 'off');
               const active = curHud === val;
-              return `<button type="button" onclick="setPref('list_hud_mode','${val}')" style="text-align:center;padding:8px 6px;border-radius:12px;border:1px solid ${active ? '#8EC5D0' : 'rgba(255,255,255,.12)'};background:${active ? 'rgba(142,197,208,.16)' : 'rgba(255,255,255,.04)'};color:inherit;cursor:pointer;">${preview}<div style="font-size:12px;font-weight:600;color:${active ? '#8EC5D0' : 'inherit'};">${lbl}</div><div style="font-size:10.5px;opacity:.7;margin-top:2px;">${sub}</div></button>`;
+              return `<button type="button" onclick="state.settings.hudMode='${val}'; state.settings.perfOverlay=${val !== 'off'}; setPref('list_hud_mode','${val}'); renderModal();" style="text-align:center;padding:8px 6px;border-radius:12px;border:1px solid ${active ? '#8EC5D0' : 'rgba(255,255,255,.12)'};background:${active ? 'rgba(142,197,208,.16)' : 'rgba(255,255,255,.04)'};color:inherit;cursor:pointer;">${preview}<div style="font-size:12px;font-weight:600;color:${active ? '#8EC5D0' : 'inherit'};">${lbl}</div><div style="font-size:10.5px;opacity:.7;margin-top:2px;">${sub}</div></button>`;
             }).join('')}
           </div>
           <div class="p-setting-sub" style="margin-top:8px;">${(s.hudMode || (s.perfOverlay ? 'simple' : 'off')) === 'detailed' ? '● 展示编解码/渲染全耗时，并自动每秒写入诊断日志' : (s.hudMode || (s.perfOverlay ? 'simple' : 'off')) === 'simple' ? '左上角显示 1 行核心帧率、延迟与码率' : '隐藏性能浮层，远端画面零遮挡'}</div>
-          <div class="p-setting-row" style="margin-top:8px;">
-            <div class="p-setting-copy"><div>禁用连接波动提示</div><div class="p-setting-sub">隐藏串流中弱网波动时的状态横幅</div></div>
-            <input class="p-switch" type="checkbox" aria-label="禁用连接波动提示" ${s.disableWarnings ? 'checked' : ''} onchange="setPref('checkbox_disable_warnings', this.checked)">
+          <div class="p-setting-row" style="margin-top:8px;border-bottom:0;padding-bottom:2px;">
+            <div class="p-setting-copy"><div class="p-flat-card-title"><span>连接质量提醒</span><button type="button" class="p-help-btn" aria-label="连接质量提醒说明" onclick="openIosHelp('netWarn')">?</button></div><div class="p-setting-sub">高丢包或波动时在画面边缘轻量提示</div></div>
+            <input class="p-switch" type="checkbox" aria-label="连接质量提醒" ${!s.disableWarnings ? 'checked' : ''} onchange="state.settings.disableWarnings=!this.checked; setPref('checkbox_disable_warnings', !this.checked)">
           </div>
         </div>
       </div>`;
@@ -509,25 +594,34 @@ function openModal(kind) {''', 1)
           ${pillRow([['bottom_lifted','底部抬升'],['top_dock','顶部吸附'],['off','关闭']], curMode, 'setIosShortcutMode')}
         </div>
         <div class="p-flat-card">
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>悬浮球自动半透明</div><div class="p-setting-sub">无操作 3 秒后自动淡出，减少画面遮挡</div></div>
-            <input class="p-switch" type="checkbox" aria-label="悬浮球自动半透明" ${s.streamHandleAutoDim !== false ? 'checked' : ''} onchange="state.settings.streamHandleAutoDim=this.checked; setPref('checkbox_stream_handle_auto_dim', this.checked)">
+          <div class="p-flat-card-head">
+            <div class="p-flat-card-title"><span>界面浮层</span><button type="button" class="p-help-btn" aria-label="界面浮层说明" onclick="openIosHelp('overlayUi')">?</button></div>
+            <span class="p-flat-card-tag">亮起 = 开启</span>
           </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>显示右侧悬浮按钮</div><div class="p-setting-sub">在串流画面右侧显示可自定义快捷按钮（含屏幕键盘）</div></div>
-            <input class="p-switch" type="checkbox" aria-label="显示右侧悬浮按钮" ${s.rightDockVisible !== false ? 'checked' : ''} onchange="state.settings.rightDockVisible=this.checked; setPref('checkbox_right_dock_visible', this.checked)">
+          <div class="p-chip-row-3">
+            <button type="button" class="p-pos-chip${s.streamHandleAutoDim !== false ? ' is-on' : ''}" onclick="toggleIosPrefTile('streamHandleAutoDim', 'checkbox_stream_handle_auto_dim', ${s.streamHandleAutoDim === false ? 'true' : 'false'})">◐ 自动变暗</button>
+            <button type="button" class="p-pos-chip${!s.leftHandleHidden ? ' is-on' : ''}" onclick="toggleIosPrefTile('leftHandleHidden', 'checkbox_left_handle_hidden', ${s.leftHandleHidden ? 'false' : 'true'})">◉ 左悬浮球</button>
+            <button type="button" class="p-pos-chip${s.rightDockVisible !== false ? ' is-on' : ''}" onclick="toggleIosPrefTile('rightDockVisible', 'checkbox_right_dock_visible', ${s.rightDockVisible === false ? 'true' : 'false'})">▤ 右快捷栏</button>
           </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>隐藏左侧悬浮球</div><div class="p-setting-sub">隐藏左侧串流菜单悬浮球（仍可通过手势或右侧菜单打开）</div></div>
-            <input class="p-switch" type="checkbox" aria-label="隐藏左侧悬浮球" ${s.leftHandleHidden ? 'checked' : ''} onchange="state.settings.leftHandleHidden=this.checked; setPref('checkbox_left_handle_hidden', this.checked)">
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>点文本框自动弹键盘</div><div class="p-setting-sub">未连实体键盘时点击远程输入框弹出输入法</div></div>
-            <input class="p-switch" type="checkbox" aria-label="点文本框自动弹键盘" ${s.autoTextKeyboard !== false ? 'checked' : ''} onchange="setPref('checkbox_auto_text_keyboard', this.checked)">
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>外置键盘 Esc 发送到电脑</div><div class="p-setting-sub">外接键盘按 Esc 直接透传给远程主机</div></div>
-            <input class="p-switch" type="checkbox" aria-label="外置键盘 Esc 发送到电脑" ${s.escPassthrough !== false ? 'checked' : ''} onchange="state.settings.escPassthrough=this.checked; setPref('checkbox_esc_passthrough', this.checked)">
+        </div>
+        <div class="p-flat-card">
+          <div class="p-bento-grid-2">
+            <div role="button" tabindex="0" class="p-bento-tile${s.autoTextKeyboard !== false ? ' is-on' : ''}" onclick="toggleIosPrefTile('autoTextKeyboard', 'checkbox_auto_text_keyboard', ${s.autoTextKeyboard === false ? 'true' : 'false'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="自动弹键盘说明" onclick="event.stopPropagation(); openIosHelp('autoKb')">?</button>
+              </div>
+              <div class="p-bento-tile-title">自动弹键盘</div>
+              <div class="p-bento-tile-sub">点远端输入框自动呼出</div>
+            </div>
+            <div role="button" tabindex="0" class="p-bento-tile${s.escPassthrough !== false ? ' is-on' : ''}" onclick="toggleIosPrefTile('escPassthrough', 'checkbox_esc_passthrough', ${s.escPassthrough === false ? 'true' : 'false'})">
+              <div class="p-bento-tile-top">
+                <span class="p-tile-dot"></span>
+                <button type="button" class="p-help-btn" aria-label="Esc 键透传说明" onclick="event.stopPropagation(); openIosHelp('escPass')">?</button>
+              </div>
+              <div class="p-bento-tile-title">Esc 键透传</div>
+              <div class="p-bento-tile-sub">外置键盘 Esc 直发主机</div>
+            </div>
           </div>
         </div>
       </div>`;
@@ -548,7 +642,9 @@ function openModal(kind) {''', 1)
       </div>
       <div class="p-modal-body p-flat-settings-body">
         <div class="p-flat-card">
-          <div class="p-flat-card-label">屏幕虚拟手柄叠加</div>
+          <div class="p-flat-card-head">
+            <div class="p-flat-card-title"><span>屏幕虚拟手柄叠加</span><button type="button" class="p-help-btn" aria-label="虚拟手柄说明" onclick="openIosHelp('gamepad')">?</button></div>
+          </div>
           ${pillRow([['0','关闭'],['1','简化'],['2','完整']], curOsc === '3' ? '2' : curOsc, 'setIosOnscreenControls')}
         </div>
         <div class="p-flat-card">
@@ -565,7 +661,7 @@ function openModal(kind) {''', 1)
             <input class="p-switch" type="checkbox" aria-label="交换手柄键位" ${s.swapGamepadFaceButtons ? 'checked' : ''} onchange="setPref('checkbox_swap_gamepad_face_buttons', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div class="p-setting-copy"><div>右摇杆模拟鼠标视角</div><div class="p-setting-sub">虚拟手柄右摇杆滑动转换为 3D 鼠标视角移动</div></div>
+            <div class="p-setting-copy"><div class="p-flat-card-title"><span>右摇杆模拟鼠标视角</span><button type="button" class="p-help-btn" aria-label="3D 视角说明" onclick="openIosHelp('gameLook')">?</button></div><div class="p-setting-sub">虚拟手柄右摇杆滑动转换为 3D 鼠标视角移动</div></div>
             <input class="p-switch" type="checkbox" aria-label="右摇杆模拟鼠标视角" ${s.oscRightStickMouseLook ? 'checked' : ''} onchange="state.settings.oscRightStickMouseLook=this.checked; setPref('checkbox_osc_right_stick_mouse_look', this.checked)">
           </div>
         </div>
@@ -740,6 +836,152 @@ function setIosHostMicBackend(val) {
   setPref('host_microphone_backend', val);
   renderModal();
 }
+function toggleIosPrefTile(prop, prefKey, nextVal) {
+  state.settings[prop] = nextVal;
+  setPref(prefKey, nextVal);
+  renderModal();
+}
+
+const IOS_HELP_DOCS = {
+  displayMode: {
+    title: '显示模式（互斥三态）',
+    body: '• 物理屏：直接采集主机实体显示器。\\n• 超级屏：自动熄灭主机实体屏，以客户端最佳分辨率创建独立虚拟桌面，适合远程办公与隐私保护。\\n• 附加屏：保留主机实体屏的同时新增一块扩展虚拟屏，互不干扰。',
+    tip: '推荐：外出远控开启「智能超级屏」，省电且不暴露电脑画面。'
+  },
+  privacy: {
+    title: '隐私屏与竖屏超级屏',
+    body: '• 隐私屏：串流期间关闭被控电脑物理显示器输出，防止旁边有人看到操作，断开后自动恢复亮屏。\\n• 竖屏超级屏：手机竖屏握持时自动匹配纵向虚拟桌面比例，刷文档或微信无需横置。',
+    tip: '提示：超级屏模式下默认协同熄灭物理屏，保护桌面隐私。'
+  },
+  codec: {
+    title: '解码方式（VideoToolbox 硬解）',
+    body: '• 自动：优先协商双方硬件支持的最优格式。\\n• AV1：同等码率下画质最清晰、最省流量（需较新显卡与设备硬解）。\\n• HEVC (H.265)：兼容性好、支持 10bit HDR。\\n• H.264：延迟极低、老设备兼容性最佳。',
+    tip: '提示：切换后将应用于下一次或热重协商的串流会话。'
+  },
+  bitrate: {
+    title: '动态码率与画质策略',
+    body: '开启后按实时网络抖动与丢包动态调节码率（支持画质优先 / 均衡 / 流畅优先）；关闭后固定按下方滑块码率推流。',
+    tip: '局域网 2K/4K 建议 35–80 Mbps 或自动；4G/5G 建议开启自动动态码率。'
+  },
+  framePacing: {
+    title: '画面流畅度模式',
+    body: '• 低延迟优先：解码完成立即送显，操作跟手延迟最低。\\n• 丝滑帧步调：通过平滑队列消除微小帧抖动，适合观影或平稳视角游戏。',
+    tip: '日常办公与竞技游戏推荐「低延迟优先」。'
+  },
+  colorRange: {
+    title: '色彩范围',
+    body: '• 自动：根据编码器与显示设备自动协商。\\n• 受限 16–235：电视/视频标准范围，避免暗部死黑。\\n• 完整 0–255：PC 全色域动态范围，适合文字办公与设计修图。',
+    tip: '如觉得画面发灰或暗部发闷，可尝试切到「完整 0–255」。'
+  },
+  holdQuality: {
+    title: '丢包优先保画质',
+    body: '弱网出现短时偶发丢包时，优先保持文字锐度不骤降码率，避免看代码或文档时画面突然发糊。',
+    tip: '远程办公与阅读文字强烈推荐开启。'
+  },
+  meteredData: {
+    title: '在计费网络上节省流量',
+    body: '检测到使用 4G/5G 蜂窝移动网络或热点时，自动收紧码率上限以控制流量消耗。',
+    tip: '外出用手机流量临时远控电脑时建议开启。'
+  },
+  hud: {
+    title: '性能浮层 (HUD) 三档说明',
+    body: '• 关闭：画面零遮挡。\\n• 简洁：仅左上角 1 行显示 FPS、延迟与码率。\\n• 详细 · REC：展示主机编码、客户端解码、渲染耗时与抖动，并自动每秒写入本地诊断日志。',
+    tip: '排查卡顿时切到「详细 · REC」跑 10 秒，再去上传日志最有效。'
+  },
+  netWarn: {
+    title: '连接质量提醒',
+    body: '当检测到高丢包或高延迟波动时，在画面边缘给出轻量提示，帮助你判断是网络波动还是主机负载问题。',
+    tip: '如果觉得打扰可以关闭，不影响后台自动抗抖动。'
+  },
+  touchMode: {
+    title: '触控板模式 vs 直接点击',
+    body: '• 直接点击：手指点哪里就点哪里，长按等于右键，最接近平板原生体验。\\n• 触控板模式：全屏变身为笔记本触摸板，单指滑光标、轻点左键、双指轻点右键，适合精准点小按钮。',
+    tip: '串流中随时可在顶部快捷栏一键来回切换。'
+  },
+  localCursor: {
+    title: '低延迟本地光标',
+    body: '在本地端直接渲染鼠标指针，消除网络往返带来的指针拖尾感，让办公移动鼠标像本地电脑一样跟手。',
+    tip: '玩 FPS 等锁定视角的 3D 游戏时建议关闭。'
+  },
+  multiTouch: {
+    title: '原生多点触控直通',
+    body: '直接向被控端透传多指触控事件，支持 Windows 触屏手势、画板双指缩放与旋转。',
+    tip: '如偏好传统鼠标点击与滚轮模拟，保持关闭即可。'
+  },
+  overlayUi: {
+    title: '界面浮层显示控制',
+    body: '• 自动变暗：几秒无操作后悬浮球与快捷栏自动半透明，不遮挡视野。\\n• 左悬浮球 / 右快捷栏：点暗即可彻底隐藏，随时可用手势重新呼出菜单。',
+    tip: '正向开关：亮起代表显示/开启，比「隐藏 XXX」更直觉。'
+  },
+  autoKb: {
+    title: '点文本框自动弹键盘',
+    body: '轻点远端输入框或锁屏密码/PIN 框时，自动检测焦点并弹出系统输入法，减少手动点键盘按钮的次数。',
+    tip: '外接实体键盘时会自动暂停弹出，不打扰打字。'
+  },
+  escPass: {
+    title: '外置键盘 Esc 键透传',
+    body: '连接 iPad 妙控键盘或蓝牙键盘时，按下 Esc 直接发送给远程电脑，而不会触发系统返回或退出全屏。',
+    tip: '使用 Vim、游戏菜单或终端时强烈推荐开启。'
+  },
+  gamepad: {
+    title: '屏幕虚拟手柄叠加',
+    body: '在画面上叠加透明 Xbox/DS 风格虚拟按键，支持简化或完整布局，并可自由调整位置。',
+    tip: '接上实体蓝牙/MFi 手柄时可设为「关闭」保持画面纯净。'
+  },
+  gameLook: {
+    title: '右摇杆模拟 3D 鼠标视角',
+    body: '将虚拟手柄右摇杆滑动转换为 3D 游戏的相对鼠标视角旋转，避免指针撞到屏幕边缘转不动。',
+    tip: '适合无原生手柄支持的 PC 第一/第三人称游戏。'
+  },
+  pip: {
+    title: '自动画中画 (PiP)',
+    body: '切回桌面或回复微信消息时，串流画面自动缩成悬浮小窗继续保持连接，切回来秒恢复。',
+    tip: '配合后台保活时长一起使用体验最佳。'
+  },
+  directNet: {
+    title: '直连网络优化',
+    body: '优先尝试 P2P 直连邀请路线建立点对点低延迟通道，减少公网中转跳数与卡顿。',
+    tip: '默认开启即可，网络受限时会自动回退可用路线。'
+  },
+  bgKeep: {
+    title: '后台保活时长',
+    body: '切到后台后保持串流连接不断开的最长时间，超时后自动安全释放连接以节省电量与流量。',
+    tip: '经常切应用回消息建议保持 10–15 分钟或始终保持。'
+  }
+};
+
+function openIosHelp(key) {
+  const doc = IOS_HELP_DOCS[key];
+  if (!doc) return;
+  closeIosHelp();
+  const root = document.getElementById('piulink-app') || document.body;
+  const backdrop = document.createElement('div');
+  backdrop.id = 'ios-help-backdrop';
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+  backdrop.onclick = closeIosHelp;
+  backdrop.innerHTML = `<div class="p-help-sheet" onclick="event.stopPropagation()">
+    <div class="p-help-head">
+      <div class="p-help-head-left"><span class="p-help-badge">?</span><strong>${esc(doc.title)}</strong></div>
+      <button type="button" class="p-help-close" onclick="closeIosHelp()">关闭</button>
+    </div>
+    <p class="p-help-body">${esc(doc.body).replace(/\\n/g, '<br>')}</p>
+    ${doc.tip ? `<div class="p-help-tip">${esc(doc.tip)}</div>` : ''}
+    <button type="button" class="p-help-ok" onclick="closeIosHelp()">知道了</button>
+  </div>`;
+  root.appendChild(backdrop);
+}
+
+function closeIosHelp() {
+  const el = document.getElementById('ios-help-backdrop');
+  if (el) el.remove();
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.getElementById('ios-help-backdrop')) {
+    e.stopPropagation();
+    closeIosHelp();
+  }
+});
 
 """
     html = html[:settings_start] + ios_settings_block + about_block + ios_submodals_block + html[modal_end:]
@@ -1041,25 +1283,307 @@ function openAppsModal(uuid) {
   color: var(--ink);
   margin-bottom: 8px;
 }
+#piulink-app .p-flat-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+#piulink-app .p-flat-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+}
+#piulink-app .p-flat-card-tag {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--muted);
+  white-space: nowrap;
+}
+#piulink-app .p-flat-card-tag.is-ok {
+  color: #6EE7B7;
+}
+#piulink-app[data-piu-theme="light"] .p-flat-card-tag.is-ok {
+  color: #0F766E;
+}
+#piulink-app .p-help-btn {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #9AB3B7;
+  cursor: pointer;
+  transition: background .16s ease, border-color .16s ease, color .16s ease;
+}
+#piulink-app .p-help-btn:hover,
+#piulink-app .p-help-btn:active {
+  background: rgba(142, 197, 208, 0.25);
+  border-color: #8EC5D0;
+  color: #E6F8FB;
+}
+#piulink-app[data-piu-theme="light"] .p-help-btn {
+  background: rgba(35, 75, 83, 0.08);
+  border-color: rgba(35, 75, 83, 0.2);
+  color: #234B53;
+}
+#piulink-app[data-piu-theme="light"] .p-help-btn:hover,
+#piulink-app[data-piu-theme="light"] .p-help-btn:active {
+  background: rgba(35, 75, 83, 0.16);
+  border-color: #234B53;
+  color: #163339;
+}
 #piulink-app .p-flat-seg {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 13px;
+  background: rgba(8, 16, 19, 0.48);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+#piulink-app[data-piu-theme="light"] .p-flat-seg {
+  background: rgba(35, 75, 83, 0.07);
+  border-color: rgba(35, 75, 83, 0.1);
+}
+#piulink-app .p-flat-seg-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+#piulink-app .p-flat-seg-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 #piulink-app .p-flat-seg-btn {
-  min-height: 34px;
-  border-radius: 999px;
-  font-size: 13px;
+  min-height: 32px;
+  border-radius: 9px;
+  font-size: 12.5px;
   font-weight: 550;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: transparent;
+  border: 1px solid transparent;
   color: var(--muted);
+  transition: background .16s ease, color .16s ease;
 }
 #piulink-app .p-flat-seg-btn.is-active {
-  background: #8EC5D0;
-  color: #0F1C22;
+  background: linear-gradient(135deg, #9AD8CA 0%, #8EC5D0 100%);
+  color: #0D2024;
   border-color: transparent;
   font-weight: 650;
+  box-shadow: 0 4px 12px -6px rgba(142, 197, 208, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+#piulink-app[data-piu-theme="light"] .p-flat-seg-btn.is-active {
+  background: #234B53;
+  color: #FFFFFF;
+  box-shadow: 0 3px 10px -5px rgba(35, 75, 83, 0.55);
+}
+#piulink-app .p-bento-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+#piulink-app .p-bento-tile {
+  padding: 10px 11px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+  transition: background .16s ease, border-color .16s ease;
+}
+#piulink-app .p-bento-tile.is-on {
+  background: rgba(142, 197, 208, 0.16);
+  border-color: rgba(142, 197, 208, 0.48);
+}
+#piulink-app[data-piu-theme="light"] .p-bento-tile {
+  background: rgba(35, 75, 83, 0.045);
+  border-color: rgba(35, 75, 83, 0.12);
+}
+#piulink-app[data-piu-theme="light"] .p-bento-tile.is-on {
+  background: rgba(35, 75, 83, 0.13);
+  border-color: rgba(35, 75, 83, 0.45);
+}
+#piulink-app .p-bento-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+#piulink-app .p-tile-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.25);
+  transition: background .16s ease, box-shadow .16s ease;
+}
+#piulink-app .p-bento-tile.is-on .p-tile-dot {
+  background: #8EC5D0;
+  box-shadow: 0 0 8px #8EC5D0;
+}
+#piulink-app[data-piu-theme="light"] .p-tile-dot {
+  background: rgba(35, 75, 83, 0.22);
+}
+#piulink-app[data-piu-theme="light"] .p-bento-tile.is-on .p-tile-dot {
+  background: #234B53;
+  box-shadow: 0 0 7px rgba(35, 75, 83, 0.45);
+}
+#piulink-app .p-bento-tile-title {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--ink);
+  line-height: 1.25;
+}
+#piulink-app .p-bento-tile-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 3px;
+  line-height: 1.3;
+}
+#piulink-app .p-chip-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+#piulink-app .p-pos-chip {
+  min-height: 34px;
+  padding: 6px 4px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  font-weight: 560;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .16s ease, border-color .16s ease, color .16s ease;
+}
+#piulink-app .p-pos-chip.is-on {
+  background: rgba(142, 197, 208, 0.16);
+  border-color: rgba(142, 197, 208, 0.48);
+  color: #AEE3EC;
+  font-weight: 620;
+}
+#piulink-app[data-piu-theme="light"] .p-pos-chip {
+  background: rgba(35, 75, 83, 0.05);
+  border-color: rgba(35, 75, 83, 0.14);
+  color: var(--muted);
+}
+#piulink-app[data-piu-theme="light"] .p-pos-chip.is-on {
+  background: rgba(35, 75, 83, 0.14);
+  border-color: rgba(35, 75, 83, 0.45);
+  color: #163339;
+}
+#piulink-app #ios-help-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(5, 11, 14, 0.58);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+#piulink-app .p-help-sheet {
+  width: 100%;
+  max-width: 340px;
+  border-radius: 20px;
+  background: linear-gradient(165deg, rgba(19, 37, 43, 0.96) 0%, rgba(12, 24, 29, 0.98) 100%);
+  border: 1px solid rgba(142, 197, 208, 0.42);
+  box-shadow: 0 24px 54px -14px rgba(0, 0, 0, 0.7);
+  padding: 16px;
+  color: #EDF5F3;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+#piulink-app[data-piu-theme="light"] .p-help-sheet {
+  background: rgba(248, 251, 252, 0.97);
+  border-color: rgba(35, 75, 83, 0.25);
+  box-shadow: 0 20px 44px -12px rgba(15, 32, 36, 0.28);
+  color: #13252B;
+}
+#piulink-app .p-help-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#piulink-app .p-help-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 650;
+}
+#piulink-app .p-help-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(142, 197, 208, 0.2);
+  color: #9AD8CA;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+#piulink-app[data-piu-theme="light"] .p-help-badge {
+  background: rgba(35, 75, 83, 0.14);
+  color: #234B53;
+}
+#piulink-app .p-help-close {
+  background: transparent;
+  border: 0;
+  font-size: 12.5px;
+  color: #8EA7AB;
+  cursor: pointer;
+  padding: 4px 6px;
+}
+#piulink-app .p-help-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #C4D8DC;
+}
+#piulink-app[data-piu-theme="light"] .p-help-body {
+  color: #365056;
+}
+#piulink-app .p-help-tip {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #9AD8CA;
+}
+#piulink-app[data-piu-theme="light"] .p-help-tip {
+  background: rgba(35, 75, 83, 0.08);
+  color: #1F4A52;
+}
+#piulink-app .p-help-ok {
+  width: 100%;
+  min-height: 36px;
+  border-radius: 12px;
+  border: 0;
+  background: linear-gradient(135deg, #9AD8CA 0%, #8EC5D0 100%);
+  color: #0D2024;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+#piulink-app[data-piu-theme="light"] .p-help-ok {
+  background: #234B53;
+  color: #FFFFFF;
 }
 #piulink-app .p-flat-slider-row {
   display: flex;

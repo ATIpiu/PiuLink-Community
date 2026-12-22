@@ -8,12 +8,13 @@ use super::inventory::{build_inventory_with_context, capture_key_hex};
 use super::types::*;
 use crate::display_topology::{
     activate_exclusive_display,
-    capture_desktop_mode, disable_display, ensure_physical_display_not_undersized,
-    enter_super_screen_with_preexisting, finalize_physical_return,
-    has_available_mttvdd_target, has_available_virtual_target, prepare_physical_return,
-    resize_display_mode, should_teardown_virtual_on_super_screen_exit,
-    snapshot_physical_recovery_if_missing_checked,
-    PhysicalRecoverySnapshotOutcome, MANAGED_VIRTUAL_DISPLAY_ID,
+    capture_desktop_mode, disable_display, disable_other_virtual_displays_after_exclusive_focus,
+    ensure_physical_display_not_undersized, enter_super_screen_with_preexisting,
+    finalize_physical_return, has_available_mttvdd_target, has_available_virtual_target,
+    other_active_virtual_displays, prepare_physical_return, resize_display_mode,
+    should_disable_other_virtual_display, should_teardown_virtual_on_super_screen_exit,
+    snapshot_physical_recovery_if_missing_checked, PhysicalRecoverySnapshotOutcome,
+    MANAGED_VIRTUAL_DISPLAY_ID,
 };
 use crate::virtual_devices::{create_vdd_output, inspect_vdd, set_vdd_enabled, set_vdd_monitor_count};
 use serde::Deserialize;
@@ -1230,10 +1231,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         );
                     }
                 };
+                let was_virtual_extension_active = *ctx
+                    .virtual_extension_active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let activate_res = if let Some(activator) = &ctx.exclusive_display_activator {
-                    activator(&target.windows_name, false)
+                    activator(&target.windows_name, target.is_virtual)
                 } else {
-                    activate_exclusive_display(&target.windows_name, false)
+                    activate_exclusive_display(&target.windows_name, target.is_virtual)
                 };
                 match activate_res {
                     Ok(true) => {}
@@ -1268,9 +1273,44 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         );
                     }
                 }
+                *ctx.selected_display_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(target.device_id.clone());
                 *ctx.exclusive_display
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = true;
+                if !target.is_virtual {
+                    *ctx.virtual_extension_active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = false;
+                    let vdd_enabled = if ctx.display_enumerator.is_some() {
+                        false
+                    } else {
+                        inspect_vdd(None).enabled
+                    };
+                    if should_disable_other_virtual_display(
+                        target,
+                        &displays_now,
+                        was_virtual_extension_active,
+                        vdd_enabled,
+                    ) {
+                        if let Some(vdd_disabler) = &ctx.virtual_display_disabler {
+                            let _ = vdd_disabler();
+                        } else if ctx.display_enumerator.is_none() {
+                            disable_other_virtual_displays_after_exclusive_focus(host_fp, target);
+                        }
+                    }
+                }
+                let after_enable_displays = ctx.current_displays();
+                for extra_virt in other_active_virtual_displays(&after_enable_displays, target) {
+                    if let Some(disabler) = &ctx.display_disabler {
+                        let _ = disabler(&extra_virt.windows_name);
+                    } else if ctx.display_enumerator.is_none()
+                        && !extra_virt.windows_name.trim().is_empty()
+                    {
+                        let _ = disable_display(&extra_virt.windows_name);
+                    }
+                }
                 let _ = crate::display_topology::gather_windows_to_primary();
             }
             "disable" => {

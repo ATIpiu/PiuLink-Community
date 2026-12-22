@@ -1447,3 +1447,279 @@ fn session_enable_and_disable_use_unified_display_recovery_snapshot_failed_code(
     server.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn make_test_virtual_display(
+    capture_index: u32,
+    device_id: &str,
+    name: &str,
+    windows_name: &str,
+    x: i32,
+) -> CompanionDisplay {
+    CompanionDisplay {
+        capture_index,
+        device_id: device_id.to_string(),
+        name: name.to_string(),
+        windows_name: windows_name.to_string(),
+        session_output_key: Some(capture_key_hex(windows_name)),
+        bounds: Some(CompanionBounds {
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }),
+        width: 1920,
+        height: 1080,
+        refresh_rate: 60,
+        is_primary: false,
+        is_virtual: true,
+        is_selected: false,
+        scale_percent: Some(100),
+        scale_options: vec![100, 125, 150],
+        modes: Vec::new(),
+    }
+}
+
+#[test]
+fn session_enable_physical_exclusive_disables_other_virtual_display_and_clears_virtual_extension() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-excl-vdd-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+        .unwrap();
+
+    let recovery = crate::recovery::DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let key1 = capture_key_hex(r"\\.\DISPLAY1");
+    let displays_state = Arc::new(Mutex::new(vec![
+        make_test_physical_display(0, "phys-1", "Primary Monitor", r"\\.\DISPLAY1", 0, true),
+        make_test_physical_display(1, "phys-2", "Secondary Monitor", r"\\.\DISPLAY2", 1920, false),
+        make_test_virtual_display(2, MANAGED_VIRTUAL_DISPLAY_ID, "PiuLink Virtual Display", r"\\.\DISPLAY3", 3840),
+    ]));
+    let activated_targets: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let vdd_disable_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let enum_state = displays_state.clone();
+    let act_state = displays_state.clone();
+    let act_log = activated_targets.clone();
+    let vdd_calls = vdd_disable_calls.clone();
+    let vdd_state = displays_state.clone();
+
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth.clone())
+        .with_tls_identity(&host_id)
+        .with_recovery(recovery.clone())
+        .with_virtual_extension_active(true)
+        .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+        .with_exclusive_display_activator(move |win_name, virtual_only| {
+            act_log.lock().unwrap().push((win_name.to_string(), virtual_only));
+            let mut guard = act_state.lock().unwrap();
+            // Simulate CCD isolating target physical display (detaching other physical displays).
+            guard.retain(|d| d.windows_name == win_name || d.is_virtual);
+            Ok(true)
+        })
+        .with_virtual_display_disabler(move || {
+            vdd_calls.fetch_add(1, Ordering::SeqCst);
+            let mut guard = vdd_state.lock().unwrap();
+            guard.retain(|d| !d.is_virtual);
+            Ok(())
+        });
+    let ctx_check = ctx.clone();
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+    let sid = "88888888-8888-4888-8888-888888888883";
+
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "enable",
+            "key": key1
+        })),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(
+        *activated_targets.lock().unwrap(),
+        vec![(r"\\.\DISPLAY1".to_string(), false)]
+    );
+    assert_eq!(
+        vdd_disable_calls.load(Ordering::SeqCst),
+        1,
+        "enabling exclusive physical display must turn off the active virtual display"
+    );
+    let outputs = j["outputs"].as_array().expect("outputs array");
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["key"], key1);
+    assert_eq!(outputs[0]["virtual"], false);
+    assert!(ctx_check.is_exclusive_display());
+    assert!(
+        !ctx_check.is_virtual_extension_active(),
+        "virtual_extension_active must be cleared when focusing exclusively on physical display"
+    );
+    assert_eq!(j["superScreenActive"], true);
+    if let Some(vext) = j.get("virtualExtension") {
+        assert_eq!(vext["active"], false);
+    }
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_enable_physical_exclusive_disables_stubborn_extra_virtual_via_disabler() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-excl-extra-virt-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+        .unwrap();
+
+    let key1 = capture_key_hex(r"\\.\DISPLAY1");
+    let displays_state = Arc::new(Mutex::new(vec![
+        make_test_physical_display(0, "phys-1", "Primary Monitor", r"\\.\DISPLAY1", 0, true),
+        make_test_virtual_display(1, "extra-virt-1", "Extra Virtual Display", r"\\.\DISPLAY4", 1920),
+    ]));
+    let disabled_via_ccd: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let enum_state = displays_state.clone();
+    let dis_state = displays_state.clone();
+    let dis_log = disabled_via_ccd.clone();
+
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth.clone())
+        .with_tls_identity(&host_id)
+        .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+        .with_exclusive_display_activator(|_, _| Ok(true))
+        .with_virtual_display_disabler(|| Ok(()))
+        .with_display_disabler(move |win_name| {
+            dis_log.lock().unwrap().push(win_name.to_string());
+            let mut guard = dis_state.lock().unwrap();
+            guard.retain(|d| !d.windows_name.eq_ignore_ascii_case(win_name));
+            Ok(true)
+        });
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+    let sid = "88888888-8888-4888-8888-888888888884";
+
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "enable",
+            "key": key1
+        })),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(
+        *disabled_via_ccd.lock().unwrap(),
+        vec![r"\\.\DISPLAY4".to_string()],
+        "any remaining active virtual display must be disabled so only target remains"
+    );
+    let outputs = j["outputs"].as_array().expect("outputs array");
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["key"], key1);
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_enable_virtual_target_does_not_teardown_managed_vdd() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-excl-virt-target-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+        .unwrap();
+
+    let key_virt = capture_key_hex(r"\\.\DISPLAY2");
+    let displays_state = Arc::new(Mutex::new(vec![
+        make_test_physical_display(0, "phys-1", "Primary Monitor", r"\\.\DISPLAY1", 0, true),
+        make_test_virtual_display(1, MANAGED_VIRTUAL_DISPLAY_ID, "PiuLink Virtual Display", r"\\.\DISPLAY2", 1920),
+    ]));
+    let activated_targets: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let vdd_disable_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let enum_state = displays_state.clone();
+    let act_state = displays_state.clone();
+    let act_log = activated_targets.clone();
+    let vdd_calls = vdd_disable_calls.clone();
+
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth.clone())
+        .with_tls_identity(&host_id)
+        .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+        .with_exclusive_display_activator(move |win_name, virtual_only| {
+            act_log.lock().unwrap().push((win_name.to_string(), virtual_only));
+            let mut guard = act_state.lock().unwrap();
+            guard.retain(|d| d.windows_name == win_name);
+            Ok(true)
+        })
+        .with_virtual_display_disabler(move || {
+            vdd_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+    let sid = "88888888-8888-4888-8888-888888888885";
+
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "enable",
+            "key": key_virt
+        })),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(
+        *activated_targets.lock().unwrap(),
+        vec![(r"\\.\DISPLAY2".to_string(), true)]
+    );
+    assert_eq!(
+        vdd_disable_calls.load(Ordering::SeqCst),
+        0,
+        "targeting a virtual display must never tear down managed VDD"
+    );
+    let outputs = j["outputs"].as_array().expect("outputs array");
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["key"], key_virt);
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

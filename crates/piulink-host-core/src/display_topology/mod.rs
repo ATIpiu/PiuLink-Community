@@ -40,11 +40,13 @@ pub use selection::{
     activate_virtual_display_keeping_physical,
     activate_virtual_display_keeping_physical_with_primary, active_monitor_friendly_names,
     active_session_output_keys, apply_display_selection, disable_display,
-    has_available_mttvdd_target, has_available_virtual_target, has_known_physical_display,
+    disable_other_virtual_displays_after_exclusive_focus, has_available_mttvdd_target,
+    has_available_virtual_target, has_known_physical_display, other_active_virtual_displays,
     plan_disable_display, restore_available_physical_displays,
     restore_available_physical_displays_with_primary,
     restore_expected_physical_displays_with_primary, select_physical_target,
-    validate_selection_request, windows_name_for_monitor_path,
+    should_disable_other_virtual_display, validate_selection_request,
+    windows_name_for_monitor_path,
 };
 pub use super_screen::{
     enter_super_screen, enter_super_screen_with_preexisting, exit_super_screen,

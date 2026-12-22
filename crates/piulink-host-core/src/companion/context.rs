@@ -36,6 +36,8 @@ pub struct CompanionContext {
     pub(super) display_disabler: Option<Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>>,
     pub(super) exclusive_display_activator:
         Option<Arc<dyn Fn(&str, bool) -> anyhow::Result<bool> + Send + Sync>>,
+    pub(super) virtual_display_disabler:
+        Option<Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>>,
     pub(super) terminal_handler: Option<TerminalRouteHandler>,
     pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> ApprovalDecision + Send + Sync>>,
     pub approval_wait_timeout: Duration,
@@ -99,6 +101,7 @@ impl CompanionContext {
             display_enumerator: None,
             display_disabler: None,
             exclusive_display_activator: None,
+            virtual_display_disabler: None,
             terminal_handler: None,
             approval_callback: None,
             approval_wait_timeout: Duration::ZERO,
@@ -228,6 +231,23 @@ impl CompanionContext {
         F: Fn(&str, bool) -> anyhow::Result<bool> + Send + Sync + 'static,
     {
         self.exclusive_display_activator = Some(Arc::new(activator));
+        self
+    }
+
+    pub fn with_virtual_display_disabler<F>(mut self, disabler: F) -> Self
+    where
+        F: Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+    {
+        self.virtual_display_disabler = Some(Arc::new(disabler));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_virtual_extension_active(self, active: bool) -> Self {
+        *self
+            .virtual_extension_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = active;
         self
     }
 

@@ -451,6 +451,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) =
                         req.exclusive_display.unwrap_or(false);
+                    if req.exclusive_display.unwrap_or(false) {
+                        *ctx.virtual_extension_active
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
+                    }
 
                     if let Some(fp) = peer_fp {
                         if let Err(err) = ctx.prepare_display_lease_shared(

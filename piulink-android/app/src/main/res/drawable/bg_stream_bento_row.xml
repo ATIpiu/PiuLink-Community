@@ -1,22 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#2694B7FF">
+<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#268EC5D0">
     <item>
         <selector>
             <item android:state_focused="true">
                 <shape android:shape="rectangle">
-                    <solid android:color="#2494B7FF" />
+                    <solid android:color="#248EC5D0" />
                     <stroke android:width="1.5dp" android:color="@color/plan_b_stream_accent" />
                     <corners android:radius="12dp" />
                 </shape>
             </item>
             <item android:state_pressed="true">
                 <shape android:shape="rectangle">
-                    <solid android:color="#1E94B7FF" />
+                    <solid android:color="#1E8EC5D0" />
                 </shape>
             </item>
             <item android:state_selected="true">
                 <shape android:shape="rectangle">
-                    <solid android:color="#1494B7FF" />
+                    <solid android:color="#148EC5D0" />
                 </shape>
             </item>
             <item>

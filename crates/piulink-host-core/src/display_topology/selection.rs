@@ -214,6 +214,18 @@ pub fn apply_display_selection(
         }
     }
 
+    if req.exclusive_display == Some(true)
+        && target.device_id != "headless-fallback"
+        && should_disable_other_virtual_display(
+            &target,
+            &displays,
+            false,
+            vdd_before.installed && vdd_before.enabled,
+        )
+    {
+        disable_other_virtual_displays_after_exclusive_focus(None, &target);
+    }
+
     let applied_mode = apply_windows_mode_if_requested(&target, req)?;
     let applied_scale_percent = if let Some(scale) = req.scale_percent {
         if target.device_id != "headless-fallback" && set_display_scale(&target.windows_name, scale)? {
@@ -604,18 +616,88 @@ pub fn disable_display(windows_name: &str) -> Result<bool> {
     }
 }
 
+fn is_same_display(a: &CompanionDisplay, b: &CompanionDisplay) -> bool {
+    (!a.device_id.is_empty() && a.device_id.eq_ignore_ascii_case(&b.device_id))
+        || (!a.windows_name.is_empty() && a.windows_name.eq_ignore_ascii_case(&b.windows_name))
+}
+
+/// Returns active virtual displays in `displays` other than `target`.
+pub fn other_active_virtual_displays<'a>(
+    displays: &'a [CompanionDisplay],
+    target: &CompanionDisplay,
+) -> Vec<&'a CompanionDisplay> {
+    displays
+        .iter()
+        .filter(|d| d.is_virtual && !is_same_display(d, target))
+        .collect()
+}
+
+/// Returns `true` when focusing exclusively on `target` should also turn off / tear down
+/// managed virtual display output(s) (e.g. MttVDD virtual extension).
+///
+/// Never tears down the managed virtual display when `target` itself is virtual
+/// (preserving Super Screen and exclusive-virtual workflows).
+pub fn should_disable_other_virtual_display(
+    target: &CompanionDisplay,
+    displays: &[CompanionDisplay],
+    virtual_extension_active: bool,
+    vdd_enabled: bool,
+) -> bool {
+    if target.is_virtual {
+        return false;
+    }
+    virtual_extension_active
+        || !other_active_virtual_displays(displays, target).is_empty()
+        || vdd_enabled
+}
+
+/// After `target` (a physical display) has been isolated exclusively via CCD,
+/// also turns off any remaining/managed virtual display (MttVDD via `disable_mttvdd_cleanly`,
+/// re-confirming `target` stays exclusively isolated if Windows PnP reloads CCD topology,
+/// plus best-effort CCD `disable_display` for any other still-active virtual display).
+pub fn disable_other_virtual_displays_after_exclusive_focus(
+    host_fp: Option<&str>,
+    target: &CompanionDisplay,
+) {
+    if target.is_virtual {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if has_known_physical_display()
+            && (inspect_vdd(None).enabled || has_available_mttvdd_target())
+        {
+            disable_mttvdd_cleanly(host_fp);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            // Unloading MttVDD via PnP can trigger a Windows CCD topology reload that
+            // re-attaches other monitors; re-isolate `target` if needed.
+            let after_vdd = enumerate_displays();
+            if !is_already_sole_active_display(&after_vdd, target)
+                && !target.windows_name.trim().is_empty()
+            {
+                let _ = activate_exclusive_display(&target.windows_name, false);
+            }
+        }
+        let remaining = enumerate_displays();
+        for extra_virt in other_active_virtual_displays(&remaining, target) {
+            if !extra_virt.windows_name.trim().is_empty() {
+                let _ = disable_display(&extra_virt.windows_name);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (host_fp, target);
+    }
+}
+
 /// Returns true when `target` is already the sole active display in `displays`,
 /// so exclusive isolation requires no `SetDisplayConfig` topology change.
 fn is_already_sole_active_display(
     displays: &[CompanionDisplay],
     target: &CompanionDisplay,
 ) -> bool {
-    displays.len() == 1
-        && (displays[0].device_id == target.device_id
-            || (!target.windows_name.is_empty()
-                && displays[0]
-                    .windows_name
-                    .eq_ignore_ascii_case(&target.windows_name)))
+    displays.len() == 1 && is_same_display(&displays[0], target)
 }
 
 /// Activates *only* the specified display (`windows_name`) via `SetDisplayConfig`,
@@ -663,5 +745,40 @@ mod sole_display_tests {
 
         let other = sample_display("phys-2", r"\\.\DISPLAY2", false);
         assert!(!is_already_sole_active_display(&[target.clone(), other], &target));
+    }
+
+    #[test]
+    fn exclusive_focus_identifies_and_plans_disabling_other_virtual_displays() {
+        let phys1 = sample_display("phys-1", r"\\.\DISPLAY1", false);
+        let phys2 = sample_display("phys-2", r"\\.\DISPLAY2", false);
+        let virt1 = sample_display("vdd-1", r"\\.\DISPLAY3", true);
+        let virt2 = sample_display("vdd-2", r"\\.\DISPLAY4", true);
+
+        // Physical target with another active virtual display -> detects it & disables virtual.
+        let mixed = vec![phys1.clone(), phys2.clone(), virt1.clone()];
+        let others = other_active_virtual_displays(&mixed, &phys1);
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].windows_name, r"\\.\DISPLAY3");
+        assert!(should_disable_other_virtual_display(&phys1, &mixed, false, false));
+
+        // Physical-only topology without virtual extension or enabled VDD -> no virtual teardown.
+        let phys_only = vec![phys1.clone(), phys2.clone()];
+        assert!(other_active_virtual_displays(&phys_only, &phys1).is_empty());
+        assert!(!should_disable_other_virtual_display(&phys1, &phys_only, false, false));
+
+        // Physical target with virtual_extension_active=true or vdd_enabled=true -> disables virtual.
+        assert!(should_disable_other_virtual_display(&phys1, &phys_only, true, false));
+        assert!(should_disable_other_virtual_display(&phys1, &phys_only, false, true));
+
+        // Virtual target (e.g. Super Screen) -> NEVER tears down managed VDD.
+        assert!(!should_disable_other_virtual_display(&virt1, &mixed, true, true));
+
+        // Two virtual displays with virt1 targeted -> only virt2 is an "other" virtual display,
+        // and managed VDD teardown remains false so virt1 is protected.
+        let dual_virt = vec![phys1, virt1.clone(), virt2];
+        let other_virts = other_active_virtual_displays(&dual_virt, &virt1);
+        assert_eq!(other_virts.len(), 1);
+        assert_eq!(other_virts[0].windows_name, r"\\.\DISPLAY4");
+        assert!(!should_disable_other_virtual_display(&virt1, &dual_virt, true, true));
     }
 }

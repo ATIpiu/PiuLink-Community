@@ -258,6 +258,13 @@
         </LinearLayout>
 
         <LinearLayout
+            android:id="@+id/streamMenuQuickGrid"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="10dp"
+            android:orientation="vertical" />
+
+        <LinearLayout
             android:id="@+id/streamMenuTabsRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -287,7 +294,7 @@
                 android:contentDescription="@string/stream_tab_exit"
                 android:text="@string/stream_tab_exit"
                 android:textAllCaps="false"
-                android:textColor="#FF949A"
+                android:textColor="#FCA5A5"
                 android:textSize="12sp"
                 android:visibility="gone" />
 
@@ -319,13 +326,6 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
-
-                <LinearLayout
-                    android:id="@+id/streamMenuQuickGrid"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="10dp"
-                    android:orientation="vertical" />
 
                 <LinearLayout
                     android:id="@+id/streamMenuScreenPage"
