@@ -1,13 +1,13 @@
 {
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/assist-0.1.0/PiuLink-RemoteAssist-0.1.0-linux-x64.tar.gz": "sha256-IgM1tD+3CkAAWm/ZAMrRjlyuEHyd3pN1n9SGi4xmKAg=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/assist-0.1.0/PiuLink-RemoteAssist-0.1.0-macos-universal.zip": "sha256-yVcN8Bk5Wx1ZhZEKsR30gPkdyxnQks7kmcNw7SAHWJw=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/assist-0.1.0/PiuLink-RemoteAssist-0.1.0-win-x64.exe": "sha256-bYHK0DAIEwaFUckfeDMoOcnFMtmi6U2nblTXxPnU7Mk=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.6.6/PiuLink-v0.6.6-android-arm64-v8a.apk": "sha256-69avVdH/nXyJGG9uG6eYSPlw+7twModLQk5UU9UhhMw=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.6.6/PiuLink-v0.6.6-android-universal.apk": "sha256-Jp1RLgoNH/IWBgazthGkekH/dVob7oVhRLrc2QC0Enw=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.6.6/PiuLink-v0.6.6-harmonyos-unsigned.hap": "sha256-ey+R7RZz1rGo7eUX/O0X6vC606MAInl2Jzst/LSmo3Q=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.6.6/PiuLink-v0.6.6-ios-arm64-unsigned.ipa": "sha256-0FA4lDbPqPszHQ6cS9hMs6A3TyVoQgymoM+jcCbAHIY=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.6.6/PiuLink-v0.6.6-linux-amd64.deb": "sha256-upOPGJuKfJP23ovJ2y2Q4mBYhjJuCcyTHV2Xp8oIZj4=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.6.6/PiuLink-v0.6.6-macos-arm64-unsigned.zip": "sha256-cCVMYm1WOi7wJrGOxkXDDqzVc1XICQKNLQHIkifM5OQ=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.6.6/PiuLink-v0.6.6-macos-x64-unsigned.zip": "sha256-KpBqlZTCbWJ4KP1BHJwfrp4eba9DFjR9QbFtDdm37gk=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.6.6/PiuLink-v0.6.6-win-x64.exe": "sha256-IGYhpu1lg2xb+CqmjYrWkZpjNhC32oZqfxY4vo4xHpk="
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-android-arm64-v8a.apk": "sha256-r65vz3XYrj88l/1zpFMU7H41v7mzfOeDqIZ7W13BE2o=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-android-universal.apk": "sha256-fxrOqajrjmZdtDtzYeeIcqJOE4J4/1e2PbqB054UTaA=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-assist-win-x64.exe": "sha256-8VkY12gtYP++SqDxuQqBihqRUwjrKkGHvnIHAFyK3DQ=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-harmonyos-unsigned.hap": "sha256-ey+R7RZz1rGo7eUX/O0X6vC606MAInl2Jzst/LSmo3Q=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-ios-arm64-unsigned.ipa": "sha256-jpB+ZuqA1veVrb7s7yyK2Hm1zyWRTQ2K/GRfbvOLz9s=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-linux-amd64.deb": "sha256-DAN6RoqM7dtf5hGm2IbtMmGlVmdL6X2RgoLvPCMXC0g=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-macos-arm64-unsigned.zip": "sha256-ns7KZ7Et/VqjIreIiDKAWODXJ7kL2JTShpAgGkkorJs=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-macos-x64-unsigned.zip": "sha256-hk7+fhNvGD5bU93ve4/u5YCmDvoD7tRKHANjEsxAZGw=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.0/PiuLink-v0.7.0-win-x64.exe": "sha256-cMiuF/J/niO9cp4Zn058X84q8UNxD7n+27WG2S3TTW8="
 }

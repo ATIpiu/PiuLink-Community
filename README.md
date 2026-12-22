@@ -24,13 +24,13 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.6.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.6.6) |
-| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.6.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.6.6) |
-| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.6.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.6.6) |
+| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
+| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
+| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
 | 远程诊断助手 | [Windows / macOS / Linux（官网各平台页）](https://blog.atipiu.org/piulink/#downloads) | [0.1.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/assist-0.1.0) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.6.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.6.6) |
-| iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.6.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.6.6) |
-| HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.6.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.6.6) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
+| iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
+| HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
 
 1. **安装与首次使用**：Windows 直接安装单一整合版 `PiuLink-Windows-*-win-x64.exe`（缺失 WebView2 时自动引导安装，内置系统托盘与开机自启）；macOS 官网当前发布未签名 `.zip`（Apple Silicon / Intel），解压后将 `PiuLink.app` 拖入「应用程序」并在「系统设置 → 隐私与安全性」允许运行（Apple Silicon 本地完整构建也支持打包 `.dmg`）；Linux 安装单包 `piulink-suite_*_amd64.deb`。
 2. **连接电脑**：同一局域网下可直接自动发现或手动添加地址；跨网使用时在被控电脑设置连接密码并开启 P2P 邀请，扫码或粘贴链接即可直连（PiuLink 不提供音视频中转，局域网使用无需账号）。
