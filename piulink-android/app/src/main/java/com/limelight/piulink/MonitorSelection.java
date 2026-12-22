@@ -450,6 +450,19 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
         clearPerHostFpsOverrides(context);
     }
 
+    /**
+     * Apply a resolution chosen inside the live stream to the global settings row as well, so
+     * the settings page shows the same selected resolution as the in-stream display panel.
+     */
+    public static void applyGlobalStreamResolution(Context context, int width, int height) {
+        if (context == null || width <= 0 || height <= 0) return;
+        android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putBoolean("checkbox_smart_display", false)
+                .putString("list_resolution", width + "x" + height)
+                .apply();
+        PreferenceConfiguration.noteDisplaySettingsChanged(context);
+    }
+
     private static void clearPerHostFpsOverrides(Context context) {
         SharedPreferences saved = context.getSharedPreferences(PREFERENCES, 0);
         SharedPreferences.Editor editor = saved.edit();
@@ -890,9 +903,6 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 if (!isCurrent(activity, selection)) return;
                 selection.captureChanged.move(desktop.width, desktop.height);
                 if (virtual) {
-                    if (desktop.fps > 0) {
-                        rememberStreamFps(activity, host, true, desktop.fps, revision);
-                    }
                     SharedPreferences.Editor editor = preferences(activity).edit()
                             .putString(key(superProfile) + RESOLUTION_SUFFIX, desktop.resolution())
                             .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, desktop.fps);
@@ -904,6 +914,9 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 } else {
                     rememberPhysicalResolution(activity, physicalProfile, desktop.width, desktop.height, revision);
                 }
+                // Resolution changes preserve the current encoded FPS; only sync the selected
+                // resolution to the settings page (and refresh its FPS-list cache key).
+                applyGlobalStreamResolution(activity, desktop.width, desktop.height);
             }
             @Override public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
                 if (!isCurrent(activity, selection)) return;

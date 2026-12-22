@@ -767,8 +767,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         maxDecodeHeight = initialHeight;
         liveVideoCaps = null;
         try {
-            frameRateCaps = activity.getIntent().hasExtra(com.limelight.Game.EXTRA_DISPLAY_PREPARATION) ?
-                    decoderInfo.getCapabilitiesForType(mimeType).getVideoCapabilities() : null;
+            // Keep the active decoder's full capability profile for every stream, not only
+            // display-preparation sessions. The in-stream resolution/FPS pickers and the
+            // settings page must observe the same codec limits.
+            frameRateCaps = decoderInfo.getCapabilitiesForType(mimeType).getVideoCapabilities();
         } catch (IllegalArgumentException ignored) {
             frameRateCaps = null;
         }
