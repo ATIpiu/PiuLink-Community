@@ -87,21 +87,21 @@ public final class StreamFrameRateChoices {
             return new ArrayList<>();
         }
         int currentFps = prefs.fps > 0 ? prefs.fps : 60;
-        // Prefer the exact list produced by the most recent stream at this size and codec mode.
-        List<Integer> cached = cachedRates(activity, prefs);
-        if (!cached.isEmpty()) {
-            ensureCurrentRate(cached, currentFps);
-            return cached;
-        }
         if (prefs.smartDisplay) {
             // Smart mode resolves to the Host display's actual size at connect time, which is not
-            // known when the settings page renders. Reuse the last stream's confirmed list so the
-            // settings page and in-stream panel show the same rates.
+            // known when the settings page renders. Check the last stream's confirmed list BEFORE
+            // any stale manual-resolution cache so Smart mode stays aligned with the in-stream panel.
             List<Integer> lastStream = lastStreamRates(activity);
             if (!lastStream.isEmpty()) {
                 ensureCurrentRate(lastStream, currentFps);
                 return lastStream;
             }
+        }
+        // Prefer the exact list produced by the most recent stream at this size and codec mode.
+        List<Integer> cached = cachedRates(activity, prefs);
+        if (!cached.isEmpty()) {
+            ensureCurrentRate(cached, currentFps);
+            return cached;
         }
         IntPredicate decoderSupport = MediaCodecDecoderRenderer.settingsLiveFrameRateSupport(
                 activity, prefs, prefs.width, prefs.height);

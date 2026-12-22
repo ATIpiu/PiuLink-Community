@@ -348,7 +348,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     crate::stream_admin::live_video_mode(host_fp, &cmd.session_id, fp, None)
                         .ok()
                 });
-                match resize_display_mode(&target.windows_name, w, h, cmd.fps) {
+                // When resizing a physical display during a live stream, keep the monitor's
+                // current refresh rate instead of forcing the stream's encoded FPS onto it.
+                let display_hz = if !target.is_virtual && cmd.action != "resize" {
+                    None
+                } else {
+                    cmd.fps
+                };
+                match resize_display_mode(&target.windows_name, w, h, display_hz) {
                     Ok(applied) => active_override = Some(applied),
                     Err(_) => {
                         return write_json_response(

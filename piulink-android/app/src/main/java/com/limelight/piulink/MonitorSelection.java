@@ -914,9 +914,13 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 } else {
                     rememberPhysicalResolution(activity, physicalProfile, desktop.width, desktop.height, revision);
                 }
-                // Resolution changes preserve the current encoded FPS; only sync the selected
-                // resolution to the settings page (and refresh its FPS-list cache key).
-                applyGlobalStreamResolution(activity, desktop.width, desktop.height);
+                // Resolution changes preserve the current encoded FPS; sync the selected
+                // resolution to the settings page only when global Smart Display is not active,
+                // so a one-off in-stream resize does not permanently disable Smart Display.
+                if (!android.preference.PreferenceManager.getDefaultSharedPreferences(activity)
+                        .getBoolean("checkbox_smart_display", false)) {
+                    applyGlobalStreamResolution(activity, desktop.width, desktop.height);
+                }
             }
             @Override public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
                 if (!isCurrent(activity, selection)) return;

@@ -774,7 +774,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         } catch (IllegalArgumentException ignored) {
             frameRateCaps = null;
         }
-        if (adaptivePlayback && frameRateCaps != null) {
+        boolean allowAdaptiveExpansion =
+                activity.getIntent().hasExtra(com.limelight.Game.EXTRA_DISPLAY_PREPARATION);
+        if (adaptivePlayback && frameRateCaps != null && allowAdaptiveExpansion) {
             MediaCodecInfo.VideoCapabilities caps = frameRateCaps;
             for (int[] size : new int[][] {{3840, 2160}, {2560, 1440}, {1920, 1080}}) {
                 int w = initialWidth >= initialHeight ? size[0] : size[1];
