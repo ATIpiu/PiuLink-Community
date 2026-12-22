@@ -21,7 +21,7 @@ import { StringUtil } from '../utils/StringUtil';
 import { ToastQueue } from '../utils/ToastQueue';
 
 const TAG = 'TransferPage';
-const DEFAULT_TRANSFER_PORT = 53318;
+const DEFAULT_TRANSFER_PORT = 48012;
 
 export interface TransferPageParams {
   computerUuid: string;
@@ -454,9 +454,7 @@ struct TransferPage {
         const uri = uris[i];
         const name = extractFileNameFromUri(uri);
         let size = 0;
-        let statusText = this.pairStatus === 'paired'
-          ? `已加入队列 (${this.host}:${this.transferPort})`
-          : '待配对授权后发送';
+        let statusText = '未发送：当前版本暂未实现文件上传传输';
         try {
           const opened = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
           try {
@@ -467,7 +465,7 @@ struct TransferPage {
           }
         } catch (readErr) {
           Logger.warn(TAG, `读取文件元数据失败: ${(readErr as Error).message}`);
-          statusText = '文件元数据读取受限';
+          statusText = '未发送：文件元数据读取受限，且暂未实现文件上传传输';
         }
 
         const item: SelectedFileInfo = {
@@ -481,18 +479,17 @@ struct TransferPage {
 
         this.appendLog(
           'file',
-          name,
+          `上传未发送: ${name}`,
           `${item.sizeText} · ${statusText}`,
-          this.pairStatus === 'paired' ? 'success' : 'pending'
+          'error'
         );
       }
 
       this.selectedFiles = picked;
-      if (this.pairStatus !== 'paired') {
-        ToastQueue.show({ message: `已选择 ${picked.length} 个文件，请先完成主机配对授权`, duration: 2200 });
-      } else {
-        ToastQueue.show({ message: `已选择 ${picked.length} 个文件并记录传输任务`, duration: 1800 });
-      }
+      ToastQueue.show({
+        message: `未发送 ${picked.length} 个文件：需完成文件上传传输通道后方可使用`,
+        duration: 3000
+      });
     } catch (err) {
       const msg = (err as Error).message || '文件选择取消或失败';
       Logger.warn(TAG, `DocumentViewPicker 异常: ${msg}`);

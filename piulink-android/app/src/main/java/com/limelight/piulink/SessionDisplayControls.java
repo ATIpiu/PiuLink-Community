@@ -1089,7 +1089,7 @@ public final class SessionDisplayControls {
                             "resize-display-stream".equals(action) ? "captureDesktop" : "virtualDesktop");
                     activity.runOnUiThread(() -> {
                         if (!activity.isFinishing() && !activity.isDestroyed())
-                            streamMode.resolutionApplied(desktop, virtual, revision);
+                            streamMode.resolutionApplied(desktop.width, desktop.height, desktop.fps, virtual, revision);
                     });
                 }
                 final JSONObject uiResult = renderedResult;

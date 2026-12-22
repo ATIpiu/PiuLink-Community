@@ -5,11 +5,13 @@
     <string name="vk_toolbar_add">+ Add</string>
     <string name="vk_toolbar_bigger">Size +</string>
     <string name="vk_toolbar_smaller">Size -</string>
+    <string name="vk_toolbar_rename">Rename</string>
+    <string name="vk_toolbar_config">Wheel</string>
     <string name="vk_toolbar_opacity">Opacity %d%%</string>
     <string name="vk_toolbar_delete">Delete</string>
     <string name="vk_toolbar_reset">Reset</string>
     <string name="vk_toolbar_done">Done</string>
-    <string name="vk_edit_hint">Drag to move · Drag corner handle or slider to resize</string>
+    <string name="vk_edit_hint">Drag to move · Corner handle or slider to resize · Select to rename, configure or delete</string>
     <string name="vk_slider_size">Size %ddp</string>
     <string name="vk_slider_opacity">Opacity %d%%</string>
     <string name="stream_toast_game_look_on">Game camera ON: swipe viewport to turn</string>
@@ -19,4 +21,27 @@
     <string name="vk_reset_confirm_message">Restore the default WASD wheel and gaming button layout?</string>
     <string name="vk_reset_confirm_positive">Reset</string>
     <string name="vk_select_key_first">Tap a virtual key first</string>
+    <string name="vk_rename_title">Rename virtual key</string>
+    <string name="vk_rename_hint">Custom name</string>
+    <string name="vk_wheel_default_label">Wheel</string>
+    <string name="vk_config_wheel_title">Configure custom wheel</string>
+    <string name="vk_config_choose_key">Set key / combo</string>
+    <string name="vk_config_single_key">Set single key</string>
+    <string name="vk_config_combo_key">Set key combo</string>
+    <string name="vk_config_rename">Rename</string>
+    <string name="vk_config_clear">Clear direction</string>
+    <string name="vk_config_not_set">Not set</string>
+    <string name="vk_config_key_title">Choose key</string>
+    <string name="vk_config_name_title">Display name</string>
+    <string name="vk_config_hold_release">Release on lift</string>
+    <string-array name="vk_direction_names">
+        <item>Up</item>
+        <item>Up-right</item>
+        <item>Right</item>
+        <item>Down-right</item>
+        <item>Down</item>
+        <item>Down-left</item>
+        <item>Left</item>
+        <item>Up-left</item>
+    </string-array>
 </resources>

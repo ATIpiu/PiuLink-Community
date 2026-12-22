@@ -699,7 +699,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
     public interface StreamMode {
         boolean supports(int width, int height, int fps);
         void applied(int fps);
-        default void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {}
+        default void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {}
         default void superScreenSwitched(boolean superScreen, int width, int height, int fps) {}
     }
 
@@ -899,28 +899,30 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                         PreferenceConfiguration.displaySettingsRevision(activity));
                 selection.streamMode.applied(fps);
             }
-            @Override public void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {
+            @Override public void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {
                 if (!isCurrent(activity, selection)) return;
-                selection.captureChanged.move(desktop.width, desktop.height);
+                selection.captureChanged.move(width, height);
                 if (virtual) {
+                    String resolution = width + "x" + height;
                     SharedPreferences.Editor editor = preferences(activity).edit()
-                            .putString(key(superProfile) + RESOLUTION_SUFFIX, desktop.resolution())
-                            .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, desktop.fps);
+                            .putString(key(superProfile) + RESOLUTION_SUFFIX, resolution)
+                            .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, fps);
                     if (isSuperScreenProfile(host) && !superProfile.equals(host)) {
-                        editor.putString(key(host) + RESOLUTION_SUFFIX, desktop.resolution())
-                                .putInt(key(host) + REFRESH_RATE_SUFFIX, desktop.fps);
+                        editor.putString(key(host) + RESOLUTION_SUFFIX, resolution)
+                                .putInt(key(host) + REFRESH_RATE_SUFFIX, fps);
                     }
                     editor.apply();
                 } else {
-                    rememberPhysicalResolution(activity, physicalProfile, desktop.width, desktop.height, revision);
+                    rememberPhysicalResolution(activity, physicalProfile, width, height, revision);
                 }
                 // Resolution changes preserve the current encoded FPS; sync the selected
                 // resolution to the settings page only when global Smart Display is not active,
                 // so a one-off in-stream resize does not permanently disable Smart Display.
                 if (!android.preference.PreferenceManager.getDefaultSharedPreferences(activity)
                         .getBoolean("checkbox_smart_display", false)) {
-                    applyGlobalStreamResolution(activity, desktop.width, desktop.height);
+                    applyGlobalStreamResolution(activity, width, height);
                 }
+                selection.streamMode.resolutionApplied(width, height, fps, virtual, revision);
             }
             @Override public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
                 if (!isCurrent(activity, selection)) return;

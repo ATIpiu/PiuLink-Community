@@ -38,6 +38,7 @@ public class AbsoluteTouchContext implements TouchContext {
             if (confirmedTap) {
                 conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
             }
+            if (buttonListener != null) buttonListener.onMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
             conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
         }
     };
@@ -80,14 +81,17 @@ public class AbsoluteTouchContext implements TouchContext {
     private static final int TOUCH_DOWN_DEAD_ZONE_DISTANCE_THRESHOLD = 20;
 
     private final MouseMotion onMouseMove;
+    private final RelativeTouchContext.ButtonListener buttonListener;
 
-    public AbsoluteTouchContext(NvConnection conn, int actionIndex, View view, Runnable onPrimaryTap, MouseMotion onMouseMove)
+    public AbsoluteTouchContext(NvConnection conn, int actionIndex, View view, Runnable onPrimaryTap, MouseMotion onMouseMove,
+                                RelativeTouchContext.ButtonListener buttonListener)
     {
         this.conn = conn;
         this.actionIndex = actionIndex;
         this.targetView = view;
         this.onPrimaryTap = onPrimaryTap;
         this.onMouseMove = onMouseMove;
+        this.buttonListener = buttonListener;
         this.handler = new Handler(Looper.getMainLooper());
     }
 
@@ -214,6 +218,7 @@ public class AbsoluteTouchContext implements TouchContext {
             updatePosition(lastTouchDownX, lastTouchDownY);
         }
         conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
+        if (buttonListener != null) buttonListener.onMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
     }
 
     @Override

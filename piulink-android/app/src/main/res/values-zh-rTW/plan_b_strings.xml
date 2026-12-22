@@ -15,6 +15,10 @@
     <string name="settings_portrait_super_screen">超級螢幕優先直向（1440 × 2160）</string>
     <string name="settings_quick_resolution">解析度</string>
     <string name="settings_quick_fps">幀率</string>
+    <string name="settings_custom_fps">自訂</string>
+    <string name="settings_custom_fps_title">自訂幀率</string>
+    <string name="settings_custom_fps_hint">輸入 15–240 之間的幀率</string>
+    <string name="settings_custom_fps_invalid">請輸入 15 到 240 之間的幀率</string>
     <string name="settings_quick_theme_dark">深色</string>
     <string name="settings_quick_theme_light">淺色</string>
     <string name="settings_quick_host_audio">電腦同時發聲</string>
@@ -46,6 +50,7 @@
     <string name="stream_section_display_options">顯示與桌面</string>
     <string name="stream_section_pointer_touch">指標與觸控</string>
     <string name="stream_section_keyboard">鍵盤與剪貼簿</string>
+    <string name="stream_keep_keyboard_zoom">開啟鍵盤時保持目前縮放</string>
     <string name="stream_section_shortcuts">虛擬按鍵與快捷列</string>
     <string name="stream_section_voice">語音輸入</string>
     <string name="stream_section_network">網路與監控</string>
@@ -59,5 +64,4 @@
     <string name="stream_osc_mode_saved">已儲存虛擬手把位置</string>
     <string name="stream_osc_layout_reset">已重設虛擬手把預設位置</string>
     <string name="settings_quick_display_scope_hint">此處為全域預設解析度與幀率；串流內「螢幕設定」可依電腦單獨記憶覆寫。</string>
-    <string name="settings_custom_fps_title">選擇幀率</string>
 </resources>

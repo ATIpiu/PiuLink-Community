@@ -747,10 +747,15 @@ impl Dialog {
                 set_text(self.update_button, "打开整合安装包");
                 self.stage = UpdateStage::Downloaded(installer);
             }
-            Ok(Work::Verified(path, _file)) => self.show_result(
-                system::open(self.hwnd, path.as_os_str()),
-                "已打开整合安装程序。",
-            ),
+            Ok(Work::Verified(path, _file)) => {
+                let result = system::open(self.hwnd, path.as_os_str());
+                if result.is_ok() {
+                    DestroyWindow(self.hwnd);
+                    PostMessageW(self.owner, WM_CLOSE, 0, 0);
+                } else {
+                    self.show_result(result, "");
+                }
+            }
             Ok(Work::Logs(text)) => {
                 set_text(
                     self.log_view,

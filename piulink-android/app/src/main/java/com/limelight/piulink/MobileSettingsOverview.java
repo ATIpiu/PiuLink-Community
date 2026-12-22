@@ -110,6 +110,7 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final Button[] quickResChips = new Button[QUICK_RES_VALUES.length];
     private final List<Button> quickFpsChips = new ArrayList<>();
     private final List<Integer> shownFpsOptions = new ArrayList<>();
+    private Button customFpsChip;
     private final LinearLayout resWrap;
     private final TextView resLabel;
     private final HorizontalScrollView resScroll;
@@ -298,6 +299,9 @@ public final class MobileSettingsOverview extends LinearLayout {
         fpsTrack.setGravity(Gravity.CENTER_VERTICAL);
         fpsScroll.addView(fpsTrack);
         fpsTrackRow.addView(fpsScroll, new LayoutParams(0, -2, 1f));
+        customFpsChip = createSegmentButton(activity.getString(R.string.settings_custom_fps));
+        customFpsChip.setOnClickListener(v -> showCustomFpsDialog());
+        fpsTrackRow.addView(customFpsChip, new LayoutParams(-2, -2));
         fpsMoreButton = createSegmentButton(activity.getString(R.string.settings_quick_more));
         fpsMoreButton.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
         fpsMoreButton.setOnClickListener(v -> showFrameRateDialog());
@@ -625,13 +629,19 @@ public final class MobileSettingsOverview extends LinearLayout {
             updateFpsOptions(fpsOptions);
         }
         int currentFps = prefs.fps;
+        boolean presetFps = false;
         Button activeFpsChip = null;
         for (int i = 0; i < quickFpsChips.size() && i < shownFpsOptions.size(); i++) {
             boolean active = shownFpsOptions.get(i) == currentFps;
             styleSegmentState(quickFpsChips.get(i), active);
             if (active) {
+                presetFps = true;
                 activeFpsChip = quickFpsChips.get(i);
             }
+        }
+        if (customFpsChip != null) {
+            styleSegmentState(customFpsChip, !presetFps);
+            customFpsChip.setText(presetFps ? activity.getString(R.string.settings_custom_fps) : String.valueOf(currentFps));
         }
         if (activeFpsChip != null) {
             final Button selectedChip = activeFpsChip;
@@ -1252,6 +1262,46 @@ public final class MobileSettingsOverview extends LinearLayout {
                     refresh(true);
                 })
                 .show();
+    }
+
+    private void showCustomFpsDialog() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+        PreferenceConfiguration current = PreferenceConfiguration.readPreferences(activity);
+        android.widget.EditText input = new android.widget.EditText(activity);
+        input.setSingleLine(true);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        input.setFilters(new android.text.InputFilter[]{
+                new android.text.InputFilter.LengthFilter(3)});
+        input.setHint(R.string.settings_custom_fps_hint);
+        input.setText(Integer.toString(current.fps));
+        input.setSelection(input.getText().length());
+        android.widget.FrameLayout wrapper = new android.widget.FrameLayout(activity);
+        int padH = dp(20);
+        wrapper.setPadding(padH, dp(8), padH, 0);
+        wrapper.addView(input, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
+        com.limelight.utils.TouchDialog builder = new com.limelight.utils.TouchDialog(activity)
+                .setTitle(R.string.settings_custom_fps_title);
+        builder.setView(wrapper);
+        builder.setNegativeButton(android.R.string.cancel, null);
+        builder.setPositiveButton(android.R.string.ok, (dialog, which) -> {
+            int fps;
+            try {
+                fps = Integer.parseInt(input.getText().toString().trim());
+            } catch (NumberFormatException e) {
+                fps = -1;
+            }
+            if (fps < 15 || fps > 240) {
+                android.widget.Toast.makeText(activity, R.string.settings_custom_fps_invalid,
+                        android.widget.Toast.LENGTH_SHORT).show();
+                return;
+            }
+            prefs.edit().putString("list_fps", Integer.toString(fps)).apply();
+            PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+            refresh(true);
+        });
+        builder.show();
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }

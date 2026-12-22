@@ -112,6 +112,14 @@ impl Store {
             .transpose()
     }
 
+    pub fn forget_host_key(&self, profile: &Profile) -> Result<(), Error> {
+        match fs::remove_file(self.pin_path(profile)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(Error::Storage),
+        }
+    }
+
     /// Call only after the user confirms the presented host fingerprint.
     pub fn remember_host(&self, profile: &Profile, pin: &HostKeyPin) -> Result<(), Error> {
         if pin.endpoint() != profile.endpoint() {

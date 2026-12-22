@@ -229,9 +229,12 @@ export struct InStreamTransferDialog {
         } catch (_e) {
           sizeText = '未知大小';
         }
-        this.pushResult(`已选择上传: ${name} (${sizeText})`);
+        this.pushResult(`上传未发送: ${name} (${sizeText}) · 暂未实现上传通道`);
       }
-      ToastQueue.show({ message: `已选择 ${uris.length} 个文件`, duration: 1800 });
+      ToastQueue.show({
+        message: `未发送 ${uris.length} 个文件：需完成文件上传传输通道后方可使用`,
+        duration: 3000
+      });
     } catch (err) {
       ToastQueue.show({ message: `选择文件失败: ${(err as Error).message}`, duration: 2000 });
     } finally {

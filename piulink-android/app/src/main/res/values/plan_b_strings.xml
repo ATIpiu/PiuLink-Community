@@ -15,6 +15,10 @@
     <string name="settings_portrait_super_screen">Prefer portrait Super Screen (1440 × 2160)</string>
     <string name="settings_quick_resolution">Resolution</string>
     <string name="settings_quick_fps">Frame rate</string>
+    <string name="settings_custom_fps">Custom</string>
+    <string name="settings_custom_fps_title">Custom frame rate</string>
+    <string name="settings_custom_fps_hint">15–240 FPS</string>
+    <string name="settings_custom_fps_invalid">Enter a frame rate between 15 and 240</string>
     <string name="settings_quick_theme_dark">Dark</string>
     <string name="settings_quick_theme_light">Light</string>
     <string name="settings_quick_host_audio">Play audio on PC too</string>
@@ -46,6 +50,7 @@
     <string name="stream_section_display_options">Display &amp; Desktop</string>
     <string name="stream_section_pointer_touch">Pointer &amp; Touch</string>
     <string name="stream_section_keyboard">Keyboard &amp; Clipboard</string>
+    <string name="stream_keep_keyboard_zoom">Keep zoom when keyboard opens</string>
     <string name="stream_section_shortcuts">Shortcuts &amp; Overlays</string>
     <string name="stream_section_voice">Voice Input</string>
     <string name="stream_section_network">Network &amp; Diagnostics</string>
@@ -83,5 +88,4 @@
     <string name="stream_osc_mode_saved">Gamepad layout saved</string>
     <string name="stream_osc_layout_reset">Virtual gamepad layout reset to default</string>
     <string name="settings_quick_display_scope_hint">Sets global defaults. In-stream Display settings remember per-PC overrides.</string>
-    <string name="settings_custom_fps_title">Select Frame Rate</string>
 </resources>

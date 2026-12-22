@@ -25,7 +25,8 @@ public class StreamViewportTest {
         v.pinch(2f,300,600);
         float x = v.x, y = v.y;
         v.layout(1200,800,0,0,1200,400,true);
-        assertTrue(v.scale*800+v.y <= 400);
+        // Without a reported caret, manual IME keeps full-width scale instead of shrinking into letterboxes.
+        assertTrue(v.scale >= 1.0f);
         v.position(.5f,.92f,true);
         float caret = .92f*800*v.scale+v.y;
         assertTrue(caret >= 0 && caret <= 350);
@@ -35,6 +36,22 @@ public class StreamViewportTest {
         assertTrue(caret >= 0 && caret < 300);
         v.layout(1200,800,0,0,1200,800,false);
         assertEquals(2f,v.scale,0); assertEquals(x,v.x,0); assertEquals(y,v.y,0);
+    }
+
+    @Test public void keepKeyboardZoomPreservesScaleAndPanWhileKeyboardOpen() {
+        StreamViewport v = new StreamViewport();
+        v.setKeepKeyboardZoom(true);
+        v.layout(1200,800,0,0,1200,800,false);
+        v.pinch(2f,300,600);
+        float x = v.x, y = v.y;
+        v.layout(1200,800,0,0,1200,400,true);
+        assertEquals(2f,v.scale,0.001f);
+        v.position(.5f,.92f,true);
+        assertEquals(2f,v.scale,0.001f);
+        v.layout(1200,800,0,0,1200,800,false);
+        assertEquals(2f,v.scale,0.001f);
+        assertEquals(x,v.x,0.001f);
+        assertEquals(y,v.y,0.001f);
     }
 
     @Test public void zoomStaysAtFingersThenFollowsPointerAtEachEdge() {

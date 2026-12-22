@@ -194,7 +194,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     boolean cursorVisible = false;
     boolean touchCursorAck, touchCursorActive, touchPointerKnown;
     private float touchPointerX = .5f, touchPointerY = .5f;
+    private static final int SHAPE_SCROLL = 14;
+    private static final int SHAPE_SCROLL_UP = 15;
+    private static final int SHAPE_SCROLL_DOWN = 16;
     private int hostCursorShape = 0;
+    int touchCursorShape = -1;
+    boolean scrollCursorActive;
+    float scrollAnchorX = Float.NaN;
+    float scrollAnchorY = Float.NaN;
     private android.widget.ImageView touchCursor;
     final Handler cursorHandler = new Handler(Looper.getMainLooper());
     int cursorUpdateGeneration;
@@ -421,6 +428,17 @@ PerformanceOverlayView performanceOverlayView;
         autoBitrateHandler.removeCallbacks(restoreInviteBitrate);
         autoBitrateHandler.postDelayed(restoreInviteBitrate, 250);
     }
+
+    private void updateAutoBitrateForVideoMode(int width, int height, int fps) {
+        if (autoBitrateSession == null || conn == null || !connected || !conn.supportsPiuLinkControl() ||
+                width <= 0 || height <= 0 || fps <= 0 || manualStreamBitrateKbps > 0) return;
+        int target = autoBitrateSession.reconfigureVideoMode(width, height, fps);
+        if (target > 0 && conn.setLiveBitrate(target)) {
+            lastRequestedNetworkBitrate = target;
+            LimeLog.info("Auto bitrate updated for video mode " + width + "x" + height + "@" + fps +
+                    ": target " + target + " Kbps");
+        }
+    }
     private long streamConnectedAtMs;
     private boolean videoStallReported;
     private final VideoReceiveWindow videoReceiveWindow = new VideoReceiveWindow();
@@ -645,6 +663,7 @@ PerformanceOverlayView performanceOverlayView;
         streamView = findViewById(R.id.surfaceView);
         touchCursor = findViewById(R.id.touchpadLocalCursor);
         layoutPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+        viewport.setKeepKeyboardZoom(layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
         applyCursorSize(StreamLayout.CURSOR_SIZE.read(layoutPrefs));
         streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> {
             drawTouchPointer();
@@ -3562,6 +3581,7 @@ PerformanceOverlayView performanceOverlayView;
                 streamView.setDesiredAspectRatio(width / (double)height);
             }
             onLiveCaptureChanged(lastCaptureWidth, lastCaptureHeight);
+            updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
             scheduleInviteBitrateRestore();
         });
     }
@@ -3580,13 +3600,77 @@ PerformanceOverlayView performanceOverlayView;
                 viewport.isZoomed() || (touchCursorAck && !touchPointerKnown));
     }
 
+    private void onLocalMouseButton(byte button) {
+        if (button == MouseButtonPacket.BUTTON_MIDDLE) {
+            setScrollCursorActive(!scrollCursorActive);
+        } else if (button == MouseButtonPacket.BUTTON_LEFT || button == MouseButtonPacket.BUTTON_RIGHT) {
+            setScrollCursorActive(false);
+        }
+    }
+
+    private void setScrollCursorActive(boolean active) {
+        if (scrollCursorActive == active) return;
+        scrollCursorActive = active;
+        if (active && touchPointerKnown) {
+            scrollAnchorX = touchPointerX;
+            scrollAnchorY = touchPointerY;
+        } else {
+            scrollAnchorX = Float.NaN;
+            scrollAnchorY = Float.NaN;
+        }
+        refreshTouchCursorImage();
+    }
+
+    private int displayedCursorShape() {
+        if (!scrollCursorActive) return hostCursorShape;
+        if (!touchPointerKnown || Float.isNaN(scrollAnchorX) || Float.isNaN(scrollAnchorY)) {
+            return SHAPE_SCROLL;
+        }
+        float dy = touchPointerY - scrollAnchorY;
+        float threshold = 0.015f;
+        if (dy < -threshold) return SHAPE_SCROLL_UP;
+        if (dy > threshold) return SHAPE_SCROLL_DOWN;
+        return SHAPE_SCROLL;
+    }
+
+    void refreshTouchCursorImage() {
+        if (touchCursor == null) return;
+        int shape = displayedCursorShape();
+        if (shape != touchCursorShape) {
+            touchCursorShape = shape;
+            if (shape == 0) {
+                touchCursor.setImageResource(R.drawable.ic_touchpad_pointer);
+            } else if (shape == 13) {
+                touchCursor.setVisibility(View.GONE);
+                return;
+            } else {
+                touchCursor.setImageDrawable(createTouchCursorDrawable(shape));
+            }
+            touchCursor.invalidate();
+        }
+        if (shape == 13) {
+            touchCursor.setVisibility(View.GONE);
+            return;
+        }
+        if (touchCursorActive && touchPointerKnown) {
+            drawTouchPointer();
+        }
+    }
+
+    private void updateScrollCursorShape() {
+        if (scrollCursorActive && touchCursor != null && displayedCursorShape() != touchCursorShape) {
+            refreshTouchCursorImage();
+        }
+    }
+
     private void drawTouchPointer() {
         if (gameLookMode) {
             if (touchCursor != null) touchCursor.setVisibility(View.GONE);
             return;
         }
         if (touchCursor == null || !touchCursorActive || !touchPointerKnown) return;
-        if (hostCursorShape == 13) {
+        int shape = displayedCursorShape();
+        if (shape == 13) {
             touchCursor.setVisibility(View.GONE);
             return;
         }
@@ -3594,11 +3678,11 @@ PerformanceOverlayView performanceOverlayView;
         float py = streamView.getY() + streamView.getHeight() * streamView.getScaleY() * touchPointerY;
         float sx = touchCursor.getScaleX();
         float sy = touchCursor.getScaleY();
-        if (hostCursorShape == 2) {
+        if (shape == 2) {
             // Align the pointing-hand fingertip (8.5, 2.0 on 24x24 canvas) with the pointer hotspot.
             px -= (touchCursor.getWidth() * sx) * (8.5f / 24f);
             py -= (touchCursor.getHeight() * sy) * (2.0f / 24f);
-        } else if (hostCursorShape != 0) {
+        } else if (shape != 0) {
             px -= (touchCursor.getWidth() * sx) * 0.5f;
             py -= (touchCursor.getHeight() * sy) * 0.5f;
         }
@@ -3615,20 +3699,7 @@ PerformanceOverlayView performanceOverlayView;
         if (inputCaptureProvider != null) {
             inputCaptureProvider.setCursorShape(shape);
         }
-        if (touchCursor != null) {
-            if (shape == 0) {
-                touchCursor.setImageResource(R.drawable.ic_touchpad_pointer);
-            } else if (shape == 13) {
-                touchCursor.setVisibility(View.GONE);
-                return;
-            } else {
-                touchCursor.setImageDrawable(createTouchCursorDrawable(shape));
-            }
-            touchCursor.invalidate();
-            if (touchCursorActive && touchPointerKnown) {
-                drawTouchPointer();
-            }
-        }
+        refreshTouchCursorImage();
     }
 
     private android.graphics.drawable.Drawable createTouchCursorDrawable(final int shape) {
@@ -3764,6 +3835,59 @@ PerformanceOverlayView performanceOverlayView;
                 drawFilledAndStroked(c, path);
             }
 
+            private void drawScrollCursor(android.graphics.Canvas c) {
+                path.reset();
+                path.moveTo(12f, 2.4f);
+                path.lineTo(17.2f, 8.8f);
+                path.lineTo(14.0f, 8.8f);
+                path.lineTo(14.0f, 9.8f);
+                path.lineTo(10.0f, 9.8f);
+                path.lineTo(10.0f, 8.8f);
+                path.lineTo(6.8f, 8.8f);
+                path.close();
+                drawFilledAndStroked(c, path);
+
+                path.reset();
+                path.moveTo(12f, 21.6f);
+                path.lineTo(6.8f, 15.2f);
+                path.lineTo(10.0f, 15.2f);
+                path.lineTo(10.0f, 14.2f);
+                path.lineTo(14.0f, 14.2f);
+                path.lineTo(14.0f, 15.2f);
+                path.lineTo(17.2f, 15.2f);
+                path.close();
+                drawFilledAndStroked(c, path);
+
+                c.drawCircle(12f, 12f, 2.2f, fillPaint);
+                c.drawCircle(12f, 12f, 2.2f, strokePaint);
+            }
+
+            private void drawScrollUpCursor(android.graphics.Canvas c) {
+                path.reset();
+                path.moveTo(12f, 3.0f);
+                path.lineTo(17.6f, 10.2f);
+                path.lineTo(14.2f, 10.2f);
+                path.lineTo(14.2f, 20.5f);
+                path.lineTo(9.8f, 20.5f);
+                path.lineTo(9.8f, 10.2f);
+                path.lineTo(6.4f, 10.2f);
+                path.close();
+                drawFilledAndStroked(c, path);
+            }
+
+            private void drawScrollDownCursor(android.graphics.Canvas c) {
+                path.reset();
+                path.moveTo(12f, 21.0f);
+                path.lineTo(6.4f, 13.8f);
+                path.lineTo(9.8f, 13.8f);
+                path.lineTo(9.8f, 3.5f);
+                path.lineTo(14.2f, 3.5f);
+                path.lineTo(14.2f, 13.8f);
+                path.lineTo(17.6f, 13.8f);
+                path.close();
+                drawFilledAndStroked(c, path);
+            }
+
             @Override
             public void draw(android.graphics.Canvas canvas) {
                 android.graphics.Rect b = getBounds();
@@ -3840,6 +3964,15 @@ PerformanceOverlayView performanceOverlayView;
                         path.cubicTo(14.2f, 11.4f, 12.0f, 11.7f, 12.0f, 13.4f);
                         canvas.drawPath(path, detailPaint);
                         canvas.drawCircle(12.0f, 16.3f, 0.95f, detailPaint);
+                        break;
+                    case SHAPE_SCROLL: // Vertical scroll (middle-click autoscroll)
+                        drawScrollCursor(canvas);
+                        break;
+                    case SHAPE_SCROLL_UP:
+                        drawScrollUpCursor(canvas);
+                        break;
+                    case SHAPE_SCROLL_DOWN:
+                        drawScrollDownCursor(canvas);
                         break;
                     default:
                         drawIBeam(canvas);
@@ -4036,9 +4169,18 @@ PerformanceOverlayView performanceOverlayView;
             return;
         }
         if (!touchCursorActive) { touchCursorActive = true; inputCaptureProvider.hideCursor(); }
-        if (!touchPointerKnown) { touchPointerX = touchPointerY = .5f; touchPointerKnown = true; updatePointerTracking(); }
+        if (!touchPointerKnown) {
+            touchPointerX = touchPointerY = .5f;
+            touchPointerKnown = true;
+            if (scrollCursorActive && Float.isNaN(scrollAnchorY)) {
+                scrollAnchorX = touchPointerX;
+                scrollAnchorY = touchPointerY;
+            }
+            updatePointerTracking();
+        }
         touchPointerX = Math.max((1f-captureFractionX)/2, Math.min((1f+captureFractionX)/2, touchPointerX + dx/(float)REFERENCE_HORIZ_RES));
         touchPointerY = Math.max((1f-captureFractionY)/2, Math.min((1f+captureFractionY)/2, touchPointerY + dy/(float)REFERENCE_VERT_RES));
+        updateScrollCursorShape();
         drawTouchPointer();
         conn.sendMousePosition((short)Math.round(touchPointerX * 32766), (short)Math.round(touchPointerY * 32766), (short)32767, (short)32767);
         if (viewport.isZoomed() && !pinching) {
@@ -4082,10 +4224,11 @@ PerformanceOverlayView performanceOverlayView;
 
     private void initializeTouchContexts() {
         for (int i = 0; i < touchContextMap.length; i++) {
+            RelativeTouchContext.ButtonListener buttonListener = button -> onLocalMouseButton(button);
             touchContextMap[i] = prefConfig.touchscreenTrackpad
                     ? new RelativeTouchContext(conn, i, REFERENCE_HORIZ_RES, REFERENCE_VERT_RES,
-                            streamView, prefConfig, this::onRemoteTap, this::moveTouchPointer)
-                    : new AbsoluteTouchContext(conn, i, streamView, this::onRemoteTap, this::viewportAbsolute);
+                            streamView, prefConfig, this::onRemoteTap, this::moveTouchPointer, buttonListener)
+                    : new AbsoluteTouchContext(conn, i, streamView, this::onRemoteTap, this::viewportAbsolute, buttonListener);
         }
     }
 
@@ -4849,6 +4992,31 @@ PerformanceOverlayView performanceOverlayView;
                     showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
                 }
             });
+            virtualKeysEditMenuButton = addStreamBentoRow(keyboardCard, R.drawable.ic_settings,
+                    R.string.menu_edit_virtual_keys, true, view -> {
+                        setStreamMenuOpen(false, false);
+                        if (virtualKeyOverlay != null) {
+                            virtualKeyOverlay.setEditMode(true);
+                            updateStreamMenuSettingStates();
+                        }
+                    });
+        }
+        if (usesBottomShortcuts()) {
+            SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+            addStreamBentoSwitch(keyboardCard, R.string.auto_input_title, prefConfig.autoTextKeyboard)
+                    .setOnCheckedChangeListener((button, enabled) -> {
+                        prefConfig.autoTextKeyboard = enabled;
+                        settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
+                    });
+            android.widget.Switch keepKeyboardZoomSwitch = addStreamBentoSwitch(keyboardCard,
+                    R.string.stream_keep_keyboard_zoom,
+                    layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
+            keepKeyboardZoomSwitch.setOnCheckedChangeListener((button, enabled) -> {
+                layoutPrefs.edit().putBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, enabled).apply();
+                viewport.setKeepKeyboardZoom(enabled);
+                applyViewport();
+            });
+            setupBottomShortcuts(keyboardCard);
         }
 
         micBadge = findViewById(R.id.remoteMicBadge);
@@ -5012,6 +5180,7 @@ PerformanceOverlayView performanceOverlayView;
                     public void sendMouseButton(byte button, boolean down) {
                         if (connected && conn != null) {
                             if (down) {
+                                onLocalMouseButton(button);
                                 conn.sendMouseButtonDown(button);
                             } else {
                                 conn.sendMouseButtonUp(button);
@@ -5834,11 +6003,19 @@ PerformanceOverlayView performanceOverlayView;
             public void applied(int fps) {
                 prefConfig.fps = fps;
                 decoderRenderer.setLiveFrameRate(fps);
+                updateAutoBitrateForVideoMode(prefConfig.width, prefConfig.height, fps);
                 scheduleInviteBitrateRestore();
                 Surface surface = streamView.getHolder().getSurface();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
                     surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                 showStreamToast(getString(R.string.stream_toast_fps_applied, fps));
+            }
+            @Override
+            public void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {
+                if (width <= 0 || height <= 0) return;
+                onVideoSizeRendered(width, height);
+                onLiveCaptureChanged(width, height);
+                updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
             }
             @Override
             public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
@@ -6509,6 +6686,7 @@ private String hudModeKey(int mode) {
                         if (inputHints != null) inputHints.cancelTap();
                         mousePressedAt = event.getEventTime();
                         mousePressedX = event.getRawX(); mousePressedY = event.getRawY();
+                        onLocalMouseButton(MouseButtonPacket.BUTTON_LEFT);
                         conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
                     }
                     else {
@@ -6521,6 +6699,7 @@ private String hudModeKey(int mode) {
                 // Mouse secondary or stylus primary is right click (stylus down is left click)
                 if ((changedButtons & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_STYLUS_PRIMARY)) != 0) {
                     if ((buttonState & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_STYLUS_PRIMARY)) != 0) {
+                        onLocalMouseButton(MouseButtonPacket.BUTTON_RIGHT);
                         conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
                     }
                     else {
@@ -6531,6 +6710,7 @@ private String hudModeKey(int mode) {
                 // Mouse tertiary or stylus secondary is middle click
                 if ((changedButtons & (MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
                     if ((buttonState & (MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
+                        onLocalMouseButton(MouseButtonPacket.BUTTON_MIDDLE);
                         conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_MIDDLE);
                     }
                     else {

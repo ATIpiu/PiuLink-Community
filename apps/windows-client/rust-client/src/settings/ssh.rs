@@ -54,12 +54,14 @@ const UPLOAD: u16 = 593;
 const DOWNLOAD: u16 = 594;
 pub(super) const FILES_DISCONNECT: u16 = 595;
 pub(super) const CANCEL_SETUP: u16 = 596;
+pub(super) const RESET_HOST_KEY: u16 = 597;
 
 pub(super) struct Panel {
     device: Uuid,
     store: Arc<Store>,
     stored: Option<Profile>,
     requested: Option<(Profile, Mode)>,
+    host_key_changed: Option<(Profile, Mode)>,
     worker: Option<Worker>,
     last_directory: Option<Directory>,
     file_busy: bool,
@@ -84,6 +86,7 @@ pub(crate) unsafe fn open_device_ssh(
         store,
         stored,
         requested: None,
+        host_key_changed: None,
         worker: None,
         last_directory: None,
         file_busy: false,
@@ -137,6 +140,7 @@ impl Dialog {
             profile,
         );
         self.button("取消连接", CANCEL_SETUP, frame(546, 411, 151, 38), profile);
+        self.button("重置主机密钥", RESET_HOST_KEY, frame(546, 411, 151, 38), profile);
 
         let terminal = Some(Page::SshTerminal);
         self.text(
@@ -203,6 +207,40 @@ impl Dialog {
         match id {
             CLOSE => self.close(),
             DISCONNECT | FILES_DISCONNECT | CANCEL_SETUP => self.ssh_disconnected("已断开 SSH。"),
+            RESET_HOST_KEY => {
+                let pending = self
+                    .ssh
+                    .as_ref()
+                    .and_then(|panel| panel.host_key_changed.clone());
+                let Some((profile, mode)) = pending else {
+                    return;
+                };
+                if !confirm(
+                    self.hwnd,
+                    &format!(
+                        "确定清除 {} 已保存的 SSH 主机密钥吗？\n\n清除后将重新连接并要求核对新的主机指纹。",
+                        profile.endpoint()
+                    ),
+                    "重置 SSH 主机密钥",
+                ) {
+                    return;
+                }
+                let result = {
+                    let Some(panel) = &mut self.ssh else {
+                        return;
+                    };
+                    panel.store.forget_host_key(&profile).map(|()| {
+                        panel.host_key_changed = None;
+                    })
+                };
+                match result {
+                    Ok(()) => {
+                        self.ssh_buttons();
+                        self.connect_ssh(profile, mode);
+                    }
+                    Err(error) => self.status(&error.to_string()),
+                }
+            }
             SAVE => {
                 let profile = self.ssh_profile();
                 let Some(panel) = &mut self.ssh else {
@@ -275,6 +313,7 @@ impl Dialog {
         }
         match Worker::start(panel.store.clone(), profile.clone(), mode) {
             Ok(worker) => {
+                panel.host_key_changed = None;
                 panel.requested = Some((profile, mode));
                 panel.worker = Some(worker);
                 self.status("正在连接 SSH…");
@@ -404,6 +443,13 @@ impl Dialog {
                     Err(error) => self.status(&error.to_string()),
                 }
             }
+            (Err(Error::HostKeyChanged { .. }), Some((profile, mode))) => {
+                if let Some(panel) = &mut self.ssh {
+                    panel.host_key_changed = Some((profile, mode));
+                }
+                self.ssh_buttons();
+                self.status("SSH 主机密钥已改变。核对无误后可点击“重置主机密钥”。");
+            }
             (Err(error), _) => self.status(&error.to_string()),
             _ => {}
         }
@@ -431,11 +477,18 @@ impl Dialog {
         };
         let ready_to_connect = panel.worker.is_none() && self.cancellation.is_none();
         let pending = panel.worker.is_some() && self.page == Page::Ssh;
+        let can_reset_key =
+            ready_to_connect && panel.host_key_changed.is_some() && self.page == Page::Ssh;
         ShowWindow(
             self.ssh_control(CANCEL_SETUP),
             if pending { SW_SHOW } else { SW_HIDE },
         );
         EnableWindow(self.ssh_control(CANCEL_SETUP), i32::from(pending));
+        ShowWindow(
+            self.ssh_control(RESET_HOST_KEY),
+            if can_reset_key { SW_SHOW } else { SW_HIDE },
+        );
+        EnableWindow(self.ssh_control(RESET_HOST_KEY), i32::from(can_reset_key));
         let directory = panel.last_directory.is_some() && !panel.file_busy;
         let file = directory
             && self

@@ -236,6 +236,7 @@ impl Dialog {
                 | ssh::DISCONNECT
                 | ssh::FILES_DISCONNECT
                 | ssh::CANCEL_SETUP
+                | ssh::RESET_HOST_KEY
         );
         let label = get_text(item.hwndItem);
         let bg_brush = if in_rail {
