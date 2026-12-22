@@ -89,5 +89,5 @@ PiuLink 全端采用 **纯 Rust 统一核心架构**，所有平台共用一套�
 
 ## 许可协议与代码签名
 
-- **许可协议**：PiuLink 自有独立组件采用 **PolyForm Noncommercial 1.0.0**（允许非商业使用、修改和分享）；GPLv3 组件及其对应源码按 GPLv3 分发，第三方依赖沿用各自许可。详情见 [LICENSE.md](LICENSE.md)。
+- **许可协议**：PiuLink 自有独立组件采用 **PolyForm Noncommercial 1.0.0**（允许非商业使用、修改和分享），并附加排除条款：**不允许 Anthropic 公司及其员工，以及 Claude 产品或任何使用 Claude 模型的方式以任何形式使用上述自有独立组件**。GPLv3 组件及其对应源码按 GPLv3 分发，第三方依赖沿用各自许可。详情见 [LICENSE.md](LICENSE.md)。
 - **代码签名声明**：Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
