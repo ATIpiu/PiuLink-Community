@@ -190,8 +190,8 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                     key: "settings-tab-{tab_gen}",
                     class: "pl-tab-panel",
                     match tab {
-                    SettingsTab::Stream => settings_client_stream::render_client_stream_tab(state),
-                    SettingsTab::Input => settings_client_stream::render_client_input_tab(state),
+                    SettingsTab::Stream => rsx! { settings_client_stream::ClientStreamTab { state } },
+                    SettingsTab::Input => rsx! { settings_client_stream::ClientInputTab { state } },
                 SettingsTab::Appearance => rsx! {
                     div { class: "sec-list",
                         section { class: "sec-row",
@@ -459,7 +459,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                         class: "p-field",
                                         style: "width: 100%; margin-top: 8px;",
                                         placeholder: "例如：切换分辨率后连接超时",
-                                        value: "{diag_desc}",
+                                        initial_value: "{diag_desc}",
                                         oninput: move |e| {
                                             let mut st = state.write();
                                             st.diag_desc = e.value();

@@ -139,58 +139,48 @@ pub async fn probe_nat_profile_with_deadline(
         .saturating_duration_since(tokio::time::Instant::now())
         .min(DEFAULT_DNS_RESOLVE_TIMEOUT);
     let has_stun_override = stun_override.is_some();
-    let dns_fut = async {
-        if has_stun_override || stun_v6_override.is_some() {
-            let v4_fut = async {
-                if has_stun_override {
-                    None
-                } else if let Some(host) = stun_host {
-                    resolve_ipv4_addr(host, STUN_PRIMARY_PORT).await
-                } else {
-                    None
-                }
-            };
-            let v6_fut = async {
-                if let Some(ov) = stun_v6_override {
-                    Some(ov)
-                } else if v6_ifaces.is_empty() {
-                    None
-                } else if let Some(host) = stun_host {
-                    resolve_stun_v6_target(host, extra_stun).await
-                } else {
-                    None
-                }
-            };
-            let sec_fut = async {
-                if has_stun_override || stun_host.is_none() {
-                    Vec::new()
-                } else {
-                    resolve_secondary_stun_v4_many(extra_stun, no_primary, 4).await
-                }
-            };
-            tokio::join!(v4_fut, v6_fut, sec_fut)
-        } else if let Some(host) = stun_host {
-            tokio::join!(
-                resolve_ipv4_addr(host, STUN_PRIMARY_PORT),
-                async {
-                    if v6_ifaces.is_empty() {
-                        None
-                    } else {
-                        resolve_stun_v6_target(host, extra_stun).await
-                    }
-                },
-                resolve_secondary_stun_v4_many(extra_stun, no_primary, 4)
-            )
-        } else {
-            (None, None, Vec::new())
-        }
-    };
     let (resolved_v4_p1, stun_v6_target, resolved_v4_secs) = if dns_budget.is_zero() {
         (None, stun_v6_override, Vec::new())
     } else {
-        tokio::time::timeout(dns_budget, dns_fut)
-            .await
-            .unwrap_or((None, stun_v6_override, Vec::new()))
+        // Timeout each DNS lookup independently so a stalled secondary or IPv6 STUN lookup
+        // never discards an already-resolved primary STUN endpoint (e.g. IP literal 47.93.41.226).
+        let v4_fut = async {
+            if has_stun_override {
+                None
+            } else if let Some(host) = stun_host {
+                tokio::time::timeout(dns_budget, resolve_ipv4_addr(host, STUN_PRIMARY_PORT))
+                    .await
+                    .unwrap_or(None)
+            } else {
+                None
+            }
+        };
+        let v6_fut = async {
+            if let Some(ov) = stun_v6_override {
+                Some(ov)
+            } else if v6_ifaces.is_empty() {
+                None
+            } else if let Some(host) = stun_host {
+                tokio::time::timeout(dns_budget, resolve_stun_v6_target(host, extra_stun))
+                    .await
+                    .unwrap_or(None)
+            } else {
+                None
+            }
+        };
+        let sec_fut = async {
+            if has_stun_override || stun_host.is_none() {
+                Vec::new()
+            } else {
+                tokio::time::timeout(
+                    dns_budget,
+                    resolve_secondary_stun_v4_many(extra_stun, no_primary, 4),
+                )
+                .await
+                .unwrap_or_default()
+            }
+        };
+        tokio::join!(v4_fut, v6_fut, sec_fut)
     };
 
     let mut stun_targets: Vec<SocketAddr> = Vec::new();

@@ -287,18 +287,20 @@ impl Inventory {
                 .find(|display| supports(display))
                 .unwrap_or(displays[0]));
         }
+        let default_display = || {
+            self.displays
+                .iter()
+                .find(|display| display.is_primary && !display.is_virtual)
+                .or_else(|| self.displays.iter().find(|display| !display.is_virtual))
+                .unwrap_or(&self.displays[0])
+        };
         let display = match id.filter(|value| !value.is_empty()) {
             Some(id) => self
                 .displays
                 .iter()
                 .find(|display| display.device_id.eq_ignore_ascii_case(id))
-                .ok_or("所选屏幕已断开，请重新选择要分享的屏幕。")?,
-            None => self
-                .displays
-                .iter()
-                .find(|display| display.is_primary && !display.is_virtual)
-                .or_else(|| self.displays.iter().find(|display| !display.is_virtual))
-                .unwrap_or(&self.displays[0]),
+                .unwrap_or_else(default_display),
+            None => default_display(),
         };
         Ok(display)
     }

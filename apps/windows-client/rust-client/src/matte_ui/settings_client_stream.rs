@@ -124,7 +124,8 @@ fn from_select_value(value: String) -> String {
     }
 }
 
-pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Element {
+#[component]
+pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
     let mut custom_res_open = use_signal(|| false);
     let mut custom_res_w = use_signal(|| String::new());
     let mut custom_res_h = use_signal(|| String::new());
@@ -652,7 +653,8 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
     }
 }
 
-pub(super) fn render_client_input_tab(mut state: Signal<MatteUiState>) -> Element {
+#[component]
+pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
     let mut shortcuts = use_signal(load_custom_shortcuts);
     let mut new_sc_label = use_signal(String::new);
     let mut new_sc_ctrl = use_signal(|| true);
