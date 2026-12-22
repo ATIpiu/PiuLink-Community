@@ -204,7 +204,7 @@ fn parse_catalog(data: &[u8], installed: [u32; 3]) -> Result<Option<Release>, St
     let next = version(&release.version).ok_or("更新目录中的版本无效。")?;
     if !safe_name(&release.tag)
         || !safe_name(&release.name)
-        || !release.name.starts_with("PiuLink-Windows-")
+        || !(release.name.starts_with("PiuLink-Windows-") || release.name.starts_with("PiuLink-v"))
         || !release.name.ends_with("-win-x64.exe")
         || !is_hash(&release.sha256)
         || !is_hash(&release.map_sha256)
