@@ -56,6 +56,19 @@ pub(super) fn handle_ui_event(
                                     }
                                     s.sync_draft_from_selected();
                                 }
+                                let probe_placeholder = {
+                                    let s = state.read();
+                                    s.selected_device().is_some_and(|d| {
+                                        let current_name = d.name.trim();
+                                        matches!(
+                                            current_name,
+                                            "" | "受邀电脑" | "新电脑" | "localhost"
+                                        ) || current_name.parse::<std::net::IpAddr>().is_ok()
+                                    })
+                                };
+                                if probe_placeholder {
+                                    spawn_probe_host_codecs(state);
+                                }
                                 if !*auto_receiver_attempted {
                                     *auto_receiver_attempted = true;
                                     if let Some((target, name)) = first_target {
