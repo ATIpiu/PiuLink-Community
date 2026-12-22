@@ -92,6 +92,7 @@
     <string name="unpair_success">Unpaired successfully</string>
     <string name="unpair_fail">Failed to unpair</string>
     <string name="unpair_error">Device was not paired</string>
+    <string name="unpair_cleared_locally">local pairing record cleared</string>
 
     <!-- Errors -->
     <string name="error_pc_offline">Computer is offline</string>

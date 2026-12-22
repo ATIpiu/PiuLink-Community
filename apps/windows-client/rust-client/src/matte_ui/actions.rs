@@ -337,9 +337,15 @@ pub(super) fn start_stream_inner(
     if s.busy {
         return;
     }
-    if s.live_stream_for_target(&target).is_some() {
-        s.error = "该主机已在串流窗口中运行；可切换到其他主机继续多开窗口。".to_string();
-        return;
+    let mut i = 0;
+    while i < s.live_streams.len() {
+        if s.live_streams[i].dest.target == target {
+            let existing = s.live_streams.remove(i);
+            existing.cancel.store(true, Ordering::Release);
+            existing.reconfigure.request_stop();
+        } else {
+            i += 1;
+        }
     }
     let dev = s.devices.iter().find(|d| d.target() == target).cloned();
     let has_settings_override = settings_override.is_some();

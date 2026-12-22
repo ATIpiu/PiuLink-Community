@@ -106,7 +106,8 @@ public final class SessionInputHints {
 
     public void tapped() {
         cancelTap();
-        if (!running || textUnsupported || !listener.canShowKeyboard()) return;
+        boolean canShow = listener.canShowKeyboard();
+        if (!running || textUnsupported || !canShow) return;
         pendingTap = true;
         clickedAt = SystemClock.elapsedRealtime();
         ui.postDelayed(textProbe, 150);
@@ -145,8 +146,15 @@ public final class SessionInputHints {
                 long requestedAt = SystemClock.uptimeMillis();
                 boolean unsupported = false;
                 try {
-                    point = DisplayInventoryClient.inputGeometry(context, host, session,
-                            caret ? "viewportCaret" : "viewportPointer", paired(), hostId, false).optJSONObject(caret ? "caret" : "pointer");
+                    org.json.JSONObject geom = DisplayInventoryClient.inputGeometry(context, host, session,
+                            caret ? "viewportCaret" : "viewportPointer", paired(), hostId, false);
+                    point = geom.optJSONObject(caret ? "caret" : "pointer");
+                    if (point == null && caret) {
+                        // Fall back to the pointer location when the host app draws a custom caret
+                        // (e.g. Chromium/Electron/WeChat/QQ/VS Code) so the viewport zooms in on
+                        // the tapped text field instead of shrinking the whole desktop.
+                        point = geom.optJSONObject("pointer");
+                    }
                 } catch (DisplayInventoryClient.SessionError ex) {
                     unsupported = unavailable(ex.reason);
                 } catch (Exception ignored) { }

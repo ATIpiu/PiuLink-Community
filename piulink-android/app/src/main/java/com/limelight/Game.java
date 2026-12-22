@@ -60,10 +60,12 @@ import com.limelight.utils.ThemedActivity;
 import android.app.AlertDialog;
 import android.app.PictureInPictureParams;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import com.limelight.piulink.RemoteMicrophone;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
@@ -72,6 +74,8 @@ import android.content.res.Configuration;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.input.InputManager;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.wifi.WifiManager;
@@ -247,6 +251,28 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private String micDevice, micMessage;
     private String fallbackMicSessionId;
     private boolean micPermissionPending, micPermissionGranted;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private boolean hasAudioFocus;
+    private boolean noisyReceiverRegistered;
+    private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS
+                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            LimeLog.info("Audio focus lost: " + focusChange);
+        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            LimeLog.info("Audio focus duck requested");
+        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            LimeLog.info("Audio focus regained");
+        }
+    };
+    private final BroadcastReceiver becomingNoisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                LimeLog.info("Audio becoming noisy (headphones unplugged or BT disconnected)");
+            }
+        }
+    };
     private View keyboardLayoutRoot;
     private ViewTreeObserver.OnGlobalLayoutListener keyboardLayoutListener;
 
@@ -582,6 +608,9 @@ PerformanceOverlayView performanceOverlayView;
 
         // Change volume button behavior
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        requestStreamAudioFocus();
+        registerBecomingNoisyReceiver();
 
         // Inflate the content
         setContentView(R.layout.activity_game);
@@ -1720,6 +1749,8 @@ PerformanceOverlayView performanceOverlayView;
             activeInstance = null;
             com.limelight.computers.ComputerManagerService.notifyStreamStateChanged();
         }
+        unregisterBecomingNoisyReceiver();
+        abandonStreamAudioFocus();
         if (!attemptedConnection && conn != null) {
             final NvConnection prelaunched = conn;
             new Thread(() -> prelaunched.stop(true), "PiuLinkPrelaunchCleanup").start();
@@ -1762,6 +1793,7 @@ PerformanceOverlayView performanceOverlayView;
         super.onResume();
 
         activityResumed = true;
+        requestStreamAudioFocus();
         if (connected) {
             boolean previousTrackpad = prefConfig.touchscreenTrackpad;
             prefConfig.reloadTouchPreferences(this);
@@ -2591,11 +2623,23 @@ PerformanceOverlayView performanceOverlayView;
     private boolean hasPhysicalKeyboard() {
         Configuration config = getResources().getConfiguration();
         if (config.keyboard == Configuration.KEYBOARD_QWERTY &&
-                config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO) return true;
+                config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO) {
+            return true;
+        }
+        // Check enabled external alphabetic keyboards (USB / Bluetooth). Ignore disabled or
+        // internal vendor stubs such as Xiaomi Pad's detached pogo-pin keyboard device.
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice device = InputDevice.getDevice(id);
-            if (device != null && !device.isVirtual() && device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC &&
-                    device.supportsSource(InputDevice.SOURCE_KEYBOARD)) return true;
+            if (device == null || device.isVirtual()) continue;
+            if (device.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC ||
+                    !device.supportsSource(InputDevice.SOURCE_KEYBOARD)) {
+                continue;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (device.isExternal() && device.isEnabled()) return true;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                if (device.isEnabled()) return true;
+            }
         }
         return false;
     }
@@ -2649,7 +2693,10 @@ PerformanceOverlayView performanceOverlayView;
                 return;
             }
             streamView.requestFocus();
-            inputManager.showSoftInput(streamView, automatic ? InputMethodManager.SHOW_IMPLICIT : 0);
+            // Use explicit flag (0) for confirmed editable-field taps: SHOW_IMPLICIT is
+            // silently ignored by several Android/OEM IMEs after manual dismissal or when
+            // re-tapping an already-focused text box.
+            inputManager.showSoftInput(streamView, 0);
         }, 100);
     }
 
@@ -2717,31 +2764,34 @@ PerformanceOverlayView performanceOverlayView;
         bottomShortcutBar.removeAllViews();
         bottomModifierChips.clear();
 
-        // Compact utility strip: collapse button, drag handle, sticky modifier chips, and '+' custom shortcut button.
+        // Single sleek Pearl Mist frosted row: sticky modifiers | shortcuts | custom + controls.
         android.widget.HorizontalScrollView chipScroll = new android.widget.HorizontalScrollView(this);
         chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         LinearLayout controlRow = new LinearLayout(this);
         controlRow.setOrientation(LinearLayout.HORIZONTAL);
         controlRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        controlRow.setPadding(dpToPixels(2), dpToPixels(1), dpToPixels(2), dpToPixels(1));
         chipScroll.addView(controlRow);
-
-        android.widget.Button collapseBtn = createBottomControlChip("⌄", "收起底部快捷栏");
-        collapseBtn.setOnClickListener(v -> {
-            bottomShortcutCollapsed = true;
-            layoutPrefs.edit().putBoolean(StreamLayout.BAR_COLLAPSED, true).apply();
-            updateBottomShortcuts();
-            showStreamToast("快捷栏已收起，点击底部小标可快速展开");
-        });
-        controlRow.addView(collapseBtn);
-
-        android.widget.Button dragBtn = createBottomControlChip("↕", "上下拖动快捷栏位置");
-        installBottomBarDragHandle(dragBtn);
-        controlRow.addView(dragBtn);
 
         addBottomStickyModifierChip(controlRow, "Ctrl", KeyboardPacket.MODIFIER_CTRL);
         addBottomStickyModifierChip(controlRow, "Alt", KeyboardPacket.MODIFIER_ALT);
         addBottomStickyModifierChip(controlRow, "Shift", KeyboardPacket.MODIFIER_SHIFT);
         addBottomStickyModifierChip(controlRow, "Win", KeyboardPacket.MODIFIER_META);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(0x1F0F172A);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                Math.max(1, dpToPixels(1)), dpToPixels(18));
+        divLp.setMargins(dpToPixels(4), 0, dpToPixels(6), 0);
+        controlRow.addView(divider, divLp);
+
+        List<String> actions = keySettings.shortcutOrder();
+        if (!twoRows) {
+            for (String action : actions) {
+                addBottomKey(controlRow, action, false);
+            }
+        }
 
         for (com.limelight.piulink.KeyboardCustomization.CustomShortcut custom : keySettings.customShortcuts()) {
             android.widget.Button customBtn = createBottomControlChip(custom.displayLabel(), custom.displayLabel());
@@ -2765,6 +2815,13 @@ PerformanceOverlayView performanceOverlayView;
             controlRow.addView(customBtn);
         }
 
+        View endDivider = new View(this);
+        endDivider.setBackgroundColor(0x1F0F172A);
+        LinearLayout.LayoutParams endDivLp = new LinearLayout.LayoutParams(
+                Math.max(1, dpToPixels(1)), dpToPixels(18));
+        endDivLp.setMargins(dpToPixels(4), 0, dpToPixels(6), 0);
+        controlRow.addView(endDivider, endDivLp);
+
         android.widget.Button addBtn = createBottomControlChip("+", "添加自定义快捷键");
         addBtn.setOnClickListener(v -> com.limelight.piulink.StreamCustomShortcutDialog.show(this, (label, keyCode, mods) -> {
             keySettings.addCustomShortcut(label, keyCode, mods);
@@ -2773,18 +2830,31 @@ PerformanceOverlayView performanceOverlayView;
         }));
         controlRow.addView(addBtn);
 
+        android.widget.Button dragBtn = createBottomControlChip("↕", "上下拖动快捷栏位置");
+        installBottomBarDragHandle(dragBtn);
+        controlRow.addView(dragBtn);
+
+        android.widget.Button collapseBtn = createBottomControlChip("⌄", "收起底部快捷栏");
+        collapseBtn.setOnClickListener(v -> {
+            bottomShortcutCollapsed = true;
+            layoutPrefs.edit().putBoolean(StreamLayout.BAR_COLLAPSED, true).apply();
+            updateBottomShortcuts();
+            showStreamToast("快捷栏已收起，点击底部小标可快速展开");
+        });
+        controlRow.addView(collapseBtn);
+
         LinearLayout.LayoutParams ctrlLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        ctrlLp.bottomMargin = dpToPixels(2);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         bottomShortcutBar.addView(chipScroll, ctrlLp);
 
-        List<String> actions = keySettings.shortcutOrder();
-        int perRow = twoRows ? (actions.size() + 1) / 2 : actions.size();
-        for (int first = 0; first < actions.size(); first += perRow) {
-            LinearLayout row = new LinearLayout(this);
-            bottomShortcutBar.addView(row, LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            for (int i = first; i < Math.min(first + perRow, actions.size()); i++) {
-                addBottomKey(row, actions.get(i), twoRows);
+        if (twoRows) {
+            int perRow = (actions.size() + 1) / 2;
+            for (int first = 0; first < actions.size(); first += perRow) {
+                LinearLayout row = new LinearLayout(this);
+                bottomShortcutBar.addView(row, LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                for (int i = first; i < Math.min(first + perRow, actions.size()); i++) {
+                    addBottomKey(row, actions.get(i), true);
+                }
             }
         }
         refreshBottomModifierChips();
@@ -2795,20 +2865,24 @@ PerformanceOverlayView performanceOverlayView;
         btn.setText(text);
         btn.setContentDescription(desc);
         btn.setAllCaps(false);
-        btn.setTextSize(11f);
-        btn.setTextColor(android.graphics.Color.WHITE);
+        btn.setTextSize(12f);
+        btn.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        btn.setLetterSpacing(0f);
+        btn.setTextColor(0xFF1E293B);
         btn.setSingleLine(true);
         btn.setMinWidth(0);
         btn.setMinimumWidth(0);
         btn.setMinHeight(0);
         btn.setMinimumHeight(0);
-        btn.setPadding(dpToPixels(8), dpToPixels(2), dpToPixels(8), dpToPixels(2));
+        btn.setPadding(dpToPixels(10), 0, dpToPixels(10), 0);
         btn.setFocusable(false);
+        btn.setStateListAnimator(null);
+        btn.setElevation(0f);
         btn.setBackgroundTintList(null);
         btn.setBackgroundResource(R.drawable.bg_bottom_shortcut_key);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dpToPixels(24));
-        lp.setMarginEnd(dpToPixels(4));
+                LinearLayout.LayoutParams.WRAP_CONTENT, dpToPixels(30));
+        lp.setMarginEnd(dpToPixels(5));
         btn.setLayoutParams(lp);
         return btn;
     }
@@ -2829,8 +2903,8 @@ PerformanceOverlayView performanceOverlayView;
             byte bit = (Byte) chip.getTag();
             boolean active = (bottomStickyModifiers & bit) != 0;
             chip.setSelected(active);
-            chip.setBackgroundTintList(active ? android.content.res.ColorStateList.valueOf(0xFF4ADE80) : null);
-            chip.setTextColor(active ? 0xFF0B1220 : android.graphics.Color.WHITE);
+            chip.setBackgroundTintList(active ? android.content.res.ColorStateList.valueOf(0xFF2563EB) : null);
+            chip.setTextColor(active ? android.graphics.Color.WHITE : 0xFF1E293B);
         }
     }
 
@@ -2888,15 +2962,15 @@ PerformanceOverlayView performanceOverlayView;
         TextView pill = new TextView(this);
         pill.setText("快捷键 ⌃");
         pill.setTextSize(11f);
-        pill.setTextColor(0xE6FFFFFF);
+        pill.setTextColor(0xFF1E293B);
         pill.setGravity(android.view.Gravity.CENTER);
-        pill.setPadding(dpToPixels(10), dpToPixels(3), dpToPixels(10), dpToPixels(3));
+        pill.setPadding(dpToPixels(12), dpToPixels(4), dpToPixels(12), dpToPixels(4));
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-        bg.setColor(0x88141821);
+        bg.setColor(0xEBFFFFFF);
         bg.setCornerRadius(dpToPixels(999));
-        bg.setStroke(Math.max(1, dpToPixels(1)), 0x44FFFFFF);
+        bg.setStroke(Math.max(1, dpToPixels(1)), 0x1F0F172A);
         pill.setBackground(bg);
-        pill.setAlpha(0.55f);
+        pill.setAlpha(0.88f);
         pill.setOnClickListener(v -> {
             bottomShortcutCollapsed = false;
             layoutPrefs.edit().putBoolean(StreamLayout.BAR_COLLAPSED, false).apply();
@@ -2987,29 +3061,40 @@ PerformanceOverlayView performanceOverlayView;
         key.setTextSize((twoRows ? StreamLayout.DOUBLE_FONT : StreamLayout.BAR_FONT).read(layoutPrefs));
         key.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         key.setLetterSpacing(0f);
-        key.setTextColor(android.graphics.Color.WHITE);
+        key.setTextColor(0xFF1E293B);
         key.setSingleLine(true);
         key.setMinWidth(0);
         key.setMinimumWidth(0);
-        key.setPadding(dpToPixels(3), 0, dpToPixels(3), 0);
+        key.setMinHeight(0);
+        key.setMinimumHeight(0);
+        key.setPadding(dpToPixels(10), 0, dpToPixels(10), 0);
         key.setFocusable(false);
+        key.setStateListAnimator(null);
+        key.setElevation(0f);
         key.setBackgroundTintList(null);
         key.setBackgroundResource(R.drawable.bg_bottom_shortcut_key);
         key.setOnClickListener(v -> {
             sendTouchChord(configured.getKeyCode(), (byte) (configured.getModifiers() | bottomStickyModifiers));
             clearBottomStickyModifiers();
         });
-        float naturalText = key.getPaint().measureText(label);
-        int width = Math.max(dpToPixels(30), (int) Math.ceil(naturalText) + dpToPixels(10));
-        // Distribute any width deficit across the keys in proportion to their labels.
-        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(width, dpToPixels((twoRows ? StreamLayout.DOUBLE_HEIGHT : StreamLayout.SINGLE_HEIGHT).read(layoutPrefs)), width);
-        int margin = dpToPixels(StreamLayout.BAR_GAP.read(layoutPrefs));
-        size.setMargins(margin, margin, margin, margin);
-        key.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            float available = Math.max(1, r - l - key.getPaddingLeft() - key.getPaddingRight());
-            float scale = Math.min(1f, available / Math.max(naturalText, 1f));
-            if (key.getTextScaleX() != scale) key.setTextScaleX(scale);
-        });
+        LinearLayout.LayoutParams size;
+        if (!twoRows) {
+            size = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dpToPixels(30));
+            size.setMarginEnd(dpToPixels(5));
+        } else {
+            float naturalText = key.getPaint().measureText(label);
+            int width = Math.max(dpToPixels(32), (int) Math.ceil(naturalText) + dpToPixels(16));
+            size = new LinearLayout.LayoutParams(
+                    width, dpToPixels(StreamLayout.DOUBLE_HEIGHT.read(layoutPrefs)), width);
+            int margin = dpToPixels(StreamLayout.BAR_GAP.read(layoutPrefs));
+            size.setMargins(margin, margin, margin, margin);
+            key.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                float available = Math.max(1, r - l - key.getPaddingLeft() - key.getPaddingRight());
+                float scale = Math.min(1f, available / Math.max(naturalText, 1f));
+                if (key.getTextScaleX() != scale) key.setTextScaleX(scale);
+            });
+        }
         keys.addView(key, size);
     }
 
@@ -3083,6 +3168,9 @@ PerformanceOverlayView performanceOverlayView;
         }
         if (bottomShortcutBar != null) {
             bottomShortcutBar.setTranslationY(-barLift);
+            if (changed) {
+                applyTouchLayout(rootColumn.getWidth(), rootColumn.getHeight());
+            }
             updateBottomShortcuts();
         }
         viewport.layout(streamView.getWidth(), streamView.getHeight(), left, top,
@@ -3135,7 +3223,7 @@ PerformanceOverlayView performanceOverlayView;
             bar.bottomMargin = dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs));
             bottomShortcutBar.setLayoutParams(bar);
         }
-        int barPadX = dpToPixels(6) + Math.max(0, (width - dpToPixels(12)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200);
+        int barPadX = dpToPixels(softwareKeyboardVisible ? 36 : 6) + Math.max(0, (width - dpToPixels(12)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200);
         int barPadTop = dpToPixels(3);
         int barPadBottom = dpToPixels(2);
         bottomShortcutBar.setPadding(barPadX, barPadTop, barPadX, barPadBottom);
@@ -4632,6 +4720,68 @@ PerformanceOverlayView performanceOverlayView;
         remoteMic.start();
     }
 
+    private void requestStreamAudioFocus() {
+        if (audioManager == null || hasAudioFocus) {
+            return;
+        }
+        int result;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (audioFocusRequest == null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build();
+                audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setAcceptsDelayedFocusGain(true)
+                        .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                        .build();
+            }
+            result = audioManager.requestAudioFocus(audioFocusRequest);
+        } else {
+            result = audioManager.requestAudioFocus(
+                    audioFocusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN);
+        }
+        hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+    }
+
+    private void abandonStreamAudioFocus() {
+        if (audioManager == null || !hasAudioFocus) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+        } else {
+            audioManager.abandonAudioFocus(audioFocusChangeListener);
+        }
+        hasAudioFocus = false;
+    }
+
+    private void registerBecomingNoisyReceiver() {
+        if (noisyReceiverRegistered) {
+            return;
+        }
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(becomingNoisyReceiver, filter);
+        }
+        noisyReceiverRegistered = true;
+    }
+
+    private void unregisterBecomingNoisyReceiver() {
+        if (!noisyReceiverRegistered) {
+            return;
+        }
+        try {
+            unregisterReceiver(becomingNoisyReceiver);
+        } catch (IllegalArgumentException ignored) { }
+        noisyReceiverRegistered = false;
+    }
+
     private void stopRemoteMicrophone() {
         demandCapture = false;
         micPermissionPending = micPermissionGranted = false;
@@ -4848,14 +4998,6 @@ PerformanceOverlayView performanceOverlayView;
         LinearLayout keyboardCard = GameStreamBentoUiHelper.createSectionWithHelp(
                 this, streamInputRightCol, R.string.stream_section_keyboard,
                 com.limelight.piulink.StreamHelpPopover.AUTO_KEYBOARD);
-        android.widget.Switch keepKeyboardZoomSwitch = addStreamBentoSwitch(keyboardCard,
-                R.string.stream_keep_keyboard_zoom,
-                layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
-        keepKeyboardZoomSwitch.setOnCheckedChangeListener((button, enabled) -> {
-            layoutPrefs.edit().putBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, enabled).apply();
-            viewport.setKeepKeyboardZoom(enabled);
-            applyViewport();
-        });
         if (usesBottomShortcuts()) {
             setupBottomShortcuts(keyboardCard);
         }
@@ -4874,6 +5016,31 @@ PerformanceOverlayView performanceOverlayView;
                     showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
                 }
             });
+            virtualKeysEditMenuButton = addStreamBentoRow(keyboardCard, R.drawable.ic_settings,
+                    R.string.menu_edit_virtual_keys, true, view -> {
+                        setStreamMenuOpen(false, false);
+                        if (virtualKeyOverlay != null) {
+                            virtualKeyOverlay.setEditMode(true);
+                            updateStreamMenuSettingStates();
+                        }
+                    });
+        }
+        if (usesBottomShortcuts()) {
+            SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+            addStreamBentoSwitch(keyboardCard, R.string.auto_input_title, prefConfig.autoTextKeyboard)
+                    .setOnCheckedChangeListener((button, enabled) -> {
+                        prefConfig.autoTextKeyboard = enabled;
+                        settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
+                    });
+            android.widget.Switch keepKeyboardZoomSwitch = addStreamBentoSwitch(keyboardCard,
+                    R.string.stream_keep_keyboard_zoom,
+                    layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
+            keepKeyboardZoomSwitch.setOnCheckedChangeListener((button, enabled) -> {
+                layoutPrefs.edit().putBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, enabled).apply();
+                viewport.setKeepKeyboardZoom(enabled);
+                applyViewport();
+            });
+            setupBottomShortcuts(keyboardCard);
         }
 
         micBadge = findViewById(R.id.remoteMicBadge);

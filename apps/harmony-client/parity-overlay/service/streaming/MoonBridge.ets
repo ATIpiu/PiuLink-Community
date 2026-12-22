@@ -41,6 +41,34 @@ export const MODIFIER_SHIFT = 0x01;
 export const MODIFIER_CTRL = 0x02;
 export const MODIFIER_ALT = 0x04;
 export const MODIFIER_META = 0x08;
+export const MODIFIER_EXTENDED = 0x10;
+
+// Win32 virtual keys that carry the E0 extended scancode prefix.
+function isExtendedVirtualKey(keyCode: number): boolean {
+  switch (keyCode) {
+    case 0x21: // VK_PRIOR (Page Up)
+    case 0x22: // VK_NEXT (Page Down)
+    case 0x23: // VK_END
+    case 0x24: // VK_HOME
+    case 0x25: // VK_LEFT
+    case 0x26: // VK_UP
+    case 0x27: // VK_RIGHT
+    case 0x28: // VK_DOWN
+    case 0x2C: // VK_SNAPSHOT (Print Screen)
+    case 0x2D: // VK_INSERT
+    case 0x2E: // VK_DELETE
+    case 0x5B: // VK_LWIN
+    case 0x5C: // VK_RWIN
+    case 0x5D: // VK_APPS
+    case 0x6F: // VK_DIVIDE (Numpad /)
+    case 0x90: // VK_NUMLOCK
+    case 0xA3: // VK_RCONTROL
+    case 0xA5: // VK_RMENU (Right Alt)
+      return true;
+    default:
+      return false;
+  }
+}
 
 // Windows 虚拟键码（修饰键检测用，完整定义见 CustomKeyTypes.VirtualKey）
 export const VK_SHIFT = 0x10;
@@ -495,7 +523,10 @@ class MoonBridgeClass {
   // ==========================================================================
 
   sendKeyboardInput(keyCode: number, keyAction: number, modifiers: number, flags: number): void {
-    nativeLib.sendKeyboardInput(keyCode, keyAction, modifiers, flags);
+    const effectiveModifiers = isExtendedVirtualKey(keyCode)
+      ? (modifiers | MODIFIER_EXTENDED)
+      : modifiers;
+    nativeLib.sendKeyboardInput(keyCode, keyAction, effectiveModifiers, flags);
   }
 
   sendUtf8Text(text: string): void {

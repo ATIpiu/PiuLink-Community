@@ -57,7 +57,7 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
 
         BOOL solid = PLMatteSolid();
         _glassView = [[UIVisualEffectView alloc] initWithEffect:solid ? nil :
-            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialLight]];
         _glassView.translatesAutoresizingMaskIntoConstraints = NO;
         _glassView.layer.cornerRadius = 22;
         _glassView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -76,7 +76,7 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
         UIImage *gripImg = [UIImage systemImageNamed:@"circle.grid.2x3.fill" withConfiguration:gripCfg]
             ?: [UIImage systemImageNamed:@"line.3.horizontal" withConfiguration:gripCfg];
         _dragGripView = [[UIImageView alloc] initWithImage:gripImg];
-        _dragGripView.tintColor = [UIColor colorWithRed:0xB1/255.0 green:0xBD/255.0 blue:0xD1/255.0 alpha:0.85];
+        _dragGripView.tintColor = [UIColor colorWithRed:0x47/255.0 green:0x55/255.0 blue:0x69/255.0 alpha:0.82];
         _dragGripView.contentMode = UIViewContentModeScaleAspectFit;
         _dragGripView.accessibilityLabel = PLClientText(@"Drag shortcut bar", @"拖动悬浮快捷键栏");
         [_dragGripView.widthAnchor constraintEqualToConstant:18].active = YES;
@@ -144,7 +144,7 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
     UIButtonConfiguration *cfg = UIButtonConfiguration.plainButtonConfiguration;
     UIImageSymbolConfiguration *sym = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
     cfg.image = [UIImage systemImageNamed:symbol withConfiguration:sym];
-    cfg.baseForegroundColor = [UIColor colorWithRed:0x94/255.0 green:0xB7/255.0 blue:1.0 alpha:1.0];
+    cfg.baseForegroundColor = [UIColor colorWithRed:0x33/255.0 green:0x41/255.0 blue:0x55/255.0 alpha:1.0];
     cfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 4, 4, 4);
     UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     btn.accessibilityLabel = label;
@@ -155,8 +155,9 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
 }
 
 - (void)updateAppearance {
-    _glassView.contentView.backgroundColor = [UIColor colorWithRed:0x18/255.0 green:0x1F/255.0 blue:0x2E/255.0 alpha:PLMatteSolid() ? 0.96 : 0.86];
-    _glassView.layer.borderColor = [UIColor colorWithRed:0x2C/255.0 green:0x37/255.0 blue:0x4B/255.0 alpha:0.95].CGColor;
+    // Pearl Mist single-row frosted pill strip (matches Android & HarmonyOS)
+    _glassView.contentView.backgroundColor = [UIColor colorWithRed:0xF5/255.0 green:0xF7/255.0 blue:0xFB/255.0 alpha:PLMatteSolid() ? 0.98 : 0.95];
+    _glassView.layer.borderColor = [UIColor colorWithRed:0x0F/255.0 green:0x17/255.0 blue:0x2A/255.0 alpha:0.12].CGColor;
 }
 
 - (void)loadCustomShortcuts {
@@ -198,7 +199,7 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
     }
     UIView *modDivider = [[UIView alloc] initWithFrame:CGRectZero];
     modDivider.translatesAutoresizingMaskIntoConstraints = NO;
-    modDivider.backgroundColor = [UIColor colorWithRed:0x3C/255.0 green:0x4B/255.0 blue:0x66/255.0 alpha:0.9];
+    modDivider.backgroundColor = [UIColor colorWithRed:0x0F/255.0 green:0x17/255.0 blue:0x2A/255.0 alpha:0.14];
     [modDivider.widthAnchor constraintEqualToConstant:1.0].active = YES;
     [modDivider.heightAnchor constraintEqualToConstant:18.0].active = YES;
     [self.pillStack addArrangedSubview:modDivider];
@@ -250,14 +251,14 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
 - (void)applyModifierChipAppearance:(UIButton *)btn armed:(BOOL)armed {
     UIButtonConfiguration *cfg = btn.configuration ? [btn.configuration copy] : UIButtonConfiguration.filledButtonConfiguration;
     cfg.baseBackgroundColor = armed
-        ? [UIColor colorWithRed:0x32/255.0 green:0x61/255.0 blue:0xE7/255.0 alpha:1.0]
-        : [UIColor colorWithRed:0x1C/255.0 green:0x24/255.0 blue:0x34/255.0 alpha:0.95];
+        ? [UIColor colorWithRed:0x25/255.0 green:0x63/255.0 blue:0xEB/255.0 alpha:1.0]
+        : [UIColor colorWithRed:1.0 green:1.0 blue:1.0 alpha:0.96];
     cfg.baseForegroundColor = armed
         ? UIColor.whiteColor
-        : [UIColor colorWithRed:0xB1/255.0 green:0xBD/255.0 blue:0xD1/255.0 alpha:1.0];
+        : [UIColor colorWithRed:0x1E/255.0 green:0x29/255.0 blue:0x3B/255.0 alpha:1.0];
     cfg.background.strokeColor = armed
-        ? [UIColor colorWithRed:0x7E/255.0 green:0xA6/255.0 blue:1.0 alpha:0.95]
-        : [UIColor colorWithRed:0x35/255.0 green:0x42/255.0 blue:0x5A/255.0 alpha:0.9];
+        ? [UIColor colorWithRed:0x1D/255.0 green:0x4E/255.0 blue:0xD8/255.0 alpha:0.95]
+        : [UIColor colorWithRed:0x0F/255.0 green:0x17/255.0 blue:0x2A/255.0 alpha:0.14];
     btn.configuration = cfg;
     btn.selected = armed;
 }
@@ -287,16 +288,16 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
     UIButtonConfiguration *cfg = UIButtonConfiguration.filledButtonConfiguration;
     cfg.title = title;
     cfg.baseBackgroundColor = isCustom
-        ? [UIColor colorWithRed:0x20/255.0 green:0x36/255.0 blue:0x5A/255.0 alpha:0.95]
-        : [UIColor colorWithRed:0x22/255.0 green:0x2C/255.0 blue:0x3E/255.0 alpha:0.95];
+        ? [UIColor colorWithRed:0xEF/255.0 green:0xF6/255.0 blue:0xFF/255.0 alpha:0.98]
+        : [UIColor colorWithRed:1.0 green:1.0 blue:1.0 alpha:0.96];
     cfg.baseForegroundColor = isCustom
-        ? [UIColor colorWithRed:0x94/255.0 green:0xB7/255.0 blue:1.0 alpha:1.0]
-        : [UIColor colorWithRed:0xF0/255.0 green:0xF4/255.0 blue:1.0 alpha:1.0];
+        ? [UIColor colorWithRed:0x1D/255.0 green:0x4E/255.0 blue:0xD8/255.0 alpha:1.0]
+        : [UIColor colorWithRed:0x1E/255.0 green:0x29/255.0 blue:0x3B/255.0 alpha:1.0];
     cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     cfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 12, 6, 12);
     cfg.background.strokeColor = isCustom
-        ? [UIColor colorWithRed:0x32/255.0 green:0x61/255.0 blue:0xE7/255.0 alpha:0.45]
-        : [UIColor colorWithRed:0x2C/255.0 green:0x37/255.0 blue:0x4B/255.0 alpha:0.9];
+        ? [UIColor colorWithRed:0x25/255.0 green:0x63/255.0 blue:0xEB/255.0 alpha:0.32]
+        : [UIColor colorWithRed:0x0F/255.0 green:0x17/255.0 blue:0x2A/255.0 alpha:0.12];
     cfg.background.strokeWidth = 1;
     cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *incoming) {
         NSMutableDictionary *attrs = incoming.mutableCopy;
@@ -366,8 +367,8 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
     self.expandedExtras = !self.expandedExtras;
     UIButtonConfiguration *cfg = [self.moreButton.configuration copy];
     cfg.baseForegroundColor = self.expandedExtras
-        ? [UIColor colorWithRed:0x32/255.0 green:0x61/255.0 blue:0xE7/255.0 alpha:1.0]
-        : [UIColor colorWithRed:0x94/255.0 green:0xB7/255.0 blue:1.0 alpha:1.0];
+        ? [UIColor colorWithRed:0x25/255.0 green:0x63/255.0 blue:0xEB/255.0 alpha:1.0]
+        : [UIColor colorWithRed:0x33/255.0 green:0x41/255.0 blue:0x55/255.0 alpha:1.0];
     self.moreButton.configuration = cfg;
     [self reloadShortcuts];
 }

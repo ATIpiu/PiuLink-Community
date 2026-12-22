@@ -93,6 +93,18 @@ struct ServerState {
     on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
 
+impl ServerState {
+    fn prune_dead_p2p_tunnels(tunnels: &mut HashMap<String, p2p_tunnel::P2pTunnelHandle>) {
+        tunnels.retain(|_, handle| handle.session.alive());
+    }
+
+    fn cleanup_p2p_tunnels(&self) {
+        if let Ok(mut tunnels) = self.active_p2p_tunnels.lock() {
+            Self::prune_dead_p2p_tunnels(&mut tunnels);
+        }
+    }
+}
+
 fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
@@ -525,6 +537,7 @@ fn dispatch_api(
             }))
         }
         "hosts/p2p-resolve" => {
+            state.cleanup_p2p_tunnels();
             let url = body["url"].as_str().unwrap_or("");
             let parsed = invite::parse_invite_link(url)?;
             let configured_servers = load_rendezvous_servers(&state.paths);
@@ -536,6 +549,7 @@ fn dispatch_api(
             }))
         }
         "hosts/p2p-open" => {
+            state.cleanup_p2p_tunnels();
             let url = body["url"].as_str().unwrap_or("");
             let parsed = invite::parse_invite_link(url)?;
             let configured_servers = load_rendezvous_servers(&state.paths);
@@ -556,7 +570,7 @@ fn dispatch_api(
             if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
                 // Keep the opened TunnelSession alive after the HTTP handler returns;
                 // prune any dead tunnels and replace any prior tunnel for the same host.
-                tunnels.retain(|_, handle| handle.session.alive());
+                ServerState::prune_dead_p2p_tunnels(&mut tunnels);
                 tunnels.insert(tunnel_key, tunnel);
             }
             Ok(json!({
@@ -613,6 +627,7 @@ fn dispatch_api(
                 save_registry(&state.paths, &reg)?;
             }
             if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
+                ServerState::prune_dead_p2p_tunnels(&mut tunnels);
                 tunnels.remove(&uuid_lower);
                 if let Some(entry) = removed_entry.as_ref() {
                     let addrs: Vec<&str> = [
@@ -1263,10 +1278,11 @@ fn dispatch_api(
                 .to_string();
             if !id.is_empty() {
                 let notices_path = state.paths.data_dir.join("notices-state.json");
-                let mut saved: Value = std::fs::read_to_string(&notices_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({}));
+                let mut saved: Value = match std::fs::read_to_string(&notices_path) {
+                    Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+                    Err(e) => return Err(e.into()),
+                };
                 let mut dismissed: Vec<String> = saved
                     .get("dismissedAnnouncementIds")
                     .and_then(Value::as_array)
@@ -1282,9 +1298,9 @@ fn dispatch_api(
                 }
                 saved["dismissedAnnouncementIds"] = json!(dismissed);
                 if let Some(parent) = notices_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    std::fs::create_dir_all(parent)?;
                 }
-                let _ = std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?);
+                std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?)?;
             }
             Ok(json!({ "ok": true }))
         }
@@ -1297,15 +1313,16 @@ fn dispatch_api(
                 .to_string();
             if !version.is_empty() {
                 let notices_path = state.paths.data_dir.join("notices-state.json");
-                let mut saved: Value = std::fs::read_to_string(&notices_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({}));
+                let mut saved: Value = match std::fs::read_to_string(&notices_path) {
+                    Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+                    Err(e) => return Err(e.into()),
+                };
                 saved["skippedUpdateVersion"] = json!(version);
                 if let Some(parent) = notices_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    std::fs::create_dir_all(parent)?;
                 }
-                let _ = std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?);
+                std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?)?;
             }
             Ok(json!({ "ok": true }))
         }

@@ -190,12 +190,35 @@ impl Viewport {
             self.x = bound(self.manual_x, w, self.left, self.right);
             self.y = bound(self.manual_y, h, self.top, self.bottom);
         } else if self.keyboard && !self.caret_x.is_finite() {
-            // Keep the whole remote desktop visible until the host reports its caret.
-            self.scale = 1.0_f32.min(
-                ((self.right - self.left) / self.width).min((self.bottom - self.top) / self.height),
+            // When the user opens the soft keyboard manually without a host caret,
+            // keep the stream full-width (no tiny letterboxed postage stamp) and
+            // center around the last pointer position (or center of the screen).
+            let width_fit = (self.right - self.left) / self.width;
+            self.scale = self.zoom.max(1.0_f32.min(width_fit));
+            let focus_x = if self.pointer_x.is_finite() {
+                self.pointer_x
+            } else {
+                0.5
+            };
+            let focus_y = if self.pointer_y.is_finite() {
+                self.pointer_y
+            } else {
+                0.5
+            };
+            let w = self.width * self.scale;
+            let h = self.height * self.scale;
+            self.x = bound(
+                follow(self.x, focus_x * w, self.left, self.right, true),
+                w,
+                self.left,
+                self.right,
             );
-            self.x = (self.left + self.right - self.width * self.scale) / 2.0;
-            self.y = (self.top + self.bottom - self.height * self.scale) / 2.0;
+            self.y = bound(
+                follow(self.y, focus_y * h, self.top, self.bottom, true),
+                h,
+                self.top,
+                self.bottom,
+            );
         } else if self.keyboard {
             self.scale = 1.35_f32.max(self.zoom);
             let w = self.width * self.scale;
@@ -365,7 +388,8 @@ mod tests {
         v.pinch(2., 300., 600.);
         let (x, y) = (v.x, v.y);
         v.layout([1200., 800., 0., 0., 1200., 400.], true);
-        assert!(v.scale * 800. + v.y <= 400.);
+        // Without a reported caret, manual IME keeps full-width scale instead of shrinking into letterboxes.
+        assert!(v.scale >= 1.0);
         v.position(0.5, 0.92, true);
         assert!((0.0..=350.).contains(&(0.92 * 800. * v.scale + v.y)));
         v.position(0.5, 0.1, true);

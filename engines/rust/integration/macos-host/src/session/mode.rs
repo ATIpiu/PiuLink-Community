@@ -62,6 +62,15 @@ impl Mode {
     }
 
     pub(super) fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {
+        self.negotiate_with_audio_channels(body, codecs, 8)
+    }
+
+    pub(super) fn negotiate_with_audio_channels(
+        self,
+        body: &str,
+        codecs: CodecSupport,
+        audio_channels: usize,
+    ) -> Result<Offer, u16> {
         let offer = announce::parse(body.as_bytes()).ok_or(400u16)?;
         let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
         if encryption & 7 != 7 {
@@ -79,7 +88,8 @@ impl Mode {
             (1, 1, 1) if codecs.hevc >= 3 && codecs.yuv444_10[1] => Codec::Hevc444Main10,
             _ => return Err(461),
         };
-        let audio = AudioLayout::negotiate(offer.channels, offer.mask, 8).ok_or(461u16)?;
+        let audio =
+            AudioLayout::negotiate(offer.channels, offer.mask, audio_channels).ok_or(461u16)?;
         let offer_width = if offer.width > 1 {
             offer.width & !1
         } else {

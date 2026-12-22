@@ -11,7 +11,7 @@
     <string name="vk_toolbar_delete">Delete</string>
     <string name="vk_toolbar_reset">Reset</string>
     <string name="vk_toolbar_done">Done</string>
-    <string name="vk_edit_hint">Drag keys to move · Select a key to rename, resize, configure or delete</string>
+    <string name="vk_edit_hint">Drag to move · Corner handle or slider to resize · Select to rename, configure or delete</string>
     <string name="vk_slider_size">Size %ddp</string>
     <string name="vk_slider_opacity">Opacity %d%%</string>
     <string name="stream_toast_game_look_on">Game camera ON: swipe viewport to turn</string>

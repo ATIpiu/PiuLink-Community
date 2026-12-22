@@ -128,7 +128,9 @@ impl Pads {
                 mask | (u16::from(pad.is_some()) << slot)
             });
             for (slot, (&new, &old)) in current.iter().zip(&self.players).enumerate() {
-                if old.is_some() && new.is_none() {
+                if (old.is_some() && new.is_none())
+                    || (xinput_pads[slot].is_none() && self.rumbling[slot].load(Ordering::Relaxed))
+                {
                     self.stop_slot_rumble(slot);
                 }
                 if new == old {

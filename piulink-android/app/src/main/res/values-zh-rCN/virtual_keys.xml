@@ -11,7 +11,7 @@
     <string name="vk_toolbar_delete">删除</string>
     <string name="vk_toolbar_reset">重置</string>
     <string name="vk_toolbar_done">完成</string>
-    <string name="vk_edit_hint">拖动可移动位置 · 选中按键后可改名、缩放、配置或删除</string>
+    <string name="vk_edit_hint">拖动移动位置 · 拖动右下角或滑动条缩放大小 · 选中后可改名、配置或删除</string>
     <string name="vk_slider_size">大小 %ddp</string>
     <string name="vk_slider_opacity">透明 %d%%</string>
     <string name="stream_toast_game_look_on">游戏视角已开启：滑动屏幕旋转视角</string>

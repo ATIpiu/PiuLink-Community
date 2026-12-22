@@ -196,6 +196,15 @@ impl HostDiagnosticsService {
             "Engine: {:?} - {}\n",
             snapshot.sunshine.state, snapshot.sunshine.summary
         ));
+        if let Some(display) = &snapshot.display {
+            out.push_str(&format!(
+                "Display: {:?} - {}\n",
+                display.state, display.summary
+            ));
+            if let Some(detail) = &display.detail {
+                out.push_str(&format!("  Detail: {detail}\n"));
+            }
+        }
         out.push_str(&format!(
             "Tailscale: {:?} - {}\n",
             snapshot.tailscale.state, snapshot.tailscale.summary

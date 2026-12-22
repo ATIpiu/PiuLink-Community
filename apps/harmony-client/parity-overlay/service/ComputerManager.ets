@@ -1219,6 +1219,9 @@ export class ComputerManager {
   }
 
   private async ensureP2pTunnelAddress(computer: ComputerInfo): Promise<string | null> {
+    if (this.computers.get(computer.uuid) !== computer) {
+      return null;
+    }
     const inviteLink = computer.inviteLink?.trim();
     if (!inviteLink) {
       return null;
@@ -1243,7 +1246,20 @@ export class ComputerManager {
     }
 
     const session = await this.startInviteTunnel(inviteLink, computer);
-    if (!session || !session.localAddress) {
+    if (!session) {
+      return null;
+    }
+    if (this.computers.get(computer.uuid) !== computer) {
+      if (session.handle > 0) {
+        InviteService.stopP2pTunnel(session.handle);
+      }
+      Logger.info('ComputerManager', `ComputerManager: 丢弃过期轮询的 P2P 隧道 ${computer.uuid}`);
+      return null;
+    }
+    if (!session.localAddress) {
+      if (session.handle > 0) {
+        InviteService.stopP2pTunnel(session.handle);
+      }
       return null;
     }
     this.registerP2pTunnel(computer.uuid, session.handle);
@@ -1281,7 +1297,13 @@ export class ComputerManager {
     }
 
     if (computer.inviteLink) {
+      if (this.computers.get(computer.uuid) !== computer) {
+        return false;
+      }
       const tunnelAddress = await this.ensureP2pTunnelAddress(computer);
+      if (this.computers.get(computer.uuid) !== computer) {
+        return false;
+      }
       if (tunnelAddress) {
         const tunnelResult = await this.tryPollAddress(tunnelAddress, computer);
         if (tunnelResult.serverInfo) {

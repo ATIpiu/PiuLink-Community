@@ -230,6 +230,103 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已提交访问验证。")
             }
             "answer-confirm" | "answer-once" => {
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    let Some(dev_clone) = self
+                        .pending_connect_device_id
+                        .as_deref()
+                        .and_then(|id| self.state.devices.iter().find(|d| d.id == id).cloned())
+                        .or_else(|| self.selected_device_mut().cloned())
+                    else {
+                        return Some(DispatchResult::err(action, "请先选择要连接的设备。"));
+                    };
+                    let app_name = self
+                        .pending_connect_app
+                        .clone()
+                        .unwrap_or_else(|| "Desktop".into());
+                    let request_approval = action == "answer-once";
+                    let auth_res = self
+                        .mac_rt
+                        .as_ref()
+                        .unwrap()
+                        .authorize_stream_host(&dev_clone, None, request_approval);
+                    match auth_res {
+                        Ok(auth) if auth.status == "Authorized" => {
+                            if let Some(ref mut rt) = self.mac_rt {
+                                rt.cancel_background_approval();
+                            }
+                            self.pending_connect_app = None;
+                            self.pending_connect_device_id = None;
+                            self.state.awaiting_access = false;
+                            self.state.modal = None;
+                            self.state.prompt = None;
+                            self.state.form_error = None;
+                            if let Some(ref mut rt) = self.mac_rt {
+                                if let Err(err) = rt.launch_stream(
+                                    &dev_clone,
+                                    &app_name,
+                                    &self.state.stream,
+                                    &self.state.rendezvous_servers,
+                                    auth.launch_permit.as_deref(),
+                                ) {
+                                    self.state.form_error = Some(err.clone());
+                                    self.state.status = err.clone();
+                                    return Some(DispatchResult::err(action, err));
+                                }
+                            }
+                            self.state.live_stream.active = true;
+                            self.state.live_stream.available = true;
+                            self.state.connecting = false;
+                            self.state.status = "授权通过，正在连接串流。".into();
+                            return Some(DispatchResult::ok(action, "授权通过，正在连接串流。"));
+                        }
+                        Ok(auth)
+                            if matches!(
+                                auth.status.as_str(),
+                                "ApprovalRequired" | "PasswordRequired"
+                            ) =>
+                        {
+                            self.pending_connect_app = Some(app_name);
+                            self.pending_connect_device_id = Some(dev_clone.id.clone());
+                            self.state.awaiting_access = true;
+                            self.state.form_error = None;
+                            if let Some(ref mut p) = self.state.prompt {
+                                p.waiting = true;
+                                p.error = None;
+                                if !auth.host_fingerprint.is_empty() {
+                                    p.fingerprint = auth.host_fingerprint;
+                                }
+                            }
+                            if let Some(ref mut rt) = self.mac_rt {
+                                rt.start_background_approval(&dev_clone);
+                            }
+                            self.state.status = "正在等待主机确认，也可直接输入连接密码。".into();
+                            return Some(DispatchResult::ok(action, "正在等待主机确认。"));
+                        }
+                        Ok(auth) => {
+                            let msg = match auth.status.as_str() {
+                                "InvalidPassword" => "主机连接密码错误，请重试。",
+                                "RateLimited" => "密码尝试次数过多，请稍后再试。",
+                                "Declined" => "主机拒绝了本次连接。",
+                                _ => "主机未通过授权验证，请重试。",
+                            };
+                            if let Some(ref mut p) = self.state.prompt {
+                                p.waiting = false;
+                                p.error = Some(msg.into());
+                            }
+                            self.state.form_error = Some(msg.into());
+                            return Some(DispatchResult::err(action, msg));
+                        }
+                        Err(err) => {
+                            if let Some(ref mut p) = self.state.prompt {
+                                p.waiting = false;
+                                p.error = Some(err.clone());
+                            }
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                }
                 self.state.awaiting_access = false;
                 self.state.modal = None;
                 self.state.prompt = None;

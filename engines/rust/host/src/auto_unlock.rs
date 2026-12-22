@@ -142,8 +142,9 @@ pub(crate) fn auto_unlock_agent_enabled() -> bool {
 }
 
 pub(crate) fn can_auto_unlock() -> bool {
-    auto_unlock_agent_enabled()
-        && (crate::media::session_locked() || crate::media::secure_desktop_active())
+    // Require the console session itself to be locked so a UAC elevation prompt
+    // on an unlocked desktop never triggers auto-unlock or blind Space injection.
+    auto_unlock_agent_enabled() && crate::media::session_locked()
 }
 
 pub(crate) fn trigger(credential: Zeroizing<String>) -> Outcome {
@@ -204,11 +205,15 @@ fn run_sequence(credential: Zeroizing<String>) {
         if !can_auto_unlock() {
             return;
         }
-        for _ in 0..4 {
+        // Clear any pre-existing characters of arbitrary length via Ctrl+A then Backspace,
+        // followed by brief Backspace taps in case the prompt ignored Ctrl+A.
+        let _ = crate::input::send_secure_ctrl_a();
+        thread::sleep(Duration::from_millis(30));
+        for _ in 0..8 {
             if crate::input::send_secure_vk(0x08).is_err() {
                 return;
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(15));
         }
         thread::sleep(Duration::from_millis(100));
         if !can_auto_unlock() {

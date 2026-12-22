@@ -284,7 +284,7 @@ impl AppleAppController {
                 if action == "host-invite-copy" {
                     self.state.toast = Some("已复制邀请链接".into());
                 } else if action == "host-console" {
-                    let https_port = self.state.host_settings.port.saturating_add(1);
+                    let https_port = self.state.host_settings.port.saturating_sub(5);
                     let url = format!("https://127.0.0.1:{https_port}/");
                     self.state.last_external_url = Some(url.clone());
                     res.external_url = Some(url);

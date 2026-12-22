@@ -458,8 +458,19 @@ fn validate_safe_rel_subpath(raw: &str) -> Result<PathBuf> {
     for comp in p.components() {
         match comp {
             Component::Normal(seg) => {
-                let s = seg.to_str().unwrap_or("");
-                if s.is_empty() || s == "." || s == ".." {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid UTF-8 segment in directory transfer."))?;
+                if s.is_empty()
+                    || s == "."
+                    || s == ".."
+                    || s.ends_with(['.', ' '])
+                    || s.chars().any(|c| {
+                        matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                            || c.is_control()
+                    })
+                    || is_reserved_windows_name(s)
+                {
                     bail!("Invalid path segment in directory transfer.");
                 }
                 clean.push(seg);
@@ -577,4 +588,59 @@ fn unpack_directory_stream(temp_path: &Path, inbox_dir: &Path, dir_name: &str) -
         return Err(err);
     }
     Ok(target_root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_safe_rel_subpath_rejects_reserved_names_and_invalid_windows_chars() {
+        // Valid nested paths
+        assert!(validate_safe_rel_subpath("folder/sub/file.txt").is_ok());
+        assert!(validate_safe_rel_subpath("docs/report_2026.pdf").is_ok());
+        assert!(validate_safe_rel_subpath("console.txt").is_ok());
+        assert!(validate_safe_rel_subpath("com10/file.txt").is_ok());
+
+        // Windows reserved device names (with and without extension, nested, mixed case)
+        for bad in [
+            "CON",
+            "con",
+            "PRN.txt",
+            "AUX.log",
+            "NUL",
+            "nul.dat",
+            "sub/CON",
+            "sub/com1.txt",
+            "sub/COM9/file.txt",
+            "LPT1",
+            "lpt9.bak",
+            "sub/CON .txt",
+        ] {
+            assert!(
+                validate_safe_rel_subpath(bad).is_err(),
+                "expected reserved Windows name to be rejected: {bad:?}"
+            );
+        }
+
+        // Invalid Windows filename characters and trailing dots/spaces
+        for bad in [
+            "sub/a<b.txt",
+            "sub/a>b.txt",
+            "sub/stream:ads.txt",
+            "sub/a\"b.txt",
+            "sub/a|b.txt",
+            "sub/a?b.txt",
+            "sub/a*b.txt",
+            "sub/trailing.",
+            "sub/trailing ",
+            "trailing./file.txt",
+            "trailing /file.txt",
+        ] {
+            assert!(
+                validate_safe_rel_subpath(bad).is_err(),
+                "expected invalid Windows path segment to be rejected: {bad:?}"
+            );
+        }
+    }
 }

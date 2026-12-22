@@ -1,3 +1,4 @@
+import AVFoundation
 import AudioToolbox
 import CoreGraphics
 import CoreMedia
@@ -107,11 +108,113 @@ private final class OpusEncoder {
 private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     private let encoder: OpusEncoder
     private let events: AsyncStream<AudioFailure?>.Continuation
+    private let frameDurationNs: UInt64
+    private let silenceThresholdNs: UInt64
+    private let frameLength: Int
     private var pcm = [Float]()
+    private var readIndex = 0
+    private var recordBuffer: Data
+    private var silenceFrame: [Float]
+    private var lastAudioNs: UInt64
+    private var lastLeft: Float = 0
+    private var lastRight: Float = 0
+    private var fadedToSilence = true
+    private var converter: AVAudioConverter?
+    private var converterSourceASBD = AudioStreamBasicDescription()
+    private let targetFormat: AVAudioFormat
+    private var silenceTimer: DispatchSourceTimer?
 
     init(milliseconds: Int, events: AsyncStream<AudioFailure?>.Continuation) throws {
         encoder = try OpusEncoder(milliseconds: milliseconds)
         self.events = events
+        self.frameDurationNs = UInt64(milliseconds) * 1_000_000
+        self.silenceThresholdNs = self.frameDurationNs + self.frameDurationNs / 2
+        self.frameLength = encoder.frames * 2
+        self.recordBuffer = Data(count: 4 + milliseconds * 16)
+        self.silenceFrame = [Float](repeating: 0, count: self.frameLength)
+        self.lastAudioNs = DispatchTime.now().uptimeNanoseconds
+        guard let fmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 2,
+            interleaved: true
+        ) else {
+            throw AudioFailure("Unable to construct 48 kHz stereo Float32 target format.")
+        }
+        self.targetFormat = fmt
+        super.init()
+        pcm.reserveCapacity(self.frameLength * 8)
+    }
+
+    func startSilenceTimer(on queue: DispatchQueue, milliseconds: Int) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let interval = DispatchTimeInterval.milliseconds(milliseconds)
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in
+            self?.emitSilenceIfIdle()
+        }
+        timer.resume()
+        silenceTimer = timer
+    }
+
+    func stopSilenceTimer() {
+        silenceTimer?.cancel()
+        silenceTimer = nil
+    }
+
+    private func emitSilenceIfIdle() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= lastAudioNs, now - lastAudioNs >= silenceThresholdNs else { return }
+        do {
+            let available = pcm.count - readIndex
+            if available >= frameLength {
+                try drainFrames()
+                return
+            }
+            // Move any residual tail samples into silenceFrame and apply a 16-frame linear fade-out.
+            let residualFrames = available / 2
+            var writeIdx = 0
+            if residualFrames > 0 {
+                for i in 0..<(residualFrames * 2) {
+                    silenceFrame[i] = pcm[readIndex + i]
+                }
+                readIndex = 0
+                pcm.removeAll(keepingCapacity: true)
+                lastLeft = silenceFrame[(residualFrames - 1) * 2]
+                lastRight = silenceFrame[(residualFrames - 1) * 2 + 1]
+                writeIdx = residualFrames
+            }
+            let totalFrames = encoder.frames
+            if !fadedToSilence {
+                let fadeFrames = min(16, totalFrames - writeIdx)
+                if fadeFrames > 0 {
+                    let denom = Float(fadeFrames)
+                    for i in 0..<fadeFrames {
+                        let gain = 1.0 - (Float(i) + 1.0) / denom
+                        let dst = (writeIdx + i) * 2
+                        silenceFrame[dst] = lastLeft * gain
+                        silenceFrame[dst + 1] = lastRight * gain
+                    }
+                    writeIdx += fadeFrames
+                }
+                lastLeft = 0
+                lastRight = 0
+                fadedToSilence = true
+            }
+            let zeroStart = writeIdx * 2
+            if zeroStart < frameLength {
+                for i in zeroStart..<frameLength {
+                    silenceFrame[i] = 0
+                }
+            }
+            try silenceFrame.withUnsafeMutableBufferPointer { buffer in
+                try writeEncodedPacket(buffer)
+            }
+            // Advance lastAudioNs by one period so silence emits steadily at frame cadence.
+            lastAudioNs = now >= silenceThresholdNs ? (now - silenceThresholdNs + frameDurationNs) : now
+        } catch {
+            events.yield(AudioFailure("Unable to transmit silence keepalive audio: \(error.localizedDescription)"))
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -121,36 +224,73 @@ private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, CMSampleBufferIsValid(sample), CMSampleBufferDataIsReady(sample) else { return }
         do {
-            try appendAudio(sample)
-            let frameLength = encoder.frames * 2
-            var consumed = 0
-            while pcm.count - consumed >= frameLength {
-                let encoded = try pcm.withUnsafeMutableBufferPointer { buffer in
-                    try encoder.encode(UnsafeMutableBufferPointer(rebasing: buffer[consumed...]))
-                }
-                var size = UInt32(encoded.count).bigEndian
-                var record = Data(bytes: &size, count: 4)
-                record.append(encoded)
-                try FileHandle.standardOutput.write(contentsOf: record)
-                consumed += frameLength
+            let appended = try appendAudio(sample)
+            if appended > 0 {
+                lastAudioNs = DispatchTime.now().uptimeNanoseconds
+                fadedToSilence = false
             }
-            pcm.removeFirst(consumed)
+            try drainFrames()
         } catch {
             events.yield(AudioFailure("Unable to transmit system audio: \(error.localizedDescription)"))
         }
     }
 
-    private func appendAudio(_ sample: CMSampleBuffer) throws {
-        let frames = CMSampleBufferGetNumSamples(sample)
-        guard frames > 0 else { return }
-        guard let format = CMSampleBufferGetFormatDescription(sample),
-            let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
-            asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate == 48_000,
-            asbd.mChannelsPerFrame == 2, asbd.mBitsPerChannel == 32,
-            asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else {
-            throw AudioFailure("ScreenCaptureKit did not return 48 kHz stereo floating-point PCM.")
+    private func drainFrames() throws {
+        while pcm.count - readIndex >= frameLength {
+            let start = readIndex
+            let end = start + frameLength
+            try pcm.withUnsafeMutableBufferPointer { buffer in
+                try writeEncodedPacket(UnsafeMutableBufferPointer(rebasing: buffer[start..<end]))
+            }
+            readIndex = end
         }
-        let bytes = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.stride
+        if readIndex == pcm.count {
+            readIndex = 0
+            pcm.removeAll(keepingCapacity: true)
+        } else if readIndex >= frameLength * 4 && readIndex * 2 >= pcm.count {
+            pcm.removeFirst(readIndex)
+            readIndex = 0
+        }
+    }
+
+    private func writeEncodedPacket(_ slice: UnsafeMutableBufferPointer<Float>) throws {
+        let encoded = try encoder.encode(slice)
+        let needed = 4 + encoded.count
+        if recordBuffer.count != needed {
+            recordBuffer.count = needed
+        }
+        var size = UInt32(encoded.count).bigEndian
+        recordBuffer.withUnsafeMutableBytes { dst in
+            withUnsafeBytes(of: &size) { src in
+                dst.copyBytes(from: src)
+            }
+            encoded.withUnsafeBytes { payload in
+                dst.baseAddress!.advanced(by: 4).copyMemory(from: payload.baseAddress!, byteCount: payload.count)
+            }
+        }
+        try FileHandle.standardOutput.write(contentsOf: recordBuffer)
+    }
+
+    private func sameASBD(_ lhs: AudioStreamBasicDescription, _ rhs: AudioStreamBasicDescription) -> Bool {
+        lhs.mSampleRate == rhs.mSampleRate &&
+            lhs.mFormatID == rhs.mFormatID &&
+            lhs.mFormatFlags == rhs.mFormatFlags &&
+            lhs.mBytesPerPacket == rhs.mBytesPerPacket &&
+            lhs.mFramesPerPacket == rhs.mFramesPerPacket &&
+            lhs.mBytesPerFrame == rhs.mBytesPerFrame &&
+            lhs.mChannelsPerFrame == rhs.mChannelsPerFrame &&
+            lhs.mBitsPerChannel == rhs.mBitsPerChannel
+    }
+
+    private func appendAudio(_ sample: CMSampleBuffer) throws -> Int {
+        let frames = CMSampleBufferGetNumSamples(sample)
+        guard frames > 0 else { return 0 }
+        guard let format = CMSampleBufferGetFormatDescription(sample),
+              var asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else {
+            throw AudioFailure("ScreenCaptureKit audio buffer is missing its format description.")
+        }
+        let maxBuffers = max(2, Int(asbd.mChannelsPerFrame))
+        let bytes = MemoryLayout<AudioBufferList>.size + max(0, maxBuffers - 1) * MemoryLayout<AudioBuffer>.stride
         let raw = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { raw.deallocate() }
         let list = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
@@ -161,27 +301,103 @@ private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
         )
         guard status == noErr else { throw AudioFailure("Unable to read PCM audio buffers (\(status)).") }
 
-        try withExtendedLifetime(block) {
-            let buffers = UnsafeMutableAudioBufferListPointer(list)
-            func floats(_ buffer: AudioBuffer, count: Int) throws -> UnsafeBufferPointer<Float> {
-                guard let data = buffer.mData, Int(buffer.mDataByteSize) >= count * MemoryLayout<Float>.size else {
-                    throw AudioFailure("ScreenCaptureKit returned an incomplete PCM buffer.")
+        let isFastPath = asbd.mFormatID == kAudioFormatLinearPCM &&
+            asbd.mSampleRate == 48_000 &&
+            asbd.mChannelsPerFrame == 2 &&
+            asbd.mBitsPerChannel == 32 &&
+            (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+
+        if isFastPath {
+            return try withExtendedLifetime(block) {
+                let buffers = UnsafeMutableAudioBufferListPointer(list)
+                func floats(_ buffer: AudioBuffer, count: Int) throws -> UnsafeBufferPointer<Float> {
+                    guard let data = buffer.mData, Int(buffer.mDataByteSize) >= count * MemoryLayout<Float>.size else {
+                        throw AudioFailure("ScreenCaptureKit returned an incomplete PCM buffer.")
+                    }
+                    return UnsafeBufferPointer(start: data.assumingMemoryBound(to: Float.self), count: count)
                 }
-                return UnsafeBufferPointer(start: data.assumingMemoryBound(to: Float.self), count: count)
-            }
-            if buffers.count == 1 && buffers[0].mNumberChannels == 2 {
-                pcm.append(contentsOf: try floats(buffers[0], count: frames * 2))
-            } else if buffers.count == 2 && buffers.allSatisfy({ $0.mNumberChannels == 1 }) {
-                let left = try floats(buffers[0], count: frames)
-                let right = try floats(buffers[1], count: frames)
-                for frame in 0..<frames {
-                    pcm.append(left[frame])
-                    pcm.append(right[frame])
+                if buffers.count == 1 && buffers[0].mNumberChannels == 2 {
+                    let src = try floats(buffers[0], count: frames * 2)
+                    pcm.append(contentsOf: src)
+                    lastLeft = src[src.count - 2]
+                    lastRight = src[src.count - 1]
+                    return frames
+                } else if buffers.count == 2 && buffers.allSatisfy({ $0.mNumberChannels == 1 }) {
+                    let left = try floats(buffers[0], count: frames)
+                    let right = try floats(buffers[1], count: frames)
+                    for frame in 0..<frames {
+                        pcm.append(left[frame])
+                        pcm.append(right[frame])
+                    }
+                    lastLeft = left[frames - 1]
+                    lastRight = right[frames - 1]
+                    return frames
+                } else {
+                    return try convertAndAppend(asbd: &asbd, list: list, block: block, frames: frames)
                 }
-            } else {
-                throw AudioFailure("ScreenCaptureKit returned an unsupported PCM layout.")
             }
         }
+        return try convertAndAppend(asbd: &asbd, list: list, block: block, frames: frames)
+    }
+
+    private func convertAndAppend(
+        asbd: inout AudioStreamBasicDescription,
+        list: UnsafeMutablePointer<AudioBufferList>,
+        block: CMBlockBuffer?,
+        frames: Int
+    ) throws -> Int {
+        if converter == nil || !sameASBD(converterSourceASBD, asbd) {
+            guard let inputFormat = AVAudioFormat(streamDescription: &asbd),
+                  let created = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+                throw AudioFailure("Unable to create AVAudioConverter for \(asbd.mSampleRate) Hz \(asbd.mChannelsPerFrame) ch audio.")
+            }
+            converter = created
+            converterSourceASBD = asbd
+        }
+        guard let converter,
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: converter.inputFormat, frameCapacity: AVAudioFrameCount(frames)) else {
+            throw AudioFailure("Unable to allocate audio conversion input buffer.")
+        }
+        inputBuffer.frameLength = AVAudioFrameCount(frames)
+        withExtendedLifetime(block) {
+            let srcBuffers = UnsafeMutableAudioBufferListPointer(list)
+            let dstBuffers = UnsafeMutableAudioBufferListPointer(inputBuffer.mutableAudioBufferList)
+            let copyCount = min(srcBuffers.count, dstBuffers.count)
+            for i in 0..<copyCount {
+                if let src = srcBuffers[i].mData, let dst = dstBuffers[i].mData {
+                    let n = min(Int(srcBuffers[i].mDataByteSize), Int(dstBuffers[i].mDataByteSize))
+                    if n > 0 {
+                        dst.copyMemory(from: src, byteCount: n)
+                    }
+                }
+            }
+        }
+        let ratio = max(1.0, 48_000.0 / max(1.0, asbd.mSampleRate))
+        let outCapacity = AVAudioFrameCount(ceil(Double(frames) * ratio) + 64)
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
+            throw AudioFailure("Unable to allocate audio conversion output buffer.")
+        }
+        var provided = false
+        var convError: NSError?
+        let convStatus = converter.convert(to: outputBuffer, error: &convError) { _, outStatus in
+            if provided {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return inputBuffer
+        }
+        if convStatus == .error {
+            throw AudioFailure("Audio format conversion failed: \(convError?.localizedDescription ?? "unknown error").")
+        }
+        let outFrames = Int(outputBuffer.frameLength)
+        guard outFrames > 0, let channelData = outputBuffer.floatChannelData else { return 0 }
+        let interleaved = UnsafeBufferPointer(start: channelData[0], count: outFrames * 2)
+        pcm.append(contentsOf: interleaved)
+        lastLeft = interleaved[interleaved.count - 2]
+        lastRight = interleaved[interleaved.count - 1]
+        return outFrames
     }
 }
 
@@ -241,11 +457,16 @@ private struct AudioCapture {
         configuration.channelCount = 2
         configuration.excludesCurrentProcessAudio = true
 
+        if let rawSink = ProcessInfo.processInfo.environment["PIULINK_AUDIO_SINK"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawSink.isEmpty, rawSink.caseInsensitiveCompare("default") != .orderedSame {
+            FileHandle.standardError.write(Data(("PiuLink audio: PIULINK_AUDIO_SINK=\(rawSink) (SCStream captures system mix)\n").utf8))
+        }
         let (events, notify) = AsyncStream<AudioFailure?>.makeStream(bufferingPolicy: .bufferingOldest(1))
         let output = try AudioOutput(milliseconds: milliseconds, events: notify)
         let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
         let queue = DispatchQueue(label: "labs.atipiu.piulink.audio")
         try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
+        output.startSilenceTimer(on: queue, milliseconds: milliseconds)
         _ = signal(SIGPIPE, SIG_IGN)
         let handlers = [SIGINT, SIGTERM].map { number in
             _ = signal(number, SIG_IGN)
@@ -269,6 +490,7 @@ private struct AudioCapture {
             stdinWatch = source
         }
         defer {
+            output.stopSilenceTimer()
             notify.finish()
             handlers.forEach { $0.cancel() }
             stdinWatch?.cancel()

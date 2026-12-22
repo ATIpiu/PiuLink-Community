@@ -597,6 +597,7 @@ pub fn connect_p2p_invite_with_servers(
             forward_host: "127.0.0.1".into(),
             private_companion: false,
             private_file_transfer_port: 0,
+            allow_ephemeral_port_fallback: false,
             ephemeral_file_port: false,
             reverse_file_target_port: 0,
             tcp_ports: Vec::new(),

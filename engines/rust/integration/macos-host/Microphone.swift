@@ -2,10 +2,29 @@ import CoreAudio
 import Darwin
 import Foundation
 
-private let loopbackUID = "BlackHole2ch_UID"
+private let defaultLoopbackUID = "BlackHole2ch_UID"
 private let sourceRate = 16_000.0
 private let samplesPerFrame = 320
 private let frameBytes = samplesPerFrame * 2
+
+private func configuredLoopbackPreference() -> String? {
+    for key in ["PIULINK_AUDIO_MIC_SINK", "PIULINK_AUDIO_SINK"] {
+        if let raw = ProcessInfo.processInfo.environment[key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           raw.caseInsensitiveCompare("default") != .orderedSame {
+            return raw
+        }
+    }
+    return nil
+}
+
+private func isKnownLoopbackDevice(uid: String, name: String) -> Bool {
+    if uid == defaultLoopbackUID { return true }
+    let hay = (uid + " " + name).lowercased()
+    return hay.contains("blackhole") || hay.contains("vb-cable") ||
+        hay.contains("loopback") || hay.contains("soundflower")
+}
 
 private func property<Value>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, initial: Value) -> Value? {
@@ -33,13 +52,43 @@ private func audioIDs(_ object: AudioObjectID, _ selector: AudioObjectPropertySe
 
 private struct Loopback {
     let device: AudioDeviceID
+    let uid: String
+    let name: String
     let sampleRate: Double
 
-    static func find(_ uid: String) -> Loopback? {
-        guard uid == loopbackUID else { return nil }
+    static func listAll() -> [Loopback] {
+        var found = [Loopback]()
+        let preferred = configuredLoopbackPreference()
         for device in audioIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices) {
             let rawUID = property(device, kAudioDevicePropertyDeviceUID, initial: nil as Unmanaged<CFString>?)
-            guard let name = rawUID?.map({ $0.takeRetainedValue() as String }), name == uid,
+            guard let uid = rawUID?.map({ $0.takeRetainedValue() as String }), !uid.isEmpty,
+                  property(device, kAudioDevicePropertyTransportType, initial: UInt32(0)) == kAudioDeviceTransportTypeVirtual,
+                  property(device, kAudioDevicePropertyDeviceIsAlive, initial: UInt32(0)) == 1 else { continue }
+            let rawName = property(device, kAudioObjectPropertyName, initial: nil as Unmanaged<CFString>?)
+            let name = rawName?.map({ $0.takeRetainedValue() as String }) ?? uid
+            let matches = (preferred != nil && (uid == preferred || name.localizedCaseInsensitiveCompare(preferred!) == .orderedSame)) ||
+                isKnownLoopbackDevice(uid: uid, name: name)
+            guard matches else { continue }
+            let inputs = audioIDs(device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
+            let outputs = audioIDs(device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput)
+            guard inputs.count == 1, outputs.count == 1,
+                  let format = property(outputs[0], kAudioStreamPropertyVirtualFormat, initial: AudioStreamBasicDescription()),
+                  format.mFormatID == kAudioFormatLinearPCM,
+                  format.mFormatFlags == kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
+                  format.mChannelsPerFrame == 2, format.mBitsPerChannel == 32, format.mBytesPerFrame == 8,
+                  (16_000...768_000).contains(format.mSampleRate) else { continue }
+            found.append(Loopback(device: device, uid: uid, name: name, sampleRate: format.mSampleRate))
+        }
+        return found
+    }
+
+    static func find(_ uid: String) -> Loopback? {
+        if let exact = listAll().first(where: { $0.uid == uid }) {
+            return exact
+        }
+        for device in audioIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices) {
+            let rawUID = property(device, kAudioDevicePropertyDeviceUID, initial: nil as Unmanaged<CFString>?)
+            guard let devUID = rawUID?.map({ $0.takeRetainedValue() as String }), devUID == uid,
                   property(device, kAudioDevicePropertyTransportType, initial: UInt32(0)) == kAudioDeviceTransportTypeVirtual,
                   property(device, kAudioDevicePropertyDeviceIsAlive, initial: UInt32(0)) == 1 else { continue }
             let inputs = audioIDs(device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
@@ -50,7 +99,9 @@ private struct Loopback {
                   format.mFormatFlags == kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
                   format.mChannelsPerFrame == 2, format.mBitsPerChannel == 32, format.mBytesPerFrame == 8,
                   (16_000...768_000).contains(format.mSampleRate) else { continue }
-            return Loopback(device: device, sampleRate: format.mSampleRate)
+            let rawName = property(device, kAudioObjectPropertyName, initial: nil as Unmanaged<CFString>?)
+            let name = rawName?.map({ $0.takeRetainedValue() as String }) ?? devUID
+            return Loopback(device: device, uid: devUID, name: name, sampleRate: format.mSampleRate)
         }
         return nil
     }
@@ -65,64 +116,86 @@ private struct Loopback {
 }
 
 private final class VoiceBuffer {
-    private let lock = NSLock()
-    private var storage = [Float](repeating: 0, count: 6 * samplesPerFrame)
-    private var start = 0
-    private var count = 0
+    // Lock-free SPSC ring buffer (power-of-2 capacity): never blocks the real-time IOProc thread.
+    private static let capacity = 8192
+    private static let mask = capacity - 1
+    private static let maxQueuedSamples = 6 * samplesPerFrame
+    private let storage: UnsafeMutablePointer<Float>
+    private var writeIndex: UInt64 = 0
+    private var readIndex: UInt64 = 0
+    private var lastFrameNs: UInt64 = 0
     private var position = 0.0
-    private var lastFrame: UInt64 = 0
     private let step: Double
 
     init(rate: Double) {
         step = sourceRate / rate
+        storage = UnsafeMutablePointer<Float>.allocate(capacity: Self.capacity)
+        storage.initialize(repeating: 0, count: Self.capacity)
+    }
+
+    deinit {
+        storage.deallocate()
     }
 
     func push(_ frame: Data, now: UInt64) {
         guard frame.count == frameBytes else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        if now > lastFrame && now - lastFrame > 250_000_000 {
-            count = 0
-            position = 0
-        }
-        let excess = max(0, count + samplesPerFrame - storage.count)
-        if excess > 0 {
-            start = (start + excess) % storage.count
-            count -= excess
-            position = 0
+        OSMemoryBarrier()
+        let w = writeIndex
+        let r = readIndex
+        let used = Int(w &- r)
+        guard samplesPerFrame <= Self.capacity - used else {
+            // Ring is full; drop frame rather than mutating consumer-owned readIndex.
+            lastFrameNs = now
+            OSMemoryBarrier()
+            return
         }
         frame.withUnsafeBytes { bytes in
             for index in 0..<samplesPerFrame {
                 let sample = UInt16(bytes[index * 2]) | UInt16(bytes[index * 2 + 1]) << 8
-                storage[(start + count + index) % storage.count] = Float(Int16(bitPattern: sample)) / 32768
+                let slot = Int((w &+ UInt64(index)) & UInt64(Self.mask))
+                storage[slot] = Float(Int16(bitPattern: sample)) / 32768
             }
         }
-        count += samplesPerFrame
-        lastFrame = now
+        lastFrameNs = now
+        OSMemoryBarrier()
+        writeIndex = w &+ UInt64(samplesPerFrame)
+        OSMemoryBarrier()
     }
 
     func render(_ result: UnsafeMutableBufferPointer<Float>, now: UInt64) {
-        // Core Audio preclears the output buffer. A held producer lock or stale
-        // input therefore yields silence instead of blocking the I/O thread.
-        guard lock.try() else { return }
-        defer { lock.unlock() }
-        if now > lastFrame && now - lastFrame > 250_000_000 {
-            count = 0
+        // Core Audio preclears the output buffer. Strictly single-writer on readIndex.
+        OSMemoryBarrier()
+        let w = writeIndex
+        var r = readIndex
+        let last = lastFrameNs
+        var available = Int(w &- r)
+        if last > 0 && now > last && now - last > 250_000_000 {
+            r = w
+            available = 0
+            position = 0
+        } else if available > Self.maxQueuedSamples {
+            let skip = UInt64(available - Self.maxQueuedSamples)
+            r = r &+ skip
+            available = Self.maxQueuedSamples
             position = 0
         }
         for index in stride(from: 0, to: result.count, by: 2) {
-            guard count > 1 else { break }
-            let following = storage[(start + 1) % storage.count]
-            let sample = storage[start] + (following - storage[start]) * Float(position)
+            guard available > 1 else { break }
+            let cur = storage[Int(r & UInt64(Self.mask))]
+            let next = storage[Int((r &+ 1) & UInt64(Self.mask))]
+            let sample = cur + (next - cur) * Float(position)
             result[index] = sample
             result[index + 1] = sample
             position += step
             if position >= 1 {
-                start = (start + 1) % storage.count
-                count -= 1
+                r = r &+ 1
+                available -= 1
                 position -= 1
             }
         }
+        OSMemoryBarrier()
+        readIndex = r
+        OSMemoryBarrier()
     }
 }
 
@@ -143,6 +216,7 @@ private enum HelperError: Error { case unavailable, badArguments }
 // The renderer and any recovery process serialize across the same profile lock.
 struct DefaultInputRoute {
     let journal: URL
+    let targetUID: String
     let current: () -> String?
     let canSelect: (String) -> Bool
     let select: (String, String) -> Bool
@@ -160,7 +234,7 @@ struct DefaultInputRoute {
         let contents = try Data(contentsOf: journal)
         guard contents.count <= 8192 else { throw HelperError.unavailable }
         let state = try JSONDecoder().decode(Snapshot.self, from: contents)
-        guard state.target == loopbackUID, !state.previous.isEmpty, state.previous != state.target else {
+        guard !state.target.isEmpty, !state.previous.isEmpty, state.previous != state.target else {
             throw HelperError.unavailable
         }
         guard let observed = current() else { return false }
@@ -180,12 +254,12 @@ struct DefaultInputRoute {
     }
 
     func acquire() throws -> Bool {
-        guard try recover(), let previous = current(), previous != loopbackUID,
-              canSelect(previous), canSelect(loopbackUID) else { return false }
+        guard try recover(), let previous = current(), previous != targetUID,
+              canSelect(previous), canSelect(targetUID) else { return false }
         // A helper killed after the HAL call can be recovered by another process.
-        let state = Snapshot(previous: previous, target: loopbackUID, created: now())
+        let state = Snapshot(previous: previous, target: targetUID, created: now())
         try JSONEncoder().encode(state).write(to: journal, options: .atomic)
-        if select(loopbackUID, previous) { return true }
+        if select(targetUID, previous) { return true }
         // An asynchronous write that missed verification may still complete.
         // Leave the durable record for route teardown or the next launch.
         return false
@@ -206,7 +280,6 @@ private func currentInputUID() -> String? {
 }
 
 private func selectableInput(_ uid: String) -> AudioDeviceID? {
-    if uid == loopbackUID, Loopback.find(uid) == nil { return nil }
     let matches = audioIDs(systemAudioObject, kAudioHardwarePropertyDevices).filter { device in
         deviceUID(device) == uid && property(device, kAudioDevicePropertyDeviceIsAlive, initial: UInt32(0)) == 1 &&
             property(device, kAudioDevicePropertyDeviceCanBeDefaultDevice,
@@ -220,7 +293,8 @@ private func firstActivePhysicalInputUID() -> String? {
         guard property(device, kAudioDevicePropertyDeviceIsAlive, initial: UInt32(0)) == 1,
               property(device, kAudioDevicePropertyDeviceCanBeDefaultDevice,
                   scope: kAudioObjectPropertyScopeInput, initial: UInt32(0)) == 1,
-              let uid = deviceUID(device), !uid.isEmpty, uid != loopbackUID,
+              let uid = deviceUID(device), !uid.isEmpty,
+              property(device, kAudioDevicePropertyTransportType, initial: UInt32(0)) != kAudioDeviceTransportTypeVirtual,
               !uid.localizedCaseInsensitiveContains("blackhole") else { continue }
         return uid
     }
@@ -246,14 +320,15 @@ private struct InputRouteLock {
     let fd: Int32
     let policy: DefaultInputRoute
 
-    init(_ path: String) throws {
+    init(_ path: String, targetUID: String = defaultLoopbackUID) throws {
         guard path.hasPrefix("/"), URL(fileURLWithPath: path).lastPathComponent == "microphone-route.json" else {
             throw HelperError.badArguments
         }
         fd = open(path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { throw HelperError.unavailable }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw HelperError.unavailable }
-        policy = DefaultInputRoute(journal: URL(fileURLWithPath: path), current: currentInputUID,
+        policy = DefaultInputRoute(journal: URL(fileURLWithPath: path), targetUID: targetUID,
+            current: currentInputUID,
             canSelect: { selectableInput($0) != nil }, select: selectInput,
             fallbackPhysical: firstActivePhysicalInputUID)
     }
@@ -299,7 +374,7 @@ private func sendToLoopback(_ uid: String, routePath: String? = nil) throws {
         if !routeAttempted, let routePath {
             routeAttempted = true
             do {
-                route = try InputRouteLock(routePath)
+                route = try InputRouteLock(routePath, targetUID: uid)
                 _ = try route?.policy.acquire()
             } catch {
                 fputs("PiuLinkMicrophone: failed to acquire default input route lock: \(error)\n", stderr)
@@ -328,7 +403,7 @@ private struct MicrophoneHelper {
             }
 #endif
             if arguments == ["--list"] {
-                let devices = Loopback.find(loopbackUID).map { _ in [["id": loopbackUID, "name": "BlackHole 2ch"]] } ?? []
+                let devices = Loopback.listAll().map { ["id": $0.uid, "name": $0.name] }
                 try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(devices))
             } else if arguments.count == 2, arguments[0] == "--in-use" {
                 guard let device = Loopback.find(arguments[1]) else { throw HelperError.unavailable }

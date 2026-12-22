@@ -65,17 +65,42 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static ALLOW_SINGLE_ACTIVE_WTS: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
-fn select_session(
+fn session_has_user_token(session_id: u32) -> bool {
+    let mut raw = null_mut();
+    if unsafe { WTSQueryUserToken(session_id, &mut raw) } == 0 || raw.is_null() {
+        return false;
+    }
+    unsafe {
+        CloseHandle(raw);
+    }
+    true
+}
+
+#[cfg(windows)]
+fn select_session_with_console_probe(
     console: u32,
     allow_single_active_wts: bool,
+    console_has_user: impl FnOnce(u32) -> bool,
     fallback: impl FnOnce() -> Option<u32>,
 ) -> Option<u32> {
     match console {
         0 => None,
         u32::MAX if allow_single_active_wts => fallback(),
         u32::MAX => None,
+        attached if allow_single_active_wts && !console_has_user(attached) => {
+            fallback().or(Some(attached))
+        }
         attached => Some(attached),
     }
+}
+
+#[cfg(windows)]
+fn select_session(
+    console: u32,
+    allow_single_active_wts: bool,
+    fallback: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    select_session_with_console_probe(console, allow_single_active_wts, |_| true, fallback)
 }
 
 #[cfg(windows)]
@@ -1663,7 +1688,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let allow_single_active_wts = ALLOW_SINGLE_ACTIVE_WTS.load(Ordering::Acquire);
     while !STOP.load(Ordering::Acquire) {
         let console = unsafe { WTSGetActiveConsoleSessionId() };
-        let session = select_session(console, allow_single_active_wts, enumerate_active_session);
+        let session = select_session_with_console_probe(
+            console,
+            allow_single_active_wts,
+            session_has_user_token,
+            enumerate_active_session,
+        );
         if worker.is_some()
             && worker_started_at.is_some_and(|at| at.elapsed() >= HEALTHY_UPTIME_RESET)
         {
@@ -1895,6 +1925,34 @@ mod tests {
             None
         );
         assert_eq!(select_session(u32::MAX, true, || None), None);
+    }
+
+    #[test]
+    fn empty_console_session_falls_back_to_unique_active_rdp_session() {
+        let sessions = [
+            session(0, WTSActive),
+            session(3, WTSConnected),
+            session(1, WTSActive),
+        ];
+        assert_eq!(
+            select_session_with_console_probe(3, true, |_| false, || unique_active_session(&sessions)),
+            Some(1)
+        );
+        // When the console session already has a signed-in user token, keep using it.
+        assert_eq!(
+            select_session_with_console_probe(3, true, |_| true, || panic!("WTS fallback used")),
+            Some(3)
+        );
+        // Without opt-in, never invoke fallback even if the console session has no user token.
+        assert_eq!(
+            select_session_with_console_probe(3, false, |_| false, || panic!("WTS fallback used")),
+            Some(3)
+        );
+        // When no unique active user session exists, keep the console session for prelogin.
+        assert_eq!(
+            select_session_with_console_probe(3, true, |_| false, || None),
+            Some(3)
+        );
     }
 
     #[test]

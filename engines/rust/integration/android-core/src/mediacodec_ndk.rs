@@ -467,13 +467,17 @@ mod imp {
                 }
 
                 (api.format_set_string)(fmt, b"mime\0".as_ptr() as *const c_char, c_mime.as_ptr());
+                let max_w = width.max(3840);
+                let max_h = height.max(2160);
                 (api.format_set_int32)(fmt, b"width\0".as_ptr() as *const c_char, width as c_int);
                 (api.format_set_int32)(fmt, b"height\0".as_ptr() as *const c_char, height as c_int);
+                (api.format_set_int32)(fmt, b"max-width\0".as_ptr() as *const c_char, max_w as c_int);
+                (api.format_set_int32)(fmt, b"max-height\0".as_ptr() as *const c_char, max_h as c_int);
                 // Real-time low-latency hardware decode tuning (Android 11+ & Qualcomm/MTK/Exynos VPU)
                 (api.format_set_int32)(fmt, b"low-latency\0".as_ptr() as *const c_char, 1);
                 (api.format_set_int32)(fmt, b"priority\0".as_ptr() as *const c_char, 0);
                 (api.format_set_int32)(fmt, b"operating-rate\0".as_ptr() as *const c_char, 120);
-                let max_input = (width.saturating_mul(height)).max(1024 * 1024);
+                let max_input = (max_w.saturating_mul(max_h)).max(4 * 1024 * 1024);
                 (api.format_set_int32)(fmt, b"max-input-size\0".as_ptr() as *const c_char, max_input);
 
                 let win_ptr = window

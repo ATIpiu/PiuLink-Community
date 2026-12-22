@@ -83,7 +83,18 @@ mod platform {
             };
             let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
             if hdesk.is_null() {
-                return GetLastError() == ERROR_ACCESS_DENIED;
+                let err = GetLastError();
+                if err == ERROR_ACCESS_DENIED {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "[input-focus] OpenInputDesktop returned ERROR_ACCESS_DENIED; assuming secure/locked desktop"
+                        );
+                    }
+                    return true;
+                }
+                return false;
             }
             let mut bytes = 0u32;
             GetUserObjectInformationW(hdesk, UOI_NAME, std::ptr::null_mut(), 0, &mut bytes);
@@ -176,10 +187,9 @@ mod platform {
     fn uia_editable_focus() -> bool {
         unsafe {
             let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            if init.is_err() {
-                return false;
-            }
-            let _guard = ComGuard;
+            // If COM is already initialized on this thread (e.g. MTA = RPC_E_CHANGED_MODE),
+            // we can still use UIAutomation without calling CoUninitialize.
+            let _guard = init.is_ok().then_some(ComGuard);
             let Ok(automation): Result<IUIAutomation, _> =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
             else {

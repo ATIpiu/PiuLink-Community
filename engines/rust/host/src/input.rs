@@ -751,11 +751,23 @@ impl UnicodeWorker {
         })
     }
 
-    fn cancel_pending(&self) {
+    fn cancel_pending(&self) -> (Vec<key_state::Stroke>, Vec<u8>) {
+        let mut pending_key_ups = Vec::new();
+        let mut pending_button_ups = Vec::new();
         let (lock, cvar) = &*self.shared;
         if let Ok(mut guard) = lock.lock() {
             let dropped = guard.queue.len();
-            guard.queue.clear();
+            for task in guard.queue.drain(..) {
+                match task.kind {
+                    WorkerTaskKind::Keyboard(stroke) if stroke.release => {
+                        pending_key_ups.push(stroke);
+                    }
+                    WorkerTaskKind::MouseButton { code, released: true } => {
+                        pending_button_ups.push(code);
+                    }
+                    _ => {}
+                }
+            }
             guard.cancel_gen = guard.cancel_gen.wrapping_add(1);
             if dropped > 0 {
                 self.pending
@@ -763,6 +775,7 @@ impl UnicodeWorker {
             }
             cvar.notify_all();
         }
+        (pending_key_ups, pending_button_ups)
     }
 }
 
@@ -796,9 +809,11 @@ impl UnicodePacer {
         })
     }
 
-    fn cancel_pending(&self) {
+    fn cancel_pending(&self) -> (Vec<key_state::Stroke>, Vec<u8>) {
         if let Some(worker) = &self.worker {
-            worker.cancel_pending();
+            worker.cancel_pending()
+        } else {
+            (Vec::new(), Vec::new())
         }
     }
 
@@ -995,6 +1010,20 @@ pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
         } else {
             Err(InputRejected.into())
         }
+}
+
+pub(crate) fn send_secure_ctrl_a() -> Result<()> {
+    let events = [
+        keyboard_input(0x11, 0, KEYBD_EVENT_FLAGS::default()),
+        keyboard_input(0x41, 0, KEYBD_EVENT_FLAGS::default()),
+        keyboard_input(0x41, 0, KEYEVENTF_KEYUP),
+        keyboard_input(0x11, 0, KEYEVENTF_KEYUP),
+    ];
+    if crate::secure_input_client::inject_winlogon(&events)? == events.len() {
+        Ok(())
+    } else {
+        Err(InputRejected.into())
+    }
 }
 
 /// Press a key on whichever input desktop is currently active (the lock-screen
@@ -1267,9 +1296,24 @@ impl SessionInput {
         self.input_result(result)
     }
 
+    fn flush_cancelled_releases(
+        inject_fn: fn(&[INPUT]) -> Result<usize>,
+        key_ups: Vec<key_state::Stroke>,
+        button_ups: Vec<u8>,
+    ) {
+        for stroke in key_ups {
+            let _ = send_keyboard_with(stroke, inject_fn);
+        }
+        for code in button_ups {
+            let _ = send_button_with(code, true, inject_fn);
+        }
+    }
+
     fn enter_recovery(&mut self) {
         if !self.needs_recovery {
-            self.unicode_pacer.cancel_pending();
+            let (key_ups, button_ups) = self.unicode_pacer.cancel_pending();
+            let inject_fn = self.injector();
+            Self::flush_cancelled_releases(inject_fn, key_ups, button_ups);
             self.keys.cancel_repeat();
             self.buttons.cancel_pending();
             if !self.absolute_position_pending {
@@ -1290,13 +1334,14 @@ impl SessionInput {
     }
 
     fn release_held_input(&mut self) -> Result<()> {
-        self.unicode_pacer.cancel_pending();
+        let (key_ups, button_ups) = self.unicode_pacer.cancel_pending();
         let _ = self.unicode_pacer.take_injection_failed();
         let mut first_err: Option<anyhow::Error> = None;
         if let Err(err) = self.release_secure_touch() {
             first_err.get_or_insert(err);
         }
         let inject_fn = self.injector();
+        Self::flush_cancelled_releases(inject_fn, key_ups, button_ups);
         if let Err(err) = self
             .keys
             .release_held(|stroke| send_keyboard_with(stroke, inject_fn))

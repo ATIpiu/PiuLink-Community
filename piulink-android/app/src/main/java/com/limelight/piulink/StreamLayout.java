@@ -32,11 +32,11 @@ public enum StreamLayout {
     public static final String HIDE_BAR = "stream.layout.hideBarWithKeyboard";
     public static final String FUNCTION_ROW = "stream.layout.functionRow";
     public static final String LOCK_MODS = "stream.layout.lockModifiers";
-    public static final String KEEP_KEYBOARD_ZOOM = "stream.keyboard.keepZoom";
     public static final String RIGHT_DOCK = "stream.layout.rightDockVisible";
     public static final String LEFT_HANDLE_HIDDEN = "stream.layout.leftHandleHidden";
     public static final String HANDLE_AUTO_DIM = "stream.layout.handleAutoDim";
     public static final String BAR_COLLAPSED = "stream.layout.barCollapsed";
+    public static final String KEEP_KEYBOARD_ZOOM = "stream.keyboard.keepZoom";
     public static final String ORIENTATION_MODE = "stream.orientation.mode";
     public static final int ORIENTATION_SYSTEM_AUTO = 0;
     public static final int ORIENTATION_LANDSCAPE = 1;

@@ -1341,29 +1341,38 @@ index 7bd0bb6..716d752 100644
      NSDictionary *query = [self linkQuery:uuid];
      if (!link) {
          SecItemDelete((__bridge CFDictionaryRef)query);
-@@ -82,10 +109,20 @@ + (NSString*)hostID:(NSString*)link {
+@@ -82,10 +109,29 @@ + (NSString*)hostID:(NSString*)link {
  #endif
  }
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin errorText:(NSString**)message {
 -    return [self punch:link pin:pin attempt:nil errorText:message];
-+    return [self punch:link pin:pin attempt:nil createdGeneration:NULL errorText:message];
++    return [self punch:link pin:pin attempt:nil createdGeneration:NULL borrowedGeneration:NULL errorText:message];
 +}
 +
 ++ (NSString*)punch:(NSString*)link pin:(NSData*)pin createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message {
-+    return [self punch:link pin:pin attempt:nil createdGeneration:createdGen errorText:message];
++    return [self punch:link pin:pin attempt:nil createdGeneration:createdGen borrowedGeneration:NULL errorText:message];
++}
++
+++ (NSString*)punch:(NSString*)link pin:(NSData*)pin createdGeneration:(NSUInteger*)createdGen borrowedGeneration:(NSUInteger*)borrowedGen errorText:(NSString**)message {
++    return [self punch:link pin:pin attempt:nil createdGeneration:createdGen borrowedGeneration:borrowedGen errorText:message];
  }
  
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt errorText:(NSString**)message {
-+    return [self punch:link pin:pin attempt:attempt createdGeneration:NULL errorText:message];
++    return [self punch:link pin:pin attempt:attempt createdGeneration:NULL borrowedGeneration:NULL errorText:message];
++}
++
+++ (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message {
++    return [self punch:link pin:pin attempt:attempt createdGeneration:createdGen borrowedGeneration:NULL errorText:message];
 +}
 +
 ++ (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
-+ createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message {
++ createdGeneration:(NSUInteger*)createdGen borrowedGeneration:(NSUInteger*)borrowedGen errorText:(NSString**)message {
 +    if (createdGen) *createdGen = 0;
++    if (borrowedGen) *borrowedGen = 0;
  #if !TARGET_OS_TV
      MobileAccessInvite *invite = MobileParseAccessInvite(link, NULL);
      if (!invite.hostID.length) return nil;
-@@ -94,58 +131,127 @@ + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
+@@ -94,58 +140,130 @@ + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
                                               @"此邀请仅用于局域网直连。");
          return nil;
      }
@@ -1377,6 +1386,7 @@ index 7bd0bb6..716d752 100644
 +    __block NSString *result = nil;
 +    __block NSString *errorMessage = nil;
 +    __block NSUInteger created = 0;
++    __block NSUInteger borrowed = 0;
 +    dispatch_block_t work = ^{
 +        MobileSession *sessionToStop = nil;
 +        NSUInteger generation = 0;
@@ -1393,6 +1403,7 @@ index 7bd0bb6..716d752 100644
 +                if ([link isEqual:directHost]) {
 +                    // A committed session is borrowed and never owned by a later request.
 +                    if (directAttempt && attempt) directAttempt = attempt;
++                    borrowed = directGeneration;
 +                    result = [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort];
 +                    return;
 +                }
@@ -1462,6 +1473,7 @@ index 7bd0bb6..716d752 100644
 +        dispatch_sync(PLDirectTunnelLifecycleQueue(), work);
      }
 +    if (createdGen) *createdGen = created;
++    if (borrowedGen) *borrowedGen = borrowed;
 +    if (!result && errorMessage && message) *message = errorMessage;
 +    return result;
  #else
@@ -1517,7 +1529,7 @@ index 7bd0bb6..716d752 100644
  #endif
  }
  
-@@ -161,6 +267,16 @@ + (void)completeAttempt:(NSProgress *)attempt {
+@@ -161,6 +279,16 @@ + (void)completeAttempt:(NSProgress *)attempt {
  - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task willPerformHTTPRedirection:(NSHTTPURLResponse*)response
            newRequest:(NSURLRequest*)request completionHandler:(void (^)(NSURLRequest*))completionHandler { completionHandler(nil); }
  #if !TARGET_OS_TV
@@ -1534,7 +1546,7 @@ index 7bd0bb6..716d752 100644
  + (uint16_t)fileTransferPortForHost:(NSString *)uuid {
      @synchronized (self) {
          if (!uuid.length || ![directSession alive]) return 0;
-@@ -224,11 +340,16 @@ + (BOOL)isLANOnly:(NSString *)link {
+@@ -224,11 +352,16 @@ + (BOOL)isLANOnly:(NSString *)link {
      }] resume];
      dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
      [session invalidateAndCancel];
@@ -1554,7 +1566,7 @@ index 7bd0bb6..716d752 100644
      for (NSString* ip in ips) {
          if (![ip isKindOfClass:NSString.class]) continue;
          struct in_addr v4;
-@@ -252,13 +373,16 @@ + (BOOL)isLANOnly:(NSString *)link {
+@@ -252,13 +385,16 @@ + (BOOL)isLANOnly:(NSString *)link {
  #endif
          }
      }
@@ -1572,7 +1584,7 @@ index 7bd0bb6..716d752 100644
      id<DiscoveryCallback> _callback;
      MDNSManager* _mdnsMan;
      NSOperationQueue* _opQueue;
-@@ -275,7 +399,7 @@ - (id)initWithHosts:(NSArray *)hosts andCallback:(id<DiscoveryCallback>)callback
+@@ -275,7 +411,7 @@ - (id)initWithHosts:(NSArray *)hosts andCallback:(id<DiscoveryCallback>)callback
      _callback = callback;
      shouldDiscover = NO;
      _hostQueue = [NSMutableArray array];
@@ -1581,7 +1593,7 @@ index 7bd0bb6..716d752 100644
      for (TemporaryHost* host in hosts)
      {
          [self addHostToDiscovery:host];
-@@ -325,15 +449,36 @@ + (BOOL) isProhibitedAddress:(NSString*)address {
+@@ -325,15 +461,36 @@ + (BOOL) isProhibitedAddress:(NSString*)address {
      struct addrinfo hints;
      struct addrinfo* result;
      int err;
@@ -1622,7 +1634,7 @@ index 7bd0bb6..716d752 100644
      if (err != 0 || result == NULL) {
          Log(LOG_W, @"getaddrinfo(%@) failed: %d", address, err);
          return NO;
-@@ -415,6 +560,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -415,6 +572,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
  #else
      BOOL lanOnly = NO;
  #endif
@@ -1630,7 +1642,7 @@ index 7bd0bb6..716d752 100644
      ServerInfoResponse* serverInfoResponse = nil;
      if (expected) {
          NSString *error = nil;
-@@ -434,18 +580,37 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -434,18 +592,37 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
              hostAddress = [self findAddressMatchingHostID:expected addresses:resolved.array serverInfo:&serverInfoResponse];
          }
          if (!hostAddress) {
@@ -1675,7 +1687,7 @@ index 7bd0bb6..716d752 100644
                      callback(nil, PLClientText(
                          @"The invited host did not respond at its local addresses, and the remote connection also failed. Connect to the same network as the host or ask for a fresh invite.",
                          @"邀请中的局域网地址没有返回匹配的主机，远程连接也未成功。请连接到与主机相同的网络，或请对方生成新邀请。"));
-@@ -469,7 +634,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -469,7 +646,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
          callback(nil, @"Enter a host name or IP address, optionally followed by its streaming port.");
          return;
      }
@@ -1684,7 +1696,7 @@ index 7bd0bb6..716d752 100644
  #if !TARGET_OS_TV
      if (!serverInfoResponse) {
          for (NSString *route in [Utils gameStreamRoutesForAddress:hostAddress preferLegacy:NO]) {
-@@ -489,7 +654,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -489,7 +666,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
  #endif
      BOOL standardLanIPv4 = standardPort && inet_pton(AF_INET, networkAddress.UTF8String, &numericAddress) == 1 &&
          [DiscoveryManager isAddressLAN:numericAddress.s_addr];
@@ -1693,7 +1705,7 @@ index 7bd0bb6..716d752 100644
      #if TARGET_OS_TV
                                     "tvOS"
      #else
-@@ -501,7 +666,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -501,7 +678,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
      TemporaryHost* host = nil;
      if ([serverInfoResponse isStatusOk] && [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim].length) {
          host = [[TemporaryHost alloc] init];
@@ -1705,7 +1717,7 @@ index 7bd0bb6..716d752 100644
          host.state = StateOnline;
          [serverInfoResponse populateHost:host];
          if (hostID.length && (!host.uuid.length || [hostID caseInsensitiveCompare:host.uuid] != NSOrderedSame)) {
-@@ -529,9 +697,11 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -529,9 +709,11 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
              // Enforce LAN restriction for App Store Guideline 4.2.7a
              if (prohibitedAddress) {
                  // We have a prohibited address. This might be because the user specified their WAN address
@@ -1720,7 +1732,7 @@ index 7bd0bb6..716d752 100644
                  if ([lanInfo isStatusOk]) {
                      TemporaryHost* lanHost = [[TemporaryHost alloc] init];
                      [lanInfo populateHost:lanHost];
-@@ -551,11 +721,15 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -551,11 +733,15 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
                  }
              }
              else {
@@ -1737,7 +1749,7 @@ index 7bd0bb6..716d752 100644
                  callback(nil, prohibitedAddressMessage);
                  return;
              }
-@@ -580,6 +754,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -580,6 +766,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
          dispatch_block_t applyResult = ^{
              if (attempt.cancelled) return;
              if (invitation && ![PiuLinkInvite saveLink:invitation uuid:host.uuid]) {
@@ -1748,7 +1760,7 @@ index 7bd0bb6..716d752 100644
                  callback(nil, @"无法安全保存此邀请，请解锁设备后重试。"); return;
              }
              if (![self addHostToDiscovery:host]) {
-@@ -616,7 +794,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -616,7 +806,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
  
  #if !TARGET_OS_TV
  - (BOOL)canRecoverLANRouteForHost:(TemporaryHost *)host {
@@ -1757,7 +1769,7 @@ index 7bd0bb6..716d752 100644
      NSString *route = host.activeAddress ?: host.localAddress ?: host.address;
      NSString *address = [Utils addressPortStringToAddress:route];
      if (!address.length) return NO;
-@@ -653,10 +831,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -653,10 +843,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (address.length) [invitedAddresses addObject:address];
          }
      }
@@ -1779,7 +1791,7 @@ index 7bd0bb6..716d752 100644
          ServerInfoResponse *response = [DiscoveryWorker verifiedInfoAtAddress:current httpsPort:port
                                                                   certificate:certificate hostID:uuid];
          NSString *matched = response ? current : nil;
-@@ -667,8 +854,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -667,8 +866,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
          while (!matched && !attempt.cancelled && remaining &&
                 NSProcessInfo.processInfo.systemUptime < expiry) {
              NSArray<NSString *> *advertised = host.bonjourAddresses;
@@ -1790,7 +1802,7 @@ index 7bd0bb6..716d752 100644
                  if ([currentAddress isEqualToString:[Utils addressPortStringToAddress:candidate]]) {
                      [candidates insertObject:candidate atIndex:0];
                  } else {
-@@ -691,6 +880,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -691,6 +892,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (!matched && remaining && !attempt.cancelled) [NSThread sleepForTimeInterval:0.15];
          }
          dispatch_async(dispatch_get_main_queue(), ^{
@@ -1798,7 +1810,7 @@ index 7bd0bb6..716d752 100644
              if (attempt.cancelled) return;
              NSString *now = host.activeAddress;
              if (!matched || ![host.serverCert isEqualToData:certificate] ||
-@@ -773,52 +963,45 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
+@@ -773,52 +975,45 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
          return NO;
      }
      
@@ -1887,7 +1899,7 @@ index 7bd0bb6..716d752 100644
          }
          return YES;
      }
-@@ -835,11 +1018,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
+@@ -835,11 +1030,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
          }
          
          [_hostQueue removeObject:host];
@@ -1903,7 +1915,7 @@ index 7bd0bb6..716d752 100644
      @synchronized (_hostQueue) {
          // Stop any worker for the host
          for (DiscoveryWorker* worker in [_opQueue operations]) {
-@@ -854,13 +1040,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
+@@ -854,13 +1052,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
  }
  
  - (void) resumeDiscoveryForHost:(TemporaryHost *)host {
@@ -1978,7 +1990,7 @@ index b70bd00..d0412a3 100644
                  if ([_host.bonjourAddresses containsObject:address]) _host.localAddress = address;
  
                  // The discovery manager must check for an existing pinned identity before saving a new observation.
-@@ -201,25 +216,50 @@ - (void) discoverHost {
+@@ -201,25 +216,51 @@ - (void) discoverHost {
      }
  
      if (!receivedResponse && !self.cancelled && reconnectInvite) {
@@ -1986,7 +1998,8 @@ index b70bd00..d0412a3 100644
 -        if (address && !self.cancelled) {
 +        for (int pass = 0; pass < 2 && !self.cancelled; pass++) {
 +            NSUInteger createdGen = 0;
-+            NSString* address = [PiuLinkInvite punch:reconnectInvite pin:_host.serverCert createdGeneration:&createdGen errorText:NULL];
++            NSUInteger borrowedGen = 0;
++            NSString* address = [PiuLinkInvite punch:reconnectInvite pin:_host.serverCert createdGeneration:&createdGen borrowedGeneration:&borrowedGen errorText:NULL];
 +            if (!address) break;
 +            if (self.cancelled) {
 +                [PiuLinkInvite closeUnownedGeneration:createdGen forHost:_host.uuid];
@@ -2015,8 +2028,8 @@ index b70bd00..d0412a3 100644
 +                break;
              }
 +            if (createdGen == 0) {
-+                // Borrowed idle tunnel was blackholed; close it and retry once.
-+                [PiuLinkInvite closeForHost:_host.uuid];
++                // Borrowed idle tunnel was blackholed; close only that generation if still unowned and retry once.
++                [PiuLinkInvite closeUnownedGeneration:borrowedGen forHost:_host.uuid];
 +                if (pass == 0) continue;
 +            } else {
 +                [PiuLinkInvite closeUnownedGeneration:createdGen forHost:_host.uuid];
@@ -2392,7 +2405,7 @@ diff --git a/Limelight/Network/PiuLinkInvite.h b/Limelight/Network/PiuLinkInvite
 index 337ff2b..8d0119a 100644
 --- a/Limelight/Network/PiuLinkInvite.h
 +++ b/Limelight/Network/PiuLinkInvite.h
-@@ -3,14 +3,19 @@
+@@ -3,14 +3,21 @@
  @interface PiuLinkInvite : NSObject <NSURLSessionTaskDelegate>
  + (NSString*)hostID:(NSString*)link;
  + (NSString*)savedLink:(NSString*)uuid;
@@ -2400,8 +2413,10 @@ index 337ff2b..8d0119a 100644
  + (NSString*)storageKey:(NSString*)uuid;
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin errorText:(NSString**)message;
 ++ (NSString*)punch:(NSString*)link pin:(NSData*)pin createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message;
+++ (NSString*)punch:(NSString*)link pin:(NSData*)pin createdGeneration:(NSUInteger*)createdGen borrowedGeneration:(NSUInteger*)borrowedGen errorText:(NSString**)message;
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt errorText:(NSString**)message;
 ++ (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message;
+++ (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt createdGeneration:(NSUInteger*)createdGen borrowedGeneration:(NSUInteger*)borrowedGen errorText:(NSString**)message;
  + (void)closeForHost:(NSString*)uuid;
 ++ (void)closeUnownedGeneration:(NSUInteger)generation forHost:(NSString*)uuid;
  + (void)closeForAttempt:(NSProgress*)attempt;

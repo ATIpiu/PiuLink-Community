@@ -277,9 +277,18 @@ impl VideoTx {
                         break;
                     }
                     if let Err(err) = sender.send(&sock, job.to, &job.frame, job.captured, job.mode) {
+                        let msg = format!("{err:#}");
+                        let lower = msg.to_ascii_lowercase();
+                        if lower.contains("frame") && (lower.contains("exceed") || lower.contains("large") || lower.contains("limit") || lower.contains("fit")) {
+                            eprintln!("Video: dropping oversized encoded frame instead of aborting session: {msg}");
+                            if let Some(completion) = job.completion {
+                                let _ = completion.send(());
+                            }
+                            continue;
+                        }
                         if let Ok(mut slot) = worker_error.lock() {
                             if slot.is_none() {
-                                *slot = Some(format!("{err:#}"));
+                                *slot = Some(msg);
                             }
                         }
                         break;

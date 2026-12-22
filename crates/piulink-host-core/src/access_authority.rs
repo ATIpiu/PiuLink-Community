@@ -9,7 +9,7 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -24,6 +24,26 @@ pub const MAX_AUTHORIZED_DEVICES: usize = 128;
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
 const PASSWORD_RATE_LIMIT_MAX_FAILURES: usize = 12;
 const PASSWORD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const PASSWORD_RATE_LIMIT_MAX_PEERS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordVerifyError {
+    NotConfigured,
+    RateLimited,
+    PasswordRejected,
+}
+
+impl std::fmt::Display for PasswordVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured => f.write_str("No host password is configured."),
+            Self::RateLimited => f.write_str(
+                "Too many failed password attempts. Please wait 60 seconds and try again.",
+            ),
+            Self::PasswordRejected => f.write_str("Host password is incorrect."),
+        }
+    }
+}
 /// Official PiuLink rendezvous service base (`HostInvite.Base`).
 pub const INVITE_SERVICE_BASE: &str = "https://47.93.41.226:8443/piulink/";
 /// Default official PiuLink rendezvous servers (used concurrently for publishing & racing).
@@ -181,7 +201,7 @@ pub struct DeviceAccessAuthority {
     path: PathBuf,
     state: PersistedAuthorityState,
     session_password: Option<Zeroizing<String>>,
-    failed_attempts: Mutex<VecDeque<Instant>>,
+    failed_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
     pending_approval: Option<ApprovalRequest>,
     pending_approval_fingerprint: Option<String>,
     last_approval_decision: Option<(Uuid, bool)>,
@@ -257,7 +277,7 @@ impl DeviceAccessAuthority {
             path,
             state,
             session_password: None,
-            failed_attempts: Mutex::new(VecDeque::new()),
+            failed_attempts: Mutex::new(HashMap::new()),
             pending_approval: None,
             pending_approval_fingerprint: None,
             last_approval_decision: None,
@@ -384,29 +404,37 @@ impl DeviceAccessAuthority {
         let _ = self.sync_runtime_host_identity();
     }
 
-    pub fn verify_password_checked(&self, candidate: &str) -> std::result::Result<(), String> {
+    pub fn verify_password_for_peer(
+        &self,
+        peer_key: &str,
+        candidate: &str,
+    ) -> std::result::Result<(), PasswordVerifyError> {
         let (Some(salt), Some(expected)) = (&self.state.password_salt, &self.state.password_hash)
         else {
-            return Err("No host password is configured.".to_string());
+            return Err(PasswordVerifyError::NotConfigured);
+        };
+        let key = {
+            let trimmed = peer_key.trim();
+            if trimmed.is_empty() {
+                "local".to_string()
+            } else {
+                trimmed.to_string()
+            }
         };
         let now = Instant::now();
         {
-            let mut attempts = self
+            let mut map = self
                 .failed_attempts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            while let Some(&front) = attempts.front() {
-                if now.saturating_duration_since(front) >= PASSWORD_RATE_LIMIT_WINDOW {
-                    attempts.pop_front();
-                } else {
-                    break;
+            if let Some(attempts) = map.get_mut(&key) {
+                prune_expired_attempts(attempts, now);
+                if attempts.len() >= PASSWORD_RATE_LIMIT_MAX_FAILURES {
+                    return Err(PasswordVerifyError::RateLimited);
                 }
-            }
-            if attempts.len() >= PASSWORD_RATE_LIMIT_MAX_FAILURES {
-                return Err(
-                    "Too many failed password attempts. Please wait 60 seconds and try again."
-                        .to_string(),
-                );
+                if attempts.is_empty() {
+                    map.remove(&key);
+                }
             }
         }
 
@@ -414,17 +442,39 @@ impl DeviceAccessAuthority {
         let actual = hash_password(salt, &candidate_buf);
         let matched: bool = actual.as_bytes().ct_eq(expected.as_bytes()).into();
 
-        let mut attempts = self
+        let mut map = self
             .failed_attempts
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if matched {
-            attempts.clear();
+            map.remove(&key);
             Ok(())
         } else {
+            if !map.contains_key(&key) && map.len() >= PASSWORD_RATE_LIMIT_MAX_PEERS {
+                map.retain(|_, attempts| {
+                    prune_expired_attempts(attempts, now);
+                    !attempts.is_empty()
+                });
+                if map.len() >= PASSWORD_RATE_LIMIT_MAX_PEERS {
+                    if let Some(oldest_key) = map
+                        .iter()
+                        .min_by_key(|(_, attempts)| attempts.back().copied())
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest_key);
+                    }
+                }
+            }
+            let attempts = map.entry(key).or_default();
+            prune_expired_attempts(attempts, now);
             attempts.push_back(Instant::now());
-            Err("Host password is incorrect.".to_string())
+            Err(PasswordVerifyError::PasswordRejected)
         }
+    }
+
+    pub fn verify_password_checked(&self, candidate: &str) -> std::result::Result<(), String> {
+        self.verify_password_for_peer("local", candidate)
+            .map_err(|e| e.to_string())
     }
 
     pub fn verify_password(&self, candidate: &str) -> bool {
@@ -466,6 +516,9 @@ impl DeviceAccessAuthority {
         self.state.password_salt = Some(salt);
         self.state.password_hash = Some(hash);
         self.session_password = Some(new_pwd);
+        for dev in &mut self.state.devices {
+            dev.trusted = false;
+        }
         self.persist()
     }
 
@@ -486,6 +539,9 @@ impl DeviceAccessAuthority {
         self.state.password_salt = Some(salt);
         self.state.password_hash = Some(hash);
         self.session_password = Some(new_pwd);
+        for dev in &mut self.state.devices {
+            dev.trusted = false;
+        }
         self.persist()
     }
 
@@ -815,6 +871,16 @@ impl DeviceAccessAuthority {
             Ok(DeviceOutcome::Changed)
         } else {
             Ok(DeviceOutcome::Declined)
+        }
+    }
+}
+
+fn prune_expired_attempts(attempts: &mut VecDeque<Instant>, now: Instant) {
+    while let Some(&front) = attempts.front() {
+        if now.saturating_duration_since(front) >= PASSWORD_RATE_LIMIT_WINDOW {
+            attempts.pop_front();
+        } else {
+            break;
         }
     }
 }
@@ -1275,10 +1341,52 @@ mod tests {
         let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
         auth.set_password(None, "CorrectPass99").unwrap();
         for _ in 0..PASSWORD_RATE_LIMIT_MAX_FAILURES {
+            assert_eq!(
+                auth.verify_password_for_peer("peer-a", "WrongPass99"),
+                Err(PasswordVerifyError::PasswordRejected)
+            );
+        }
+        assert_eq!(
+            auth.verify_password_for_peer("peer-a", "CorrectPass99"),
+            Err(PasswordVerifyError::RateLimited)
+        );
+        // Other peers and local verification must not be locked out by peer-a.
+        assert_eq!(
+            auth.verify_password_for_peer("peer-b", "CorrectPass99"),
+            Ok(())
+        );
+        assert!(auth.verify_password_checked("CorrectPass99").is_ok());
+
+        // Local rate limit still blocks local attempts after 12 failures.
+        for _ in 0..PASSWORD_RATE_LIMIT_MAX_FAILURES {
             assert!(!auth.verify_password("WrongPass99"));
         }
         let err = auth.verify_password_checked("CorrectPass99").unwrap_err();
         assert!(err.contains("Too many failed password attempts"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn password_rate_limiter_caps_tracked_peer_map() {
+        let path = temp_path("ratelimit-cap");
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+        auth.set_password(None, "CorrectPass99").unwrap();
+        {
+            let mut map = auth.failed_attempts.lock().unwrap();
+            let now = Instant::now();
+            for i in 0..PASSWORD_RATE_LIMIT_MAX_PEERS {
+                let mut dq = VecDeque::new();
+                dq.push_back(now);
+                map.insert(format!("peer-{i}"), dq);
+            }
+        }
+        assert_eq!(
+            auth.verify_password_for_peer("peer-overflow", "WrongPass99"),
+            Err(PasswordVerifyError::PasswordRejected)
+        );
+        let map = auth.failed_attempts.lock().unwrap();
+        assert!(map.len() <= PASSWORD_RATE_LIMIT_MAX_PEERS);
+        assert!(map.contains_key("peer-overflow"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1465,6 +1573,41 @@ mod tests {
         let named = state_after["root"]["named_devices"].as_array().unwrap();
         assert_eq!(named.len(), 1);
         assert_eq!(named[0]["uuid"], "dev-b");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn password_change_revokes_trusted_devices() {
+        let is_trusted = |auth: &DeviceAccessAuthority, fp: &str| {
+            auth.devices().iter().any(|d| d.fingerprint == fp && d.trusted)
+        };
+        let path = temp_path("pwd-revoke-trust");
+        let dir = path.parent().unwrap();
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+        auth.set_password(None, "InitialPass99").unwrap();
+
+        let fp_a = "A".repeat(64);
+        let fp_b = "B".repeat(64);
+        auth.register_device(&fp_a, "Device A", true).unwrap();
+        auth.register_device(&fp_b, "Device B", false).unwrap();
+        assert!(is_trusted(&auth, &fp_a));
+        assert!(!is_trusted(&auth, &fp_b));
+
+        // Changing password via set_password revokes previously trusted devices.
+        auth.set_password(Some("InitialPass99"), "RotatedPass99").unwrap();
+        assert!(!is_trusted(&auth, &fp_a));
+        assert!(!is_trusted(&auth, &fp_b));
+        let reloaded = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert!(!is_trusted(&reloaded, &fp_a));
+
+        // Re-trusting and resetting via set_password_local also revokes trust.
+        auth.trust_device(&fp_a, true).unwrap();
+        assert!(is_trusted(&auth, &fp_a));
+        auth.set_password_local("LocalResetPass99").unwrap();
+        assert!(!is_trusted(&auth, &fp_a));
+        let reloaded2 = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert!(!is_trusted(&reloaded2, &fp_a));
 
         let _ = fs::remove_dir_all(dir);
     }

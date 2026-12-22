@@ -204,6 +204,7 @@ public final class VirtualWheelView extends View {
             float nameBaseline = cy - (nameFm.ascent + nameFm.descent) * 0.5f;
             canvas.drawText(centerLabel, cx, nameBaseline, textPaint);
         }
+
         if (editMode && selected) {
             drawResizeHandle(canvas, w, h);
         }

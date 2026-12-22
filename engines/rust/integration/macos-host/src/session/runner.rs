@@ -235,7 +235,13 @@ impl Session {
                     }
                 }
                 "ANNOUNCE" if setup == 7 => {
-                    match mode.negotiate(request.body, self.codecs).and_then(|mode| {
+                    match mode
+                        .negotiate_with_audio_channels(
+                            request.body,
+                            self.codecs,
+                            self.audio_channels,
+                        )
+                        .and_then(|mode| {
                         if mode.audio.channels() > self.audio_channels
                             || self
                                 .hdr

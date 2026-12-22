@@ -20,6 +20,8 @@ fn main() {
         "CoreVideo",
         "CoreFoundation",
         "AudioToolbox",
+        "CoreAudio",
+        "AudioUnit",
         "Cocoa",
         "QuartzCore",
         "CoreGraphics",

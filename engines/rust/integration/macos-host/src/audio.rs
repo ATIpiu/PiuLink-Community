@@ -21,6 +21,34 @@ mod headless_tone;
 mod opus;
 
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(10);
+const SILENCE_FADE_FRAMES: usize = 16;
+
+fn silence_timeout(packet_ms: u32) -> Duration {
+    let period = Duration::from_millis(u64::from(packet_ms.max(5)));
+    period + period / 2
+}
+
+/// Generates a silence frame whose first `min(16, frames)` frames linearly fade
+/// out from the last residual sample per channel, then fills the remainder with zeros.
+fn fill_fade_out_silence(pcm: &mut [f32], channels: usize, last_sample: &[f32]) {
+    pcm.fill(0.0);
+    if channels == 0 || last_sample.len() < channels {
+        return;
+    }
+    let total_frames = pcm.len() / channels;
+    let fade_frames = total_frames.min(SILENCE_FADE_FRAMES);
+    if fade_frames == 0 {
+        return;
+    }
+    let denom = fade_frames as f32;
+    for frame in 0..fade_frames {
+        let gain = 1.0 - (frame as f32 + 1.0) / denom;
+        let base = frame * channels;
+        for ch in 0..channels {
+            pcm[base + ch] = last_sample[ch] * gain;
+        }
+    }
+}
 
 pub(crate) struct Audio {
     cancelled: Arc<AtomicBool>,
@@ -176,6 +204,8 @@ impl Audio {
                         return Ok(());
                     };
                     let mut backoff = Duration::from_millis(250);
+                    let mut surround_failures = 0u32;
+                    let mut surround_fallback_silence = false;
                     while active() {
                         let started = Instant::now();
                         match transmit(
@@ -184,6 +214,7 @@ impl Audio {
                             target,
                             &mut packetizer,
                             layout,
+                            surround_fallback_silence,
                             &active,
                         ) {
                             Ok(()) => return Ok(()),
@@ -191,9 +222,20 @@ impl Audio {
                                 if !active() {
                                     return Ok(());
                                 }
+                                if layout != Layout::Stereo && !surround_fallback_silence {
+                                    surround_failures = surround_failures.saturating_add(1);
+                                    if surround_failures >= 2 {
+                                        eprintln!(
+                                            "Surround audio tap failed repeatedly ({error:#}); falling back to continuous silence frames to avoid restart loop"
+                                        );
+                                        surround_fallback_silence = true;
+                                        continue;
+                                    }
+                                }
                                 eprintln!("Stream audio capture interrupted (retrying): {error:#}");
                                 if started.elapsed() >= Duration::from_secs(5) {
                                     backoff = Duration::from_millis(250);
+                                    surround_failures = 0;
                                 }
                                 let wake_at = Instant::now() + backoff;
                                 while active() && Instant::now() < wake_at {
@@ -232,6 +274,7 @@ fn transmit(
     target: SocketAddr,
     packetizer: &mut Packetizer,
     layout: Layout,
+    surround_fallback_silence: bool,
     active: &impl Fn() -> bool,
 ) -> Result<()> {
     let mut source = if layout == Layout::Stereo {
@@ -256,21 +299,39 @@ fn transmit(
             packetizer.opus_bytes,
         )?;
         let samples = packetizer.milliseconds as usize * 48 * layout.channels();
-        let capture = match input {
-            AudioInput::SystemCapture(helper) => Some(Capture::start(
-                &helper,
-                ["--surround-pcm", &layout.channels().to_string()],
-                samples * 4,
-                false,
-            )?),
-            AudioInput::HeadlessTone => None,
+        let (capture, silent) = if surround_fallback_silence {
+            (None, true)
+        } else {
+            match input {
+                AudioInput::SystemCapture(helper) => {
+                    match Capture::start(
+                        &helper,
+                        ["--surround-pcm", &layout.channels().to_string()],
+                        samples * 4,
+                        false,
+                    ) {
+                        Ok(cap) => (Some(cap), false),
+                        Err(error) => {
+                            eprintln!(
+                                "Surround tap capture unavailable ({error:#}); falling back to continuous silence frames"
+                            );
+                            (None, true)
+                        }
+                    }
+                }
+                AudioInput::HeadlessTone => (None, false),
+            }
         };
+        let channels = layout.channels();
         Source::Surround {
             capture,
             encoder,
             pcm: vec![0.0; samples],
+            last_sample: vec![0.0; channels],
             layout,
             phase: 0,
+            silent,
+            faded_to_silence: true,
         }
     };
     crate::promote_realtime_thread();
@@ -279,11 +340,42 @@ fn transmit(
         Source::Tone(_) | Source::Surround { capture: None, .. }
     );
     let period = Duration::from_millis(u64::from(packetizer.milliseconds));
+    let keepalive_threshold = silence_timeout(packetizer.milliseconds);
+    let mut last_packet_at = Instant::now();
     let mut next = Instant::now();
     while active() {
-        let Some(packet) = source.packet()? else {
+        let wait_timeout = if paced {
+            period
+        } else {
+            period.min(keepalive_threshold)
+        };
+        let elapsed_since_packet = last_packet_at.elapsed();
+        let force_silence = !paced && elapsed_since_packet >= keepalive_threshold;
+        let maybe_packet = if force_silence {
+            source.silence_packet()?
+        } else {
+            source.packet(wait_timeout)?
+        };
+        let Some(packet) = maybe_packet else {
+            if !paced && last_packet_at.elapsed() >= keepalive_threshold {
+                if let Some(silence) = source.silence_packet()? {
+                    for datagram in packetizer.packetize(&silence)? {
+                        match endpoint.socket().send_to(&datagram, target) {
+                            Ok(_) => {}
+                            Err(error) if crate::control::is_transient_udp_error(&error) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    last_packet_at = Instant::now() - keepalive_threshold + period;
+                }
+            }
             continue;
         };
+        if !force_silence {
+            last_packet_at = Instant::now();
+        } else {
+            last_packet_at = Instant::now() - keepalive_threshold + period;
+        }
         if paced {
             while active() {
                 let delay = next.saturating_duration_since(Instant::now());
@@ -321,25 +413,33 @@ enum Source {
         capture: Option<Capture>,
         encoder: opus::Encoder,
         pcm: Vec<f32>,
+        last_sample: Vec<f32>,
         layout: Layout,
         phase: u32,
+        silent: bool,
+        faded_to_silence: bool,
     },
 }
 
 impl Source {
-    fn packet(&mut self) -> Result<Option<Cow<'_, [u8]>>> {
+    fn packet(&mut self, timeout: Duration) -> Result<Option<Cow<'_, [u8]>>> {
         match self {
-            Self::Capture(capture) => capture.packet().map(|packet| packet.map(Cow::Owned)),
+            Self::Capture(capture) => capture
+                .packet(timeout)
+                .map(|packet| packet.map(Cow::Owned)),
             Self::Tone(tone) => Ok(Some(Cow::Borrowed(tone.packet()))),
             Self::Surround {
                 capture,
                 encoder,
                 pcm,
+                last_sample,
                 layout,
                 phase,
+                silent,
+                faded_to_silence,
             } => {
                 if let Some(capture) = capture {
-                    let Some(bytes) = capture.packet()? else {
+                    let Some(bytes) = capture.packet(timeout)? else {
                         return Ok(None);
                     };
                     for (sample, value) in pcm.iter_mut().zip(bytes.chunks_exact(4)) {
@@ -348,8 +448,42 @@ impl Source {
                             *sample = 0.0;
                         }
                     }
+                    let ch = layout.channels();
+                    if pcm.len() >= ch {
+                        last_sample.copy_from_slice(&pcm[pcm.len() - ch..]);
+                    }
+                    *faded_to_silence = false;
+                } else if *silent {
+                    pcm.fill(0.0);
+                    *faded_to_silence = true;
                 } else {
                     headless_tone::surround_pcm(pcm, layout.channels(), phase);
+                    *faded_to_silence = false;
+                }
+                Ok(Some(Cow::Borrowed(encoder.encode(pcm)?)))
+            }
+        }
+    }
+
+    fn silence_packet(&mut self) -> Result<Option<Cow<'_, [u8]>>> {
+        match self {
+            // Stereo SCStream silence keepalive with 16-frame fade-out is generated
+            // inside AudioCapture.swift where raw Float32 PCM is available.
+            Self::Capture(_) | Self::Tone(_) => Ok(None),
+            Self::Surround {
+                encoder,
+                pcm,
+                last_sample,
+                layout,
+                faded_to_silence,
+                ..
+            } => {
+                if !*faded_to_silence {
+                    fill_fade_out_silence(pcm, layout.channels(), last_sample);
+                    last_sample.fill(0.0);
+                    *faded_to_silence = true;
+                } else {
+                    pcm.fill(0.0);
                 }
                 Ok(Some(Cow::Borrowed(encoder.encode(pcm)?)))
             }
@@ -431,13 +565,8 @@ impl Capture {
         })
     }
 
-    fn packet(&mut self) -> Result<Option<Vec<u8>>> {
-        match self
-            .frames
-            .as_ref()
-            .unwrap()
-            .recv_timeout(Duration::from_millis(40))
-        {
+    fn packet(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        match self.frames.as_ref().unwrap().recv_timeout(timeout) {
             Ok(packet) => packet.map(Some),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -616,5 +745,20 @@ mod tests {
             parse_audio_sink(Some("  BlackHole 2ch  ")),
             Some("BlackHole 2ch".to_owned())
         );
+    }
+
+    #[test]
+    fn silence_fade_out_ramps_16_frames_then_zeros() {
+        let mut pcm = vec![1.0f32; 2 * 40];
+        let last = [0.8f32, -0.4f32];
+        fill_fade_out_silence(&mut pcm, 2, &last);
+        assert!(pcm[0] < 0.8 && pcm[0] > 0.7);
+        assert!(pcm[1] > -0.4 && pcm[1] < -0.35);
+        // Frame 15 (16th frame) reaches 0.0
+        assert_eq!(pcm[15 * 2], 0.0);
+        assert_eq!(pcm[15 * 2 + 1], 0.0);
+        // Remaining frames are strictly 0.0
+        assert!(pcm[16 * 2..].iter().all(|&s| s == 0.0));
+        assert_eq!(silence_timeout(20), Duration::from_millis(30));
     }
 }

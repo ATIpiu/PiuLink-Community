@@ -1114,12 +1114,15 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     }
 
     private void doUnpair(final ComputerDetails computer) {
-        if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
-            Toast.makeText(PcView.this, getResources().getString(R.string.error_pc_offline), Toast.LENGTH_SHORT).show();
-            return;
-        }
         if (managerBinder == null) {
             Toast.makeText(PcView.this, getResources().getString(R.string.error_manager_not_running), Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
+            removeComputer(computer);
+            Toast.makeText(PcView.this,
+                    getResources().getString(R.string.error_pc_offline) + " (" + getResources().getString(R.string.unpair_cleared_locally) + ")",
+                    Toast.LENGTH_LONG).show();
             return;
         }
 
@@ -1129,6 +1132,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             public void run() {
                 NvHTTP httpConn;
                 String message;
+                boolean clearLocalState = false;
                 try {
                     httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
                             computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
@@ -1142,24 +1146,37 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                         }
                         else {
                             message = getResources().getString(R.string.unpair_fail);
+                            clearLocalState = true;
                         }
                     }
                     else {
                         message = getResources().getString(R.string.unpair_error);
+                        clearLocalState = true;
                     }
                 } catch (UnknownHostException e) {
                     message = getResources().getString(R.string.error_unknown_host);
+                    clearLocalState = true;
                 } catch (FileNotFoundException e) {
                     message = getResources().getString(R.string.error_404);
+                    clearLocalState = true;
                 } catch (XmlPullParserException | IOException e) {
-                    message = e.getMessage();
+                    message = e.getMessage() != null && !e.getMessage().isEmpty()
+                            ? e.getMessage()
+                            : getResources().getString(R.string.unpair_fail);
+                    clearLocalState = true;
                     e.printStackTrace();
                 }
 
-                final String toastMessage = message;
+                final String toastMessage = clearLocalState
+                        ? message + " (" + getResources().getString(R.string.unpair_cleared_locally) + ")"
+                        : message;
+                final boolean shouldClearLocal = clearLocalState;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        if (shouldClearLocal && managerBinder != null) {
+                            removeComputer(computer);
+                        }
                         Toast.makeText(PcView.this, toastMessage, Toast.LENGTH_LONG).show();
                     }
                 });
@@ -1846,7 +1863,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void openAppList(ComputerDetails pc, boolean showHidden) {
-                doAppList(pc, false, false, true);
+                doAppList(pc, false, showHidden, false);
             }
 
             @Override

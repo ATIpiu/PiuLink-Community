@@ -132,7 +132,9 @@ impl Input {
             } => {
                 let mut data = [0; 18];
                 pointer::pl_pointer_absolute(&mut data, x, y, width, height);
-                control.send_input_unreliable(&data, MOUSE)
+                // Absolute moves precede UI clicks on the same channel; send reliably so a
+                // dropped move packet never leaves the subsequent click at a stale position.
+                control.send_input(&data, MOUSE)
             }
             Self::Relative { mut x, mut y } => {
                 let mut data = [0; 12];

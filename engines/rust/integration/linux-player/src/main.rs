@@ -300,6 +300,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut bar_hovered = false;
     let mut hovered_action: Option<FloatingBarAction> = None;
     let mut local_press_consumed = false;
+    let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
 
     loop {
         // Check remote/engine termination
@@ -420,6 +421,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                 let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
                 match ev {
                     WindowEvent::CloseRequested => quit = true,
+                    WindowEvent::FocusOut => {
+                        for vk in held_keys.drain() {
+                            session::send_keyboard_input(vk, KEY_ACTION_UP, 0, 0);
+                        }
+                    }
                     WindowEvent::Resized { .. } => {}
                     WindowEvent::Hotkey(hk) => match hk {
                         PlayerHotkey::Quit => quit = true,
@@ -461,8 +467,17 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         action,
                         modifiers,
                     } => {
-                        if !view_only {
-                            session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                        if action == KEY_ACTION_DOWN {
+                            if !view_only {
+                                held_keys.insert(vk_moonlight);
+                                session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                            }
+                        } else {
+                            // Always release previously pressed keys even if view_only was toggled.
+                            let was_held = held_keys.remove(&vk_moonlight);
+                            if !view_only || was_held {
+                                session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                            }
                         }
                     }
                     WindowEvent::MouseButton { button, action, x, y } => {
@@ -510,13 +525,20 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::send_mouse_button(action, button);
                         }
                     }
-                    WindowEvent::MouseAbsolute { x, y, ref_w, ref_h } => {
+                    WindowEvent::MouseAbsolute {
+                        x,
+                        y,
+                        ref_w,
+                        ref_h,
+                        win_x,
+                        win_y,
+                    } => {
                         let (win_w, win_h) = win.size();
                         bar_hovered = is_in_floating_bar_hot_zone(
                             win_w,
                             win_h,
-                            i32::from(x),
-                            i32::from(y),
+                            win_x,
+                            win_y,
                             show_bar,
                             is_fs,
                             show_guide,
@@ -525,8 +547,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         hovered_action = hit_test_floating_bar(
                             win_w,
                             win_h,
-                            i32::from(x),
-                            i32::from(y),
+                            win_x,
+                            win_y,
                             is_fs,
                             active_bar,
                             show_guide,
@@ -559,13 +581,14 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
         // Present latest decoded video frame
         let mut presented = false;
-        if let (Some(ref win), Some(ref rx)) = (&window, &frame_rx) {
+        if let (Some(ref mut win), Some(ref rx)) = (&mut window, &frame_rx) {
             let mut latest: Option<DecodedFrame> = None;
             while let Ok(f) = rx.try_recv() {
                 latest = Some(f);
             }
             if let Some(mut frame) = latest {
                 presented = true;
+                win.set_video_size(frame.width, frame.height);
                 let (win_w, win_h) = win.size();
                 if frame.width == win_w && frame.height == win_h {
                     if hud_mode.is_visible() {

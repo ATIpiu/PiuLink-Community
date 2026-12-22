@@ -83,7 +83,7 @@ pub(super) fn App() -> Element {
                 }
                 let cancel = AtomicBool::new(false);
                 if let Ok(Some(rel)) = settings::check_for_update(&exe_notices, &cancel) {
-                    let _ = tx_notices.send(UiEvent::UpdateChecked(Ok(Some(rel))));
+                    let _ = tx_notices.send(UiEvent::BackgroundUpdateChecked(rel));
                 }
             });
         }

@@ -438,6 +438,28 @@ fn run_stream(
             }
         }
     }
+    if !request.privacy {
+        if let Some(requested_id) = request.display.filter(|value| !value.is_empty()) {
+            let exists = inventory
+                .displays
+                .iter()
+                .any(|d| d.device_id.eq_ignore_ascii_case(requested_id));
+            if !exists {
+                let fallback_name = inventory
+                    .displays
+                    .iter()
+                    .find(|d| d.is_primary && !d.is_virtual)
+                    .or_else(|| inventory.displays.iter().find(|d| !d.is_virtual))
+                    .or_else(|| inventory.displays.first())
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("默认显示器");
+                eprintln!(
+                    "Stream display fallback: requested display '{requested_id}' not found; switching to '{fallback_name}'"
+                );
+                (request.on_progress)("所选屏幕已断开，已自动切换至默认显示器…");
+            }
+        }
+    }
     let prepare = |permit: Option<&str>| {
         Lease::prepare(
             host,
@@ -567,6 +589,8 @@ fn playback(
             (request.on_progress)("当前电脑缺少该编码解码器，正在自动切换 H.264 重连…");
             let mut h264_settings = settings.clone();
             h264_settings.video_codec = "H.264".into();
+            h264_settings.enable_hdr = false;
+            h264_settings.extras.enable_yuv444 = false;
             let fallback_request = StreamRequest {
                 address: request.address,
                 app: request.app,

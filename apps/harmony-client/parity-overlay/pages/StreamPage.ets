@@ -435,6 +435,8 @@ struct StreamPage {
   // 页面已销毁标志：startStreaming 异步链路在销毁后恢复时据此放弃启动，
   // 防止已销毁页面重新产生高刷请求
   private pageDisposed: boolean = false;
+  private streamStarting: boolean = false;
+  private xComponentSurfaceAlive: boolean = false;
   private clipboardStartGeneration: number = 0;
   private ds5TouchFadeTimers: Map<number, number> = new Map();
   
@@ -2507,6 +2509,10 @@ struct StreamPage {
    */
   private handleGameLookTouch(event: TouchEvent): boolean {
     if (!this.gameLookMode || !this.viewModel.isConnected) return false;
+    if (event.touches && event.touches.length >= 3) {
+      this.resetGameLookTouch();
+      return false;
+    }
     if (this.menuMouseSuspended || this.hotkeyHelpVisible || !this.streamWindowFocused || this.wasdEditMode) {
       this.resetGameLookTouch();
       return true;
@@ -2765,6 +2771,29 @@ struct StreamPage {
     this.updateDisplayPosition();
   }
 
+  private resetOrClampPanZoomForContainer(width: number, height: number): void {
+    if (width <= 0 || height <= 0) return;
+    if (this.videoScale <= 1.001) {
+      if (this.videoScale !== 1.0 || this.videoTranslateX !== 0 || this.videoTranslateY !== 0) {
+        this.panZoomHandler.reset();
+        this.videoScale = 1.0;
+        this.videoTranslateX = 0;
+        this.videoTranslateY = 0;
+      }
+      return;
+    }
+    const maxTranslateX = Math.max(0, width * (this.videoScale - 1));
+    const maxTranslateY = Math.max(0, height * (this.videoScale - 1));
+    const clampedX = Math.max(-maxTranslateX, Math.min(0, this.videoTranslateX));
+    const clampedY = Math.max(-maxTranslateY, Math.min(0, this.videoTranslateY));
+    if (clampedX !== this.videoTranslateX || clampedY !== this.videoTranslateY) {
+      this.panZoomHandler.reset();
+      this.videoScale = 1.0;
+      this.videoTranslateX = 0;
+      this.videoTranslateY = 0;
+    }
+  }
+
   private async handleVideoViewportAreaChange(width: number, height: number): Promise<void> {
     if (!this.windowManager) return;
     if (width <= 0 || height <= 0) return;
@@ -2773,8 +2802,12 @@ struct StreamPage {
       return;
     }
 
+    const hadPrevViewport = this.videoViewportWidthVp > 0 && this.videoViewportHeightVp > 0;
     this.videoViewportWidthVp = width;
     this.videoViewportHeightVp = height;
+    if (hadPrevViewport) {
+      this.resetOrClampPanZoomForContainer(width, height);
+    }
     await this.recalculateXComponentSize();
   }
 
@@ -3166,8 +3199,14 @@ struct StreamPage {
   }
 
   async startStreaming(): Promise<void> {
-    if (!await this.confirmStreamPeer()) return;
+    if (this.streamStarting || this.viewModel.isConnected || this.viewModel.isConnecting ||
+      this.pageDisposed || this.streamExiting) {
+      Logger.warn('StreamPage', 'startStreaming: 正在启动/已连接或页面已退出，忽略重复调用');
+      return;
+    }
+    this.streamStarting = true;
     try {
+      if (!await this.confirmStreamPeer()) return;
       // 加载设置
       if (!(await this.viewModel.loadSettings())) return;
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
@@ -3332,6 +3371,8 @@ struct StreamPage {
       Logger.error('StreamPage', '开始串流失败:', err);
       // 启动失败时 launchStream 可能已启用帧率保活，这里幂等复位
       this.resetStreamFrameHints();
+    } finally {
+      this.streamStarting = false;
     }
   }
   
@@ -4305,10 +4346,25 @@ struct StreamPage {
         })
           .onLoad(() => {
             Logger.info('StreamPage', 'XComponent 加载完成');
+            this.xComponentSurfaceAlive = true;
+            if (this.streamStarting || this.viewModel.isConnected || this.viewModel.isConnecting ||
+              this.pageDisposed || this.streamExiting) {
+              Logger.warn('StreamPage', 'XComponent onLoad: 串流已启动/正在启动或页面已退出，跳过重复启动');
+              return;
+            }
             this.startStreaming();
           })
           .onDestroy(() => {
             Logger.info('StreamPage', 'XComponent 销毁');
+            this.xComponentSurfaceAlive = false;
+            this.resetStreamFrameHints();
+            this.touchInputHandler.cancelActiveInput();
+            this.resetGameLookTouch();
+            if (!this.pageDisposed && !this.streamExiting && !this.pendingStreamShutdown &&
+              (this.viewModel.isConnected || this.viewModel.isConnecting || this.streamStarting)) {
+              Logger.warn('StreamPage', 'XComponent 提前销毁，安全停止串流会话');
+              this.stopStreaming();
+            }
           })
           .width(this.xComponentWidth)
           .height(this.xComponentHeight)
@@ -4322,8 +4378,13 @@ struct StreamPage {
             // 鼠标事件已在 .onMouse 中处理，此处跳过避免重复发送为触摸
             if (event.source === SourceType.Mouse) return;
             if (this.gameLookMode && this.viewModel.isConnected) {
-              this.handleGameLookTouch(event);
-              return;
+              if (this.handleSystemTouchGesture(event)) {
+                this.resetGameLookTouch();
+                return;
+              }
+              if (this.handleGameLookTouch(event)) {
+                return;
+              }
             }
             // 系统手势和双指缩放可能消费后续事件，先更新 DS5 区域的视觉状态，
             // 确保它们结束时也能正确收起轮廓。
@@ -4663,9 +4724,13 @@ struct StreamPage {
           const areaW = typeof newArea.width === 'number' ? newArea.width : 0;
           const areaH = typeof newArea.height === 'number' ? newArea.height : 0;
           if (areaW > 0 && areaH > 0 && (areaW !== this.streamContainerWidthVp || areaH !== this.streamContainerHeightVp)) {
+            const hadPrevSize = this.streamContainerWidthVp > 0 && this.streamContainerHeightVp > 0;
             this.streamContainerWidthVp = areaW;
             this.streamContainerHeightVp = areaH;
             this.clampGamepadOffsetsForContainer();
+            if (hadPrevSize) {
+              this.resetOrClampPanZoomForContainer(areaW, areaH);
+            }
           }
           // 记录容器全局原点，供画面之外的鼠标坐标换算使用（#152）
           const globalPos = newArea.globalPosition;
@@ -4970,17 +5035,17 @@ struct StreamPage {
           Text('⌃')
             .fontSize(13)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#94B7FF')
+            .fontColor('#334155')
           Text('快捷键')
             .fontSize(11.5)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#F0F4FF')
+            .fontColor('#1E293B')
         }
         .height(28)
         .padding({ left: 12, right: 12 })
         .borderRadius(14)
-        .backgroundColor('#E6181F2E')
-        .border({ width: 1, color: '#2C374B' })
+        .backgroundColor('#F4F5F7FB')
+        .border({ width: 1, color: '#1A0F172A' })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => {
           this.bottomBarCollapsed = false;
@@ -4997,14 +5062,14 @@ struct StreamPage {
         Text('↕')
           .fontSize(14)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#94B7FF')
+          .fontColor('#334155')
           .width(28)
           .height(30)
           .margin({ left: 6 })
           .textAlign(TextAlign.Center)
-          .borderRadius(8)
-          .backgroundColor('#20365A')
-          .border({ width: 1, color: '#4494B7FF' })
+          .borderRadius(9)
+          .backgroundColor('#FFFFFF')
+          .border({ width: 1, color: '#1F0F172A' })
           .gesture(
             PanGesture({ direction: PanDirection.Vertical })
               .onActionStart(() => {
@@ -5031,13 +5096,13 @@ struct StreamPage {
               Text(preset.label)
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#F0F4FF')
+                .fontColor('#1E293B')
                 .height(30)
                 .padding({ left: 10, right: 10 })
                 .textAlign(TextAlign.Center)
-                .borderRadius(8)
-                .backgroundColor('#222C3E')
-                .border({ width: 1, color: '#2C374B' })
+                .borderRadius(9)
+                .backgroundColor('#FFFFFF')
+                .border({ width: 1, color: '#1F0F172A' })
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
                 .onClick(() => {
                   this.sendKeysWithStickyModifiers(preset.keys);
@@ -5053,14 +5118,14 @@ struct StreamPage {
                 Text(shortcut.name)
                   .fontSize(12)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor('#F0F4FF')
+                  .fontColor('#1E293B')
               }
               .height(30)
               .padding({ left: 10, right: 10 })
               .alignItems(VerticalAlign.Center)
-              .borderRadius(8)
-              .backgroundColor('#20365A')
-              .border({ width: 1, color: '#4494B7FF' })
+              .borderRadius(9)
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#1F0F172A' })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
                 if (this.stickyCtrl || this.stickyAlt || this.stickyShift || this.stickyWin) {
@@ -5076,13 +5141,13 @@ struct StreamPage {
               Text(custom.label)
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
+                .fontColor('#1D4ED8')
                 .height(30)
                 .padding({ left: 10, right: 10 })
                 .textAlign(TextAlign.Center)
-                .borderRadius(8)
-                .backgroundColor('#2A416E')
-                .border({ width: 1, color: '#6694B7FF' })
+                .borderRadius(9)
+                .backgroundColor('#EFF6FF')
+                .border({ width: 1, color: '#522563EB' })
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
                 .onClick(() => {
                   this.sendKeysWithStickyModifiers(custom.keys);
@@ -5099,13 +5164,13 @@ struct StreamPage {
             Text('+')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#94B7FF')
+              .fontColor('#334155')
               .width(30)
               .height(30)
               .textAlign(TextAlign.Center)
-              .borderRadius(8)
-              .backgroundColor('#20365A')
-              .border({ width: 1, color: '#4494B7FF' })
+              .borderRadius(9)
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#1F0F172A' })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
                 this.openAddBottomShortcutDialog();
@@ -5114,15 +5179,16 @@ struct StreamPage {
             Text('⋯')
               .fontSize(13)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#B1BDD1')
+              .fontColor('#334155')
               .width(30)
               .height(30)
               .textAlign(TextAlign.Center)
-              .borderRadius(8)
-              .backgroundColor('#222C3E')
-              .border({ width: 1, color: '#2C374B' })
+              .borderRadius(9)
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#1F0F172A' })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
+                this.clearStickyModifiers();
                 this.showShortcutEditor();
               })
 
@@ -5130,15 +5196,16 @@ struct StreamPage {
             Text('⌄')
               .fontSize(14)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#B1BDD1')
+              .fontColor('#334155')
               .width(30)
               .height(30)
               .textAlign(TextAlign.Center)
-              .borderRadius(8)
-              .backgroundColor('#222C3E')
-              .border({ width: 1, color: '#2C374B' })
+              .borderRadius(9)
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#1F0F172A' })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
+                this.clearStickyModifiers();
                 this.bottomBarCollapsed = true;
               })
           }
@@ -5152,8 +5219,8 @@ struct StreamPage {
       }
       .width('100%')
       .padding({ bottom: Math.max(0, this.bottomBarOffsetY) })
-      .backgroundColor('#181F2E')
-      .border({ width: { top: 1 }, color: '#2C374B' })
+      .backgroundColor('#F4F5F7FB')
+      .border({ width: { top: 1 }, color: '#1A0F172A' })
       .hitTestBehavior(HitTestMode.Block)
     }
   }
@@ -5163,13 +5230,13 @@ struct StreamPage {
     Text(label)
       .fontSize(11.5)
       .fontWeight(active ? FontWeight.Bold : FontWeight.Medium)
-      .fontColor(active ? '#FFFFFF' : '#94B7FF')
+      .fontColor(active ? '#FFFFFF' : '#1E293B')
       .height(30)
       .padding({ left: 9, right: 9 })
       .textAlign(TextAlign.Center)
-      .borderRadius(8)
-      .backgroundColor(active ? '#3261E7' : '#1E2A40')
-      .border({ width: 1, color: active ? '#94B7FF' : '#35486B' })
+      .borderRadius(9)
+      .backgroundColor(active ? '#2563EB' : '#FFFFFF')
+      .border({ width: 1, color: active ? '#1D4ED8' : '#1F0F172A' })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
       .onClick(() => {
         onTap();

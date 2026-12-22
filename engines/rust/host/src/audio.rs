@@ -752,11 +752,27 @@ fn send_frames_event_driven(
     let mut shards = [[0u8; 1440]; 6];
     let mut shard_lens = [0usize; 4];
     let mut fec_mismatch_logged = false;
+    let mut fast_empty_reads: u32 = 0;
+    let mut spin_warned = false;
 
     while !stop.load(Ordering::Acquire) {
+        let iter_start = Instant::now();
         if !read(&mut pcm) {
+            if iter_start.elapsed() < Duration::from_millis(2) {
+                fast_empty_reads = fast_empty_reads.saturating_add(1);
+                if fast_empty_reads >= 50 && !spin_warned {
+                    spin_warned = true;
+                    eprintln!(
+                        "Audio: event-driven capture returned empty rapidly ({fast_empty_reads} times); backing off to avoid busy-spin"
+                    );
+                }
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                fast_empty_reads = 0;
+            }
             continue;
         }
+        fast_empty_reads = 0;
         encode_and_send_frame(
             socket,
             addr,

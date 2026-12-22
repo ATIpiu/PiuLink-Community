@@ -293,10 +293,10 @@ mod tests {
             lost: 8,
             frames: 60,
         };
-        assert_eq!(rate.poll(1_000, Some(lossy), 15), Some((SET, 5_500)));
+        assert_eq!(rate.poll(1_000, Some(lossy), 15), Some((SET, 7_500)));
         assert_eq!(rate.applied, 10_000);
         assert_eq!(rate.poll(2_000, Some(lossy), 15), None);
-        rate.acknowledge(SET, 5_500);
-        assert_eq!(rate.applied, 5_500);
+        rate.acknowledge(SET, 7_500);
+        assert_eq!(rate.applied, 7_500);
     }
 }

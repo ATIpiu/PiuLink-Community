@@ -272,7 +272,9 @@ impl D3dPresenter {
                 self.applied_hdr_metadata = None;
                 self.configure_color_space()?;
                 self.sync_hdr_metadata();
-                Err(err)
+                // Presenter was recreated after device loss; return Ok so the render thread
+                // stays alive and renders the next frame cleanly on the new device.
+                Ok(Duration::ZERO)
             }
             Err(err) => Err(err),
         }

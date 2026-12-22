@@ -203,7 +203,10 @@ impl Journal {
             // the same active display group (e.g. an exclusive virtual display). Treat matching
             // active groups as still owned by this lease so physical monitors are always restored.
             let owned = match &pending.applied {
-                Some(applied) => applied.same_positions(&current),
+                Some(applied) => {
+                    applied.same_positions(&current)
+                        || same_groups(&current.groups(), &applied.groups())
+                }
                 None => same_groups(&current.groups(), &pending.desired),
             };
             if !owned {

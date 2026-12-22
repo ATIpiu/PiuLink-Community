@@ -187,19 +187,18 @@ pub async fn start_forwarders(
             let mut tcp_port_map = HashMap::with_capacity(cfg.tcp_ports.len());
             let mut file_port = 0u16;
             for &port in &cfg.tcp_ports {
-                let listener = if port == FILE_TRANSFER_PORT && cfg.ephemeral_file_port {
-                    let (candidate, allocated) =
-                        bind_ephemeral_tcp_listener(listen_ip, cfg.reverse_file_target_port)
-                            .await?;
-                    file_port = allocated;
-                    candidate
-                } else {
-                    let bound = TcpListener::bind((listen_ip, port)).await?;
-                    if port == FILE_TRANSFER_PORT {
-                        file_port = bound.local_addr()?.port();
-                    }
-                    bound
-                };
+                let (listener, actual_port) = bind_source_tcp_listener(
+                    listen_ip,
+                    port,
+                    cfg.ephemeral_file_port,
+                    cfg.reverse_file_target_port,
+                    cfg.allow_ephemeral_port_fallback,
+                )
+                .await?;
+                tcp_port_map.insert(port, actual_port);
+                if port == FILE_TRANSFER_PORT {
+                    file_port = actual_port;
+                }
                 tcp_listeners.push((port, listener));
             }
 
@@ -273,8 +272,9 @@ pub async fn start_forwarders(
         Role::Host => {
             let mut file_port = 0u16;
             if reverse_transfer {
-                let reverse_listener = TcpListener::bind((listen_ip, 0)).await?;
-                file_port = reverse_listener.local_addr()?.port();
+                let (reverse_listener, allocated_port) =
+                    bind_ephemeral_tcp_listener(listen_ip, cfg.reverse_file_target_port).await?;
+                file_port = allocated_port;
                 tokio::spawn(accept_local_tcp(
                     reverse_listener,
                     FILE_TRANSFER_PORT,
@@ -540,11 +540,9 @@ async fn write_source_udp(
             let client = proxy.client.lock().ok().and_then(|v| *v);
             if let Some(dest) = client {
                 if let Err(err) = proxy.socket.send_to(&payload, dest).await {
-                    let is_refused_or_reset = matches!(
-                        err.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                    ) || matches!(err.raw_os_error(), Some(10054 | 10061));
-                    if is_refused_or_reset {
+                    let is_refused = err.kind() == io::ErrorKind::ConnectionRefused
+                        || err.raw_os_error() == Some(10061);
+                    if is_refused {
                         if let Ok(mut guard) = proxy.client.lock() {
                             if *guard == Some(dest) {
                                 *guard = None;
@@ -638,5 +636,26 @@ mod tests {
         assert_eq!(attempts, MAX_EPHEMERAL_PORT_ATTEMPTS);
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
         assert!(err.to_string().contains("64"));
+    }
+
+    #[tokio::test]
+    async fn bind_source_tcp_listener_falls_back_on_conflict_when_enabled() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let occupied = TcpListener::bind((ip, 0))
+            .await
+            .expect("bind occupied listener");
+        let busy_port = occupied.local_addr().unwrap().port();
+
+        let (fallback, actual) = bind_source_tcp_listener(ip, busy_port, false, 0, true)
+            .await
+            .expect("fallback bind should succeed on conflict");
+        assert_ne!(actual, busy_port);
+        assert_eq!(fallback.local_addr().unwrap().port(), actual);
+
+        let err = bind_source_tcp_listener(ip, busy_port, false, 0, false)
+            .await
+            .expect_err("should fail without fallback when port is occupied");
+        assert!(is_port_conflict_error(&err));
+        assert!(err.to_string().contains(&busy_port.to_string()));
     }
 }

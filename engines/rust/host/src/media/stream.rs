@@ -18,8 +18,13 @@ use std::{
 
 const SECURE_SWITCH_MAX_ATTEMPTS: u32 = 4;
 const SECURE_SWITCH_DEADLINE: Duration = Duration::from_secs(12);
+const EMPTY_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 const AUDIO_RESTART_MAX_ATTEMPTS: u32 = 5;
 const AUDIO_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(30);
+
+fn empty_capture_timed_out(secure_desktop: bool, elapsed: Duration) -> bool {
+    !secure_desktop && elapsed >= EMPTY_CAPTURE_TIMEOUT
+}
 
 #[derive(Default)]
 struct AudioRecovery {
@@ -295,6 +300,7 @@ pub fn stream(
     let session_started = Instant::now();
     let mut last = crate::session_timeout::Deadline::at(session_started, ping_timeout);
     let mut received_frame = Instant::now();
+    let mut was_secure_desktop = false;
     let mut last_desktop_check = Instant::now();
     let mut gdi_fallback_since: Option<Instant> = None;
     let mut last_gdi_upgrade_attempt: Option<Instant> = None;
@@ -839,6 +845,15 @@ pub fn stream(
                     if live.topology_hold_active() {
                         received_frame = Instant::now();
                     } else {
+                        let now_secure = secure_desktop_active();
+                        if !now_secure && was_secure_desktop {
+                            // Returning from a static secure desktop gives the normal desktop
+                            // a full idle timeout window before tripping capture timeout.
+                            received_frame = Instant::now();
+                            stall_idr_requested = false;
+                            stall_restart_requested = false;
+                        }
+                        was_secure_desktop = now_secure;
                         // WGC may emit nothing on a completely stationary desktop.
                         // Obtain a fresh keyframe before the client's video timeout.
                         if capture.rate_request.is_none()
@@ -848,12 +863,13 @@ pub fn stream(
                                 if let Some(pipe) = capture.child.stdin_mut() {
                                     refresh.request_native_idr(pipe);
                                     stall_idr_requested = true;
-                                } else if refresh.can_request_process_restart() {
+                                } else if !now_secure && refresh.can_request_process_restart() {
                                     refresh.request(mode, capture);
                                     stall_idr_requested = true;
                                     stall_restart_requested = true;
                                 }
-                            } else if !stall_restart_requested
+                            } else if !now_secure
+                                && !stall_restart_requested
                                 && (!stall_idr_requested
                                     || received_frame.elapsed() >= Duration::from_secs(5))
                                 && refresh.can_request_process_restart()
@@ -863,9 +879,8 @@ pub fn stream(
                                 stall_restart_requested = true;
                             }
                         }
-                        let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
                         ensure!(
-                            received_frame.elapsed() < timeout,
+                            !empty_capture_timed_out(now_secure, received_frame.elapsed()),
                             "desktop capture timed out"
                         );
                     }
@@ -889,9 +904,9 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioRecovery, CaptureRecovery, PrewarmCapture, SecureDesktopSwitch,
-        AUDIO_HEALTHY_RESET_AFTER, AUDIO_RESTART_MAX_ATTEMPTS, SECURE_SWITCH_DEADLINE,
-        SECURE_SWITCH_MAX_ATTEMPTS,
+        empty_capture_timed_out, AudioRecovery, CaptureRecovery, PrewarmCapture,
+        SecureDesktopSwitch, AUDIO_HEALTHY_RESET_AFTER, AUDIO_RESTART_MAX_ATTEMPTS,
+        EMPTY_CAPTURE_TIMEOUT, SECURE_SWITCH_DEADLINE, SECURE_SWITCH_MAX_ATTEMPTS,
     };
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -984,6 +999,14 @@ mod tests {
 
         // Leaving secure desktop resets and allows switching back to normal desktop.
         assert!(sw.next_attempt(t0 + Duration::from_secs(6), false, false).is_some());
+    }
+
+    #[test]
+    fn static_secure_desktop_does_not_trip_empty_capture_timeout() {
+        assert!(!empty_capture_timed_out(true, Duration::from_secs(15)));
+        assert!(!empty_capture_timed_out(true, Duration::from_secs(120)));
+        assert!(!empty_capture_timed_out(false, EMPTY_CAPTURE_TIMEOUT - Duration::from_millis(1)));
+        assert!(empty_capture_timed_out(false, EMPTY_CAPTURE_TIMEOUT));
     }
 
     #[test]

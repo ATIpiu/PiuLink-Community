@@ -271,6 +271,15 @@ impl AndroidAppEngine {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(String::from);
+                let preferred_input_device_id = params
+                    .get("preferredInputDeviceId")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&id| id > 0)
+                    .map(|id| id as i32);
+                let use_voice_comm = params
+                    .get("useVoiceCommunication")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let id = microphone::start_session(
                     host,
                     port,
@@ -278,6 +287,8 @@ impl AndroidAppEngine {
                     cert_der,
                     self.identity.clone(),
                     backend,
+                    preferred_input_device_id,
+                    use_voice_comm,
                 );
                 Ok(json!({ "sessionId": id }))
             }

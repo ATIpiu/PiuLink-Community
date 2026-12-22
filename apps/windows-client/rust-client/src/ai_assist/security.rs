@@ -190,10 +190,21 @@ fn redact_secrets(input: &str) -> String {
         for prefix in ["sk-", "ghp_", "gho_", "AKIA", "Bearer "] {
             s = redact_prefixed_token(&s, prefix);
         }
-        let lower = s.to_ascii_lowercase();
         for key in ["password=", "password:", "token=", "token:", "secret=", "api_key=", "apikey="] {
-            if let Some(pos) = lower.find(key) {
+            let mut search_from = 0;
+            while search_from < s.len() {
+                if !s.is_char_boundary(search_from) {
+                    break;
+                }
+                let lower = s[search_from..].to_ascii_lowercase();
+                let Some(rel_pos) = lower.find(key) else {
+                    break;
+                };
+                let pos = search_from + rel_pos;
                 let val_start = pos + key.len();
+                if val_start > s.len() || !s.is_char_boundary(val_start) {
+                    break;
+                }
                 let mut val_end = val_start;
                 let rest_bytes = s.as_bytes();
                 while val_end < rest_bytes.len() && rest_bytes[val_end].is_ascii_whitespace() {
@@ -208,8 +219,14 @@ fn redact_secrets(input: &str) -> String {
                 {
                     val_end += 1;
                 }
-                if val_end > tok_start {
+                if val_end > tok_start
+                    && s.is_char_boundary(tok_start)
+                    && s.is_char_boundary(val_end)
+                {
                     s.replace_range(tok_start..val_end, "<REDACTED>");
+                    search_from = tok_start + "<REDACTED>".len();
+                } else {
+                    search_from = val_start;
                 }
             }
         }
@@ -383,5 +400,20 @@ LAN 192.168.1.30 and loopback 127.0.0.1 and WAN 47.93.41.226"#;
         let res = sanitize_and_truncate_output(&big, 512);
         assert!(res.len() <= 560);
         assert!(res.contains("ERROR: port 48989 bind failed"));
+    }
+
+    #[test]
+    fn redact_secrets_handles_multibyte_utf8_and_multiple_keys_without_panicking() {
+        let raw = "认证失败 password=very_long_secret_value_12345 中文日志 token=abc123; 密钥 secret=中文秘密 值";
+        let clean = sanitize_and_truncate_output(raw, 4096);
+        assert!(clean.contains("认证失败"));
+        assert!(clean.contains("中文日志"));
+        assert!(!clean.contains("very_long_secret_value_12345"));
+        assert!(!clean.contains("abc123"));
+        assert!(!clean.contains("中文秘密"));
+        assert!(clean.contains("password=<REDACTED>"));
+        assert!(clean.contains("token=<REDACTED>"));
+        assert!(clean.contains("secret=<REDACTED>"));
+        assert!(clean.contains("值"));
     }
 }

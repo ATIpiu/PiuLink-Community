@@ -415,7 +415,14 @@ fn query_viewport_geometry() -> (Option<(f64, f64)>, Option<(f64, f64)>) {
         } else {
             None
         }
-    };
+    }
+    .or_else(|| {
+        if crate::input_focus::text_focus_active() {
+            pointer
+        } else {
+            None
+        }
+    });
 
     (pointer, caret)
 }

@@ -25,7 +25,8 @@ public class StreamViewportTest {
         v.pinch(2f,300,600);
         float x = v.x, y = v.y;
         v.layout(1200,800,0,0,1200,400,true);
-        assertTrue(v.scale*800+v.y <= 400);
+        // Without a reported caret, manual IME keeps full-width scale instead of shrinking into letterboxes.
+        assertTrue(v.scale >= 1.0f);
         v.position(.5f,.92f,true);
         float caret = .92f*800*v.scale+v.y;
         assertTrue(caret >= 0 && caret <= 350);

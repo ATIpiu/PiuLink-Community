@@ -75,6 +75,8 @@ pub fn start_session(
     server_cert_der: Vec<u8>,
     identity: AndroidIdentity,
     requested_backend: Option<String>,
+    preferred_input_device_id: Option<i32>,
+    use_voice_comm: bool,
 ) -> String {
     let id = next_id();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -107,6 +109,8 @@ pub fn start_session(
                 &server_cert_der,
                 &identity,
                 requested_backend.as_deref(),
+                preferred_input_device_id,
+                use_voice_comm,
                 &stop_flag,
                 &status,
             );
@@ -141,6 +145,8 @@ fn run_mic_loop(
     server_cert_der: &[u8],
     identity: &AndroidIdentity,
     requested_backend: Option<&str>,
+    preferred_input_device_id: Option<i32>,
+    use_voice_comm: bool,
     stop_flag: &Arc<AtomicBool>,
     status: &Arc<Mutex<MicStatus>>,
 ) {
@@ -281,7 +287,12 @@ fn run_mic_loop(
         return;
     }
 
-    let mut input = match AAudioInput::open(SAMPLE_RATE, 1) {
+    let mut input = match AAudioInput::open_with_options(
+        SAMPLE_RATE,
+        1,
+        preferred_input_device_id,
+        use_voice_comm,
+    ) {
         Ok(i) => i,
         Err(e) => {
             set_stopped("capture_failed", e);
@@ -291,6 +302,12 @@ fn run_mic_loop(
     if let Err(e) = input.start() {
         set_stopped("capture_failed", e);
         return;
+    }
+    let mut input_rate = input.sample_rate().max(8_000);
+    if input_rate != SAMPLE_RATE {
+        eprintln!(
+            "AAudioInput negotiated {input_rate} Hz instead of {SAMPLE_RATE} Hz; enabling linear resampling"
+        );
     }
 
     {
@@ -302,36 +319,101 @@ fn run_mic_loop(
 
     let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(5)));
     let mut samples = [0i16; FRAME_SAMPLES];
-    let mut frame_bytes = [0u8; FRAME_SAMPLES * 2];
+    let mut resampled = [0i16; FRAME_SAMPLES * 2];
+    let mut frame_bytes = [0u8; FRAME_SAMPLES * 4];
+    let mut resample_frac_q16: u64 = 0;
+    let mut resample_prev: i16 = 0;
     let mut last_ack = Instant::now();
+    const REOPEN_BACKOFF_MS: [u64; 3] = [100, 250, 500];
 
     while !stop_flag.load(Ordering::Relaxed) {
         match input.read(&mut samples, 40_000_000) {
             Ok(n) if n > 0 => {
                 let count = n.min(FRAME_SAMPLES);
-                for (i, s) in samples[..count].iter().enumerate() {
+                let out_slice = if input_rate == SAMPLE_RATE {
+                    &samples[..count]
+                } else {
+                    let step_q16 = ((input_rate as u64) << 16) / (SAMPLE_RATE as u64);
+                    let mut out_len = 0usize;
+                    let mut in_idx = 0usize;
+                    while out_len < resampled.len() && in_idx < count {
+                        let w1 = (resample_frac_q16 & 0xFFFF) as i32;
+                        let w0 = 65_536 - w1;
+                        let cur = samples[in_idx] as i32;
+                        let prev = resample_prev as i32;
+                        resampled[out_len] = ((prev * w0 + cur * w1) >> 16) as i16;
+                        out_len += 1;
+                        let next_pos = resample_frac_q16 + step_q16;
+                        let adv = (next_pos >> 16) as usize;
+                        resample_frac_q16 = next_pos & 0xFFFF;
+                        for _ in 0..adv {
+                            if in_idx < count {
+                                resample_prev = samples[in_idx];
+                                in_idx += 1;
+                            }
+                        }
+                    }
+                    &resampled[..out_len]
+                };
+                for (i, s) in out_slice.iter().enumerate() {
                     let le = s.to_le_bytes();
                     frame_bytes[2 * i] = le[0];
                     frame_bytes[2 * i + 1] = le[1];
                 }
-                if let Err(e) = tls.write_all(&frame_bytes[..count * 2]) {
-                    set_stopped("connection_lost", format!("mic write failed: {e}"));
-                    break;
+                if !out_slice.is_empty() {
+                    if let Err(e) = tls.write_all(&frame_bytes[..out_slice.len() * 2]) {
+                        set_stopped("connection_lost", format!("mic write failed: {e}"));
+                        break;
+                    }
                 }
             }
             Ok(_) => {}
             Err(-899) => {
-                // AAUDIO_ERROR_DISCONNECTED (e.g. Bluetooth/USB mic route change): reopen cleanly
+                // AAUDIO_ERROR_DISCONNECTED (e.g. Bluetooth/USB mic route change): reopen with backoff
                 input.stop();
-                match AAudioInput::open(SAMPLE_RATE, 1).and_then(|mut ni| {
-                    ni.start()?;
-                    Ok(ni)
-                }) {
-                    Ok(ni) => input = ni,
-                    Err(e) => {
-                        set_stopped("capture_failed", format!("AAudio reopen failed: {e}"));
+                let mut reopened = None;
+                let mut last_err = String::new();
+                for &delay_ms in &REOPEN_BACKOFF_MS {
+                    let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                    while Instant::now() < deadline {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
+                    match AAudioInput::open_with_options(
+                        SAMPLE_RATE,
+                        1,
+                        preferred_input_device_id,
+                        use_voice_comm,
+                    )
+                    .and_then(|mut ni| {
+                        ni.start()?;
+                        Ok(ni)
+                    }) {
+                        Ok(ni) => {
+                            reopened = Some(ni);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                        }
+                    }
+                }
+                if let Some(ni) = reopened {
+                    input_rate = ni.sample_rate().max(8_000);
+                    resample_frac_q16 = 0;
+                    resample_prev = 0;
+                    input = ni;
+                } else if !stop_flag.load(Ordering::Relaxed) {
+                    set_stopped(
+                        "capture_failed",
+                        format!("AAudio reopen failed after backoff: {last_err}"),
+                    );
+                    break;
                 }
             }
             Err(rc) => {

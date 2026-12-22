@@ -33,7 +33,46 @@ use crate::secure_input_wire::{
 };
 
 const CONNECT_WAIT_MS: u32 = 250;
+const CONNECT_MAX_ATTEMPTS: usize = 3;
+const CONNECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 const IO_TIMEOUT_MS: u32 = 500;
+
+fn is_transient_connect_error(error: &io::Error) -> bool {
+    const ERROR_SEM_TIMEOUT: i32 = 121;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT)
+    ) || matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn connect_with_retry<F, S>(mut attempt_connect: F, mut sleep: S) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    let mut attempt = 0usize;
+    loop {
+        match attempt_connect() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= CONNECT_MAX_ATTEMPTS || !is_transient_connect_error(&error) {
+                    return Err(error);
+                }
+                sleep(CONNECT_RETRY_DELAY);
+            }
+        }
+    }
+}
 
 static CLIENT: OnceLock<Mutex<Client>> = OnceLock::new();
 
@@ -83,7 +122,15 @@ fn inject_batch(events: &[INPUT], winlogon_only: bool) -> anyhow::Result<Option<
     }
     let Some(client) = CLIENT.get() else { return Ok(None) };
     let mut guard = client.lock().map_err(|_| anyhow::anyhow!("Input broker lock unavailable"))?;
-    if guard.connect().is_err() {
+    if let Err(error) = connect_with_retry(|| guard.connect(), std::thread::sleep) {
+        let on_secure_desktop = crate::media::secure_desktop_active();
+        eprintln!(
+            "Secure input broker pipe connect failed (winlogon_only={winlogon_only}, secure_desktop={on_secure_desktop}): {error}"
+        );
+        if winlogon_only || on_secure_desktop {
+            return Err(anyhow::Error::new(error)
+                .context("Windows input broker unavailable during secure desktop"));
+        }
         return Ok(None);
     }
     let mut total_delivered = 0usize;
@@ -96,7 +143,10 @@ fn inject_batch(events: &[INPUT], winlogon_only: bool) -> anyhow::Result<Option<
         // Once dispatched, an unconfirmed operation must never fall back to a second injection path.
         let reply = match guard.exchange(&payload) {
             Ok(reply) => reply,
-            Err(_) => {
+            Err(error) => {
+                eprintln!(
+                    "Secure input broker exchange failed (winlogon_only={winlogon_only}): {error}"
+                );
                 // Previously acknowledged downs and this chunk may be active. Only send releases.
                 release_unconfirmed(&mut guard, &events[..total_delivered + chunk.len()], winlogon_only);
                 return Err(BrokerError.into());
@@ -331,5 +381,62 @@ fn system_owned(pipe: &OwnedHandle) -> bool {
             LocalFree(descriptor);
         }
         verified
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{connect_with_retry, CONNECT_MAX_ATTEMPTS};
+    use std::io;
+
+    #[test]
+    fn connect_with_retry_retries_transient_pipe_errors_with_bound() {
+        let mut calls = 0usize;
+        let mut sleeps = 0usize;
+        let result = connect_with_retry(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::from_raw_os_error(231)) // ERROR_PIPE_BUSY
+                } else {
+                    Ok(())
+                }
+            },
+            |_| sleeps += 1,
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps, 2);
+
+        let mut exhausted_calls = 0usize;
+        let mut exhausted_sleeps = 0usize;
+        let err = connect_with_retry(
+            || {
+                exhausted_calls += 1;
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            },
+            |_| exhausted_sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(exhausted_calls, CONNECT_MAX_ATTEMPTS);
+        assert_eq!(exhausted_sleeps, CONNECT_MAX_ATTEMPTS - 1);
+    }
+
+    #[test]
+    fn connect_with_retry_does_not_retry_non_transient_errors() {
+        let mut calls = 0usize;
+        let mut sleeps = 0usize;
+        let err = connect_with_retry(
+            || {
+                calls += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+        assert_eq!(sleeps, 0);
     }
 }

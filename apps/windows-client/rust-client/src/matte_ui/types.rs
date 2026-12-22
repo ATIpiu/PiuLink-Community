@@ -366,6 +366,7 @@ pub(super) enum UiEvent {
     },
     AnnouncementsLoaded(Vec<piulink_tunnel::updates::AnnouncementItem>),
     UpdateChecked(Result<Option<UpdateRelease>, String>),
+    BackgroundUpdateChecked(UpdateRelease),
     UpdatePrepared(Result<(String, settings::PreparedUpdate), String>),
     UpdateOpened(Result<(), String>),
     HostCodecModesLoaded {

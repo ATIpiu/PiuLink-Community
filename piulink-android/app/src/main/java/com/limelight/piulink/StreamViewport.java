@@ -163,9 +163,12 @@ public final class StreamViewport {
             x = bound(manualX, width * scale, left, right);
             y = bound(manualY, height * scale, top, bottom);
         } else if (keyboard && !Float.isFinite(caretX)) {
-            scale = Math.min(1f, Math.min((right - left) / width, (bottom - top) / height));
-            x = (left + right - width * scale) / 2;
-            y = (top + bottom - height * scale) / 2;
+            float widthFit = (right - left) / width;
+            scale = Math.max(zoom, Math.min(1f, widthFit));
+            float focusX = Float.isFinite(pointerX) ? pointerX : 0.5f;
+            float focusY = Float.isFinite(pointerY) ? pointerY : 0.5f;
+            x = bound(follow(x, focusX * width * scale, left, right, true), width * scale, left, right);
+            y = bound(follow(y, focusY * height * scale, top, bottom, true), height * scale, top, bottom);
         } else if (keyboard) {
             scale = Math.max(1.35f, zoom);
             x = bound(follow(x, caretX * width * scale, left, right, centerCaret), width * scale, left, right);

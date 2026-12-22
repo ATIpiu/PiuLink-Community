@@ -5,7 +5,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-enum { maxFrames = 12, maxEntries = 8, maxFrameBytes = 8 * 1024 * 1024 };
+enum { maxFrames = 24, maxEntries = 8, maxFrameBytes = 8 * 1024 * 1024 };
 
 typedef struct {
     DECODE_UNIT unit;

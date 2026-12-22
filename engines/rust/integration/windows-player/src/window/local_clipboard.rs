@@ -24,7 +24,7 @@ pub(super) use clipboard_suppressor::{
     CLIPBOARD_PERCEPTUAL_MATCH_WINDOW, CLIPBOARD_SEQUENCE_POOL_CAPACITY,
 };
 
-const MAX_TEXT_UNITS: usize = 32_768;
+const MAX_TEXT_UNITS: usize = 524_288;
 
 fn decode(units: &[u16]) -> Option<Zeroizing<String>> {
     let end = units

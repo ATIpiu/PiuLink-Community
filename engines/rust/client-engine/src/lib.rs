@@ -4,12 +4,14 @@ pub mod control;
 mod live_bitrate;
 pub mod net_utils;
 pub mod platform;
+pub mod playout_ring;
 pub mod receive;
 pub mod rtsp;
 pub mod session;
 
 pub use piulink_client_core::*;
 pub use piulink_tunnel as tunnel;
+pub use playout_ring::{AudioPlayoutRing, PlayoutProfile};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Codec {

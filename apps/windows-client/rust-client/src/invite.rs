@@ -102,7 +102,7 @@ fn active_tunnels() -> &'static Mutex<HashMap<Uuid, Active>> {
 /// Evict idle cached P2P tunnels before reconnecting so a network/Wi-Fi bounce
 /// does not keep reusing a dead UDP/QUIC socket until its keepalive expires.
 pub(crate) fn invalidate_idle_tunnels() {
-    if let Ok(mut active) = active_tunnels().try_lock() {
+    if let Ok(mut active) = active_tunnels().lock() {
         active.retain(|_, item| item.tunnel.is_live() && Arc::strong_count(&item.tunnel) > 1);
     }
 }

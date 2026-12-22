@@ -247,7 +247,7 @@ fn feedback_step(
     } else {
         10
     };
-    let can_recover_clean = lost == 0
+    let can_recover_clean = (lost == 0 || loss < 0.005)
         && !elevated
         && (carrying_video || (low_rtt_lan && !s.watch_vpn_delay && received > 0));
     s.clean_windows = if can_recover_clean {
@@ -278,29 +278,29 @@ fn feedback_step(
         let retain_pct = if low_rtt_lan {
             if loss >= 0.25 { 75 } else { 85 }
         } else if loss >= 0.10 {
-            55
+            75
         } else {
-            80
+            85
         };
         target = floor.max(applied.wrapping_mul(retain_pct) / 100);
         if s.last_increase_ms >= 0 && now_ms.wrapping_sub(s.last_increase_ms) < 15_000 {
-            s.recovery_delay = s.recovery_delay.wrapping_add(10).min(40);
+            s.recovery_delay = s.recovery_delay.wrapping_add(4).min(12);
         }
         s.last_increase_ms = -1;
         if elevated {
             s.delay_reduction_applied = true;
         }
     } else if s.delayed_windows >= 3 && !s.delay_reduction_applied {
-        target = floor.max(applied.wrapping_mul(80) / 100);
+        target = floor.max(applied.wrapping_mul(85) / 100);
         s.delay_reduction_applied = true;
         s.last_increase_ms = -1;
     } else if applied < s.encoder_ceiling && s.clean_windows >= recovery_windows + s.recovery_delay {
         target = s
             .encoder_ceiling
-            .min(applied.wrapping_add(200.max(applied / (if fast_probe { 3 } else { 6 }))));
+            .min(applied.wrapping_add(200.max(applied / (if fast_probe { 3 } else { 4 }))));
         if target > applied {
             if s.last_increase_ms >= 0 {
-                s.recovery_delay = s.recovery_delay.wrapping_sub(10).max(0);
+                s.recovery_delay = s.recovery_delay.wrapping_sub(4).max(0);
             }
             s.last_increase_ms = now_ms;
         }
@@ -424,11 +424,11 @@ mod feedback_tests {
         let mut s = make_state(true, 4_000, 14_000, false);
         assert_eq!(observe(&mut s, 3_000, 200, 0, 3, 50, 0), 0);
         let reduced = observe(&mut s, 3_000, 200, 3, 7, 180, 1_000);
-        assert_eq!(reduced, 1_650);
+        assert_eq!(reduced, 2_250);
         for sec in 2..11 {
             assert_eq!(observe(&mut s, reduced, reduced, 0, 60, 50, sec * 1_000), 0);
         }
-        assert_eq!(observe(&mut s, reduced, reduced, 0, 60, 50, 11_000), 1_925);
+        assert_eq!(observe(&mut s, reduced, reduced, 0, 60, 50, 11_000), 2_812);
     }
 
     #[test]
@@ -448,7 +448,7 @@ mod feedback_tests {
         }
         for (sec, rtt) in [(3, 120), (4, 130), (5, 125)] {
             let target = observe(&mut delay, 8_000, 7_500, 0, 60, rtt, sec * 1_000);
-            assert_eq!(target, if sec == 5 { 6_400 } else { 0 });
+            assert_eq!(target, if sec == 5 { 6_800 } else { 0 });
         }
     }
 
@@ -798,7 +798,7 @@ mod tests {
                 15,
                 1_000,
             );
-            assert_eq!(target, 5_500);
+            assert_eq!(target, 7_500);
         }
     }
 }

@@ -15,8 +15,11 @@ const MAX_PACKET: usize = 2048;
 const SOURCE: usize = 4;
 const REPAIRS: usize = 2;
 const WINDOW_BLOCKS: usize = 8;
-const HOLDOFF_BLOCKS: usize = 4;
-const HOLDOFF_DURATION: Duration = Duration::from_millis(60);
+const BASE_HOLDOFF_BLOCKS: usize = 2;
+const MAX_HOLDOFF_BLOCKS: usize = 4;
+const BASE_HOLDOFF_DURATION: Duration = Duration::from_millis(30);
+const MAX_HOLDOFF_DURATION: Duration = Duration::from_millis(60);
+const HOLDOFF_RECOVERY_CLEAN_BLOCKS: u32 = 64;
 const MAX_GAP_PLC_FRAMES: usize = 4;
 const DECRYPT_FAILURE_WARN_THRESHOLD: u32 = 20;
 
@@ -98,39 +101,22 @@ impl Rfc6716MultistreamDecoder {
 
         let mut offset = 0usize;
         let mut frame_size = None;
-        let mut stream_slices: Vec<(usize, usize)> = Vec::with_capacity(streams);
-
-        if packet.is_empty() {
-            for _ in 0..streams {
-                stream_slices.push((0, 0));
-            }
-        } else {
-            for _ in 0..streams - 1 {
-                let start = offset;
-                let consumed =
-                    parse_self_delimiting_subpacket(&packet[offset..], &mut self.sub_buf)
-                        .ok_or(())?;
-                offset += consumed;
-                stream_slices.push((start, consumed));
-            }
-            if offset >= packet.len() {
-                return Err(());
-            }
-            stream_slices.push((offset, packet.len() - offset));
-        }
-
-        // First validate/decode every elementary stream and scatter mapped channels.
         let mut out_cleared = false;
-        for (stream_idx, &(start, len)) in stream_slices.iter().enumerate() {
+        for stream_idx in 0..streams {
             let stream_ch = if stream_idx < self.coupled { 2 } else { 1 };
             let sub_packet: &[u8] = if packet.is_empty() {
                 &[]
             } else if stream_idx + 1 < streams {
-                parse_self_delimiting_subpacket(&packet[start..start + len], &mut self.sub_buf)
-                    .ok_or(())?;
+                let consumed =
+                    parse_self_delimiting_subpacket(&packet[offset..], &mut self.sub_buf)
+                        .ok_or(())?;
+                offset += consumed;
                 &self.sub_buf
             } else {
-                &packet[start..start + len]
+                if offset >= packet.len() {
+                    return Err(());
+                }
+                &packet[offset..]
             };
             let decoded = self.decoders[stream_idx]
                 .decode(sub_packet, &mut self.scratch, fec)
@@ -297,6 +283,10 @@ pub struct AudioReceiver {
     started: bool,
     consecutive_decrypt_failures: u32,
     decrypt_failure_warned: bool,
+    holdoff_expanded: bool,
+    clean_blocks_since_loss: u32,
+    base_holdoff_duration: Duration,
+    max_holdoff_duration: Duration,
 }
 
 impl AudioReceiver {
@@ -324,7 +314,27 @@ impl AudioReceiver {
             started: false,
             consecutive_decrypt_failures: 0,
             decrypt_failure_warned: false,
+            holdoff_expanded: false,
+            clean_blocks_since_loss: 0,
+            base_holdoff_duration: BASE_HOLDOFF_DURATION,
+            max_holdoff_duration: MAX_HOLDOFF_DURATION,
         })
+    }
+
+    /// Configures dynamic FEC holdoff bounds (e.g., tighter ~30 ms max on LAN vs ~60 ms on WAN/P2P).
+    pub fn set_holdoff_limits(&mut self, base: Duration, max: Duration) {
+        self.base_holdoff_duration = base;
+        self.max_holdoff_duration = max.max(base);
+    }
+
+    /// Returns the currently active FEC holdoff duration.
+    #[inline]
+    pub fn holdoff_duration(&self) -> Duration {
+        if self.holdoff_expanded {
+            self.max_holdoff_duration
+        } else {
+            self.base_holdoff_duration
+        }
     }
 
     pub fn push(&mut self, packet: &[u8], on_pcm: impl FnMut(&[i16])) {
@@ -415,12 +425,19 @@ impl AudioReceiver {
             let head_base = self.blocks[0].base;
             let blocks_ahead = usize::from(newest_base.wrapping_sub(anchor) / SOURCE as u16);
             let head_age = now.saturating_duration_since(self.blocks[0].first_seen);
-            let holdoff_expired = blocks_ahead >= HOLDOFF_BLOCKS || head_age >= HOLDOFF_DURATION;
+            let holdoff_blocks = if self.holdoff_expanded {
+                MAX_HOLDOFF_BLOCKS
+            } else {
+                BASE_HOLDOFF_BLOCKS
+            };
+            let holdoff_duration = self.holdoff_duration();
+            let holdoff_expired = blocks_ahead >= holdoff_blocks || head_age >= holdoff_duration;
 
             if head_base != anchor {
                 if !holdoff_expired {
                     break;
                 }
+                self.note_audio_loss();
                 let gap_frames = usize::from(head_base.wrapping_sub(anchor));
                 self.emit_plc_frames(gap_frames.min(MAX_GAP_PLC_FRAMES), on_pcm);
                 self.next_emit_base = Some(head_base);
@@ -433,11 +450,13 @@ impl AudioReceiver {
             self.emit_block(&mut head, false, None, on_pcm);
 
             if head.next >= SOURCE {
+                self.note_clean_block();
                 self.next_emit_base = Some(anchor.wrapping_add(SOURCE as u16));
                 continue;
             }
 
             if holdoff_expired {
+                self.note_audio_loss();
                 let next_base = anchor.wrapping_add(SOURCE as u16);
                 let next_first = self
                     .blocks
@@ -455,6 +474,22 @@ impl AudioReceiver {
             // Still within holdoff window; keep head block buffered for late shards/parity.
             self.blocks.push_front(head);
             break;
+        }
+    }
+
+    fn note_audio_loss(&mut self) {
+        self.holdoff_expanded = true;
+        self.clean_blocks_since_loss = 0;
+    }
+
+    fn note_clean_block(&mut self) {
+        if !self.holdoff_expanded {
+            return;
+        }
+        self.clean_blocks_since_loss = self.clean_blocks_since_loss.saturating_add(1);
+        if self.clean_blocks_since_loss >= HOLDOFF_RECOVERY_CLEAN_BLOCKS {
+            self.holdoff_expanded = false;
+            self.clean_blocks_since_loss = 0;
         }
     }
 

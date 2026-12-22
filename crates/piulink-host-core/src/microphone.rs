@@ -572,6 +572,10 @@ mod win {
                 }
             }
 
+            if !original_defaults.is_empty() {
+                save_mic_restore_journal(&matched.capture_id, &original_defaults);
+            }
+
             Ok(Self {
                 audio_client,
                 render_client,
@@ -618,37 +622,150 @@ mod win {
                     eprintln!("[piulink-host] failed to restore virtual mic mute state: {err}");
                 }
             }
-            if self.original_defaults.is_empty() {
-                return;
+            if !self.original_defaults.is_empty() {
+                restore_capture_defaults(&self.capture_id, &self.original_defaults);
+                clear_mic_restore_journal();
             }
-            if let Ok(enumerator) =
-                unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-            {
-                if let Ok(policy) =
-                    unsafe { CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG_CLSID, None, CLSCTX_ALL) }
-                {
-                    for (role, old_id) in &self.original_defaults {
-                        let current_is_ours = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, *role) }
-                            .ok()
-                            .and_then(|d| device_id(&d).ok())
-                            .is_some_and(|id| id == self.capture_id);
-                        if !current_is_ours {
-                            continue;
-                        }
-                        let wide_old = wide_nul(old_id);
-                        if let Ok(dev) = unsafe { enumerator.GetDevice(PCWSTR(wide_old.as_ptr())) } {
-                            if unsafe { dev.GetState() }.ok() == Some(DEVICE_STATE_ACTIVE) {
-                                if let Err(err) = set_default_capture_endpoint(&policy, old_id, *role) {
-                                    eprintln!(
-                                        "[piulink-host] failed to restore default capture endpoint for role {role:?}: {err}"
-                                    );
-                                }
-                            }
-                        }
+        }
+    }
+
+    fn mic_restore_journal_path() -> Option<std::path::PathBuf> {
+        let base = std::env::var_os("ProgramData")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))?;
+        Some(std::path::PathBuf::from(base).join("PiuLink").join("mic-restore.json"))
+    }
+
+    fn role_to_u32(role: ERole) -> u32 {
+        role.0 as u32
+    }
+
+    fn role_from_u32(val: u32) -> ERole {
+        ERole(val as i32)
+    }
+
+    fn save_mic_restore_journal(capture_id: &str, original_defaults: &[(ERole, String)]) {
+        let Some(path) = mic_restore_journal_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let entries: Vec<(u32, &str)> = original_defaults
+            .iter()
+            .map(|(role, id)| (role_to_u32(*role), id.as_str()))
+            .collect();
+        if let Ok(json) = serde_json::to_vec(&serde_json::json!({
+            "captureId": capture_id,
+            "roles": entries,
+        })) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+
+    fn clear_mic_restore_journal() {
+        if let Some(path) = mic_restore_journal_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn find_fallback_capture_id(enumerator: &IMMDeviceEnumerator, exclude_id: &str) -> Option<String> {
+        let collection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }.ok()?;
+        let count = unsafe { collection.GetCount() }.ok()?;
+        for idx in 0..count {
+            let Ok(dev) = (unsafe { collection.Item(idx) }) else {
+                continue;
+            };
+            let Ok(id) = device_id(&dev) else {
+                continue;
+            };
+            if id != exclude_id {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn restore_capture_defaults(capture_id: &str, original_defaults: &[(ERole, String)]) {
+        let Ok(enumerator) =
+            (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+        else {
+            return;
+        };
+        let Ok(policy) =
+            (unsafe { CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG_CLSID, None, CLSCTX_ALL) })
+        else {
+            return;
+        };
+        let mut fallback_id: Option<String> = None;
+        for (role, old_id) in original_defaults {
+            let current_is_ours = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, *role) }
+                .ok()
+                .and_then(|d| device_id(&d).ok())
+                .is_some_and(|id| id == capture_id);
+            if !current_is_ours {
+                continue;
+            }
+            let wide_old = wide_nul(old_id);
+            let old_active = unsafe { enumerator.GetDevice(PCWSTR(wide_old.as_ptr())) }
+                .ok()
+                .and_then(|dev| unsafe { dev.GetState() }.ok())
+                == Some(DEVICE_STATE_ACTIVE);
+            let target_id = if old_active {
+                old_id.as_str()
+            } else {
+                if fallback_id.is_none() {
+                    fallback_id = find_fallback_capture_id(&enumerator, capture_id);
+                }
+                match fallback_id.as_deref() {
+                    Some(fb) => {
+                        eprintln!(
+                            "[piulink-host] original mic offline for role {role:?}; falling back to active capture endpoint"
+                        );
+                        fb
                     }
+                    None => continue,
+                }
+            };
+            if let Err(err) = set_default_capture_endpoint(&policy, target_id, *role) {
+                eprintln!(
+                    "[piulink-host] failed to restore default capture endpoint for role {role:?}: {err}"
+                );
+            }
+        }
+    }
+
+    /// Recovers default Windows capture endpoints from a prior crash/hard-exit journal.
+    pub fn recover_pending_default_capture_endpoints() {
+        let Some(path) = mic_restore_journal_path() else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            clear_mic_restore_journal();
+            return;
+        };
+        let Some(capture_id) = value.get("captureId").and_then(|v| v.as_str()) else {
+            clear_mic_restore_journal();
+            return;
+        };
+        let mut original_defaults = Vec::new();
+        if let Some(arr) = value.get("roles").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let (Some(role_u32), Some(id)) = (
+                    item.get(0).and_then(|v| v.as_u64()),
+                    item.get(1).and_then(|v| v.as_str()),
+                ) {
+                    original_defaults.push((role_from_u32(role_u32 as u32), id.to_owned()));
                 }
             }
         }
+        if !original_defaults.is_empty() {
+            let _com = ComInit::enter();
+            restore_capture_defaults(capture_id, &original_defaults);
+        }
+        clear_mic_restore_journal();
     }
 
     // --- USB/IP UAC1 Microphone (`piulink_usb_devices.dll`) ---
@@ -751,6 +868,7 @@ mod win {
             if handle.is_null() {
                 bail!("USB/IP microphone could not attach.");
             }
+
             Ok(Self {
                 api,
                 handle: Arc::new(Mutex::new(Some(RawUsbHandle(handle)))),
@@ -937,9 +1055,11 @@ mod non_win {
 #[cfg(windows)]
 pub use win::{
     available_microphone_backends, has_wasapi_virtual_microphone,
-    is_wasapi_virtual_microphone_in_use, usb_microphone_available, MicrophoneOutput,
-    RemoteMicrophoneOutput,
+    is_wasapi_virtual_microphone_in_use, recover_pending_default_capture_endpoints,
+    usb_microphone_available, MicrophoneOutput, RemoteMicrophoneOutput,
 };
+#[cfg(not(windows))]
+pub fn recover_pending_default_capture_endpoints() {}
 #[cfg(not(windows))]
 pub use non_win::{
     available_microphone_backends, has_wasapi_virtual_microphone,

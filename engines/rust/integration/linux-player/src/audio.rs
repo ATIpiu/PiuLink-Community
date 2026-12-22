@@ -1,20 +1,39 @@
 use crate::dynlib::DynLib;
-use piulink_client_engine::platform::AudioSink;
+use piulink_client_engine::{
+    platform::AudioSink,
+    playout_ring::{AudioPlayoutRing, PlayoutProfile},
+};
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const PULSE_SIMPLE_CANDIDATES: &[&str] = &["libpulse-simple.so.0", "libpulse-simple.so"];
 
 const PA_STREAM_PLAYBACK: c_int = 1;
 const PA_SAMPLE_S16LE: c_int = 3;
-const MAX_QUEUED_LATENCY_USEC: u64 = 120_000;
-const LATENCY_FLUSH_COOLDOWN: Duration = Duration::from_millis(250);
+const PA_CHANNELS_MAX: usize = 32;
+
+const PA_CHANNEL_POSITION_INVALID: c_int = -1;
+const PA_CHANNEL_POSITION_MONO: c_int = 0;
+const PA_CHANNEL_POSITION_FRONT_LEFT: c_int = 1;
+const PA_CHANNEL_POSITION_FRONT_RIGHT: c_int = 2;
+const PA_CHANNEL_POSITION_FRONT_CENTER: c_int = 3;
+const PA_CHANNEL_POSITION_REAR_LEFT: c_int = 5;
+const PA_CHANNEL_POSITION_REAR_RIGHT: c_int = 6;
+const PA_CHANNEL_POSITION_LFE: c_int = 7;
+const PA_CHANNEL_POSITION_SIDE_LEFT: c_int = 10;
+const PA_CHANNEL_POSITION_SIDE_RIGHT: c_int = 11;
+
+const REOPEN_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
+const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(5);
+const PLAYBACK_SLICE_MS: usize = 10;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct PaSampleSpec {
     format: c_int,
     rate: u32,
@@ -22,6 +41,14 @@ struct PaSampleSpec {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct PaChannelMap {
+    channels: u8,
+    map: [c_int; PA_CHANNELS_MAX],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct PaBufferAttr {
     maxlength: u32,
     tlength: u32,
@@ -37,7 +64,7 @@ type FnPaSimpleNew = unsafe extern "C" fn(
     *const c_char,        // dev
     *const c_char,        // stream_name
     *const PaSampleSpec,  // ss
-    *const c_void,        // map
+    *const PaChannelMap,  // map
     *const PaBufferAttr,  // attr
     *mut c_int,           // error
 ) -> *mut c_void;
@@ -61,9 +88,11 @@ struct PulseSimpleApi {
     pa_simple_write: FnPaSimpleWrite,
     _pa_simple_drain: Option<FnPaSimpleDrain>,
     pa_simple_free: FnPaSimpleFree,
-    pa_simple_get_latency: Option<FnPaSimpleGetLatency>,
+    _pa_simple_get_latency: Option<FnPaSimpleGetLatency>,
     pa_simple_flush: Option<FnPaSimpleFlush>,
 }
+
+unsafe impl Send for PulseSimpleApi {}
 
 impl PulseSimpleApi {
     fn load() -> Result<Self, String> {
@@ -74,7 +103,7 @@ impl PulseSimpleApi {
                 pa_simple_write: lib.symbol("pa_simple_write")?,
                 _pa_simple_drain: lib.symbol("pa_simple_drain").ok(),
                 pa_simple_free: lib.symbol("pa_simple_free")?,
-                pa_simple_get_latency: lib.symbol("pa_simple_get_latency").ok(),
+                _pa_simple_get_latency: lib.symbol("pa_simple_get_latency").ok(),
                 pa_simple_flush: lib.symbol("pa_simple_flush").ok(),
                 _lib: lib,
             })
@@ -111,33 +140,79 @@ fn compute_buffer_attr(spec: &PaSampleSpec) -> PaBufferAttr {
     }
 }
 
-fn should_flush_excess_latency(
-    latency_usec: u64,
-    err: c_int,
-    now: Instant,
-    last_flush: &mut Option<Instant>,
-) -> bool {
-    if err != 0 || latency_usec == u64::MAX || latency_usec <= MAX_QUEUED_LATENCY_USEC {
-        return false;
+fn build_channel_map(channels: u8) -> Option<PaChannelMap> {
+    let mut map = [PA_CHANNEL_POSITION_INVALID; PA_CHANNELS_MAX];
+    match channels {
+        1 => {
+            map[0] = PA_CHANNEL_POSITION_MONO;
+        }
+        2 => {
+            map[0] = PA_CHANNEL_POSITION_FRONT_LEFT;
+            map[1] = PA_CHANNEL_POSITION_FRONT_RIGHT;
+        }
+        6 => {
+            // 5.1 WAVEEX / Moonlight decoded order: FL, FR, FC, LFE, RL, RR
+            map[0] = PA_CHANNEL_POSITION_FRONT_LEFT;
+            map[1] = PA_CHANNEL_POSITION_FRONT_RIGHT;
+            map[2] = PA_CHANNEL_POSITION_FRONT_CENTER;
+            map[3] = PA_CHANNEL_POSITION_LFE;
+            map[4] = PA_CHANNEL_POSITION_REAR_LEFT;
+            map[5] = PA_CHANNEL_POSITION_REAR_RIGHT;
+        }
+        8 => {
+            // 7.1 WAVEEX / Moonlight decoded order: FL, FR, FC, LFE, RL, RR, SL, SR
+            map[0] = PA_CHANNEL_POSITION_FRONT_LEFT;
+            map[1] = PA_CHANNEL_POSITION_FRONT_RIGHT;
+            map[2] = PA_CHANNEL_POSITION_FRONT_CENTER;
+            map[3] = PA_CHANNEL_POSITION_LFE;
+            map[4] = PA_CHANNEL_POSITION_REAR_LEFT;
+            map[5] = PA_CHANNEL_POSITION_REAR_RIGHT;
+            map[6] = PA_CHANNEL_POSITION_SIDE_LEFT;
+            map[7] = PA_CHANNEL_POSITION_SIDE_RIGHT;
+        }
+        _ => return None,
     }
-    if last_flush.map_or(false, |prev| {
-        now.saturating_duration_since(prev) < LATENCY_FLUSH_COOLDOWN
-    }) {
-        return false;
-    }
-    *last_flush = Some(now);
-    true
+    Some(PaChannelMap { channels, map })
 }
+
+fn next_reopen_backoff(current: Duration) -> Duration {
+    (current * 2).min(REOPEN_BACKOFF_MAX)
+}
+
+unsafe fn open_pa_stream(
+    api: &PulseSimpleApi,
+    app_name: &CString,
+    stream_name: &CString,
+    spec: &PaSampleSpec,
+    channel_map: Option<&PaChannelMap>,
+    attr: &PaBufferAttr,
+    err: &mut c_int,
+) -> *mut c_void {
+    *err = 0;
+    let map_ptr = channel_map.map_or(null(), |m| m as *const PaChannelMap);
+    (api.pa_simple_new)(
+        null(),
+        app_name.as_ptr(),
+        PA_STREAM_PLAYBACK,
+        null(),
+        stream_name.as_ptr(),
+        spec,
+        map_ptr,
+        attr,
+        err,
+    )
+}
+
+struct SendPtr(*mut c_void);
+unsafe impl Send for SendPtr {}
 
 pub struct PulseAudioSink {
-    api: PulseSimpleApi,
-    handle: *mut c_void,
+    ring: Arc<AudioPlayoutRing>,
     frames_played: Arc<AtomicU64>,
     muted: Arc<AtomicBool>,
-    last_latency_flush: Option<Instant>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
-
-unsafe impl Send for PulseAudioSink {}
 
 impl PulseAudioSink {
     pub fn open(
@@ -149,22 +224,23 @@ impl PulseAudioSink {
         let api = PulseSimpleApi::load()?;
         let app_name = CString::new("PiuLink").unwrap();
         let stream_name = CString::new("PiuLink Stream Audio").unwrap();
+        let rate = sample_rate.max(8000);
+        let ch = channels.clamp(1, 8);
         let spec = PaSampleSpec {
             format: PA_SAMPLE_S16LE,
-            rate: sample_rate.max(8000),
-            channels: channels.clamp(1, 8),
+            rate,
+            channels: ch,
         };
+        let channel_map = build_channel_map(ch);
         let attr = compute_buffer_attr(&spec);
         let mut err: c_int = 0;
         let handle = unsafe {
-            (api.pa_simple_new)(
-                null(),
-                app_name.as_ptr(),
-                PA_STREAM_PLAYBACK,
-                null(),
-                stream_name.as_ptr(),
+            open_pa_stream(
+                &api,
+                &app_name,
+                &stream_name,
                 &spec,
-                null(),
+                channel_map.as_ref(),
                 &attr,
                 &mut err,
             )
@@ -172,73 +248,140 @@ impl PulseAudioSink {
         if handle.is_null() {
             return Err(format!("pa_simple_new failed with error code {err}"));
         }
+
+        let ring = Arc::new(AudioPlayoutRing::with_profile(
+            rate,
+            rate,
+            usize::from(ch),
+            PlayoutProfile::LowLatencyWired,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_ring = Arc::clone(&ring);
+        let worker_muted = Arc::clone(&muted);
+        let worker_stop = Arc::clone(&stop);
+        let initial_handle = SendPtr(handle);
+        let slice_samples =
+            ((rate as usize * PLAYBACK_SLICE_MS) / 1000).max(1) * usize::from(ch);
+
+        let pa_free_on_spawn_err = api.pa_simple_free;
+        let worker = thread::Builder::new()
+            .name("piulink-pulse-playback".to_string())
+            .spawn(move || {
+                let initial_handle = initial_handle;
+                let mut handle = initial_handle.0;
+                let mut backoff = REOPEN_BACKOFF_INITIAL;
+                let mut next_retry = Instant::now();
+                let mut slice_buf = vec![0i16; slice_samples];
+
+                while !worker_stop.load(Ordering::Acquire) {
+                    if worker_muted.load(Ordering::Acquire) {
+                        worker_ring.reset_mute();
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+
+                    if handle.is_null() {
+                        let now = Instant::now();
+                        if now < next_retry {
+                            thread::sleep((next_retry - now).min(Duration::from_millis(25)));
+                            continue;
+                        }
+                        let mut open_err: c_int = 0;
+                        handle = unsafe {
+                            open_pa_stream(
+                                &api,
+                                &app_name,
+                                &stream_name,
+                                &spec,
+                                channel_map.as_ref(),
+                                &attr,
+                                &mut open_err,
+                            )
+                        };
+                        if handle.is_null() {
+                            backoff = next_reopen_backoff(backoff);
+                            next_retry = Instant::now() + backoff;
+                            continue;
+                        }
+                        backoff = REOPEN_BACKOFF_INITIAL;
+                    }
+
+                    if worker_ring.available_samples() < slice_samples && !worker_ring.is_primed() {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+
+                    worker_ring.pop_into(&mut slice_buf);
+                    let mut write_err: c_int = 0;
+                    let rc = unsafe {
+                        (api.pa_simple_write)(
+                            handle,
+                            slice_buf.as_ptr() as *const c_void,
+                            std::mem::size_of_val(slice_buf.as_slice()),
+                            &mut write_err,
+                        )
+                    };
+                    if rc < 0 {
+                        unsafe {
+                            (api.pa_simple_free)(handle);
+                        }
+                        handle = null_mut();
+                        backoff = REOPEN_BACKOFF_INITIAL;
+                        next_retry = Instant::now() + backoff;
+                    }
+                }
+
+                if !handle.is_null() {
+                    unsafe {
+                        if let Some(flush_fn) = api.pa_simple_flush {
+                            let mut flush_err: c_int = 0;
+                            let _ = flush_fn(handle, &mut flush_err);
+                        }
+                        (api.pa_simple_free)(handle);
+                    }
+                }
+            })
+            .map_err(|e| {
+                unsafe {
+                    pa_free_on_spawn_err(handle);
+                }
+                format!("failed to spawn pulse playback thread: {e}")
+            })?;
+
         Ok(Self {
-            api,
-            handle,
+            ring,
             frames_played,
             muted,
-            last_latency_flush: None,
+            stop,
+            worker: Some(worker),
         })
+    }
+
+    pub fn clear(&self) {
+        self.ring.clear();
     }
 }
 
 impl AudioSink for PulseAudioSink {
     fn play_sample(&mut self, pcm: &[i16]) {
-        if pcm.is_empty() || self.handle.is_null() {
+        if pcm.is_empty() {
             return;
         }
         if self.muted.load(Ordering::Acquire) {
+            self.ring.reset_mute();
             self.frames_played.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if let (Some(get_latency), Some(flush_fn)) =
-            (self.api.pa_simple_get_latency, self.api.pa_simple_flush)
-        {
-            let now = Instant::now();
-            if self.last_latency_flush.map_or(true, |prev| {
-                now.saturating_duration_since(prev) >= LATENCY_FLUSH_COOLDOWN
-            }) {
-                let mut lat_err: c_int = 0;
-                let latency = unsafe { get_latency(self.handle, &mut lat_err) };
-                if should_flush_excess_latency(
-                    latency,
-                    lat_err,
-                    now,
-                    &mut self.last_latency_flush,
-                ) {
-                    let mut flush_err: c_int = 0;
-                    unsafe {
-                        let _ = flush_fn(self.handle, &mut flush_err);
-                    }
-                }
-            }
-        }
-        let mut err: c_int = 0;
-        let rc = unsafe {
-            (self.api.pa_simple_write)(
-                self.handle,
-                pcm.as_ptr() as *const c_void,
-                std::mem::size_of_val(pcm),
-                &mut err,
-            )
-        };
-        if rc >= 0 {
-            self.frames_played.fetch_add(1, Ordering::Relaxed);
-        }
+        self.ring.push(pcm);
+        self.frames_played.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 impl Drop for PulseAudioSink {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            unsafe {
-                if let Some(flush_fn) = self.api.pa_simple_flush {
-                    let mut err: c_int = 0;
-                    let _ = flush_fn(self.handle, &mut err);
-                }
-                (self.api.pa_simple_free)(self.handle);
-            }
-            self.handle = null_mut();
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -299,30 +442,33 @@ mod tests {
     }
 
     #[test]
-    fn excess_latency_flush_policy_enforces_threshold_error_guard_and_cooldown() {
-        let t0 = Instant::now();
-        let mut last_flush = None;
+    fn pulse_channel_map_covers_surround_layouts() {
+        let m6 = build_channel_map(6).expect("5.1 channel map");
+        assert_eq!(m6.channels, 6);
+        assert_eq!(m6.map[2], PA_CHANNEL_POSITION_FRONT_CENTER);
+        assert_eq!(m6.map[3], PA_CHANNEL_POSITION_LFE);
 
-        // At or below 120ms, or error/sentinel return: never flushes.
-        assert!(!should_flush_excess_latency(120_000, 0, t0, &mut last_flush));
-        assert!(!should_flush_excess_latency(u64::MAX, 0, t0, &mut last_flush));
-        assert!(!should_flush_excess_latency(200_000, -1, t0, &mut last_flush));
-        assert!(last_flush.is_none());
+        let m8 = build_channel_map(8).expect("7.1 channel map");
+        assert_eq!(m8.channels, 8);
+        assert_eq!(m8.map[6], PA_CHANNEL_POSITION_SIDE_LEFT);
+        assert_eq!(m8.map[7], PA_CHANNEL_POSITION_SIDE_RIGHT);
 
-        // Above 120ms: flushes once and arms cooldown.
-        assert!(should_flush_excess_latency(120_001, 0, t0, &mut last_flush));
-        assert_eq!(last_flush, Some(t0));
-        assert!(!should_flush_excess_latency(
-            180_000,
-            0,
-            t0 + LATENCY_FLUSH_COOLDOWN - Duration::from_millis(1),
-            &mut last_flush,
-        ));
-        assert!(should_flush_excess_latency(
-            180_000,
-            0,
-            t0 + LATENCY_FLUSH_COOLDOWN,
-            &mut last_flush,
-        ));
+        assert!(build_channel_map(3).is_none());
+    }
+
+    #[test]
+    fn reopen_backoff_grows_from_250ms_to_5s() {
+        assert_eq!(
+            next_reopen_backoff(Duration::from_millis(250)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            next_reopen_backoff(Duration::from_secs(3)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_reopen_backoff(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
     }
 }

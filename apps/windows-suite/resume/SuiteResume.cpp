@@ -173,13 +173,13 @@ HRESULT DetectLocalHost() {
     bool ownershipKnown = false;
     bool ours = false;
     if (status == ERROR_SUCCESS) {
-        wchar_t path[32768]{};
-        DWORD bytes = sizeof(path);
-        status = RegGetValueW(service, nullptr, L"ImagePath", RRF_RT_REG_SZ, nullptr, path, &bytes);
+        std::vector<wchar_t> path(32768);
+        DWORD bytes = static_cast<DWORD>(path.size() * sizeof(wchar_t));
+        status = RegGetValueW(service, nullptr, L"ImagePath", RRF_RT_REG_SZ, nullptr, path.data(), &bytes);
         RegCloseKey(service);
         if (status == ERROR_SUCCESS) {
             ownershipKnown = true;
-            std::wstring image(path);
+            std::wstring image(path.data());
             if (image.size() >= 2 && image.front() == L'"' && image.back() == L'"')
                 image = image.substr(1, image.size() - 2);
             const auto tools = InstalledRoleFolder(roles[0]) + L"\\engine\\tools\\";
@@ -224,6 +224,7 @@ std::vector<DWORD> CollectSessionPids(const Role& role) {
     if (snapshot == INVALID_HANDLE_VALUE) return pids;
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
+    std::vector<wchar_t> path(32768);
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
         DWORD otherSession = 0;
         const bool legacyClient = &role == &roles[1] && _wcsicmp(entry.szExeFile, L"PiuLink.Client.exe") == 0;
@@ -231,10 +232,9 @@ std::vector<DWORD> CollectSessionPids(const Role& role) {
             !ProcessIdToSessionId(entry.th32ProcessID, &otherSession) || otherSession != session) continue;
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
         if (!process) continue;
-        wchar_t path[32768];
-        DWORD length = ARRAYSIZE(path);
+        DWORD length = static_cast<DWORD>(path.size());
         const auto installedPath = legacyClient ? InstalledRoleFolder(role) + L"\\PiuLink.Client.exe" : role.path;
-        if (QueryFullProcessImageNameW(process, 0, path, &length) && !_wcsicmp(installedPath.c_str(), path))
+        if (QueryFullProcessImageNameW(process, 0, path.data(), &length) && !_wcsicmp(installedPath.c_str(), path.data()))
             pids.push_back(entry.th32ProcessID);
         CloseHandle(process);
     }
@@ -295,15 +295,15 @@ std::vector<DWORD> CollectRoleCompanionPids(const Role& role) {
     if (snapshot == INVALID_HANDLE_VALUE) return pids;
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
+    std::vector<wchar_t> path(32768);
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
         if (!IsCompanionExecutable(role, entry.szExeFile)) continue;
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
         if (!process) continue;
-        wchar_t path[32768];
-        DWORD length = ARRAYSIZE(path);
-        if (QueryFullProcessImageNameW(process, 0, path, &length) &&
+        DWORD length = static_cast<DWORD>(path.size());
+        if (QueryFullProcessImageNameW(process, 0, path.data(), &length) &&
             length >= folderPrefix.size() &&
-            _wcsnicmp(path, folderPrefix.c_str(), folderPrefix.size()) == 0) {
+            _wcsnicmp(path.data(), folderPrefix.c_str(), folderPrefix.size()) == 0) {
             pids.push_back(entry.th32ProcessID);
         }
         CloseHandle(process);

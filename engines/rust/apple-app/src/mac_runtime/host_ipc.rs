@@ -213,13 +213,43 @@ impl MacRuntime {
     }
 }
 
+const MAX_DISK_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const KEEP_DISK_LOG_BYTES: u64 = MAX_DISK_LOG_BYTES / 2;
+
+fn truncate_disk_log_keep_tail(path: &std::path::Path) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else {
+        return;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return;
+    };
+    if len <= MAX_DISK_LOG_BYTES {
+        return;
+    }
+    let start = len.saturating_sub(KEEP_DISK_LOG_BYTES);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut tail = Vec::with_capacity((len - start) as usize);
+    if f.read_to_end(&mut tail).is_err() {
+        return;
+    }
+    // Start at the next newline boundary so we don't keep a partial line or split UTF-8.
+    let slice = match tail.iter().position(|&b| b == b'\n') {
+        Some(pos) if pos + 1 < tail.len() => &tail[pos + 1..],
+        _ => &tail[..],
+    };
+    let _ = fs::write(path, slice);
+}
+
 pub(super) fn append_disk_log(file_name: &str, line: &str) {
     let dir = home_dir().join("Library/Logs/PiuLink");
     let _ = fs::create_dir_all(&dir);
     let path = dir.join(file_name);
     if let Ok(meta) = fs::metadata(&path) {
-        if meta.len() > 2 * 1024 * 1024 {
-            let _ = fs::write(&path, "");
+        if meta.len() > MAX_DISK_LOG_BYTES {
+            truncate_disk_log_keep_tail(&path);
         }
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {

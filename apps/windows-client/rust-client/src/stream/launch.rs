@@ -6,6 +6,7 @@ use rand::{rngs::OsRng, RngCore};
 use roxmltree::{Document, Node};
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     net::{IpAddr, SocketAddr},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -47,7 +48,7 @@ pub(crate) struct NegotiatedLaunch<'a> {
     pub auto_bitrate: bool,
     pub auto_bitrate_preference: &'a str,
     #[serde(flatten)]
-    pub extras: &'a crate::profile_settings::StreamExtras,
+    pub extras: Cow<'a, crate::profile_settings::StreamExtras>,
     pub app_version: Option<String>,
     pub gfe_version: Option<String>,
     pub server_codec_modes: Option<u32>,
@@ -115,7 +116,21 @@ pub(super) fn negotiate<'a>(
     let resume = status.current == app_id;
     let verb = if resume { "resume" } else { "launch" };
     let mut result = if resume { "resume" } else { "gamesession" };
-    let hdr = if settings.enable_hdr {
+    let (effective_hdr, effective_yuv444, clamped_for_h264) = effective_hdr_and_yuv444(
+        &settings.video_codec,
+        settings.enable_hdr,
+        settings.extras.enable_yuv444,
+    );
+    if clamped_for_h264 {
+        crate::settings::record_event_detail(
+            "connect.host",
+            format!(
+                "codec {} does not support HDR/4:4:4; disabling incompatible flags (hdr: {} -> false, yuv444: {} -> false)",
+                settings.video_codec, settings.enable_hdr, settings.extras.enable_yuv444
+            ),
+        );
+    }
+    let hdr = if effective_hdr {
         "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0"
     } else {
         ""
@@ -196,15 +211,25 @@ pub(super) fn negotiate<'a>(
         fps: mode.fps,
         codec: &settings.video_codec,
         bitrate_kbps: startup_bitrate(settings, mode, peer.ip()),
-        bitrate_ceiling_kbps: settings.bitrate_kbps.max(120_000).min(150_000),
+        bitrate_ceiling_kbps: if settings.auto_bitrate {
+            settings.bitrate_kbps.max(120_000).min(150_000)
+        } else {
+            settings.bitrate_kbps
+        },
         audio_channels: channels,
         display_mode: &settings.display_mode,
         desktop_mouse_mode: settings.desktop_mouse_mode,
-        hdr: settings.enable_hdr,
+        hdr: effective_hdr,
         enable_vsync: settings.enable_vsync,
         auto_bitrate: settings.auto_bitrate,
         auto_bitrate_preference: &settings.auto_bitrate_preference,
-        extras: &settings.extras,
+        extras: if settings.extras.enable_yuv444 && !effective_yuv444 {
+            let mut clamped = settings.extras.clone();
+            clamped.enable_yuv444 = false;
+            Cow::Owned(clamped)
+        } else {
+            Cow::Borrowed(&settings.extras)
+        },
         app_version: status.app_version,
         gfe_version: status.gfe_version,
         server_codec_modes: status.codec_modes,
@@ -415,6 +440,23 @@ fn end_other_app(host: &PairedHost, cancel: &AtomicBool) -> Result<(), String> {
             return Ok(());
         }
         wait(cancel, Duration::from_millis(60))?;
+    }
+}
+
+fn is_h264_codec(codec: &str) -> bool {
+    let normalized = codec.trim().to_ascii_lowercase();
+    matches!(normalized.as_str(), "h.264" | "h264" | "avc")
+}
+
+fn effective_hdr_and_yuv444(
+    codec: &str,
+    enable_hdr: bool,
+    enable_yuv444: bool,
+) -> (bool, bool, bool) {
+    if is_h264_codec(codec) && (enable_hdr || enable_yuv444) {
+        (false, false, true)
+    } else {
+        (enable_hdr, enable_yuv444, false)
     }
 }
 
@@ -666,5 +708,37 @@ mod tests {
         let err = successful_xml(&resp_200_rejected).unwrap_err();
         assert!(err.contains("403"), "err={err}");
         assert!(err.contains("client certificate revoked"), "err={err}");
+    }
+
+    #[test]
+    fn h264_guards_hdr_and_yuv444_without_affecting_hevc_or_av1() {
+        assert_eq!(
+            effective_hdr_and_yuv444("H.264", true, true),
+            (false, false, true)
+        );
+        assert_eq!(
+            effective_hdr_and_yuv444("h264", true, false),
+            (false, false, true)
+        );
+        assert_eq!(
+            effective_hdr_and_yuv444("AVC", false, true),
+            (false, false, true)
+        );
+        assert_eq!(
+            effective_hdr_and_yuv444("H.264", false, false),
+            (false, false, false)
+        );
+        assert_eq!(
+            effective_hdr_and_yuv444("HEVC", true, true),
+            (true, true, false)
+        );
+        assert_eq!(
+            effective_hdr_and_yuv444("AV1", true, true),
+            (true, true, false)
+        );
+        assert_eq!(
+            effective_hdr_and_yuv444("auto", true, true),
+            (true, true, false)
+        );
     }
 }
