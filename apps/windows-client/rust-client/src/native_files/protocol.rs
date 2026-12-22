@@ -129,3 +129,42 @@ pub(super) fn require_token(wire: &[u8], authorized: &str) -> io::Result<()> {
         Err(io::ErrorKind::PermissionDenied.into())
     }
 }
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteRootEntry {
+    pub label: String,
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteDirectoryListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<RemoteFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RemoteRootsReply {
+    pub(super) roots: Vec<RemoteRootEntry>,
+}
+
+#[derive(Serialize)]
+pub(super) struct RemotePathRequest<'a> {
+    pub(super) path: &'a str,
+}

@@ -1,4 +1,4 @@
-use crate::{D3dPresenter, VideoColor};
+use crate::{D3dPresenter, GpuFrame, VideoColor};
 use std::{
     io,
     ptr::{null, null_mut},
@@ -43,6 +43,7 @@ impl FrameBytes for BytesSlice {
 #[derive(Clone)]
 struct PendingFrame {
     bytes: Arc<dyn FrameBytes>,
+    gpu: Option<GpuFrame>,
     source: (u32, u32),
     serial: u64,
 }
@@ -84,6 +85,31 @@ impl VideoSurfaceHandle {
         }
         state.pending = Some(PendingFrame {
             bytes,
+            gpu: None,
+            source,
+            serial,
+        });
+        state.request_seq = state.request_seq.wrapping_add(1);
+        self.shared.wake.notify_one();
+    }
+
+    pub fn submit_gpu_frame(
+        &self,
+        gpu: GpuFrame,
+        fallback_bytes: Arc<dyn FrameBytes>,
+        source: (u32, u32),
+        serial: u64,
+    ) {
+        if self.shared.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        if state.stopped {
+            return;
+        }
+        state.pending = Some(PendingFrame {
+            bytes: fallback_bytes,
+            gpu: Some(gpu),
             source,
             serial,
         });
@@ -117,7 +143,7 @@ pub struct VideoSurface {
     worker: Option<JoinHandle<()>>,
     viewport: RECT,
     visible: bool,
-    clip: Option<([i32; 2], [Option<[i32; 4]>; 3])>,
+    clip: Option<([i32; 2], [Option<[i32; 4]>; 4])>,
 }
 
 impl VideoSurface {
@@ -236,7 +262,7 @@ impl VideoSurface {
     pub fn prepare(
         &mut self,
         region: RECT,
-        overlays: [Option<RECT>; 3],
+        overlays: [Option<RECT>; 4],
         vsync: bool,
         monitor_changed: bool,
     ) -> io::Result<()> {
@@ -292,10 +318,11 @@ impl VideoSurface {
         region: RECT,
         vsync: bool,
     ) -> io::Result<()> {
-        self.prepare(region, [None; 3], vsync, false)?;
+        self.prepare(region, [None; 4], vsync, false)?;
         let size = dimensions(region)?;
         let frame = PendingFrame {
             bytes: Arc::new(BytesSlice(bytes.to_vec())),
+            gpu: None,
             source,
             serial: 0,
         };
@@ -342,7 +369,7 @@ impl VideoSurface {
     }
 
     /// Leave areas occupied by the parent's control and statistics overlays visible.
-    pub fn clip_overlays(&mut self, area: RECT, overlays: [Option<RECT>; 3]) -> io::Result<()> {
+    pub fn clip_overlays(&mut self, area: RECT, overlays: [Option<RECT>; 4]) -> io::Result<()> {
         let (width, height) = dimensions(area)?;
         let cuts = overlays.map(|overlay| {
             let mut clipped = RECT::default();
@@ -356,11 +383,11 @@ impl VideoSurface {
             })
         });
         let next = ([width as i32, height as i32], cuts);
-        if self.clip == Some(next) || (self.clip.is_none() && cuts == [None; 3]) {
+        if self.clip == Some(next) || (self.clip.is_none() && cuts == [None; 4]) {
             return Ok(());
         }
         unsafe {
-            if cuts == [None; 3] {
+            if cuts == [None; 4] {
                 if SetWindowRgn(self.window, null_mut(), 1) == 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -438,7 +465,22 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         if monitor_changed {
             let _ = presenter.configure_color_space();
         }
-        match presenter.present_with_vsync(frame.bytes.as_bytes(), frame.source, target_size, vsync)
+        let present_result = if let Some(gpu) = frame.gpu.as_ref() {
+            let gpu_res = presenter.present_gpu_with_vsync(gpu, target_size, vsync);
+            if gpu_res.is_ok() {
+                gpu_res
+            } else {
+                let bytes = frame.bytes.as_bytes();
+                if !bytes.is_empty() {
+                    presenter.present_with_vsync(bytes, frame.source, target_size, vsync)
+                } else {
+                    gpu_res
+                }
+            }
+        } else {
+            presenter.present_with_vsync(frame.bytes.as_bytes(), frame.source, target_size, vsync)
+        };
+        match present_result
         {
             Ok(blit_duration) => {
                 if let Some(cb) = on_presented {
@@ -575,6 +617,7 @@ mod tests {
                             right: 195,
                             bottom: 130,
                         }),
+                        None,
                     ],
                 )
                 .unwrap();
@@ -586,7 +629,7 @@ mod tests {
             assert_eq!(PtInRegion(shape, 130, 90), 0);
             assert_ne!(PtInRegion(shape, 70, 20), 0);
             DeleteObject(shape);
-            surface.clip_overlays(region, [None; 3]).unwrap();
+            surface.clip_overlays(region, [None; 4]).unwrap();
             assert!(surface.visible);
             surface.hide();
             assert!(!surface.visible);

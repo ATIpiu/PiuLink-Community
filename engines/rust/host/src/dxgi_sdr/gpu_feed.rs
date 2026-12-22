@@ -5,11 +5,11 @@ use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use windows::{
-    core::{Error, Interface, PCWSTR},
+    core::{Error, Interface, HRESULT, PCWSTR},
     Win32::{
         Foundation::{
-            DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, HANDLE, S_OK,
-            WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS,
+            ERROR_INVALID_PARAMETER, HANDLE, S_OK, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
@@ -88,34 +88,77 @@ impl Drop for Release<'_> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SlotAccess<T> {
+    Acquired(T),
+    Busy,
+    Abandoned,
+}
+
+impl<T> SlotAccess<T> {
+    #[cfg(test)]
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Acquired(value) => Some(value),
+            Self::Busy | Self::Abandoned => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AcquireOutcome {
+    Acquired,
+    Busy,
+    Abandoned,
+    Error,
+}
+
+fn classify_acquire_status(status: HRESULT) -> AcquireOutcome {
+    if status == S_OK {
+        AcquireOutcome::Acquired
+    } else if status.0 == WAIT_TIMEOUT.0 as i32 {
+        AcquireOutcome::Busy
+    } else if status.0 == WAIT_ABANDONED.0 as i32 {
+        AcquireOutcome::Abandoned
+    } else {
+        AcquireOutcome::Error
+    }
+}
+
 fn access<T>(
     mutex: &IDXGIKeyedMutex,
     wait_ms: u32,
     operation: impl FnOnce() -> Result<T>,
-) -> Result<Option<T>> {
+) -> Result<SlotAccess<T>> {
     // The generated Result<()> erases WAIT_TIMEOUT and WAIT_ABANDONED.
     let status = unsafe { (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, wait_ms) };
-    if status.0 == WAIT_TIMEOUT.0 as i32 {
-        return Ok(None);
-    }
-    if status.0 == WAIT_ABANDONED.0 as i32 {
-        bail!("shared capture texture was abandoned");
-    }
-    if status != S_OK {
-        return Err(Error::from_hresult(status)).context("acquiring shared capture texture");
+    match classify_acquire_status(status) {
+        AcquireOutcome::Busy => return Ok(SlotAccess::Busy),
+        AcquireOutcome::Abandoned => {
+            // WAIT_ABANDONED still grants ownership of the keyed mutex. Release it
+            // immediately so the slot recovers without tearing down the publisher
+            // or sibling readers.
+            let _ = Release(Some(mutex)).finish();
+            return Ok(SlotAccess::Abandoned);
+        }
+        AcquireOutcome::Error => {
+            return Err(Error::from_hresult(status)).context("acquiring shared capture texture");
+        }
+        AcquireOutcome::Acquired => {}
     }
     let guard = Release(Some(mutex));
     let result = operation();
     let released = guard.finish().context("releasing shared capture texture");
     let value = result?;
     released?;
-    Ok(Some(value))
+    Ok(SlotAccess::Acquired(value))
 }
 
 pub(crate) struct Published {
     metadata: OwnedHandle,
     latest: Latest,
     ready: OwnedHandle,
+    notifier: ReaderNotifier,
     slots: [Slot; SLOT_COUNT],
     next: usize,
     generation: u64,
@@ -123,14 +166,39 @@ pub(crate) struct Published {
     desc: D3D11_TEXTURE2D_DESC,
 }
 
+impl Drop for Published {
+    fn drop(&mut self) {
+        self.notifier.close_all(&self.latest);
+    }
+}
+
 const SLOT_COUNT: usize = 3;
 pub(crate) const HANDLE_COUNT: usize = SLOT_COUNT + 2;
 const MAX_READERS: usize = 16;
 
+const STATE_FREE: u64 = 0;
+const STATE_CLAIMING: u64 = 1;
+const STATE_ACTIVE: u64 = 2;
+const STATE_CLOSING: u64 = 3;
+
+fn pack_reader_meta(state: u64, pid: u32) -> u64 {
+    (state << 32) | u64::from(pid)
+}
+
+fn unpack_reader_meta(meta: u64) -> (u64, u32) {
+    (meta >> 32, meta as u32)
+}
+
+#[repr(C)]
+struct ReaderSlot {
+    meta: AtomicU64,
+    event_handle: AtomicUsize,
+}
+
 #[repr(C)]
 struct SharedMetadata {
     token: AtomicU64,
-    reader_events: [AtomicUsize; MAX_READERS],
+    reader_slots: [ReaderSlot; MAX_READERS],
 }
 
 struct Latest(MEMORY_MAPPED_VIEW_ADDRESS);
@@ -156,8 +224,8 @@ impl Latest {
         &self.metadata().token
     }
 
-    fn reader_events(&self) -> &[AtomicUsize; MAX_READERS] {
-        &self.metadata().reader_events
+    fn reader_slots(&self) -> &[ReaderSlot; MAX_READERS] {
+        &self.metadata().reader_slots
     }
 }
 
@@ -229,6 +297,7 @@ impl Published {
             metadata,
             latest,
             ready,
+            notifier: ReaderNotifier::new(),
             slots: [
                 Slot::new(&device, &desc)?,
                 Slot::new(&device, &desc)?,
@@ -267,7 +336,7 @@ impl Published {
         for offset in 0..SLOT_COUNT {
             let index = (self.next + offset) % SLOT_COUNT;
             let slot = &self.slots[index];
-            let copied = access(&slot.mutex, 0, || {
+            let outcome = access(&slot.mutex, 0, || {
                 unsafe {
                     self.context.CopySubresourceRegion(
                         &slot.texture, 0, 0, 0, 0, source, subresource, None,
@@ -278,11 +347,17 @@ impl Published {
                 self.latest.token().store((generation << 2) | index as u64, Ordering::Release);
                 Ok(())
             })?;
-            if copied.is_some() {
-                self.generation = generation;
-                self.next = (index + 1) % SLOT_COUNT;
-                notify_readers(&self.ready, &self.latest);
-                return Ok(true);
+            match outcome {
+                SlotAccess::Acquired(()) => {
+                    self.generation = generation;
+                    self.next = (index + 1) % SLOT_COUNT;
+                    self.notifier.notify(&self.ready, &self.latest);
+                    return Ok(true);
+                }
+                SlotAccess::Busy => {}
+                SlotAccess::Abandoned => {
+                    eprintln!("Shared capture slot {index} was abandoned by a reader; skipping");
+                }
             }
         }
         Ok(false)
@@ -299,12 +374,113 @@ pub(crate) struct Reader {
     mutexes: Vec<IDXGIKeyedMutex>,
 }
 
-fn notify_readers(ready: &OwnedHandle, latest: &Latest) {
-    unsafe { SetEvent(ready.as_raw_handle()) };
-    for slot in latest.reader_events() {
-        let handle = slot.load(Ordering::Acquire);
+fn is_reader_alive(cached: &mut Option<(u32, OwnedHandle)>, pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if cached
+        .as_ref()
+        .is_none_or(|(cached_pid, _)| *cached_pid != pid)
+    {
+        *cached = None;
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(handle) => {
+                *cached = Some((pid, unsafe { OwnedHandle::from_raw_handle(handle.0) }));
+            }
+            Err(err) => {
+                // ERROR_INVALID_PARAMETER means the PID does not exist anymore.
+                // On any other error (e.g. access denied), avoid falsely reaping a live reader.
+                return err.code() != HRESULT::from_win32(ERROR_INVALID_PARAMETER.0);
+            }
+        }
+    }
+    if let Some((_, handle)) = cached.as_ref() {
+        matches!(
+            unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) },
+            WAIT_TIMEOUT
+        )
+    } else {
+        true
+    }
+}
+
+struct ReaderNotifier {
+    procs: [Option<(u32, OwnedHandle)>; MAX_READERS],
+}
+
+impl ReaderNotifier {
+    fn new() -> Self {
+        Self {
+            procs: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn reap_slot(&mut self, idx: usize, slot: &ReaderSlot) {
+        let handle = slot.event_handle.swap(0, Ordering::AcqRel);
         if handle != 0 {
-            unsafe { SetEvent(handle as _) };
+            unsafe {
+                let _ = CloseHandle(HANDLE(handle as _));
+            }
+        }
+        self.procs[idx] = None;
+        slot.meta.store(STATE_FREE, Ordering::Release);
+    }
+
+    fn notify(&mut self, ready: &OwnedHandle, latest: &Latest) {
+        unsafe { SetEvent(ready.as_raw_handle()) };
+        for (idx, slot) in latest.reader_slots().iter().enumerate() {
+            let meta = slot.meta.load(Ordering::Acquire);
+            let (state, pid) = unpack_reader_meta(meta);
+            match state {
+                STATE_FREE => {
+                    self.procs[idx] = None;
+                }
+                STATE_CLOSING => {
+                    self.reap_slot(idx, slot);
+                }
+                STATE_ACTIVE => {
+                    if !is_reader_alive(&mut self.procs[idx], pid) {
+                        self.reap_slot(idx, slot);
+                        continue;
+                    }
+                    let handle = slot.event_handle.load(Ordering::Acquire);
+                    if handle != 0 {
+                        unsafe { SetEvent(handle as _) };
+                    }
+                }
+                STATE_CLAIMING => {
+                    if !is_reader_alive(&mut self.procs[idx], pid) {
+                        let handle = slot.event_handle.swap(0, Ordering::AcqRel);
+                        if handle != 0 {
+                            unsafe {
+                                let _ = CloseHandle(HANDLE(handle as _));
+                            }
+                        }
+                        self.procs[idx] = None;
+                        let _ = slot.meta.compare_exchange(
+                            meta,
+                            STATE_FREE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
+                _ => {
+                    self.reap_slot(idx, slot);
+                }
+            }
+        }
+    }
+
+    fn close_all(&mut self, latest: &Latest) {
+        for (idx, slot) in latest.reader_slots().iter().enumerate() {
+            let meta = slot.meta.load(Ordering::Acquire);
+            let (state, _) = unpack_reader_meta(meta);
+            if state != STATE_FREE {
+                self.reap_slot(idx, slot);
+            } else {
+                self.procs[idx] = None;
+            }
         }
     }
 }
@@ -347,30 +523,46 @@ fn register_reader_event(
     }
     .context("registering shared capture reader event")?;
     let remote_raw = remote.0 as usize;
-    for (idx, slot) in latest.reader_events().iter().enumerate() {
+    let pid = std::process::id();
+    for (idx, slot) in latest.reader_slots().iter().enumerate() {
         if slot
-            .compare_exchange(0, remote_raw, Ordering::AcqRel, Ordering::Acquire)
+            .meta
+            .compare_exchange(
+                STATE_FREE,
+                pack_reader_meta(STATE_CLAIMING, pid),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
+            slot.event_handle.store(remote_raw, Ordering::Relaxed);
+            slot.meta
+                .store(pack_reader_meta(STATE_ACTIVE, pid), Ordering::Release);
             return Ok((event, Some(idx)));
         }
     }
+    // Never published to SharedMetadata, so no publisher thread can see this handle.
     close_remote_handle(publisher, remote_raw);
     Ok((duplicate_handle(publisher, fallback_event)?, None))
 }
 
-fn unregister_reader_event(publisher: &OwnedHandle, latest: &Latest, slot: Option<usize>) {
+fn unregister_reader_event(latest: &Latest, slot: Option<usize>) {
     if let Some(idx) = slot {
-        let remote = latest.reader_events()[idx].swap(0, Ordering::AcqRel);
-        if remote != 0 {
-            close_remote_handle(publisher, remote);
-        }
+        let pid = std::process::id();
+        // Mark the slot as closing so only the publisher closes its own handle
+        // sequentially in ReaderNotifier::notify, avoiding concurrent SetEvent races.
+        let _ = latest.reader_slots()[idx].meta.compare_exchange(
+            pack_reader_meta(STATE_ACTIVE, pid),
+            pack_reader_meta(STATE_CLOSING, pid),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        unregister_reader_event(&self.publisher, &self.latest, self.reader_slot);
+        unregister_reader_event(&self.latest, self.reader_slot);
     }
 }
 
@@ -483,15 +675,22 @@ impl Reader {
     ) -> Result<Option<T>> {
         let slot = (token & 3) as usize;
         let mutex = self.mutexes.get(slot).context("invalid latest capture slot")?;
-        let result = access(mutex, wait_ms, || {
+        let outcome = access(mutex, wait_ms, || {
             self.ensure_publisher()?;
             if self.latest.token().load(Ordering::Acquire) != token {
                 return Ok(None);
             }
             read(slot).map(Some)
         })?;
-        let result = result.flatten();
-        // A busy or superseded slot can be retried without consuming its token.
+        let result = match outcome {
+            SlotAccess::Acquired(value) => value,
+            SlotAccess::Busy => None,
+            SlotAccess::Abandoned => {
+                self.ensure_publisher()?;
+                None
+            }
+        };
+        // A busy, abandoned, or superseded slot can be retried without consuming its token.
         if result.is_some() {
             self.last_read.set(token);
         }
@@ -628,10 +827,14 @@ mod tests {
                     paint(34);
                     assert!(!publisher.publish(&source, 0)?);
                     Ok(())
-                })?.context("last slot not locked")
-            })?.context("second slot not locked")
+                })?
+                .into_option()
+                .context("last slot not locked")
+            })?
+            .into_option()
+            .context("second slot not locked")
         })?;
-        assert_eq!(held, Some(()));
+        assert_eq!(held, SlotAccess::Acquired(()));
         paint(35);
         assert!(publisher.publish(&source, 0)?);
         let latest_slot = (fast.latest.token().load(Ordering::Acquire) & 3) as usize;
@@ -641,6 +844,7 @@ mod tests {
                 .is_none());
             Ok(())
         })?
+        .into_option()
         .context("latest slot not locked")?;
         assert_eq!(fast.read(100, |slot| sample(&fast.textures()[slot]))?, Some(35));
 
@@ -687,6 +891,7 @@ mod tests {
     #[test]
     fn multi_reader_wakeup_signals_every_registered_reader() -> Result<()> {
         let (_metadata, ready, latest, publisher) = test_notifier_pair()?;
+        let mut notifier = ReaderNotifier::new();
         let (event1, slot1) =
             register_reader_event(&publisher, &latest, ready.as_raw_handle() as usize)?;
         let (event2, slot2) =
@@ -701,7 +906,7 @@ mod tests {
         let t2 = std::thread::spawn(move || unsafe { WaitForSingleObject(HANDLE(raw2 as _), 2_000) });
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        notify_readers(&ready, &latest);
+        notifier.notify(&ready, &latest);
 
         assert_eq!(t1.join().unwrap(), WAIT_OBJECT_0);
         assert_eq!(t2.join().unwrap(), WAIT_OBJECT_0);
@@ -716,14 +921,16 @@ mod tests {
             WAIT_TIMEOUT
         );
 
-        unregister_reader_event(&publisher, &latest, slot1);
-        unregister_reader_event(&publisher, &latest, slot2);
+        unregister_reader_event(&latest, slot1);
+        unregister_reader_event(&latest, slot2);
+        notifier.notify(&ready, &latest);
         Ok(())
     }
 
     #[test]
     fn unregister_reader_frees_slot_for_new_reader() -> Result<()> {
         let (_metadata, ready, latest, publisher) = test_notifier_pair()?;
+        let mut notifier = ReaderNotifier::new();
         let mut readers = Vec::new();
         for _ in 0..MAX_READERS {
             let (event, slot) =
@@ -736,17 +943,58 @@ mod tests {
             register_reader_event(&publisher, &latest, ready.as_raw_handle() as usize)?;
         assert!(fallback_slot.is_none());
 
-        // Freeing one slot allows a subsequent reader to register its own slot.
+        // Freeing one slot and letting the publisher reap it allows a new reader to reuse it.
         let (_ev, freed_slot) = readers.pop().unwrap();
-        unregister_reader_event(&publisher, &latest, freed_slot);
+        unregister_reader_event(&latest, freed_slot);
+        notifier.notify(&ready, &latest);
         let (_reused_event, reused_slot) =
             register_reader_event(&publisher, &latest, ready.as_raw_handle() as usize)?;
         assert_eq!(reused_slot, freed_slot);
 
-        unregister_reader_event(&publisher, &latest, reused_slot);
+        unregister_reader_event(&latest, reused_slot);
         for (_ev, slot) in readers {
-            unregister_reader_event(&publisher, &latest, slot);
+            unregister_reader_event(&latest, slot);
         }
+        notifier.notify(&ready, &latest);
         Ok(())
+    }
+
+    #[test]
+    fn dead_reader_slot_is_reaped_on_notify() -> Result<()> {
+        let (_metadata, ready, latest, _publisher) = test_notifier_pair()?;
+        let mut notifier = ReaderNotifier::new();
+        let leaked_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!leaked_event.is_null());
+        // Simulate a reader process that crashed without unregistering (nonexistent PID).
+        let dead_pid = u32::MAX - 3;
+        latest.reader_slots()[0]
+            .event_handle
+            .store(leaked_event as usize, Ordering::Relaxed);
+        latest.reader_slots()[0]
+            .meta
+            .store(pack_reader_meta(STATE_ACTIVE, dead_pid), Ordering::Release);
+
+        notifier.notify(&ready, &latest);
+
+        assert_eq!(latest.reader_slots()[0].meta.load(Ordering::Acquire), STATE_FREE);
+        assert_eq!(latest.reader_slots()[0].event_handle.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn classify_acquire_status_distinguishes_abandoned_from_errors() {
+        assert_eq!(classify_acquire_status(S_OK), AcquireOutcome::Acquired);
+        assert_eq!(
+            classify_acquire_status(HRESULT(WAIT_TIMEOUT.0 as i32)),
+            AcquireOutcome::Busy
+        );
+        assert_eq!(
+            classify_acquire_status(HRESULT(WAIT_ABANDONED.0 as i32)),
+            AcquireOutcome::Abandoned
+        );
+        assert_eq!(
+            classify_acquire_status(HRESULT(0x887A_0005u32 as i32)),
+            AcquireOutcome::Error
+        );
     }
 }

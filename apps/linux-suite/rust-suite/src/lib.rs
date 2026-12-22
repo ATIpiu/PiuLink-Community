@@ -7,7 +7,9 @@ pub mod spec;
 use std::path::PathBuf;
 
 use crate::deb::{package_deb, PackageDebOptions};
-use crate::doctor::{collect_doctor_report, format_doctor_human, DoctorOptions};
+use crate::doctor::{
+    collect_doctor_report, doctor_exit_result, format_doctor_human, DoctorOptions,
+};
 use crate::lifecycle::{
     install_user, setup_suite, uninstall_user, InstallUserOptions, SetupOptions,
     UninstallUserOptions,
@@ -34,6 +36,9 @@ pub fn usage() -> &'static str {
        --home <DIR>          Override user home directory\n\
        --version <VER>       Override package version (default: apps/linux-suite/VERSION)\n\
        --arch <amd64|arm64>  Target Debian architecture (default: amd64)\n\
+       --min-glibc <VER>     Minimum libc6 version constraint for package-deb (e.g. 2.31)\n\
+       --max-glibc <VER>     Fail package-deb if effective libc6 requirement exceeds VER (e.g. 2.35)\n\
+       --strict              Exit non-zero in doctor/status unless both client and host are READY\n\
        --json                Emit structured JSON output\n"
 }
 
@@ -69,6 +74,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--json" => opts.json = true,
+                    "--strict" => opts.strict = true,
                     "--bin-dir" => opts.bin_dir = Some(PathBuf::from(next_value(rest, &mut i, "--bin-dir")?)),
                     "--home" => opts.home_dir = Some(PathBuf::from(next_value(rest, &mut i, "--home")?)),
                     "-h" | "--help" => {
@@ -87,7 +93,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             } else {
                 print!("{}", format_doctor_human(&report));
             }
-            Ok(())
+            doctor_exit_result(&report, opts.strict)
         }
         "setup" => {
             let mut mode = HostMode::Desktop;
@@ -278,6 +284,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let mut readme_path: Option<PathBuf> = None;
             let mut skip_elf_check = false;
             let mut pure_rust_ar = false;
+            let mut min_glibc: Option<String> = None;
+            let mut max_glibc: Option<String> = None;
             let mut json = false;
 
             let mut i = 0;
@@ -292,6 +300,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     "--readme" => readme_path = Some(PathBuf::from(next_value(rest, &mut i, "--readme")?)),
                     "--skip-elf-check" => skip_elf_check = true,
                     "--pure-rust-ar" => pure_rust_ar = true,
+                    "--min-glibc" => min_glibc = Some(next_value(rest, &mut i, "--min-glibc")?),
+                    "--max-glibc" => max_glibc = Some(next_value(rest, &mut i, "--max-glibc")?),
                     "--json" => json = true,
                     "-h" | "--help" => {
                         println!("{}", usage());
@@ -320,6 +330,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 readme_path,
                 skip_elf_check,
                 pure_rust_ar,
+                min_glibc,
+                max_glibc,
                 json,
             };
             let result = package_deb(&opts)?;

@@ -3853,17 +3853,29 @@ name = "moonlight-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "getifs",
  "jni",
  "libc",
  "piulink-client-app",
  "piulink-client-core",
  "piulink-client-engine",
+ "piulink-matte-ui",
  "piulink-tunnel",
  "piulink-wire",
+ "rand 0.8.8",
+ "roxmltree",
+ "russh",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2 0.6.5",
+ "tokio",
+ "ureq",
+ "uuid",
+ "x509-parser 0.18.1",
  "zeroize",
 ]
 
@@ -4740,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-apple-app"
-version = "0.1.0"
+version = "0.7.1"
 dependencies = [
  "cc",
  "piulink-client-core",
@@ -4832,7 +4844,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-linux-client"
-version = "0.2.3"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4859,7 +4871,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-linux-host"
-version = "0.1.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4885,6 +4897,7 @@ name = "piulink-linux-player"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "piulink-client-app",
  "piulink-client-engine",
  "serde",
  "serde_json",
@@ -4993,6 +5006,7 @@ dependencies = [
  "quinn",
  "rand 0.8.8",
  "rcgen 0.14.12",
+ "ring",
  "rsa 0.9.10",
  "rustls",
  "rustls-pemfile",
@@ -5035,7 +5049,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-windows-client"
-version = "0.1.0"
+version = "0.7.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -5084,7 +5098,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-windows-host"
-version = "0.2.318"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5106,6 +5120,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "cbc 0.1.2",
  "opus-decoder",
+ "piulink-client-app",
  "rusty_enet",
  "serde",
  "serde_json",

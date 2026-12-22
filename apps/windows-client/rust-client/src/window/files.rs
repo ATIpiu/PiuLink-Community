@@ -231,12 +231,13 @@ impl Window {
                     }))
                 }
             })();
-            let result =
-                if cancel.load(Ordering::Relaxed) && !matches!(&result, Ok(FileOutcome::Sent)) {
-                    Ok(FileOutcome::Cancelled)
-                } else {
-                    result
-                };
+            let result = if cancel.load(Ordering::Relaxed)
+                && matches!(&result, Err(err) if err == "文件传输已取消。")
+            {
+                Ok(FileOutcome::Cancelled)
+            } else {
+                result
+            };
             post(WorkerMessage::FileFinished(result));
         });
     }
@@ -458,7 +459,10 @@ mod tests {
             assert_eq!(options & folder_options, folder_options);
             let item: IShellItem =
                 SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None).unwrap();
-            assert_eq!(shell_item_path(&item).unwrap(), folder);
+            assert_eq!(
+                std::fs::canonicalize(shell_item_path(&item).unwrap()).unwrap(),
+                std::fs::canonicalize(&folder).unwrap(),
+            );
         }
     }
 

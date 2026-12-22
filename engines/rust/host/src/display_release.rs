@@ -57,7 +57,10 @@ impl DisplayRelease {
             .map(Duration::from_millis)
             .unwrap_or_else(|| Self::default().delay);
         let on_disconnect = on_disconnect.is_some_and(|value| {
-            matches!(value, "true" | "yes" | "enable" | "enabled" | "on") || value.contains('1')
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "enable" | "enabled" | "on"
+            )
         });
         Self {
             delay,
@@ -67,5 +70,26 @@ impl DisplayRelease {
 
     pub fn wait_for_application(self, application_running: bool) -> bool {
         application_running && !self.on_disconnect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DisplayRelease;
+
+    #[test]
+    fn on_disconnect_parses_strict_boolean_tokens() {
+        for truthy in ["1", " 1 ", "true", "TRUE", "yes", "enable", "enabled", "on"] {
+            assert!(
+                !DisplayRelease::read(None, Some(truthy)).wait_for_application(true),
+                "expected {truthy:?} to be truthy"
+            );
+        }
+        for falsy in ["0", "01", "10", "21", "false", "no", "off", ""] {
+            assert!(
+                DisplayRelease::read(None, Some(falsy)).wait_for_application(true),
+                "expected {falsy:?} to be falsy"
+            );
+        }
     }
 }

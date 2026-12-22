@@ -14,21 +14,57 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "ATIpiu/PiuLink-Community"
 VERSION = r"(?P<v>\d+\.\d+\.\d+)"
 FORMATS = {
-    "win-suite": rf"PiuLink-Windows-{VERSION}-win-x64\.exe",
-    "android-client": rf"PiuLink-Android-{VERSION}-nonRoot-universal-release\.apk",
-    "android-arm64": rf"PiuLink-Android-{VERSION}-nonRoot-arm64-v8a-release\.apk",
-    "harmony-client": rf"PiuLink-HarmonyOS-{VERSION}-unsigned\.hap",
-    "ios-client": rf"PiuLink-iOS-{VERSION}-arm64-unsigned\.ipa",
-    "mac-universal": rf"PiuLink-Mac-{VERSION}-universal-unsigned\.zip",
-    "linux-universal": rf"PiuLink-Client-{VERSION}-linux-universal\.tar\.gz",
-    "linux-suite": rf"piulink-suite_{VERSION}(?:-1)?_amd64\.deb",
-    "linux-host": rf"piulink-host_{VERSION}-1_amd64\.deb",
-    "linux-host-portable": rf"PiuLink-Host-{VERSION}-ubuntu26\.04-x64\.tar\.gz",
+    "win-suite": (
+        rf"PiuLink-v{VERSION}-win-x64\.exe",
+        rf"PiuLink-Windows-{VERSION}-win-x64\.exe",
+    ),
+    "android-client": (
+        rf"PiuLink-v{VERSION}-android-universal\.apk",
+        rf"PiuLink-Android-{VERSION}-nonRoot-universal-release\.apk",
+    ),
+    "android-arm64": (
+        rf"PiuLink-v{VERSION}-android-arm64-v8a\.apk",
+        rf"PiuLink-Android-{VERSION}-nonRoot-arm64-v8a-release\.apk",
+    ),
+    "harmony-client": (
+        rf"PiuLink-v{VERSION}-harmonyos-unsigned\.hap",
+        rf"PiuLink-HarmonyOS-{VERSION}-unsigned\.hap",
+    ),
+    "ios-client": (
+        rf"PiuLink-v{VERSION}-ios-arm64-unsigned\.ipa",
+        rf"PiuLink-iOS-{VERSION}-arm64-unsigned\.ipa",
+    ),
+    "mac-universal": (
+        rf"PiuLink-v{VERSION}-macos-universal-unsigned\.zip",
+        rf"PiuLink-Mac-{VERSION}-universal-unsigned\.zip",
+    ),
+    "linux-universal": (rf"PiuLink-Client-{VERSION}-linux-universal\.tar\.gz",),
+    "linux-suite": (
+        rf"PiuLink-v{VERSION}-linux-amd64\.deb",
+        rf"piulink-suite_{VERSION}(?:-1)?_amd64\.deb",
+    ),
+    "linux-host": (rf"piulink-host_{VERSION}-1_amd64\.deb",),
+    "linux-host-portable": (rf"PiuLink-Host-{VERSION}-ubuntu26\.04-x64\.tar\.gz",),
+    "win-assist": (
+        rf"PiuLink-v{VERSION}-assist-win-x64\.exe",
+        rf"PiuLink-RemoteAssist-{VERSION}-win-x64\.exe",
+    ),
+    "mac-assist": (
+        rf"PiuLink-v{VERSION}-assist-macos-universal\.zip",
+        rf"PiuLink-RemoteAssist-{VERSION}-macos-universal\.zip",
+    ),
+    "linux-assist": (
+        rf"PiuLink-v{VERSION}-assist-linux-x64\.tar\.gz",
+        rf"PiuLink-RemoteAssist-{VERSION}-linux-x64\.tar\.gz",
+    ),
 }
 for arch, deb in [("arm64", "arm64"), ("x64", "amd64")]:
-    FORMATS["mac-" + arch] = rf"PiuLink-Mac-{VERSION}-osx-{arch}-unsigned\.zip"
-    FORMATS["linux-" + arch] = rf"piulink-client_{VERSION}-1_{deb}\.deb"
-    FORMATS["linux-" + arch + "-portable"] = rf"PiuLink-Client-{VERSION}-linux-{arch}\.tar\.gz"
+    FORMATS["mac-" + arch] = (
+        rf"PiuLink-v{VERSION}-macos-{arch}-unsigned\.zip",
+        rf"PiuLink-Mac-{VERSION}-osx-{arch}-unsigned\.zip",
+    )
+    FORMATS["linux-" + arch] = (rf"piulink-client_{VERSION}-1_{deb}\.deb",)
+    FORMATS["linux-" + arch + "-portable"] = (rf"PiuLink-Client-{VERSION}-linux-{arch}\.tar\.gz",)
 
 
 def harmony_compatible_map(record, maps):
@@ -68,11 +104,43 @@ def find_verified_local_asset(name: str, expected_digest: str, expected_size: in
     return None
 
 
-def main(tags: list[str], local_dirs: list[Path] | None = None):
+def resolve_signing_key(explicit_path: str | None) -> tuple[str, dict[str, str]] | None:
+    if explicit_path:
+        path = Path(explicit_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Signing key file not found: {path}")
+        return str(path), os.environ.copy()
+    if os.environ.get("PIULINK_UPDATE_SIGNING_KEY", "").strip():
+        return "-", os.environ.copy()
+    env_file = os.environ.get("PIULINK_UPDATE_SIGNING_KEY_FILE", "").strip()
+    if env_file:
+        path = Path(env_file).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"PIULINK_UPDATE_SIGNING_KEY_FILE not found: {path}")
+        return str(path), os.environ.copy()
+    default_key = Path.home() / ".piulink-keys" / "update-signing-ed25519.pkcs8.b64"
+    if default_key.is_file():
+        return str(default_key), os.environ.copy()
+    return None
+
+
+def main(
+    tags: list[str],
+    local_dirs: list[Path] | None = None,
+    signing_key: str | None = None,
+    require_signature: bool = False,
+):
     local_dirs = [d.resolve() for d in (local_dirs or [])]
     for tag in tags:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,150}", tag):
             raise ValueError(f"Invalid release tag: {tag}")
+
+    resolved_key = resolve_signing_key(signing_key)
+    if require_signature and resolved_key is None:
+        raise RuntimeError(
+            "No update signing key available. Provide --signing-key, PIULINK_UPDATE_SIGNING_KEY, "
+            "or place the key at ~/.piulink-keys/update-signing-ed25519.pkcs8.b64."
+        )
 
     dist = ROOT / "updates"
     catalog = dist / "channels.json"
@@ -109,13 +177,17 @@ def main(tags: list[str], local_dirs: list[Path] | None = None):
                 raise ValueError(f"Publish the release before indexing: {tag}")
             for asset in release["assets"]:
                 name = asset["name"]
-                for channel, pattern in FORMATS.items():
-                    match = re.fullmatch(pattern, name)
+                for channel, patterns in FORMATS.items():
+                    match = next((m for p in patterns if (m := re.fullmatch(p, name))), None)
                     if not match:
                         continue
                     version = match["v"]
                     old = channels.get(channel)
-                    if old and tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split("."))):
+                    if (
+                        old
+                        and old.get("mapSha256")
+                        and tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split(".")))
+                    ):
                         break
                     if not 0 < asset["size"] <= 1 << 30:
                         raise ValueError("Unexpected asset size")
@@ -141,9 +213,24 @@ def main(tags: list[str], local_dirs: list[Path] | None = None):
                             channels[legacy] = record
                     break
     # Keep previous maps available to downloads that are already in progress.
+    # Always write LF line endings so Ed25519 signatures match GitHub raw bytes across OSes.
     new = catalog.with_suffix(".tmp")
-    new.write_text(json.dumps(channels, indent=2) + "\n", "utf-8")
+    new.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8", newline="\n")
     new.replace(catalog)
+
+    sig_path = dist / "channels.json.sig"
+    if resolved_key is not None:
+        key_arg, env = resolved_key
+        subprocess.run([str(builder), "sign", str(catalog), key_arg, str(sig_path)], check=True, env=env)
+        subprocess.run([str(builder), "verify", str(catalog), str(sig_path)], check=True)
+        print(f"Signed and verified {sig_path}")
+    else:
+        print(
+            "WARNING: updates/channels.json was updated WITHOUT refreshing updates/channels.json.sig "
+            "(no Ed25519 signing key configured). Run `piulink-update-map sign updates/channels.json <key>` "
+            "before publishing so new clients accept the catalog.",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":
@@ -156,5 +243,15 @@ if __name__ == "__main__":
         default=[],
         help="Optional local directory containing built installers to reuse if SHA-256 and size match GitHub.",
     )
+    parser.add_argument(
+        "--signing-key",
+        default=None,
+        help="Optional path to Ed25519 PKCS#8 signing key file (defaults to PIULINK_UPDATE_SIGNING_KEY or ~/.piulink-keys/update-signing-ed25519.pkcs8.b64).",
+    )
+    parser.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="Fail if no Ed25519 signing key is available to sign updates/channels.json.",
+    )
     parsed = parser.parse_args()
-    main(parsed.tags, [Path(p) for p in parsed.local_dirs])
+    main(parsed.tags, [Path(p) for p in parsed.local_dirs], parsed.signing_key, parsed.require_signature)

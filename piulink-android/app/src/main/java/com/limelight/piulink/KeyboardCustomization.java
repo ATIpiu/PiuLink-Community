@@ -106,6 +106,85 @@ public final class KeyboardCustomization {
                 .replace("FORWARD_DEL", "Delete").replaceAll("^DEL$", "Backspace")
                 .replace("_LEFT", " (L)").replace("_RIGHT", " (R)").replace('_', ' ');
     }
+    public static final String PREF_CUSTOM_SHORTCUTS = "stream.shortcut.custom";
+
+    public static final class CustomShortcut {
+        public final String id;
+        public final String label;
+        public final int keyCode;
+        public final byte modifiers;
+
+        public CustomShortcut(String id, String label, int keyCode, byte modifiers) {
+            this.id = id;
+            this.label = label == null ? "" : label.trim();
+            this.keyCode = keyCode;
+            this.modifiers = (byte) (modifiers & 0x0F);
+        }
+
+        public String displayLabel() {
+            if (!label.isEmpty()) return label;
+            return KeyboardCustomization.label(new ShortcutChord(keyCode, modifiers))
+                    .replace("ESCAPE", "Esc")
+                    .replace("TAB", "Tab");
+        }
+    }
+
+    public List<CustomShortcut> customShortcuts() {
+        List<CustomShortcut> list = new ArrayList<>();
+        String raw = prefs.getString(PREF_CUSTOM_SHORTCUTS, "");
+        if (raw == null || raw.isEmpty()) return list;
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) continue;
+                int code = obj.optInt("keyCode", 0);
+                if (code <= 0 || !KEYS.contains(code)) continue;
+                String id = obj.optString("id", "c" + i);
+                String label = obj.optString("label", "");
+                byte mods = (byte) (obj.optInt("modifiers", 0) & 0x0F);
+                list.add(new CustomShortcut(id, label, code, mods));
+            }
+        } catch (Exception ignored) {
+        }
+        return list;
+    }
+
+    public void addCustomShortcut(String label, int keyCode, byte modifiers) {
+        List<CustomShortcut> list = customShortcuts();
+        String id = "c_" + Long.toHexString(System.currentTimeMillis());
+        list.add(new CustomShortcut(id, label, keyCode, modifiers));
+        saveCustomShortcuts(list);
+    }
+
+    public void removeCustomShortcut(String id) {
+        List<CustomShortcut> list = customShortcuts();
+        boolean changed = false;
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (list.get(i).id.equals(id)) {
+                list.remove(i);
+                changed = true;
+            }
+        }
+        if (changed) saveCustomShortcuts(list);
+    }
+
+    private void saveCustomShortcuts(List<CustomShortcut> list) {
+        org.json.JSONArray arr = new org.json.JSONArray();
+        for (CustomShortcut item : list) {
+            try {
+                org.json.JSONObject obj = new org.json.JSONObject();
+                obj.put("id", item.id);
+                obj.put("label", item.label);
+                obj.put("keyCode", item.keyCode);
+                obj.put("modifiers", item.modifiers & 0x0F);
+                arr.put(obj);
+            } catch (Exception ignored) {
+            }
+        }
+        prefs.edit().putString(PREF_CUSTOM_SHORTCUTS, arr.toString()).apply();
+    }
+
     public static String label(ShortcutChord chord) {
         int mods = chord.getModifiers();
         return ((mods & 2) != 0 ? "Ctrl+" : "") + ((mods & 4) != 0 ? "Alt+" : "") +

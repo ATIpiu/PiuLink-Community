@@ -1,7 +1,8 @@
 use crate::{
     net_iface::{
-        disable_udp_connreset, enumerate_physical_interfaces, is_transient_udp_recv_error,
-        default_ipv4_gateway, V4IfaceAddr, V6IfaceAddr,
+        classify_udp_recv_error, default_ipv4_gateway, disable_udp_connreset,
+        enumerate_physical_interfaces, UdpRecvErrorClass, V4IfaceAddr, V6IfaceAddr,
+        UDP_RECV_NETWORK_DOWN_BACKOFF,
     },
     SocketBinder,
 };
@@ -40,8 +41,14 @@ impl UdpSocketLike for OsUdpSocket {
         loop {
             match self.0.recv_from(buf).await {
                 Ok(pair) => return Ok(pair),
-                Err(err) if is_transient_udp_recv_error(&err) => continue,
-                Err(err) => return Err(err),
+                Err(err) => match classify_udp_recv_error(&err) {
+                    UdpRecvErrorClass::Transient => continue,
+                    UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                        continue;
+                    }
+                    UdpRecvErrorClass::Fatal => return Err(err),
+                },
             }
         }
     }
@@ -89,6 +96,7 @@ pub struct OsSocketFactory {
     bound_iface: Option<String>,
     #[allow(dead_code)]
     binder: Option<Arc<SocketBinder>>,
+    default_gateway_v4_override: Option<Ipv4Addr>,
 }
 
 impl OsSocketFactory {
@@ -97,12 +105,19 @@ impl OsSocketFactory {
             Some((iface, binder)) => Self {
                 bound_iface: Some(iface),
                 binder: Some(binder),
+                default_gateway_v4_override: None,
             },
             None => Self {
                 bound_iface: None,
                 binder: None,
+                default_gateway_v4_override: None,
             },
         }
+    }
+
+    pub fn with_default_gateway_v4(mut self, gateway: Option<Ipv4Addr>) -> Self {
+        self.default_gateway_v4_override = gateway;
+        self
     }
 
     fn apply_binder_or_iface_v4(&self, sock: &std::net::UdpSocket, if_index: u32) -> io::Result<()> {
@@ -237,6 +252,7 @@ impl UdpSocketFactory for OsSocketFactory {
     }
 
     fn default_gateway_v4(&self) -> Option<Ipv4Addr> {
-        default_ipv4_gateway()
+        self.default_gateway_v4_override
+            .or_else(default_ipv4_gateway)
     }
 }

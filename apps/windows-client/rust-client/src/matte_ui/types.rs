@@ -32,6 +32,8 @@ pub(super) static FULL_MATTE_CSS: std::sync::LazyLock<String> = std::sync::LazyL
          .p-auth-host-badge small{display:block;font-size:11.5px;color:var(--muted);margin-top:2px}\
          .p-auth-pwd-row{display:flex;flex-direction:column;gap:8px}\n",
     );
+    css.push_str(super::v66_css::V66_DESIGN_CSS);
+    css.push_str(super::ai_drawer::AI_DRAWER_CSS);
     css
 });
 
@@ -69,10 +71,11 @@ pub(super) fn current_ui_locale(s: &MatteUiState) -> Locale {
     let selected = s.host_languages.selected.trim();
     if !selected.is_empty() && !selected.eq_ignore_ascii_case("system") {
         let resolved = piulink_matte_ui::i18n::resolve_language(selected);
-        if resolved.code.starts_with("en") {
-            return Locale::EnUs;
-        }
-        return Locale::ZhCn;
+        return if resolved.code.starts_with("zh") {
+            Locale::ZhCn
+        } else {
+            Locale::EnUs
+        };
     }
     Locale::ZhCn
 }
@@ -158,9 +161,7 @@ pub(super) fn prompt_set_host_password_first(mut state: Signal<MatteUiState>, fo
             st.auth_devices_error = msg.clone();
         }
         st.host_pwd_error.clear();
-        st.host_pwd_confirm_disconnect = st.local_host.has_password
-            || st.local_host.active_stream_count > 0
-            || !st.local_host.ready;
+        st.host_pwd_confirm_disconnect = st.local_host.active_stream_count > 0;
         st.public_toggle_rev = st.public_toggle_rev.saturating_add(1);
         st.navigate_to_modal(ModalKind::HostPassword);
         msg
@@ -180,6 +181,7 @@ pub(super) enum HostSettingsTab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     Stream,
+    Input,
     Appearance,
     Diagnostics,
     Updates,
@@ -227,6 +229,7 @@ pub(super) struct TransferItem {
     pub(super) detail: String,
     pub(super) progress: f64,
     pub(super) status: TransferStatus,
+    pub(super) cancel: Arc<AtomicBool>,
 }
 
 pub(super) struct PendingPrompt {
@@ -273,6 +276,9 @@ pub(super) enum RouteOpResult {
         routes: Vec<RouteInfo>,
     },
     Added {
+        routes: Vec<RouteInfo>,
+    },
+    Renamed {
         routes: Vec<RouteInfo>,
     },
     FixedChanged {
@@ -326,6 +332,16 @@ pub(super) enum UiEvent {
         detail: String,
         status: TransferStatus,
     },
+    RemoteRootsLoaded {
+        serial: u64,
+        target: String,
+        result: Result<Vec<crate::native_files::RemoteRootEntry>, String>,
+    },
+    RemoteDirLoaded {
+        serial: u64,
+        target: String,
+        result: Result<crate::native_files::RemoteDirectoryListing, String>,
+    },
     ReceiverStarted {
         request: Arc<AtomicBool>,
         device_name: String,
@@ -348,6 +364,7 @@ pub(super) enum UiEvent {
         target: String,
         paths: Result<Vec<PathBuf>, String>,
     },
+    AnnouncementsLoaded(Vec<piulink_tunnel::updates::AnnouncementItem>),
     UpdateChecked(Result<Option<UpdateRelease>, String>),
     UpdatePrepared(Result<(String, settings::PreparedUpdate), String>),
     UpdateOpened(Result<(), String>),
@@ -356,6 +373,17 @@ pub(super) enum UiEvent {
         codec_modes: Option<u32>,
         gamepad_modes: Vec<&'static str>,
         displays: Option<Vec<Display>>,
+        host_name: Option<String>,
+    },
+    AiBackendsProbed(crate::ai_assist::ProbeReport),
+    AiTurnFinished {
+        serial: u64,
+        result: Result<crate::ai_assist::AssistTurnResponse, String>,
+    },
+    AiCommandExecuted {
+        msg_id: u64,
+        cmd: String,
+        result: Result<crate::ai_assist::CommandExecutionResult, String>,
     },
 }
 

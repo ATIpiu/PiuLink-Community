@@ -10,6 +10,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -76,19 +77,31 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) NSStackView *actionsStack;
 @property (nonatomic, strong) NSButton *fullscreenBtn;
 @property (nonatomic, strong) NSButton *mouseBtn;
+@property (nonatomic, strong) NSButton *viewOnlyBtn;
+@property (nonatomic, strong) NSButton *shortcutBtn;
 @property (nonatomic, strong) NSButton *hudBtn;
+@property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSVisualEffectView *guideView;
+@property (nonatomic, strong) NSTextField *guideLabel;
+@property (nonatomic, strong) NSButton *guideDismissBtn;
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL pinned;
 @property (nonatomic, assign) BOOL showingHint;
+@property (nonatomic, assign) BOOL showingGuide;
 @property (nonatomic, assign) uint64_t hintGeneration;
+@property (nonatomic, assign) uint64_t guideGeneration;
 @property (nonatomic, assign) CFAbsoluteTime keepExpandedUntil;
 - (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated;
 - (void)layoutInBounds:(NSRect)bounds;
 - (void)setExpanded:(BOOL)expanded animated:(BOOL)animated;
 - (void)expandTemporarily:(NSTimeInterval)seconds;
 - (void)showCaptureHint:(NSString *)text duration:(NSTimeInterval)seconds;
+- (void)showEntryGuide:(BOOL)fullscreen duration:(NSTimeInterval)seconds;
+- (void)showToast:(NSString *)text duration:(NSTimeInterval)seconds;
+- (void)dismissGuide;
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds;
 - (void)syncLabels;
+- (void)setStatusText:(NSString *)text;
 @end
 
 @interface PLPlayerView : NSView
@@ -97,6 +110,10 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) CATextLayer *hudLayer;
 @property (nonatomic, strong) PLStreamBarController *barController;
 @property (nonatomic, assign) BOOL mouseCaptured;
+@property (nonatomic, assign) double relAccumX;
+@property (nonatomic, assign) double relAccumY;
+@property (nonatomic, assign) double scrollAccumX;
+@property (nonatomic, assign) double scrollAccumY;
 @end
 
 @interface PLWindowDelegate : NSObject <NSWindowDelegate>
@@ -118,9 +135,11 @@ struct PLWindowHandle {
     int32_t cursor_shape;
     bool mouse_captured;
     bool fullscreen;
+    bool view_only;
     bool ungrab_chord_armed;
     bool ungrab_chord_tainted;
     uint32_t last_flags;
+    uint16_t active_mod_mask;
     IOPMAssertionID sleep_assertion;
     bool has_sleep_assertion;
 };
@@ -143,6 +162,20 @@ static int32_t pl_modifiers_from_flags(NSEventModifierFlags flags) {
     if (flags & NSEventModifierFlagOption) mods |= 0x04;
     if (flags & NSEventModifierFlagCommand) mods |= 0x08;
     return mods;
+}
+
+static int pl_mod_slot_for_keycode(uint16_t keyCode) {
+    switch (keyCode) {
+        case 56: return 0; // LShift
+        case 60: return 1; // RShift
+        case 59: return 2; // LControl
+        case 62: return 3; // RControl
+        case 58: return 4; // LOption
+        case 61: return 5; // ROption
+        case 55: return 6; // LCommand
+        case 54: return 7; // RCommand
+        default: return -1;
+    }
 }
 
 static void pl_layout_hud(PLPlayerView *view) {
@@ -187,6 +220,7 @@ static void pl_layout_hud(PLPlayerView *view) {
     self.owner->fullscreen = true;
     if (self.owner->view.barController) {
         [self.owner->view.barController syncLabels];
+        [self.owner->view.barController showEntryGuide:YES duration:6.0];
         [self.owner->view.barController layoutInBounds:self.owner->view.bounds];
     }
 }
@@ -196,6 +230,7 @@ static void pl_layout_hud(PLPlayerView *view) {
     if (!self.owner) return;
     self.owner->fullscreen = false;
     if (self.owner->view.barController) {
+        [self.owner->view.barController dismissGuide];
         [self.owner->view.barController syncLabels];
         [self.owner->view.barController layoutInBounds:self.owner->view.bounds];
     }
@@ -203,7 +238,29 @@ static void pl_layout_hud(PLPlayerView *view) {
 
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
-    if (!self.owner || !self.owner->mouse_captured) return;
+    if (!self.owner) return;
+    self.owner->ungrab_chord_armed = false;
+    self.owner->ungrab_chord_tainted = false;
+    static const int32_t kModKeyCodes[8] = { 56, 60, 59, 62, 58, 61, 55, 54 };
+    static const NSEventModifierFlags kModMasks[8] = {
+        NSEventModifierFlagShift, NSEventModifierFlagShift,
+        NSEventModifierFlagControl, NSEventModifierFlagControl,
+        NSEventModifierFlagOption, NSEventModifierFlagOption,
+        NSEventModifierFlagCommand, NSEventModifierFlagCommand,
+    };
+    uint16_t mask = self.owner->active_mod_mask;
+    uint32_t prev_flags = self.owner->last_flags;
+    self.owner->active_mod_mask = 0;
+    self.owner->last_flags = 0;
+    for (int i = 0; i < 8; i++) {
+        bool was_down = ((mask & (1u << i)) != 0) ||
+                        (mask == 0 && (i % 2 == 0) && (prev_flags & kModMasks[i]) != 0);
+        if (was_down) {
+            PLWindowEvent ev = { PL_EV_KEY, kModKeyCodes[i], 0, 0, 0 };
+            pl_push_event(self.owner, ev);
+        }
+    }
+    if (!self.owner->mouse_captured) return;
     self.owner->mouse_captured = false;
     if (self.owner->view) {
         self.owner->view.mouseCaptured = NO;
@@ -374,34 +431,108 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     actions.translatesAutoresizingMaskIntoConstraints = NO;
     _actionsStack = actions;
 
+    _statusLabel = [NSTextField labelWithString:@""];
+    _statusLabel.textColor = [NSColor colorWithWhite:0.84 alpha:1.0];
+    _statusLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh
+                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
+
     _fullscreenBtn = pl_make_pill_button(@"全屏", self, @selector(onFullscreen:), NO);
     _mouseBtn = pl_make_pill_button(@"桌面鼠标", self, @selector(onMouseMode:), NO);
-    _hudBtn = pl_make_pill_button(@"性能HUD", self, @selector(onHud:), NO);
-    NSButton *idrBtn = pl_make_pill_button(@"刷新画面", self, @selector(onIdr:), NO);
+    _viewOnlyBtn = pl_make_pill_button(@"只看", self, @selector(onViewOnly:), NO);
+    _shortcutBtn = pl_make_pill_button(@"快捷键 ▾", self, @selector(onShortcutsMenu:), NO);
+    _hudBtn = pl_make_pill_button(@"HUD", self, @selector(onHud:), NO);
+    NSButton *idrBtn = pl_make_pill_button(@"刷新", self, @selector(onIdr:), NO);
     NSButton *discBtn = pl_make_pill_button(@"断开", self, @selector(onDisconnect:), YES);
 
+    [actions addArrangedSubview:_statusLabel];
     [actions addArrangedSubview:_fullscreenBtn];
     [actions addArrangedSubview:_mouseBtn];
+    [actions addArrangedSubview:_viewOnlyBtn];
+    [actions addArrangedSubview:_shortcutBtn];
     [actions addArrangedSubview:_hudBtn];
     [actions addArrangedSubview:idrBtn];
     [actions addArrangedSubview:discBtn];
     [root addArrangedSubview:actions];
+
+    // Floating onboarding / fullscreen-exit guide pill displayed below the bar on entry & fullscreen
+    NSVisualEffectView *guide = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 460, 32)];
+    guide.material = NSVisualEffectMaterialHUDWindow;
+    guide.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    guide.state = NSVisualEffectStateActive;
+    guide.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    guide.wantsLayer = YES;
+    guide.layer.cornerRadius = 15.0;
+    guide.layer.borderWidth = 1.0;
+    guide.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.22] CGColor];
+    guide.layer.backgroundColor = [[NSColor colorWithRed:0.08 green:0.10 blue:0.13 alpha:0.84] CGColor];
+    guide.layer.masksToBounds = YES;
+    guide.hidden = YES;
+    _guideView = guide;
+
+    NSStackView *guideStack = [[NSStackView alloc] initWithFrame:guide.bounds];
+    guideStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    guideStack.alignment = NSLayoutAttributeCenterY;
+    guideStack.spacing = 10.0;
+    guideStack.edgeInsets = NSEdgeInsetsMake(4, 14, 4, 8);
+    guideStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [guide addSubview:guideStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [guideStack.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor],
+        [guideStack.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor],
+        [guideStack.topAnchor constraintEqualToAnchor:guide.topAnchor],
+        [guideStack.bottomAnchor constraintEqualToAnchor:guide.bottomAnchor],
+    ]];
+
+    NSTextField *guideLabel = [NSTextField labelWithString:@""];
+    guideLabel.textColor = [NSColor colorWithWhite:0.96 alpha:1.0];
+    guideLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    guideLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    guideLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _guideLabel = guideLabel;
+
+    NSButton *dismissBtn = pl_make_pill_button(@"知道了", self, @selector(onDismissGuide:), NO);
+    _guideDismissBtn = dismissBtn;
+
+    [guideStack addArrangedSubview:guideLabel];
+    [guideStack addArrangedSubview:dismissBtn];
+
     [self syncLabels];
     return self;
+}
+
+- (void)setStatusText:(NSString *)text {
+    if (_statusLabel) {
+        _statusLabel.stringValue = text ?: @"";
+    }
 }
 
 - (void)syncLabels {
     if (!_owner) return;
     NSString *fsTitle = _owner->fullscreen ? @"退出全屏" : @"全屏";
     _fullscreenBtn.attributedTitle = [[NSAttributedString alloc] initWithString:fsTitle attributes:@{
-        NSForegroundColorAttributeName: [NSColor whiteColor],
-        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: _owner->fullscreen
+            ? [NSColor colorWithRed:0.06 green:0.11 blue:0.13 alpha:1.0]
+            : [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:_owner->fullscreen ? NSFontWeightSemibold : NSFontWeightMedium],
     }];
+    _fullscreenBtn.layer.backgroundColor = _owner->fullscreen
+        ? [[NSColor colorWithRed:0.56 green:0.77 blue:0.82 alpha:0.96] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
     NSString *mTitle = _owner->mouse_captured ? @"锁定鼠标" : @"桌面鼠标";
     _mouseBtn.attributedTitle = [[NSAttributedString alloc] initWithString:mTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
     }];
+    NSString *vTitle = _owner->view_only ? @"只看中" : @"只看";
+    _viewOnlyBtn.attributedTitle = [[NSAttributedString alloc] initWithString:vTitle attributes:@{
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+    }];
+    _viewOnlyBtn.layer.backgroundColor = _owner->view_only
+        ? [[NSColor colorWithRed:0.16 green:0.52 blue:0.96 alpha:0.92] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
     NSString *tTitle = _pinned ? @" PiuLink ·" : @" PiuLink";
     _toggleBtn.attributedTitle = [[NSAttributedString alloc] initWithString:tTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -416,7 +547,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated {
     BOOL showFull = _expanded || _pinned;
     BOOL showHint = !showFull && _showingHint;
-    CGFloat barW = showFull ? 446.0 : (showHint ? 256.0 : 56.0);
+    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 680.0;
+    CGFloat fullW = fmin(680.0, maxFullW);
+    CGFloat barW = showFull ? fullW : (showHint ? 256.0 : 56.0);
     CGFloat barH = showFull ? 34.0 : (showHint ? 26.0 : 12.0);
     CGFloat topMargin = (showFull || showHint) ? 10.0 : 4.0;
     CGFloat x = floor((bounds.size.width - barW) * 0.5);
@@ -431,6 +564,16 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     _hintLabel.hidden = !showHint;
     _handlePill.hidden = (showFull || showHint);
 
+    CGFloat guideMaxW = bounds.size.width > 40.0 ? bounds.size.width - 24.0 : 480.0;
+    CGFloat guideW = fmin(_owner && _owner->fullscreen ? 496.0 : 420.0, guideMaxW);
+    CGFloat guideH = 32.0;
+    CGFloat guideX = floor((bounds.size.width - guideW) * 0.5);
+    CGFloat guideY = y - guideH - 8.0;
+    if (guideX < 8.0) guideX = 8.0;
+    if (guideY < 8.0) guideY = 8.0;
+    NSRect guideFrame = NSMakeRect(guideX, guideY, guideW, guideH);
+    _guideView.hidden = !_showingGuide;
+
     if (animated) {
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
             ctx.duration = 0.16;
@@ -438,11 +581,17 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
             self.barView.animator.frame = targetFrame;
             self.barView.animator.alphaValue = targetAlpha;
             self.barView.layer.cornerRadius = targetRadius;
+            if (self.showingGuide) {
+                self.guideView.animator.frame = guideFrame;
+                self.guideView.animator.alphaValue = 0.96;
+            }
         } completionHandler:nil];
     } else {
         _barView.frame = targetFrame;
         _barView.alphaValue = targetAlpha;
         _barView.layer.cornerRadius = targetRadius;
+        _guideView.frame = guideFrame;
+        _guideView.alphaValue = _showingGuide ? 0.96 : 0.0;
     }
 }
 
@@ -487,6 +636,70 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     });
 }
 
+- (void)showEntryGuide:(BOOL)fullscreen duration:(NSTimeInterval)seconds {
+    if (_guideLabel) {
+        _guideLabel.stringValue = fullscreen
+            ? @"全屏模式 · 移至顶部居中呼出控制栏 · ⌃⌥⇧F 退出全屏 · ⌃⌥⇧Q 断开"
+            : @"顶部居中悬浮栏可切换全屏与快捷键 · 全屏后按 ⌃⌥⇧F 退出";
+    }
+    _showingGuide = YES;
+    uint64_t gen = ++_guideGeneration;
+    if (_owner && !_owner->mouse_captured) {
+        [self expandTemporarily:seconds];
+    } else if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+    }
+    __weak PLStreamBarController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        PLStreamBarController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.guideGeneration != gen) return;
+        strongSelf.showingGuide = NO;
+        if (strongSelf.owner && strongSelf.owner->view) {
+            [strongSelf layoutInBounds:strongSelf.owner->view.bounds animated:YES];
+        }
+    });
+}
+
+- (void)showToast:(NSString *)text duration:(NSTimeInterval)seconds {
+    if (!text || text.length == 0) return;
+    if (_guideLabel) {
+        _guideLabel.stringValue = text;
+    }
+    _showingGuide = YES;
+    uint64_t gen = ++_guideGeneration;
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+    }
+    __weak PLStreamBarController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        PLStreamBarController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.guideGeneration != gen) return;
+        strongSelf.showingGuide = NO;
+        if (strongSelf.owner && strongSelf.owner->view) {
+            [strongSelf layoutInBounds:strongSelf.owner->view.bounds animated:YES];
+        }
+    });
+}
+
+- (void)dismissGuide {
+    _guideGeneration++;
+    if (!_showingGuide) return;
+    _showingGuide = NO;
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+        if (_owner->window) {
+            [_owner->window makeFirstResponder:_owner->view];
+        }
+    }
+}
+
+- (void)onDismissGuide:(id)sender {
+    (void)sender;
+    [self dismissGuide];
+}
+
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds {
     if (_pinned) {
         if (!_expanded) [self setExpanded:YES animated:YES];
@@ -503,7 +716,8 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         }
     } else {
         NSRect hotZone = NSInsetRect(_barView.frame, -14.0, -14.0);
-        if (NSPointInRect(loc, hotZone)) {
+        BOOL inGuide = _showingGuide && NSPointInRect(loc, NSInsetRect(_guideView.frame, -8.0, -8.0));
+        if (NSPointInRect(loc, hotZone) || inGuide) {
             _keepExpandedUntil = 0;
         } else if (CFAbsoluteTimeGetCurrent() >= _keepExpandedUntil) {
             [self setExpanded:NO animated:YES];
@@ -536,6 +750,30 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)onHud:(id)sender { (void)sender; [self emitAction:3]; }
 - (void)onIdr:(id)sender { (void)sender; [self emitAction:4]; }
 - (void)onDisconnect:(id)sender { (void)sender; [self emitAction:5]; }
+- (void)onViewOnly:(id)sender { (void)sender; [self emitAction:6]; }
+- (void)onShortcutCad:(id)sender { (void)sender; [self emitAction:7]; }
+- (void)onShortcutWinD:(id)sender { (void)sender; [self emitAction:8]; }
+- (void)onShortcutAltTab:(id)sender { (void)sender; [self emitAction:9]; }
+- (void)onShortcutTaskMgr:(id)sender { (void)sender; [self emitAction:10]; }
+
+- (void)onShortcutsMenu:(id)sender {
+    NSButton *btn = (NSButton *)sender;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"快捷键"];
+    NSMenuItem *i1 = [[NSMenuItem alloc] initWithTitle:@"Ctrl + Alt + Del" action:@selector(onShortcutCad:) keyEquivalent:@""];
+    i1.target = self;
+    [menu addItem:i1];
+    NSMenuItem *i2 = [[NSMenuItem alloc] initWithTitle:@"Win + D（显示桌面）" action:@selector(onShortcutWinD:) keyEquivalent:@""];
+    i2.target = self;
+    [menu addItem:i2];
+    NSMenuItem *i3 = [[NSMenuItem alloc] initWithTitle:@"Alt + Tab（切换窗口）" action:@selector(onShortcutAltTab:) keyEquivalent:@""];
+    i3.target = self;
+    [menu addItem:i3];
+    NSMenuItem *i4 = [[NSMenuItem alloc] initWithTitle:@"Ctrl + Shift + Esc（任务管理器）" action:@selector(onShortcutTaskMgr:) keyEquivalent:@""];
+    i4.target = self;
+    [menu addItem:i4];
+    NSPoint pt = NSMakePoint(0, btn.bounds.size.height + 4.0);
+    [menu popUpMenuPositioningItem:nil atLocation:pt inView:btn];
+}
 @end
 
 @implementation PLPlayerView
@@ -643,6 +881,18 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar);
         case 57: down = (flags & NSEventModifierFlagCapsLock) ? 1 : 0; break;
         default: down = (cur > prev) ? 1 : 0; break;
     }
+    int modSlot = pl_mod_slot_for_keycode(event.keyCode);
+    if (modSlot >= 0) {
+        if (down) {
+            self.owner->active_mod_mask |= (uint16_t)(1u << modSlot);
+        } else {
+            self.owner->active_mod_mask &= (uint16_t)~(1u << modSlot);
+        }
+    }
+    if ((flags & NSEventModifierFlagShift) == 0) self.owner->active_mod_mask &= (uint16_t)~0x03u;
+    if ((flags & NSEventModifierFlagControl) == 0) self.owner->active_mod_mask &= (uint16_t)~0x0Cu;
+    if ((flags & NSEventModifierFlagOption) == 0) self.owner->active_mod_mask &= (uint16_t)~0x30u;
+    if ((flags & NSEventModifierFlagCommand) == 0) self.owner->active_mod_mask &= (uint16_t)~0xC0u;
     PLWindowEvent ev = {
         PL_EV_KEY,
         (int32_t)event.keyCode,
@@ -683,14 +933,24 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
 - (void)emitMouseMove:(NSEvent *)event {
     if (!self.owner) return;
     if (self.mouseCaptured) {
-        PLWindowEvent ev = { PL_EV_MOUSE_REL, (int32_t)event.deltaX, (int32_t)event.deltaY, 0, 0 };
-        pl_push_event(self.owner, ev);
+        self.relAccumX += event.deltaX;
+        self.relAccumY += event.deltaY;
+        int32_t dx = (int32_t)trunc(self.relAccumX);
+        int32_t dy = (int32_t)trunc(self.relAccumY);
+        self.relAccumX -= (double)dx;
+        self.relAccumY -= (double)dy;
+        if (dx != 0 || dy != 0) {
+            PLWindowEvent ev = { PL_EV_MOUSE_REL, dx, dy, 0, 0 };
+            pl_push_event(self.owner, ev);
+        }
     } else {
         NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
         if (self.barController) {
             [self.barController updateForMousePoint:loc inBounds:self.bounds];
-            if (self.barController.barView &&
-                NSPointInRect(loc, self.barController.barView.frame)) {
+            if ((self.barController.barView &&
+                 NSPointInRect(loc, self.barController.barView.frame)) ||
+                (self.barController.showingGuide && self.barController.guideView &&
+                 NSPointInRect(loc, self.barController.guideView.frame))) {
                 [[NSCursor arrowCursor] set];
                 return;
             }
@@ -718,9 +978,14 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
 - (void)otherMouseDragged:(NSEvent *)event { [self emitMouseMove:event]; }
 
 - (BOOL)isEventInToolbar:(NSEvent *)event {
-    if (self.mouseCaptured || !self.barController || !self.barController.barView) return NO;
+    if (self.mouseCaptured || !self.barController) return NO;
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
-    return NSPointInRect(loc, self.barController.barView.frame);
+    if (self.barController.barView && NSPointInRect(loc, self.barController.barView.frame)) {
+        return YES;
+    }
+    return self.barController.showingGuide &&
+           self.barController.guideView &&
+           NSPointInRect(loc, self.barController.guideView.frame);
 }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -760,8 +1025,12 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
 - (void)scrollWheel:(NSEvent *)event {
     if ([self isEventInToolbar:event]) return;
     double mult = event.hasPreciseScrollingDeltas ? 4.0 : 120.0;
-    int32_t dy = (int32_t)(event.scrollingDeltaY * mult);
-    int32_t dx = (int32_t)(-event.scrollingDeltaX * mult);
+    self.scrollAccumY += event.scrollingDeltaY * mult;
+    self.scrollAccumX += -event.scrollingDeltaX * mult;
+    int32_t dy = (int32_t)trunc(self.scrollAccumY);
+    int32_t dx = (int32_t)trunc(self.scrollAccumX);
+    self.scrollAccumY -= (double)dy;
+    self.scrollAccumX -= (double)dx;
     if (dy != 0 || dx != 0) {
         PLWindowEvent ev = { PL_EV_SCROLL, dx, dy, 0, 0 };
         pl_push_event(self.owner, ev);
@@ -833,6 +1102,7 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         PLStreamBarController *barCtrl = [[PLStreamBarController alloc] initWithOwner:h icon:appIcon];
         view.barController = barCtrl;
         [view addSubview:barCtrl.barView];
+        [view addSubview:barCtrl.guideView];
         [barCtrl layoutInBounds:view.bounds];
 
         PLWindowDelegate *del = [[PLWindowDelegate alloc] init];
@@ -851,6 +1121,8 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
             CGAssociateMouseAndMouseCursorPosition(false);
             [NSCursor hide];
             [barCtrl showCaptureHint:@"已锁定鼠标 · 轻按 ⌃⌥ 释放并打开设置" duration:3.2];
+        } else if (!fullscreen) {
+            [barCtrl showEntryGuide:NO duration:6.0];
         }
         if (keep_awake) {
             IOReturn rc = IOPMAssertionCreateWithName(
@@ -972,6 +1244,40 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar) {
             [h->view.barController expandTemporarily:3.5];
         }
     }
+}
+
+void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
+    if (!h) return;
+    h->view_only = view_only;
+    if (h->view && h->view.barController) {
+        PLStreamBarController *bar = h->view.barController;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [bar syncLabels];
+        });
+    }
+}
+
+void pl_window_show_toast(PLWindowHandle *h, const char *text_utf8, double duration_secs) {
+    if (!h || !text_utf8 || !h->view || !h->view.barController) return;
+    @autoreleasepool {
+        NSString *msg = [NSString stringWithUTF8String:text_utf8];
+        if (msg) {
+            PLStreamBarController *bar = h->view.barController;
+            NSTimeInterval dur = duration_secs > 0.2 ? duration_secs : 2.2;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [bar showToast:msg duration:dur];
+            });
+        }
+    }
+}
+
+void pl_window_set_status(PLWindowHandle *h, const char *text_utf8) {
+    if (!h || !h->view || !h->view.barController) return;
+    NSString *str = text_utf8 ? [NSString stringWithUTF8String:text_utf8] : @"";
+    PLStreamBarController *bar = h->view.barController;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [bar setStatusText:str];
+    });
 }
 
 void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
@@ -1102,7 +1408,7 @@ int32_t pl_gamepads_poll(PLGamepadState *out_buf, int32_t max_count, bool swap_f
 // CoreAudio AudioQueue Low-Latency PCM Playout
 // -----------------------------------------------------------------------------
 
-#define PL_AUDIO_BUFFERS 8
+#define PL_AUDIO_BUFFERS 24
 #define PL_AUDIO_BUF_BYTES 16384
 
 typedef struct PLAudioHandle {
@@ -1232,8 +1538,10 @@ typedef struct PLVtDecoder {
     size_t sps_len;
     uint8_t *pps;
     size_t pps_len;
-    uint64_t decoded_frames;
-    bool last_decode_ok;
+    _Atomic uint64_t decoded_frames;
+    _Atomic bool last_decode_ok;
+    _Atomic OSStatus last_cb_status;
+    _Atomic OSStatus async_error_status;
 } PLVtDecoder;
 
 static void pl_vt_output_cb(
@@ -1252,10 +1560,16 @@ static void pl_vt_output_cb(
     PLVtDecoder *dec = (PLVtDecoder *)decompressionOutputRefCon;
     if (!dec) return;
     if (status == noErr && imageBuffer != NULL) {
-        dec->decoded_frames++;
-        dec->last_decode_ok = true;
+        atomic_fetch_add_explicit(&dec->decoded_frames, 1, memory_order_release);
+        atomic_store_explicit(&dec->last_decode_ok, true, memory_order_release);
+        atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
         if (dec->window) {
             pl_window_present_pixelbuffer(dec->window, (CVPixelBufferRef)imageBuffer);
+        }
+    } else {
+        atomic_store_explicit(&dec->last_cb_status, status, memory_order_release);
+        if (status != noErr) {
+            atomic_store_explicit(&dec->async_error_status, status, memory_order_release);
         }
     }
 }
@@ -1529,8 +1843,18 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
 
     if (avcc_len == 0) {
         free(avcc_buf);
-        if (out_decoded_total) *out_decoded_total = dec->decoded_frames;
+        if (out_decoded_total) {
+            *out_decoded_total = atomic_load_explicit(&dec->decoded_frames, memory_order_acquire);
+        }
         return 0;
+    }
+
+    OSStatus prev_async_err = atomic_exchange_explicit(&dec->async_error_status, noErr, memory_order_acq_rel);
+    if (prev_async_err != noErr) {
+        free(avcc_buf);
+        fprintf(stderr, "PiuLinkStream: VideoToolbox async decode failed (codec=%d st=%d), requesting IDR\n",
+                dec->codec, (int)prev_async_err);
+        return (int32_t)prev_async_err;
     }
 
     if (!pl_vt_ensure_session(dec)) {
@@ -1571,7 +1895,8 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
         return -1;
     }
 
-    dec->last_decode_ok = false;
+    atomic_store_explicit(&dec->last_decode_ok, false, memory_order_release);
+    atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
     VTDecodeInfoFlags flags_out = 0;
     st = VTDecompressionSessionDecodeFrame(dec->session, sample_buf, 0, NULL, &flags_out);
     CFRelease(sample_buf);
@@ -1580,8 +1905,18 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
                 dec->codec, (int)st);
         return -1;
     }
+    if (!(flags_out & kVTDecodeInfo_Asynchronous) &&
+        !(flags_out & kVTDecodeInfo_FrameDropped) &&
+        !atomic_load_explicit(&dec->last_decode_ok, memory_order_acquire)) {
+        OSStatus cb_st = atomic_load_explicit(&dec->last_cb_status, memory_order_acquire);
+        fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame callback failed (codec=%d cb_st=%d flags=0x%x)\n",
+                dec->codec, (int)cb_st, (unsigned)flags_out);
+        return cb_st != noErr ? (int32_t)cb_st : -1;
+    }
 
-    if (out_decoded_total) *out_decoded_total = dec->decoded_frames;
+    if (out_decoded_total) {
+        *out_decoded_total = atomic_load_explicit(&dec->decoded_frames, memory_order_acquire);
+    }
     return 0;
 }
 

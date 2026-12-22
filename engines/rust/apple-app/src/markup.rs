@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-const MATTE_WORKSPACE_HTML: &str =
-    include_str!("../../../../apps/macos-client/src/PiuLink.Mac/MatteWorkspace.html");
+const MATTE_WORKSPACE_HTML: &str = include_str!("MatteWorkspace.html");
 
 /// Plan B · 现代 IDE 质感毛玻璃 (Modern IDE Frosted Glass) CSS elevation & token layer.
 /// Layers L0-L4 glass elevation, semantic tokens, Bento Glass Cockpit layout,
@@ -837,9 +836,9 @@ let rendezvousDraft = '', rendezvousDraftDirty = false;\n\
 function renderRendezvousServersFields() {\n\
   const currentText = rendezvousDraftDirty\n\
     ? rendezvousDraft\n\
-    : ((state.rendezvousServers || ['https://47.93.41.226:8443/piulink/', 'https://atipiu.org:8443/piulink/']).join('\\n'));\n\
+    : ((state.rendezvousServers || ['https://47.93.41.226:8443/piulink/']).join('\\n'));\n\
   return '<p class=\"p-note\" style=\"margin-top:0\">打洞服务器（支持多个，每行一个，并发优先取最快）。第一行主服务器同时用于生成本机邀请链接与二维码。</p>' +\n\
-    '<textarea id=\"p-rendezvous-servers-input\" class=\"p-field p-rendezvous-textarea\" rows=\"3\" spellcheck=\"false\" autocomplete=\"off\" placeholder=\"https://47.93.41.226:8443/piulink/&#10;https://atipiu.org:8443/piulink/\">' + esc(currentText) + '</textarea>' +\n\
+    '<textarea id=\"p-rendezvous-servers-input\" class=\"p-field p-rendezvous-textarea\" rows=\"3\" spellcheck=\"false\" autocomplete=\"off\" placeholder=\"https://47.93.41.226:8443/piulink/\">' + esc(currentText) + '</textarea>' +\n\
     '<div class=\"p-inline-actions\" style=\"margin-top:6px\">' +\n\
       '<button type=\"button\" class=\"p-btn p-primary p-compact-pill\" data-action=\"saveRendezvousServers\">保存</button>' +\n\
       '<button type=\"button\" class=\"p-btn p-ghost p-compact-pill\" data-action=\"resetRendezvousServers\">恢复默认</button>' +\n\
@@ -874,6 +873,10 @@ function renderRendezvousServersFields() {\n\
         ),
     ];
 
+    if html.contains("p-rendezvous-input") || html.contains("p-rendezvous-servers-input") {
+        return Ok(html);
+    }
+
     let mut out = html;
     for (needle, replacement) in anchors {
         if !out.contains(needle) {
@@ -884,7 +887,7 @@ function renderRendezvousServersFields() {\n\
     Ok(out)
 }
 
-/// Builds the complete macOS Matte Glass HTML document purely in Rust (zero C#).
+/// Builds the complete macOS Matte Glass HTML document in Rust.
 pub fn build_macos_matte_html() -> Result<String, &'static str> {
     let theme = build_canonical_theme()?;
     let icons = build_canonical_icons();

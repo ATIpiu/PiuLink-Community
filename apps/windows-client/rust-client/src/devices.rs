@@ -14,6 +14,35 @@ mod repository;
 pub(crate) mod routes;
 pub(crate) mod unlock_store;
 
+/// Atomic text write (tmp + sync_all + rename): a crash must not leave a
+/// half-written config behind. Mirrors devices/repository.rs persistence.
+pub(crate) fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "config".into());
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut file, body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
 pub(crate) use network::{is_local_approval_route, magic_packet, DirectInviteError, Invite};
 use repository::Repository;
 
@@ -40,6 +69,99 @@ fn default_stream_settings_file() -> Option<PathBuf> {
                 .join("Client")
                 .join("default-stream-settings.json")
         })
+}
+
+fn player_display_modes_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| {
+            base.join("PiuLink")
+                .join("Client")
+                .join("player-display-modes.json")
+        })
+}
+
+fn is_valid_display_mode(mode: &str) -> bool {
+    matches!(mode, "fullscreen" | "windowed" | "borderless")
+}
+
+fn take_player_display_mode_at(path: &std::path::Path, profile_id: Uuid) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).ok()?;
+    let key = profile_id.to_string().to_ascii_lowercase();
+    let mode = map
+        .remove(&key)
+        .or_else(|| map.remove(&profile_id.to_string()))
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|mode| is_valid_display_mode(mode));
+    if mode.is_some() {
+        if let Ok(updated) = serde_json::to_string_pretty(&map) {
+            let _ = write_text_atomic(path, &updated);
+        }
+    }
+    mode
+}
+
+fn clear_player_display_mode_at(path: &std::path::Path, profile_id: Uuid) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut map) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+    else {
+        return;
+    };
+    let key = profile_id.to_string().to_ascii_lowercase();
+    let removed_lower = map.remove(&key).is_some();
+    let removed_exact = map.remove(&profile_id.to_string()).is_some();
+    if removed_lower || removed_exact {
+        if let Ok(updated) = serde_json::to_string_pretty(&map) {
+            let _ = write_text_atomic(path, &updated);
+        }
+    }
+}
+
+pub(crate) fn clear_player_display_mode(profile_id: Uuid) {
+    if let Some(path) = player_display_modes_file() {
+        clear_player_display_mode_at(&path, profile_id);
+    }
+}
+
+fn sync_player_display_mode_in(
+    repo: &Repository,
+    modes_path: &std::path::Path,
+    profile_id: Uuid,
+) -> Option<String> {
+    let mode = take_player_display_mode_at(modes_path, profile_id)?;
+    let cancel = AtomicBool::new(false);
+    let _ = repo.mutate(&cancel, |profiles| {
+        let Some(profile) = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+        else {
+            return Ok(());
+        };
+        let mut settings = profile
+            .device()
+            .ok()
+            .and_then(|d| d.stream_settings)
+            .unwrap_or_else(load_default_stream_settings);
+        settings.display_mode = mode.clone();
+        if validate_settings(&settings).is_ok() {
+            profile.configure(&settings);
+        }
+        Ok(())
+    });
+    Some(mode)
+}
+
+/// Applies a pending player-toggled display mode recorded specifically for `profile_id`.
+/// Never inspects global `default-stream-settings.json` mtime, so unrelated global edits
+/// (such as changing default bitrate) cannot overwrite saved per-device display modes.
+pub(crate) fn sync_player_display_mode(profile_id: Uuid) -> Option<String> {
+    let modes_path = player_display_modes_file()?;
+    let repo = Repository::local().ok()?;
+    sync_player_display_mode_in(&repo, &modes_path, profile_id)
 }
 
 fn rendezvous_servers_file() -> Option<PathBuf> {
@@ -77,7 +199,7 @@ pub(crate) fn save_rendezvous_servers(servers: &[String]) -> Result<Vec<String>,
     }
     let body = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| format!("无法序列化打洞服务器列表：{e}"))?;
-    fs::write(&path, body).map_err(|e| format!("无法保存打洞服务器列表：{e}"))?;
+    write_text_atomic(&path, &body).map_err(|e| format!("无法保存打洞服务器列表：{e}"))?;
     if let Ok(mut auth) = piulink_host_core::access_authority::DeviceAccessAuthority::open_default()
     {
         let _ = auth.set_rendezvous_servers(sanitized.clone());
@@ -122,7 +244,125 @@ pub(crate) fn save_default_stream_settings(settings: &StreamSettings) -> Result<
     }
     let body = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("无法序列化默认串流设置：{e}"))?;
-    fs::write(&path, body).map_err(|e| format!("无法保存默认串流设置：{e}"))
+    write_text_atomic(&path, &body).map_err(|e| format!("无法保存默认串流设置：{e}"))
+}
+
+pub(crate) fn profile_has_saved_settings(profile_id: Uuid) -> bool {
+    let Ok(repo) = Repository::local() else {
+        return false;
+    };
+    let Ok(profiles) = repo.load() else {
+        return false;
+    };
+    profiles
+        .iter()
+        .find(|p| p.id() == Some(profile_id))
+        .and_then(|p| p.device().ok())
+        .is_some_and(|d| d.stream_settings.is_some())
+}
+
+fn newer_player_display_mode_from_paths(
+    defaults_path: &std::path::Path,
+    hosts_path: &std::path::Path,
+) -> Option<String> {
+    let defaults_mtime = fs::metadata(defaults_path).ok()?.modified().ok()?;
+    let hosts_mtime = fs::metadata(hosts_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if hosts_mtime.is_some_and(|hm| defaults_mtime <= hm) {
+        return None;
+    }
+    let text = fs::read_to_string(defaults_path).ok()?;
+    let settings = serde_json::from_str::<StreamSettings>(&text)
+        .ok()
+        .filter(|s| validate_settings(s).is_ok())?;
+    matches!(
+        settings.display_mode.as_str(),
+        "fullscreen" | "windowed" | "borderless"
+    )
+    .then_some(settings.display_mode)
+}
+
+/// Returns the player's `displayMode` preference from `default-stream-settings.json`
+/// only when it is strictly newer than the authoritative per-device `hosts.json`.
+pub(crate) fn newer_player_display_mode() -> Option<String> {
+    let defaults_path = default_stream_settings_file()?;
+    let hosts_path = Repository::local_path()?;
+    newer_player_display_mode_from_paths(&defaults_path, &hosts_path)
+}
+
+/// Updates only `display_mode` on the latest saved profile in `hosts.json`
+/// so syncing a player fullscreen/windowed toggle never clobbers in-stream
+/// resolution, FPS, or display changes.
+pub(crate) fn update_profile_display_mode(profile_id: Uuid, display_mode: &str) -> bool {
+    if !matches!(display_mode, "fullscreen" | "windowed" | "borderless") {
+        return false;
+    }
+    let Ok(repo) = Repository::local() else {
+        return false;
+    };
+    let cancel = AtomicBool::new(false);
+    repo.mutate(&cancel, |profiles| {
+        let Some(profile) = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+        else {
+            return Ok(false);
+        };
+        let mut settings = profile
+            .device()
+            .ok()
+            .and_then(|d| d.stream_settings)
+            .unwrap_or_else(load_default_stream_settings);
+        settings.display_mode = display_mode.to_owned();
+        if validate_settings(&settings).is_ok() {
+            profile.configure(&settings);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn persist_live_stream_mode(
+    profile_id: Uuid,
+    width: u32,
+    height: u32,
+    fps: Option<u16>,
+    display_id: Option<&str>,
+) {
+    if !(640..=7680).contains(&width) || !(360..=4320).contains(&height) {
+        return;
+    }
+    let Ok(repo) = Repository::local() else {
+        return;
+    };
+    let cancel = AtomicBool::new(false);
+    let _ = repo.mutate(&cancel, |profiles| {
+        let Some(profile) = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+        else {
+            return Ok(());
+        };
+        let mut settings = profile
+            .device()
+            .ok()
+            .and_then(|d| d.stream_settings)
+            .unwrap_or_else(load_default_stream_settings);
+        settings.resolution = format!("{width}x{height}");
+        if let Some(fps) = fps.filter(|fps| (15..=480).contains(fps)) {
+            settings.frames_per_second = fps;
+        }
+        if validate_settings(&settings).is_ok() {
+            profile.configure(&settings);
+        }
+        if let Some(disp) = display_id.filter(|d| !d.trim().is_empty() && !d.starts_with('-')) {
+            profile.set_display(Some(disp.to_owned()));
+        }
+        Ok(())
+    });
 }
 
 fn parse_valid_custom_port(text: &str) -> Option<u16> {
@@ -160,7 +400,7 @@ pub(crate) fn set_custom_port(port: Option<u16>) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|_| "无法创建配置目录。".to_owned())?;
         }
-        fs::write(&path, format!("{p}\n")).map_err(|_| "无法保存自定义端口。".to_owned())?;
+        write_text_atomic(&path, &format!("{p}\n")).map_err(|_| "无法保存自定义端口。".to_owned())?;
         CUSTOM_PORT_CACHE.store(p, Ordering::Release);
     } else {
         if path.exists() {
@@ -424,7 +664,7 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
             let id = id
                 .parse::<Uuid>()
                 .map_err(|_| repository::MISSING.to_owned())?;
-            Repository::local()?.mutate(cancelled, |profiles| {
+            let configured = Repository::local()?.mutate(cancelled, |profiles| {
                 let profile = profiles
                     .iter_mut()
                     .find(|profile| profile.id() == Some(id))
@@ -432,7 +672,9 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
                 profile.configure(&settings);
                 profile.set_display(display);
                 profile.device().map(Reply::Configured)
-            })
+            })?;
+            clear_player_display_mode(id);
+            Ok(configured)
         }
         Action::SetAppFavorite {
             profile,
@@ -639,9 +881,6 @@ pub(crate) fn edit(
             .map_err(|_| repository::MISSING.to_owned())?;
         let name = validate_name(name)?;
         let raw_address = address.trim();
-        if network::is_self_host_address(raw_address) {
-            return Err("不能连接本机作为远程主机。".into());
-        }
         Repository::local()?.mutate(cancelled, |profiles| {
             edit_profile(profiles, id, name, raw_address).map(Reply::Saved)
         })
@@ -663,34 +902,34 @@ fn edit_profile(
         .position(|profile| profile.id() == Some(id))
         .ok_or(repository::MISSING)?;
     let previous = profiles[index].device()?;
-    let previous_address = Endpoint::parse_persisted(&previous.address)?;
-    let endpoint = if raw_address
-        .trim()
-        .eq_ignore_ascii_case(previous.address.trim())
-    {
-        Endpoint::parse_persisted(&previous.address)?
+    let is_invite = profiles[index]
+        .string("inviteLink")
+        .is_some_and(|value| !value.trim().is_empty());
+    let address_unchanged = raw_address.is_empty() && is_invite
+        || raw_address.eq_ignore_ascii_case(previous.address.trim());
+    let (address, address_changed, host_changed) = if address_unchanged {
+        (previous.address.clone(), false, false)
     } else {
-        Endpoint::parse(raw_address)?
+        if network::is_self_host_address(raw_address) {
+            return Err("不能连接本机作为远程主机。".into());
+        }
+        let previous_address = Endpoint::parse_persisted(&previous.address)?;
+        let endpoint = Endpoint::parse(raw_address)?;
+        let next_address = endpoint.moonlight_target();
+        let changed = !previous_address
+            .moonlight_target()
+            .eq_ignore_ascii_case(&next_address);
+        let h_changed = !previous_address.host.eq_ignore_ascii_case(&endpoint.host);
+        (next_address, changed, h_changed)
     };
-    let address = endpoint.moonlight_target();
-    let address_changed = !previous_address
-        .moonlight_target()
-        .eq_ignore_ascii_case(&address);
     if address_changed {
-        if profiles[index]
-            .string("inviteLink")
-            .is_some_and(|value| !value.trim().is_empty())
-        {
+        if is_invite {
             return Err("邀请设备的地址由 PiuLink 更新。可在此修改设备名称。".into());
         }
         ensure_address_available(profiles, &address, Some(id))?;
         routes::record_address_edit(&mut profiles[index], &address)?;
     }
-    profiles[index].edit(
-        name,
-        &address,
-        !previous_address.host.eq_ignore_ascii_case(&endpoint.host),
-    );
+    profiles[index].edit(name, &address, host_changed);
     profiles[index].device()
 }
 
@@ -751,22 +990,24 @@ pub(crate) fn validate_name(name: &str) -> Result<&str, String> {
 }
 
 pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String> {
-    let valid_dimension = |value: &str| {
-        matches!(value.parse::<u32>(), Ok(100..=99_999))
-            && value.bytes().all(|b| b.is_ascii_digit())
+    let valid_dimension = |value: &str, min: u32, max: u32| {
+        value.bytes().all(|b| b.is_ascii_digit())
             && !value.starts_with('0')
+            && matches!(value.parse::<u32>(), Ok(v) if (min..=max).contains(&v) && v % 2 == 0)
     };
     if !settings
         .resolution
         .split_once('x')
-        .is_some_and(|(width, height)| valid_dimension(width) && valid_dimension(height))
+        .is_some_and(|(width, height)| {
+            valid_dimension(width, 320, 8192) && valid_dimension(height, 240, 8192)
+        })
     {
-        return Err("分辨率请使用 WIDTHxHEIGHT 格式，例如 1920x1080。".into());
+        return Err("分辨率请使用偶数 WIDTHxHEIGHT 格式（宽 320–8192，高 240–8192），例如 1920x1080。".into());
     }
-    if !(10..=480).contains(&settings.frames_per_second)
+    if !(15..=480).contains(&settings.frames_per_second)
         || !(500..=500_000).contains(&settings.bitrate_kbps)
     {
-        return Err("帧率须为 10–480，码率须为 500–500000 Kbps。".into());
+        return Err("帧率须为 15–480，码率须为 500–500000 Kbps。".into());
     }
     if !matches!(
         settings.auto_bitrate_preference.as_str(),
@@ -1153,5 +1394,146 @@ mod tests {
         let history = routes::History::load(&profiles[0]).unwrap();
         assert_eq!(history.expected_host(), Some(host_id));
         assert_eq!(history.route_count(), 2);
+    }
+
+    #[test]
+    fn saving_global_default_bitrate_does_not_override_saved_device_display_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-b273-global-bitrate-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let hosts_path = dir.join("hosts.json");
+        let defaults_path = dir.join("default-stream-settings.json");
+        let modes_path = dir.join("player-display-modes.json");
+        let repo = Repository::for_test(hosts_path);
+        let cancel = AtomicBool::new(false);
+
+        let mut dev_settings = StreamSettings::default();
+        dev_settings.display_mode = "windowed".into();
+        dev_settings.bitrate_kbps = 20_000;
+
+        let profile_id = repo
+            .mutate(&cancel, |profiles| {
+                let mut profile =
+                    repository::Profile::new("Workstation", "192.168.1.10:48989", None, None)?;
+                profile.configure(&dev_settings);
+                let id = profile.id().unwrap();
+                profiles.push(profile);
+                Ok(id)
+            })
+            .unwrap();
+
+        // Simulate a later global settings save (e.g. changing default bitrate only)
+        // whose mtime is strictly newer than hosts.json and whose displayMode is fullscreen.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut global_defaults = StreamSettings::default();
+        global_defaults.bitrate_kbps = 80_000;
+        global_defaults.display_mode = "fullscreen".into();
+        write_text_atomic(
+            &defaults_path,
+            &serde_json::to_string_pretty(&global_defaults).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(sync_player_display_mode_in(&repo, &modes_path, profile_id), None);
+        let loaded = repo.load().unwrap();
+        let device = loaded[0].device().unwrap();
+        assert_eq!(
+            device.stream_settings.unwrap().display_mode,
+            "windowed",
+            "global bitrate edit must never overwrite saved device display mode"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_display_mode_sync_is_isolated_between_two_devices() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-b273-device-isolation-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let hosts_path = dir.join("hosts.json");
+        let modes_path = dir.join("player-display-modes.json");
+        let repo = Repository::for_test(hosts_path);
+        let cancel = AtomicBool::new(false);
+
+        let mut settings_a = StreamSettings::default();
+        settings_a.display_mode = "windowed".into();
+        let mut settings_b = StreamSettings::default();
+        settings_b.display_mode = "fullscreen".into();
+
+        let (id_a, id_b) = repo
+            .mutate(&cancel, |profiles| {
+                let mut a = repository::Profile::new("DevA", "192.168.1.10:48989", None, None)?;
+                a.configure(&settings_a);
+                let id_a = a.id().unwrap();
+                let mut b = repository::Profile::new("DevB", "192.168.1.11:48989", None, None)?;
+                b.configure(&settings_b);
+                let id_b = b.id().unwrap();
+                profiles.push(a);
+                profiles.push(b);
+                Ok((id_a, id_b))
+            })
+            .unwrap();
+
+        // Player toggles Device A to fullscreen; Device B must remain unaffected.
+        let mut map = serde_json::Map::new();
+        map.insert(id_a.to_string(), serde_json::Value::String("fullscreen".into()));
+        write_text_atomic(&modes_path, &serde_json::to_string_pretty(&map).unwrap()).unwrap();
+
+        assert_eq!(sync_player_display_mode_in(&repo, &modes_path, id_b), None);
+        assert_eq!(
+            sync_player_display_mode_in(&repo, &modes_path, id_a).as_deref(),
+            Some("fullscreen")
+        );
+        // Consumed once; second sync returns None.
+        assert_eq!(sync_player_display_mode_in(&repo, &modes_path, id_a), None);
+
+        // Player toggles Device B to windowed; Device A stays fullscreen.
+        let mut map = serde_json::Map::new();
+        map.insert(id_b.to_string(), serde_json::Value::String("windowed".into()));
+        write_text_atomic(&modes_path, &serde_json::to_string_pretty(&map).unwrap()).unwrap();
+
+        assert_eq!(
+            sync_player_display_mode_in(&repo, &modes_path, id_b).as_deref(),
+            Some("windowed")
+        );
+        assert_eq!(sync_player_display_mode_in(&repo, &modes_path, id_a), None);
+
+        let loaded = repo.load().unwrap();
+        let dev_a = loaded
+            .iter()
+            .find(|p| p.id() == Some(id_a))
+            .unwrap()
+            .device()
+            .unwrap();
+        let dev_b = loaded
+            .iter()
+            .find(|p| p.id() == Some(id_b))
+            .unwrap()
+            .device()
+            .unwrap();
+        assert_eq!(dev_a.stream_settings.unwrap().display_mode, "fullscreen");
+        assert_eq!(dev_b.stream_settings.unwrap().display_mode, "windowed");
+
+        // Clearing stale player display mode for A leaves B's pending mode intact.
+        let mut map = serde_json::Map::new();
+        map.insert(id_a.to_string(), serde_json::Value::String("windowed".into()));
+        map.insert(id_b.to_string(), serde_json::Value::String("fullscreen".into()));
+        write_text_atomic(&modes_path, &serde_json::to_string_pretty(&map).unwrap()).unwrap();
+
+        clear_player_display_mode_at(&modes_path, id_a);
+        assert_eq!(sync_player_display_mode_in(&repo, &modes_path, id_a), None);
+        assert_eq!(
+            sync_player_display_mode_in(&repo, &modes_path, id_b).as_deref(),
+            Some("fullscreen")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

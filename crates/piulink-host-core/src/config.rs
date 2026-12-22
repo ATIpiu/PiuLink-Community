@@ -24,6 +24,8 @@ pub struct HostPreferences {
     pub recover_windows: bool,
     #[serde(default = "default_true")]
     pub session_guardian: bool,
+    #[serde(default = "default_true", alias = "autoUnlockAgent")]
+    pub auto_unlock_enabled: bool,
     #[serde(default)]
     pub exclusive_display: bool,
     #[serde(default = "default_true")]
@@ -53,6 +55,7 @@ impl Default for HostPreferences {
             silent_start: false,
             recover_windows: true,
             session_guardian: true,
+            auto_unlock_enabled: true,
             exclusive_display: false,
             smart_display: true,
             static_low_hz: false,
@@ -96,8 +99,8 @@ impl HostConfig {
         Self { root_dir }
     }
 
-    pub fn sunshine_conf_path(&self) -> PathBuf {
-        self.root_dir.join("sunshine.conf")
+    pub fn host_conf_path(&self) -> PathBuf {
+        self.root_dir.join("host.conf")
     }
 
     pub fn preferences_path(&self) -> PathBuf {
@@ -109,7 +112,7 @@ impl HostConfig {
     }
 
     pub fn get_configured_http_port(&self) -> u16 {
-        let path = self.sunshine_conf_path();
+        let path = self.host_conf_path();
         let Ok(content) = fs::read_to_string(&path) else {
             return DEFAULT_HTTP_PORT;
         };
@@ -139,7 +142,7 @@ impl HostConfig {
                 bail!("Port must be between {MIN_PORT} and {MAX_PORT}.");
             }
         }
-        let path = self.sunshine_conf_path();
+        let path = self.host_conf_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -175,6 +178,38 @@ impl HostConfig {
 
     pub fn derived_ports(&self) -> DerivedPorts {
         DerivedPorts::from_http(self.get_configured_http_port())
+    }
+
+    /// Reads the host's configured `uniqueid` from `<root_dir>/state.json` if present.
+    pub fn read_host_unique_id(&self) -> Option<String> {
+        let state_path = self.root_dir.join("state.json");
+        let bytes = fs::read(&state_path).ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let id = val
+            .get("root")
+            .and_then(|r| r.get("uniqueid"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| val.get("uniqueid").and_then(serde_json::Value::as_str))?;
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Migrates a legacy `port = 47989` setting in `host.conf` to `DEFAULT_HTTP_PORT` (48989)
+    /// when standalone Sunshine is present on the machine, avoiding port collisions.
+    /// Returns `Ok(true)` if the file was updated.
+    pub fn migrate_legacy_sunshine_port_if_needed(&self) -> Result<bool> {
+        if self.get_configured_http_port() != LEGACY_HTTP_PORT {
+            return Ok(false);
+        }
+        if !crate::service_control::is_external_sunshine_service_installed() {
+            return Ok(false);
+        }
+        self.set_configured_http_port(Some(DEFAULT_HTTP_PORT))?;
+        Ok(true)
     }
 
     pub fn load_preferences(&self) -> HostPreferences {
@@ -313,7 +348,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let cfg = HostConfig::new(dir.clone());
         fs::write(
-            cfg.sunshine_conf_path(),
+            cfg.host_conf_path(),
             "port = 49000\n# comment\nport = 49123\nport = 99\n",
         )
         .unwrap();
@@ -328,6 +363,34 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_unlock_preference_defaults_on_for_legacy_preferences_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cfg-autounlock-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = HostConfig::new(dir.clone());
+        fs::write(cfg.preferences_path(), r#"{"sessionGuardian":false}"#).unwrap();
+        assert!(cfg.load_preferences().auto_unlock_enabled);
+
+        // Legacy autoUnlockAgent alias is respected on read.
+        fs::write(cfg.preferences_path(), r#"{"autoUnlockAgent":false}"#).unwrap();
+        assert!(!cfg.load_preferences().auto_unlock_enabled);
+
+        fs::write(cfg.preferences_path(), r#"{"sessionGuardian":false}"#).unwrap();
+        let mut prefs = cfg.load_preferences();
+        prefs.auto_unlock_enabled = false;
+        cfg.save_preferences(&prefs).unwrap();
+        assert!(!cfg.load_preferences().auto_unlock_enabled);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(cfg.preferences_path()).unwrap()).unwrap();
+        assert_eq!(saved["autoUnlockEnabled"], serde_json::json!(false));
+        assert_eq!(saved["sessionGuardian"], serde_json::json!(false));
 
         let _ = fs::remove_dir_all(&dir);
     }

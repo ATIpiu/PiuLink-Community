@@ -1,5 +1,8 @@
 # 桌面端按钮与控件索引
 
+> [!NOTE]
+> **历史存档说明**：本文档保留了全端纯 Rust 迁移前的桌面端（.NET / WPF / XAML / C#）按钮与控件静态盘点，供历史对照参考。文中 `### *.xaml` / `### *.cs` 小节标题（含 Windows Host、macOS / Linux Client 及桌面共享组件共 19 个旧文件名，以及已重映射到 Rust 源码的 4 个 Windows Client 小节）均为已移除的历史 C# / XAML 文件名，并非当前源码路径。当前全端 UI 与控件源码位于 `apps/windows-client/rust-client/`、`apps/windows-host/rust-host/`、`apps/linux-client/rust-client/`、`crates/piulink-matte-ui/` 与 `engines/rust/apple-app/`。
+
 按源文件列出声明的操作控件和可识别的程序注册入口。索引是静态盘点，逐项测试状态以 [界面审阅与验收记录](desktop-ui-review.md) 为准。
 
 运行时根据设备和服务动态生成的条目、系统原生选择器和框架模板内部按钮还需在对应环境观察。
@@ -156,7 +159,7 @@
 | Button | Allow · 允许这台设备 | Click=Allow_Click |
 | Button | NetworkRequest | Click=NetworkRequest_Click |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/AccessWindow.xaml)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/AccessWindow.xaml`）
 
 ### InviteDialog.xaml
 
@@ -173,7 +176,7 @@
 | Button | CancelAction · 取消 | 框架行为或程序注册 |
 | Button | PrimaryAction | Click=Apply |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/InviteDialog.xaml)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/InviteDialog.xaml`）
 
 ### InviteDialog.xaml.cs
 
@@ -181,7 +184,7 @@
 | --- | --- | --- |
 | L62 | CancelAction.Click += (_, _) => finish(false); | 程序创建或注册 |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/InviteDialog.xaml.cs)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/InviteDialog.xaml.cs`）
 
 ### InviteQrWindow.xaml
 
@@ -189,7 +192,7 @@
 | --- | --- | --- |
 | Button | 收起 | 框架行为或程序注册 |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/InviteQrWindow.xaml)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/InviteQrWindow.xaml`）
 
 ### LogViewerWindow.xaml
 
@@ -201,7 +204,7 @@
 | Button | 上传连接与崩溃日志 | Click=Upload_Click |
 | Button | Clear… | Click=Clear_Click |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/LogViewerWindow.xaml)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/LogViewerWindow.xaml`）
 
 ### MainWindow.DeviceAccess.cs
 
@@ -213,7 +216,7 @@
 | L85 | var trust = new System.Windows.Controls.Button { | 程序创建或注册 |
 | L89 | trust.Click += (_, _) => { | 程序创建或注册 |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/MainWindow.DeviceAccess.cs)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/MainWindow.DeviceAccess.cs`）
 
 ### MainWindow.DeviceSettings.cs
 
@@ -231,7 +234,7 @@
 | L165 | trust.Click += async (_, _) => | 程序创建或注册 |
 | L184 | remove.Click += async (_, _) => | 程序创建或注册 |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/MainWindow.DeviceSettings.cs)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/MainWindow.DeviceSettings.cs`）
 
 ### MainWindow.SettingsRows.cs
 
@@ -242,7 +245,7 @@
 | L205 | var qr = new Button { Content = "显示邀请二维码", HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Margin = new Thickness(0, 10, 0, 0) }; | 程序创建或注册 |
 | L206 | qr.Click += ShowInviteQr; | 程序创建或注册 |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/MainWindow.SettingsRows.cs)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/MainWindow.SettingsRows.cs`）
 
 ### MainWindow.Suite.cs
 
@@ -253,7 +256,7 @@
 | L114 | refresh.Click += async (_, _) => { if (section.IsVisible) await Load(); }; | 程序创建或注册 |
 | L116 | remove.Click += async (_, _) => { | 程序创建或注册 |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/MainWindow.Suite.cs)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/MainWindow.Suite.cs`）
 
 ### MainWindow.TabletGuide.cs
 
@@ -264,7 +267,7 @@
 | L35 | _guideBack.Click += (_,_) => SetTabletStep(_tabletStep == TabletStep.Pin ? TabletStep.Add : TabletStep.Copy); | 程序创建或注册 |
 | L36 | _guideEnd.Click += (_,_) => SetTabletStep(TabletStep.Off); | 程序创建或注册 |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/MainWindow.TabletGuide.cs)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/MainWindow.TabletGuide.cs`）
 
 ### MainWindow.xaml
 
@@ -351,7 +354,7 @@
 | Button | View logs | Click=ViewLogs_Click |
 | Button | ExportButton · Export report | Click=Export_Click |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/MainWindow.xaml)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/MainWindow.xaml`）
 
 ### MainWindow.xaml.cs
 
@@ -376,7 +379,7 @@
 | L1281 | var copyButton = new System.Windows.Controls.Button | 程序创建或注册 |
 | L1291 | copyButton.Click += CopyWakeMac_Click; | 程序创建或注册 |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/MainWindow.xaml.cs)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/MainWindow.xaml.cs`）
 
 ### WebAccessWindow.xaml
 
@@ -392,7 +395,7 @@
 | Button | CopyButton · 复制网页链接 | Click=CopyWeb |
 | Button | AllowButton · 允许控制 | Click=Decide |
 
-[查看源码](../apps/windows-host/src/PiuLink.Host/WebAccessWindow.xaml)
+已迁移纯 Rust（原 C#：`apps/windows-host/src/PiuLink.Host/WebAccessWindow.xaml`）
 
 ## macOS / Linux Client
 
@@ -405,7 +408,7 @@
 | L70 | cancel.Click += (_, _) => { cancel.IsEnabled = false; operation?.Cancel(); }; | 程序创建或注册 |
 | L71 | discard.Click += (_, _) => { batch = null; ClearReport(); UpdateControls(); }; | 程序创建或注册 |
 
-[查看源码](../apps/macos-client/src/PiuLink.Mac/LinuxFileSendWindow.cs)
+已迁移纯 Rust（原 C#：`apps/macos-client/src/PiuLink.Mac/LinuxFileSendWindow.cs`）
 
 ### MainWindow.cs
 
@@ -445,7 +448,7 @@
 | L792 | cancel.Click += (_, _) => dialog.Close(); | 程序创建或注册 |
 | L793 | send.Click += async (_, _) => | 程序创建或注册 |
 
-[查看源码](../apps/macos-client/src/PiuLink.Mac/MainWindow.cs)
+已迁移纯 Rust（原 C#：`apps/macos-client/src/PiuLink.Mac/MainWindow.cs`）
 
 ## 桌面共享组件
 
@@ -455,7 +458,7 @@
 | --- | --- | --- |
 | ToggleButton | SectionToggle · {TemplateBinding Header} | 框架行为或程序注册 |
 
-[查看源码](../packages/windows-ui/Artwork/Navigation.xaml)
+已下线（原 C#：`packages/windows-ui/Artwork/Navigation.xaml`）
 
 ### SettingLabel.xaml
 
@@ -463,7 +466,7 @@
 | --- | --- | --- |
 | Button | Help · {Binding Title, ElementName=LabelRoot, StringFormat={}{0}的说明} | Click=OpenHelp |
 
-[查看源码](../packages/windows-ui/Artwork/SettingLabel.xaml)
+已下线（原 C#：`packages/windows-ui/Artwork/SettingLabel.xaml`）
 
 ### DesktopDialog.cs
 
@@ -473,7 +476,7 @@
 | L79 | var proceed = new Button | 程序创建或注册 |
 | L87 | proceed.Click += (_, _) => | 程序创建或注册 |
 
-[查看源码](../packages/windows-ui/DesktopDialog.cs)
+已下线（原 C#：`packages/windows-ui/DesktopDialog.cs`，已随纯 Rust 迁移移除）
 
 ### PiuLinkTheme.xaml
 
@@ -485,7 +488,7 @@
 | RepeatButton | 模板或运行时标签 | Command=ScrollBar.PageUpCommand |
 | RepeatButton | 模板或运行时标签 | Command=ScrollBar.PageDownCommand |
 
-[查看源码](../packages/windows-ui/PiuLinkTheme.xaml)
+已下线（原 C#：`packages/windows-ui/PiuLinkTheme.xaml`，已随纯 Rust 迁移移除）
 
 ## 其他端
 

@@ -9,8 +9,8 @@
  */
 
 /**
- * 串流控制抽屉菜单（4 顶部快捷磁贴 + 4 标签页：屏幕 / 输入 / 连接 / 会话）
- * 对齐 Android Game.java 4-Tab 抽屉与 iOS 横屏息屏/超级屏控制布局
+ * 串流控制抽屉菜单 — V2 Pearl Mist Dark Glass
+ * 4 顶部快捷磁贴 + 4 标签页（屏幕 / 输入 / 连接 / 会话）+ 折叠多屏 + 3 卡 HUD 可视预览 + 内联「?」帮助弹层
  */
 import { display, promptAction } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -21,6 +21,7 @@ import { ShortcutManager, Shortcut } from '../ShortcutManager';
 import { ActionDialog, ActionDialogConfig, ConfirmDialog, ConfirmDialogConfig } from './ConfirmDialog';
 import { DisplayScaleOptions, DisplayScaleResult, SuperCmd } from '../../service/streaming/NvHttp';
 import { OptionPickerDialog, OptionPickerDialogConfig, OptionItem } from './OptionPickerDialog';
+import { TouchGesturesGuideDialog } from './TouchGesturesGuideDialog';
 import {
   GyroAssistService,
   GYRO_ACTIVATION_ALWAYS,
@@ -35,7 +36,6 @@ import { DeviceSensorService } from '../../service/input/DeviceSensorService';
 import { ToastQueue } from '../../utils/ToastQueue';
 import { TOUCH_MODE_MENU_OPTIONS } from '../TouchModeMenuOptions';
 import {
-  StreamMenuColors,
   OV_FONT_XS, OV_FONT_SM, OV_FONT_MD, OV_FONT_LG, OV_FONT_XL,
   OV_CARD_RADIUS, OV_CARD_BLUR,
 } from '../../common/OverlayConstants';
@@ -55,6 +55,189 @@ export interface StreamDisplayItem {
 interface BuiltinShortcutItem {
   label: string;
   keys: number[];
+}
+
+/** 内联「?」帮助说明文档 */
+interface HelpDoc {
+  title: string;
+  body: string;
+  tip: string;
+}
+
+/** Pearl Mist Dark Glass V2 调色板 */
+interface PearlGlassPalette {
+  DrawerBg: string;
+  DrawerBorder: string;
+  CardBg: string;
+  CardBorder: string;
+  InsetBg: string;
+  InsetBorder: string;
+  Glacier: string;
+  GlacierDark: string;
+  GlacierSoftBg: string;
+  GlacierSoftBorder: string;
+  GlacierText: string;
+  Mint: string;
+  SwitchOn: string;
+  Emerald: string;
+  EmeraldBg: string;
+  EmeraldBorder: string;
+  CoralBg: string;
+  CoralBorder: string;
+  CoralText: string;
+  Gold: string;
+  TextBright: string;
+  TextMedium: string;
+  TextMuted: string;
+  Divider: string;
+  Track: string;
+  HelpBg: string;
+  HelpBorder: string;
+  OverlayBackdrop: string;
+  HelpModalBg: string;
+  RecDot: string;
+}
+
+const PG: PearlGlassPalette = {
+  DrawerBg: '#EE101E22',
+  DrawerBorder: '#24FFFFFF',
+  CardBg: '#CC16222B',
+  CardBorder: '#1AFFFFFF',
+  InsetBg: '#99081013',
+  InsetBorder: '#14FFFFFF',
+  Glacier: '#8EC5D0',
+  GlacierDark: '#0D2024',
+  GlacierSoftBg: '#298EC5D0',
+  GlacierSoftBorder: '#7A8EC5D0',
+  GlacierText: '#AEE3EC',
+  Mint: '#9AD8CA',
+  SwitchOn: '#5BB8A9',
+  Emerald: '#34D399',
+  EmeraldBg: '#2634D399',
+  EmeraldBorder: '#4034D399',
+  CoralBg: '#2ECF5F55',
+  CoralBorder: '#5CF87171',
+  CoralText: '#FCA5A5',
+  Gold: '#FBBF24',
+  TextBright: '#EDF5F3',
+  TextMedium: '#9AB3B7',
+  TextMuted: '#7F979B',
+  Divider: '#12FFFFFF',
+  Track: '#22FFFFFF',
+  HelpBg: '#14FFFFFF',
+  HelpBorder: '#26FFFFFF',
+  OverlayBackdrop: '#99060D10',
+  HelpModalBg: '#F513252B',
+  RecDot: '#FB7185'
+};
+
+function getHelpDoc(key: string): HelpDoc | null {
+  switch (key) {
+    case 'displayMode':
+      return {
+        title: '显示模式（互斥三态）',
+        body: '• 物理屏：直接采集主机实体显示器。\n• 超级屏：自动熄灭主机实体屏，以客户端最佳分辨率创建独立虚拟桌面，适合远程办公与隐私保护。\n• 附加屏：保留主机实体屏的同时新增一块扩展虚拟屏，互不干扰。',
+        tip: '推荐：外出远控选「超级屏」，省电且不暴露电脑画面。'
+      };
+    case 'codec':
+      return {
+        title: '解码方式（编码器偏好）',
+        body: '• 自动：优先协商双方硬件支持的最优格式。\n• AV1：同等码率下画质最清晰、最省流量（需较新显卡与设备硬解）。\n• HEVC (H.265)：兼容性好、支持 10bit HDR。\n• H.264：延迟极低、老设备兼容性最佳。',
+        tip: '提示：切换后会自动保存偏好，下次协商或重连串流时立即生效。'
+      };
+    case 'privacy':
+      return {
+        title: '隐私屏（熄灭主机屏）',
+        body: '串流期间关闭被控电脑的物理显示器输出，防止旁边有人看到你的操作；断开串流时自动恢复亮屏。',
+        tip: '提示：物理屏和超级屏模式下均可独立开启。'
+      };
+    case 'panZoom':
+      return {
+        title: '画面缩放与平移',
+        body: '开启后可通过双指捏合放大远程画面细节，并单指拖动平移视野；点击「重置缩放」可一键还原。',
+        tip: '适合在小屏手机上查看高分辨率桌面文字或精细 UI。'
+      };
+    case 'overlayUi':
+      return {
+        title: '界面浮层显示控制',
+        body: '• 自动变暗：几秒无操作后悬浮球与快捷栏自动半透明，不遮挡视野。\n• 左悬浮球 / 右快捷栏：点暗即可彻底隐藏，随时可用系统返回手势重新打开本菜单。',
+        tip: '正向开关：亮起代表显示/开启，状态一目了然。'
+      };
+    case 'touchMode':
+      return {
+        title: '触控板模式 vs 直接点击',
+        body: '• 直接点击：手指点哪里就点哪里，长按等于右键，最接近平板原生体验。\n• 触控板模式：全屏变身为笔记本触摸板，单指滑光标、轻点左键、双指轻点右键，适合精准点小按钮。',
+        tip: '随时可在顶部快捷栏「直触 / 触控板」一键来回切换。'
+      };
+    case 'localCursor':
+      return {
+        title: '低延迟本地光标',
+        body: '在本地端直接渲染鼠标指针，消除网络往返带来的指针拖尾感，让办公移动鼠标像本地电脑一样跟手。',
+        tip: '玩 FPS 等锁定视角的 3D 游戏时建议关闭。'
+      };
+    case 'gameLook':
+      return {
+        title: '3D 游戏视角（相对锁鼠）',
+        body: '将单指滑动转换为 3D 游戏的相对鼠标增量与视角旋转，避免指针撞到屏幕边缘转不动。',
+        tip: '桌面办公时关闭，进入第一/第三人称 3D 游戏时开启。'
+      };
+    case 'gamepad':
+      return {
+        title: '虚拟手柄覆盖层',
+        body: '在画面上叠加透明 Xbox/DS5 风格虚拟按键，支持调节透明度、大小、自由拖拽位置与一键重置。',
+        tip: '接上实体蓝牙或 USB 手柄时可关闭此开关保持画面纯净。'
+      };
+    case 'quickInput':
+      return {
+        title: '快捷开关与麦克风回传',
+        body: '• 底部栏：在画面底端独立停靠常用快捷键栏，零遮挡桌面。\n• WASD：左下角虚拟方向摇杆，支持自定义位置与大小。\n• 麦克风：将本机麦克风声音实时传到远端电脑虚拟麦克风。',
+        tip: '亮起代表当前已开启，点一下即可即时热切换。'
+      };
+    case 'hud':
+      return {
+        title: '性能浮层 (HUD) 三档说明',
+        body: '• 关闭：画面零遮挡。\n• 简洁：仅左上角 1 行显示 FPS、延迟与码率。\n• 详细 · REC：展示主机编码、客户端解码、渲染耗时与抖动，并自动每秒写入本地诊断日志。',
+        tip: '排查卡顿时切到「详细 · REC」跑 10 秒，再去上传日志最有效。'
+      };
+    case 'bitrate':
+      return {
+        title: '动态码率与预设上限',
+        body: '「自动」开启智能自适应码率 (ABR)，会根据实时网络抖动与丢包动态调节码率；也可以点选 15M / 35M / 80M 或拖动滑块锁定固定码率。',
+        tip: '局域网 2K/4K 建议 35M–80M 或自动；公网 4G/5G 建议自动或 15M。'
+      };
+    case 'netWarn':
+      return {
+        title: '连接质量提醒',
+        body: '当检测到高丢包或高延迟波动时，在画面边缘给出轻量提示，帮助你判断是网络波动还是主机负载问题。',
+        tip: '如果觉得打扰可以关闭，不影响后台自动抗抖动。'
+      };
+    case 'holdQuality':
+      return {
+        title: '丢包优先保画质',
+        body: '弱网出现短时偶发丢包时，优先保持文字锐度不骤降码率，避免看代码或文档时画面突然发糊。',
+        tip: '远程办公强烈推荐开启。'
+      };
+    case 'pip':
+      return {
+        title: '自动画中画 (Auto PiP)',
+        body: '切回桌面或回复消息时，串流画面自动缩成悬浮小窗继续保持连接，切回来秒恢复。',
+        tip: '配合后台保活一起使用体验最佳。'
+      };
+    case 'bgKeep':
+      return {
+        title: '后台保活',
+        body: '切到后台后保持串流网络连接与音频会话不中断，方便临时切应用查资料或回消息。',
+        tip: '长时间离开时建议断开连接以节省电量与流量。'
+      };
+    case 'lockDisc':
+      return {
+        title: '断开后锁定主机',
+        body: '当你主动结束本次串流时，自动锁定远端电脑屏幕（相当于 Win+L），保护你的桌面隐私。',
+        tip: '离开办公室或公共场所远程用完电脑时非常安心。'
+      };
+    default:
+      return null;
+  }
 }
 
 /** 菜单回调接口 */
@@ -101,6 +284,20 @@ export interface GameMenuCallbacks {
   onTriggerAutoUnlock?: () => Promise<void>;
   onToggleBackgroundTask?: (enabled: boolean) => void;
   onToggleAutoPip?: (enabled: boolean) => void;
+  // ── V6.6 控制中心扩展回调（100% 真实功能） ──
+  onToggleGameLook?: (enabled: boolean) => void;
+  onToggleVirtualWasd?: (enabled: boolean) => void;
+  onEditWasdLayout?: () => void;
+  onOpenRightDockEditor?: () => void;
+  onToggleBottomShortcutBar?: (visible: boolean) => void;
+  // ── 悬浮按钮 / 方向 / 手柄布局 / 串流内文件传输 ──
+  onToggleFloatingHandleAutoDim?: (enabled: boolean) => void;
+  onToggleHideLeftFloatingBall?: (hidden: boolean) => void;
+  onToggleHideRightQuickDock?: (hidden: boolean) => void;
+  onChangeScreenOrientation?: (mode: 'auto' | 'landscape' | 'portrait') => void;
+  onEditGamepadPosition?: () => void;
+  onResetGamepadPosition?: () => void;
+  onOpenInStreamTransfer?: () => void;
 }
 
 /** 动作项配置 */
@@ -118,11 +315,14 @@ const TAB_CONNECTION = 2;
 const TAB_SESSION = 3;
 
 const TAB_LABELS: string[] = ['屏幕', '输入', '连接', '会话'];
+const CODEC_OPTIONS: string[] = ['自动', 'AV1', 'HEVC', 'H.264'];
+const BITRATE_PRESETS: string[] = ['自动', '15M', '35M', '80M'];
 
 const BUILTIN_SHORTCUTS: BuiltinShortcutItem[] = [
-  { label: 'Esc', keys: [VirtualKey.VK_ESCAPE] },
   { label: 'Ctrl+Alt+Del', keys: [VirtualKey.VK_CONTROL, VirtualKey.VK_MENU, VirtualKey.VK_DELETE] },
-  { label: 'Win', keys: [VirtualKey.VK_LWIN] },
+  { label: 'Win+L', keys: [VirtualKey.VK_LWIN, 0x4C] },
+  { label: '任务管理器', keys: [VirtualKey.VK_CONTROL, 0x10, VirtualKey.VK_ESCAPE] },
+  { label: 'Esc', keys: [VirtualKey.VK_ESCAPE] },
   { label: 'Alt+Tab', keys: [VirtualKey.VK_MENU, VirtualKey.VK_TAB] },
   { label: 'Win+D', keys: [VirtualKey.VK_LWIN, VirtualKey.VK_D] }
 ];
@@ -166,12 +366,24 @@ export struct GameMenuDialog {
   backgroundTaskEnabled: boolean = true;
   autoPipEnabled: boolean = false;
   hasAutoUnlockCredential: boolean = false;
+  /** V6.6 悬浮控制中心：主机/应用标题与实时交互开关 */
+  hostDisplayTitle: string = '';
+  gameLookMode: boolean = false;
+  showVirtualWasd: boolean = false;
+  showBottomShortcutBar: boolean = false;
+  floatingHandleAutoDim: boolean = true;
+  hideLeftFloatingBall: boolean = false;
+  hideRightQuickDock: boolean = false;
+  screenOrientationMode: 'auto' | 'landscape' | 'portrait' = 'auto';
 
-  // ── 抽屉布局 & 动画状态 ──
+  // ── 抽屉布局 & 动画 & 内联帮助状态 ──
   @State private activeTab: number = TAB_SCREEN;
-  @State private drawerOffsetX: number = 320;
+  @State private drawerOffsetX: number = 360;
   @State private isCompactLandscape: boolean = false;
-  @State private drawerWidthVp: number = 340;
+  @State private drawerWidthVp: number = 348;
+  @State private panelMarginVp: number = 12;
+  @State private activeHelpKey: string = '';
+  @State private activeHelpDoc: HelpDoc | null = null;
   private isClosing: boolean = false;
 
   // ── 屏幕 Tab 状态 ──
@@ -180,9 +392,15 @@ export struct GameMenuDialog {
   @State private superScreenActiveLocal: boolean = false;
   @State private isTogglingSuperScreen: boolean = false;
   @State private hostDisplays: StreamDisplayItem[] = [];
+  @State private monitorListExpanded: boolean = false;
   @State private isLoadingDisplays: boolean = false;
   @State private isSwitchingDisplay: boolean = false;
+  @State private videoCodecLocal: string = '自动';
   @State private isPanZoomActiveLocal: boolean = false;
+  @State private floatingHandleAutoDimLocal: boolean = true;
+  @State private hideLeftFloatingBallLocal: boolean = false;
+  @State private hideRightQuickDockLocal: boolean = false;
+  @State private screenOrientationLocal: 'auto' | 'landscape' | 'portrait' = 'auto';
   @State private dpiScaleOptions: DisplayScaleOptions | null = null;
   @State private isLoadingDpi: boolean = false;
   @State private isApplyingDpi: boolean = false;
@@ -195,6 +413,9 @@ export struct GameMenuDialog {
   @State private currentTouchMode: string = TouchMode.TRACKPAD;
   @State private touchpadSensitivityLocal: number = 1.5;
   @State private showLocalCursorLocal: boolean = false;
+  @State private gameLookModeLocal: boolean = false;
+  @State private showVirtualWasdLocal: boolean = false;
+  @State private showBottomShortcutBarLocal: boolean = false;
   @State private showCustomKeysLocal: boolean = false;
   @State private isSyncingClipboard: boolean = false;
   @State private shortcuts: Shortcut[] = [];
@@ -221,12 +442,16 @@ export struct GameMenuDialog {
   @State private keyInterceptorEnabledLocal: boolean = false;
 
   // ── 连接 Tab 状态 ──
+  @State private hudModeLocal: string = 'off';
   @State private showOverlayLocal: boolean = false;
   @State private networkWarningsLocal: boolean = true;
+  @State private holdQualityOnLossLocal: boolean = false;
   @State private currentBitrate: number = 0;
   @State private bitrateSliderValue: number = 0;
   @State private isAdjustingBitrate: boolean = false;
   @State private abrEnabled: boolean = false;
+  private isTogglingAbr: boolean = false;
+  private isSyncingAbrToggle: boolean = false;
   private bitrateDebounceTimer: number = -1;
   @State private audioVibrationEnabled: boolean = false;
   @State private audioVibrationStrength: number = 60;
@@ -242,10 +467,9 @@ export struct GameMenuDialog {
   private usbDriverDialogController: CustomDialogController | undefined = undefined;
 
   @Styles cardStyle() {
-    .backgroundColor(StreamMenuColors.Surface)
-    .backdropBlur(OV_CARD_BLUR)
-    .borderRadius(16)
-    .border({ width: 1, color: StreamMenuColors.Border })
+    .backgroundColor(PG.CardBg)
+    .borderRadius(OV_CARD_RADIUS)
+    .border({ width: 1, color: PG.CardBorder })
   }
 
   aboutToAppear(): void {
@@ -260,10 +484,17 @@ export struct GameMenuDialog {
     this.superScreenActiveLocal = this.superScreenActive;
     this.hostDisplays = this.initialDisplays.slice();
     this.isPanZoomActiveLocal = this.isPanZoomActive;
+    this.floatingHandleAutoDimLocal = this.floatingHandleAutoDim;
+    this.hideLeftFloatingBallLocal = this.hideLeftFloatingBall;
+    this.hideRightQuickDockLocal = this.hideRightQuickDock;
+    this.screenOrientationLocal = this.screenOrientationMode;
 
     this.currentTouchMode = this.viewModel.touchMode as string;
     this.touchpadSensitivityLocal = this.touchpadSensitivity;
     this.showLocalCursorLocal = this.viewModel.showLocalCursor;
+    this.gameLookModeLocal = this.gameLookMode;
+    this.showVirtualWasdLocal = this.showVirtualWasd;
+    this.showBottomShortcutBarLocal = this.showBottomShortcutBar;
     this.showCustomKeysLocal = this.showCustomKeys;
     this.showControllerLocal = this.viewModel.showController;
     this.controllerOpacityLocal = this.controllerOpacity;
@@ -271,7 +502,13 @@ export struct GameMenuDialog {
     this.touchPassthroughLocal = this.touchPassthrough;
     this.keyInterceptorEnabledLocal = this.keyInterceptorEnabled;
 
-    this.showOverlayLocal = this.viewModel.showOverlay;
+    const storedHud = AppStorage.get<string>('piulink_hud_mode');
+    if (storedHud === 'off' || storedHud === 'simple' || storedHud === 'detailed') {
+      this.hudModeLocal = this.viewModel.showOverlay ? (storedHud === 'off' ? 'simple' : storedHud) : 'off';
+    } else {
+      this.hudModeLocal = this.viewModel.showOverlay ? 'simple' : 'off';
+    }
+    this.showOverlayLocal = this.hudModeLocal !== 'off';
     this.networkWarningsLocal = this.networkWarningsEnabled;
     this.currentBitrate = this.viewModel.getCurrentBitrate();
     this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
@@ -288,6 +525,7 @@ export struct GameMenuDialog {
     this.autoPipLocal = this.autoPipEnabled;
 
     this.shortcuts = this.shortcutManager.getShortcuts();
+    this.loadAsyncPreferences().catch(() => {});
     this.loadGyroSettings();
     this.loadCustomKeyProfiles();
     this.refreshMic();
@@ -315,20 +553,34 @@ export struct GameMenuDialog {
     }
   }
 
+  private async loadAsyncPreferences(): Promise<void> {
+    try {
+      const savedCodec = await PreferencesUtil.get<string>(SettingsKeys.VIDEO_FORMAT, '自动');
+      if (CODEC_OPTIONS.includes(savedCodec)) {
+        this.videoCodecLocal = savedCodec;
+      }
+      const savedHoldQuality = await PreferencesUtil.get<boolean>(SettingsKeys.HOLD_QUALITY_ON_LOSS, false);
+      this.holdQualityOnLossLocal = savedHoldQuality;
+    } catch (_) {}
+  }
+
   private detectLayoutMode(): void {
     try {
       const displayInfo = display.getDefaultDisplaySync();
       const vpWidth = displayInfo.width / displayInfo.densityPixels;
       const vpHeight = displayInfo.height / displayInfo.densityPixels;
       this.isCompactLandscape = vpWidth > vpHeight && vpHeight < 540;
+      const isWideScreen = vpWidth >= 720;
+      this.panelMarginVp = isWideScreen ? 16 : 12;
       if (vpWidth > vpHeight) {
-        this.drawerWidthVp = Math.max(300, Math.min(390, Math.round(vpWidth * 0.56)));
+        this.drawerWidthVp = Math.max(304, Math.min(356, Math.round(vpWidth * (isWideScreen ? 0.44 : 0.56))));
       } else {
-        this.drawerWidthVp = Math.max(290, Math.min(360, Math.round(vpWidth - 24)));
+        this.drawerWidthVp = Math.max(296, Math.min(356, Math.round(vpWidth - this.panelMarginVp * 2)));
       }
     } catch (_) {
       this.isCompactLandscape = false;
-      this.drawerWidthVp = 340;
+      this.panelMarginVp = 12;
+      this.drawerWidthVp = 348;
     }
   }
 
@@ -377,6 +629,65 @@ export struct GameMenuDialog {
     }
   }
 
+  private getActiveDisplay(): StreamDisplayItem | null {
+    if (this.hostDisplays.length === 0) return null;
+    const cap = this.hostDisplays.find((item: StreamDisplayItem) => item.isCapturing);
+    return cap ?? this.hostDisplays[0];
+  }
+
+  private getCurrentDisplayMode(): string {
+    if (this.superScreenActiveLocal) return 'super';
+    if (this.hostDisplays.some((d: StreamDisplayItem) => d.isVirtual)) return 'virtual';
+    return 'physical';
+  }
+
+  private async selectDisplayMode(mode: string): Promise<void> {
+    if (this.isTogglingSuperScreen) return;
+    const current = this.getCurrentDisplayMode();
+    if (mode === current) return;
+
+    this.isTogglingSuperScreen = true;
+    try {
+      if (mode === 'super') {
+        if (this.callbacks.onToggleSuperScreen) {
+          const ok = await this.callbacks.onToggleSuperScreen(true);
+          if (ok) {
+            this.superScreenActiveLocal = true;
+            this.refreshHostDisplays();
+          }
+        }
+      } else if (mode === 'physical') {
+        if (this.superScreenActiveLocal && this.callbacks.onToggleSuperScreen) {
+          const ok = await this.callbacks.onToggleSuperScreen(false);
+          if (ok) {
+            this.superScreenActiveLocal = false;
+            this.refreshHostDisplays();
+          }
+        } else if (this.callbacks.onCloseVirtualExtension) {
+          const ok = await this.callbacks.onCloseVirtualExtension();
+          if (ok) {
+            this.refreshHostDisplays();
+          }
+        }
+      } else if (mode === 'virtual') {
+        if (this.superScreenActiveLocal && this.callbacks.onToggleSuperScreen) {
+          const exited = await this.callbacks.onToggleSuperScreen(false);
+          if (exited) {
+            this.superScreenActiveLocal = false;
+          }
+        }
+        if (this.callbacks.onExtendVirtualDisplay) {
+          const ok = await this.callbacks.onExtendVirtualDisplay();
+          if (ok) {
+            this.refreshHostDisplays();
+          }
+        }
+      }
+    } finally {
+      this.isTogglingSuperScreen = false;
+    }
+  }
+
   private handleQuickSwitchDisplay(): void {
     if (this.hostDisplays.length >= 2 && this.callbacks.onSwitchCaptureDisplay) {
       const currentIdx = this.hostDisplays.findIndex((item: StreamDisplayItem) => item.isCapturing);
@@ -386,6 +697,7 @@ export struct GameMenuDialog {
       return;
     }
     this.activeTab = TAB_SCREEN;
+    this.monitorListExpanded = true;
     this.refreshHostDisplays();
   }
 
@@ -407,6 +719,69 @@ export struct GameMenuDialog {
     } finally {
       this.isSwitchingDisplay = false;
     }
+  }
+
+  private selectVideoCodec(codec: string): void {
+    if (this.videoCodecLocal === codec) return;
+    this.videoCodecLocal = codec;
+    PreferencesUtil.put(SettingsKeys.VIDEO_FORMAT, codec).catch(() => {});
+    ToastQueue.show({ message: `解码方式已设为 ${codec}（下次协商生效）`, duration: 1800 });
+  }
+
+  // ── HUD 三态（关闭 / 简洁 / 详细·REC）联动 piulink_hud_mode ──
+  private setHudMode(mode: string): void {
+    this.hudModeLocal = mode;
+    AppStorage.setOrCreate('piulink_hud_mode', mode);
+    this.viewModel.showOverlay = mode !== 'off';
+    this.showOverlayLocal = mode !== 'off';
+    if (this.viewModel.overlayState?.config) {
+      this.viewModel.overlayState.configVersion++;
+    }
+    if (mode === 'detailed') {
+      ToastQueue.show({ message: 'HUD · 详细（自动记录诊断日志）', duration: 1600 });
+    } else if (mode === 'simple') {
+      ToastQueue.show({ message: 'HUD · 简洁模式', duration: 1200 });
+    } else {
+      ToastQueue.show({ message: 'HUD · 已关闭', duration: 1200 });
+    }
+  }
+
+  private cycleHudMode(): void {
+    const next = this.hudModeLocal === 'off'
+      ? 'simple'
+      : (this.hudModeLocal === 'simple' ? 'detailed' : 'off');
+    this.setHudMode(next);
+  }
+
+  private getHudQuickLabel(): string {
+    if (this.hudModeLocal === 'detailed') return 'HUD·详';
+    if (this.hudModeLocal === 'simple') return 'HUD·简';
+    return 'HUD·关';
+  }
+
+  private getHudStatusLabel(): string {
+    if (this.hudModeLocal === 'detailed') return '详细 · 自动日志';
+    if (this.hudModeLocal === 'simple') return '简洁模式';
+    return '已关闭';
+  }
+
+  private getHeaderMetaText(): string {
+    const parts: string[] = [];
+    const activeMon = this.getActiveDisplay();
+    if (activeMon && activeMon.label.length > 0) {
+      parts.push(activeMon.label);
+    }
+    if (this.viewModel.streamConfig) {
+      parts.push(`${this.viewModel.streamConfig.fps} FPS`);
+    }
+    parts.push(this.videoCodecLocal);
+    const rtt = this.viewModel.performanceStats?.networkLatency ?? 0;
+    if (rtt > 0) {
+      parts.push(`${Math.round(rtt)} ms`);
+    } else if (this.currentBitrate > 0) {
+      parts.push(this.formatBitrate(this.currentBitrate));
+    }
+    return parts.length > 0 ? parts.join(' · ') : '串流连接中';
   }
 
   private sendKeys(keys: number[]): void {
@@ -552,6 +927,126 @@ export struct GameMenuDialog {
     return kbps >= 1000 ? `${(kbps / 1000).toFixed(0)} Mbps` : `${kbps} kbps`;
   }
 
+  private getActiveBitratePreset(): string {
+    if (this.abrEnabled) return '自动';
+    if (this.currentBitrate === 15000) return '15M';
+    if (this.currentBitrate === 35000) return '35M';
+    if (this.currentBitrate === 80000) return '80M';
+    return '';
+  }
+
+  private async selectBitratePreset(preset: string): Promise<void> {
+    if (preset === '自动') {
+      await this.handleToggleAbr(true);
+      return;
+    }
+    const targetKbps = preset === '15M' ? 15000 : (preset === '35M' ? 35000 : 80000);
+    if (this.abrEnabled) {
+      await this.handleToggleAbr(false);
+    }
+    this.bitrateSliderValue = this.bitrateToSliderValue(targetKbps);
+    this.isAdjustingBitrate = true;
+    try {
+      const success = await this.viewModel.setBitrate(targetKbps);
+      if (success) {
+        this.currentBitrate = targetKbps;
+        PreferencesUtil.put(SettingsKeys.BITRATE, targetKbps).catch(() => {});
+        PreferencesUtil.put(SettingsKeys.ADAPTIVE_BITRATE, false).catch(() => {});
+        ToastQueue.show({ message: `码率已调整为 ${this.formatBitrate(targetKbps)}`, duration: 1600 });
+      } else {
+        this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
+        ToastQueue.show({ message: '码率调整失败', duration: 1800 });
+      }
+    } catch (err) {
+      this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
+      ToastQueue.show({ message: `码率调整失败: ${(err as Error).message}`, duration: 1800 });
+    } finally {
+      this.isAdjustingBitrate = false;
+    }
+  }
+
+  private async toggleHoldQualityOnLoss(): Promise<void> {
+    const next = !this.holdQualityOnLossLocal;
+    this.holdQualityOnLossLocal = next;
+    await PreferencesUtil.put(SettingsKeys.HOLD_QUALITY_ON_LOSS, next).catch(() => {});
+    if (this.abrEnabled && this.viewModel.getSession()) {
+      const effectiveMode = await this.resolveEffectiveAbrMode();
+      await this.viewModel.startAbr(effectiveMode).catch(() => {});
+    }
+    ToastQueue.show({
+      message: next ? '丢包优先保画质 · 已开启' : '丢包优先保画质 · 已关闭',
+      duration: 1500
+    });
+  }
+
+  /** 与 StreamViewModel 自动启动共用同一智能码率策略解析逻辑 */
+  private async resolveEffectiveAbrMode(): Promise<string> {
+    const savedMode = await PreferencesUtil.get<string>(SettingsKeys.ABR_MODE, 'balanced');
+    const holdQualityOnLoss = await PreferencesUtil.get<boolean>(SettingsKeys.HOLD_QUALITY_ON_LOSS, false);
+    if (holdQualityOnLoss) {
+      return 'quality';
+    }
+    return savedMode || 'balanced';
+  }
+
+  private syncAbrToggleState(enabled: boolean): void {
+    if (this.abrEnabled === enabled) {
+      return;
+    }
+    this.isSyncingAbrToggle = true;
+    this.abrEnabled = enabled;
+    this.isSyncingAbrToggle = false;
+  }
+
+  private async handleToggleAbr(isOn: boolean): Promise<void> {
+    if (this.isSyncingAbrToggle || this.isTogglingAbr) {
+      return;
+    }
+    if (isOn === this.viewModel.isAbrEnabled()) {
+      this.syncAbrToggleState(isOn);
+      return;
+    }
+    this.isTogglingAbr = true;
+    try {
+      if (isOn) {
+        if (!this.viewModel.getSession()) {
+          this.syncAbrToggleState(this.viewModel.isAbrEnabled());
+          ToastQueue.show({ message: '串流会话未就绪，无法启用智能码率', duration: 2000 });
+          return;
+        }
+        const effectiveMode = await this.resolveEffectiveAbrMode();
+        await this.viewModel.startAbr(effectiveMode);
+        const actualEnabled = this.viewModel.isAbrEnabled();
+        this.syncAbrToggleState(actualEnabled);
+        if (actualEnabled) {
+          ToastQueue.show({ message: '智能码率已启用', duration: 2000 });
+        } else {
+          ToastQueue.show({ message: '智能码率启用失败，请检查串流状态', duration: 2000 });
+        }
+      } else {
+        await this.viewModel.stopAbr();
+        const actualEnabled = this.viewModel.isAbrEnabled();
+        this.syncAbrToggleState(actualEnabled);
+        this.currentBitrate = this.viewModel.getCurrentBitrate();
+        this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
+        if (!actualEnabled) {
+          ToastQueue.show({ message: '智能码率已关闭', duration: 2000 });
+        } else {
+          ToastQueue.show({ message: '智能码率关闭失败', duration: 2000 });
+        }
+      }
+    } catch (err) {
+      this.syncAbrToggleState(this.viewModel.isAbrEnabled());
+      Logger.warn('GameMenuDialog', `切换智能码率失败: ${(err as Error).message}`);
+      ToastQueue.show({
+        message: isOn ? '智能码率启用失败' : '智能码率关闭失败',
+        duration: 2000
+      });
+    } finally {
+      this.isTogglingAbr = false;
+    }
+  }
+
   private applyBitrateChange(): void {
     if (this.bitrateDebounceTimer !== -1) {
       clearTimeout(this.bitrateDebounceTimer);
@@ -563,6 +1058,8 @@ export struct GameMenuDialog {
         const success = await this.viewModel.setBitrate(newBitrate);
         if (success) {
           this.currentBitrate = newBitrate;
+          PreferencesUtil.put(SettingsKeys.BITRATE, newBitrate).catch(() => {});
+          PreferencesUtil.put(SettingsKeys.ADAPTIVE_BITRATE, false).catch(() => {});
           ToastQueue.show({ message: `码率已调整为 ${this.formatBitrate(newBitrate)}`, duration: 2000 });
         } else {
           this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
@@ -741,7 +1238,7 @@ export struct GameMenuDialog {
     if (this.isTogglingMic) return;
     const session = this.viewModel.getSession();
     if (!session?.hasMicrophoneStream()) {
-      ToastQueue.show({ message: '主机未请求麦克风或未开启 USB/IP 麦克风', duration: 1800 });
+      ToastQueue.show({ message: '主机未请求麦克风或未开启虚拟麦克风', duration: 1800 });
       return;
     }
     this.isTogglingMic = true;
@@ -760,10 +1257,26 @@ export struct GameMenuDialog {
     });
   }
 
+  private openHelp(helpKey: string): void {
+    const doc = getHelpDoc(helpKey);
+    if (doc !== null) {
+      this.activeHelpKey = helpKey;
+      this.activeHelpDoc = doc;
+    }
+  }
+
+  private closeHelp(): void {
+    this.activeHelpKey = '';
+    this.activeHelpDoc = null;
+  }
+
   private isTrackpadMode(): boolean {
     return this.currentTouchMode === TouchMode.TRACKPAD || this.currentTouchMode === TouchMode.DS5_TOUCHPAD_ZONE;
   }
 
+  // ===========================================================================
+  // 根布局：Pearl Mist Dark Glass 抽屉 + 内联「?」帮助弹层
+  // ===========================================================================
   build() {
     Stack({ alignContent: Alignment.End }) {
       // 点击遮罩关闭菜单
@@ -774,98 +1287,247 @@ export struct GameMenuDialog {
           this.animateOut();
         })
 
-      // 右侧 4-Tab 串流控制抽屉
-      Column() {
-        this.DrawerHeader()
-        this.QuickTilesBar()
-        this.TabSegmentBar()
+      // V2 Pearl Mist Dark Glass 悬浮控制抽屉
+      Stack({ alignContent: Alignment.Center }) {
+        Column() {
+          this.DrawerHeader()
+          this.QuickTilesBar()
+          this.TabSegmentBar()
 
-        // 主内容滚动区
-        Scroll() {
-          Column({ space: this.isCompactLandscape ? 8 : 10 }) {
-            if (this.activeTab === TAB_SCREEN) {
-              this.ScreenTabContent()
-            } else if (this.activeTab === TAB_INPUT) {
-              this.InputTabContent()
-            } else if (this.activeTab === TAB_CONNECTION) {
-              this.ConnectionTabContent()
-            } else {
-              this.SessionTabContent()
+          Scroll() {
+            Column({ space: this.isCompactLandscape ? 8 : 10 }) {
+              if (this.activeTab === TAB_SCREEN) {
+                this.ScreenTabContent()
+              } else if (this.activeTab === TAB_INPUT) {
+                this.InputTabContent()
+              } else if (this.activeTab === TAB_CONNECTION) {
+                this.ConnectionTabContent()
+              } else {
+                this.SessionTabContent()
+              }
             }
+            .width('100%')
+            .padding({
+              left: 14,
+              right: 14,
+              top: 2,
+              bottom: 14
+            })
           }
+          .layoutWeight(1)
           .width('100%')
-          .padding({
-            left: 12,
-            right: 12,
-            top: this.isCompactLandscape ? 6 : 8,
-            bottom: 16
-          })
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.Spring)
+
+          this.DrawerFooter()
         }
-        .layoutWeight(1)
         .width('100%')
-        .scrollBar(BarState.Off)
-        .edgeEffect(EdgeEffect.Spring)
+        .height('100%')
+
+        // 内联「?」玻璃帮助弹层
+        if (this.activeHelpKey.length > 0) {
+          this.HelpOverlay()
+        }
       }
       .width(this.drawerWidthVp)
+      .constraintSize({ maxWidth: 356 })
       .height('100%')
-      .backgroundColor('#E6161B26')
+      .margin({
+        top: this.panelMarginVp,
+        bottom: this.panelMarginVp,
+        right: this.panelMarginVp,
+        left: this.panelMarginVp
+      })
+      .backgroundColor(PG.DrawerBg)
       .backdropBlur(OV_CARD_BLUR)
-      .border({ width: { left: 1 }, color: StreamMenuColors.Border })
-      .borderRadius({ topLeft: OV_CARD_RADIUS, bottomLeft: OV_CARD_RADIUS })
-      .shadow({ radius: 20, color: '#60000000', offsetX: -4 })
+      .border({ width: 1, color: PG.DrawerBorder })
+      .borderRadius(22)
+      .clip(true)
+      .shadow({ radius: 32, color: '#9902080B', offsetY: 8 })
       .translate({ x: this.drawerOffsetX })
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(StreamMenuColors.Scrim)
+    .backgroundColor('#59040A0D')
+  }
+
+  // ===========================================================================
+  // 通用组件：圆形「?」帮助按钮 & 抽屉内联玻璃帮助弹层
+  // ===========================================================================
+  @Builder
+  HelpButton(helpKey: string) {
+    Text('?')
+      .fontSize(10)
+      .fontWeight(FontWeight.Bold)
+      .fontColor(PG.TextMedium)
+      .width(18)
+      .height(18)
+      .textAlign(TextAlign.Center)
+      .borderRadius(9)
+      .backgroundColor(PG.HelpBg)
+      .border({ width: 1, color: PG.HelpBorder })
+      .onClick(() => {
+        this.openHelp(helpKey);
+      })
   }
 
   @Builder
+  HelpOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(PG.OverlayBackdrop)
+        .onClick(() => {
+          this.closeHelp();
+        })
+
+      if (this.activeHelpDoc !== null) {
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text('?')
+              .fontSize(11)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PG.Mint)
+              .width(20)
+              .height(20)
+              .textAlign(TextAlign.Center)
+              .borderRadius(10)
+              .backgroundColor(PG.GlacierSoftBg)
+
+            Text(this.activeHelpDoc.title)
+              .fontSize(OV_FONT_LG)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PG.TextBright)
+              .layoutWeight(1)
+              .maxLines(2)
+
+            Text('关闭')
+              .fontSize(OV_FONT_SM)
+              .fontColor(PG.TextMedium)
+              .padding({ left: 6, right: 2, top: 2, bottom: 2 })
+              .onClick(() => {
+                this.closeHelp();
+              })
+          }
+          .width('100%')
+
+          Text(this.activeHelpDoc.body)
+            .fontSize(OV_FONT_MD)
+            .fontColor('#C4D8DC')
+            .lineHeight(18)
+            .width('100%')
+
+          Text(this.activeHelpDoc.tip)
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.Mint)
+            .lineHeight(16)
+            .width('100%')
+            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+            .borderRadius(11)
+            .backgroundColor('#0FFFFFFF')
+
+          Text('知道了')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PG.GlacierDark)
+            .textAlign(TextAlign.Center)
+            .width('100%')
+            .padding({ top: 8, bottom: 8 })
+            .borderRadius(11)
+            .backgroundColor(PG.Glacier)
+            .onClick(() => {
+              this.closeHelp();
+            })
+        }
+        .width('90%')
+        .padding(14)
+        .borderRadius(18)
+        .backgroundColor(PG.HelpModalBg)
+        .border({ width: 1, color: PG.GlacierSoftBorder })
+        .shadow({ radius: 24, color: '#99000000', offsetY: 6 })
+        .onClick(() => {})
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  // ===========================================================================
+  // 1. 紧凑头部
+  // ===========================================================================
+  @Builder
   DrawerHeader() {
     Row({ space: 8 }) {
-      Text('PiuLink 控制面板')
-        .fontSize(this.isCompactLandscape ? OV_FONT_LG : OV_FONT_XL)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(StreamMenuColors.TextBright)
+      Column({ space: 3 }) {
+        Row({ space: 6 }) {
+          Text(this.hostDisplayTitle.length > 0 ? this.hostDisplayTitle : '串流控制')
+            .fontSize(this.isCompactLandscape ? OV_FONT_LG : OV_FONT_XL)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PG.TextBright)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 168 })
 
-      if (this.viewModel.actualHdr) {
-        Text('HDR')
+          Row({ space: 4 }) {
+            Circle().width(5).height(5).fill(PG.Emerald)
+            Text('热生效')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PG.Emerald)
+          }
+          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+          .borderRadius(10)
+          .backgroundColor(PG.EmeraldBg)
+          .border({ width: 1, color: PG.EmeraldBorder })
+
+          if (this.viewModel.actualHdr) {
+            Text('HDR')
+              .fontSize(10)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PG.GlacierDark)
+              .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+              .borderRadius(8)
+              .backgroundColor(PG.Gold)
+          }
+        }
+
+        Text(this.getHeaderMetaText())
           .fontSize(OV_FONT_XS)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-          .borderRadius(8)
-          .backgroundColor('#FBBF24')
+          .fontColor(PG.TextMedium)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
-
-      Blank()
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
 
       Text('✕')
-        .fontSize(14)
+        .fontSize(13)
         .fontWeight(FontWeight.Bold)
-        .fontColor(StreamMenuColors.TextMedium)
-        .width(28)
-        .height(28)
+        .fontColor('#C8DCE0')
+        .width(30)
+        .height(30)
         .textAlign(TextAlign.Center)
-        .borderRadius(14)
-        .backgroundColor(StreamMenuColors.Control)
+        .borderRadius(15)
+        .backgroundColor('#14FFFFFF')
+        .border({ width: 1, color: PG.CardBorder })
         .onClick(() => this.animateOut())
     }
     .width('100%')
     .padding({
       left: 14,
-      right: 12,
-      top: this.isCompactLandscape ? 8 : 14,
+      right: 14,
+      top: this.isCompactLandscape ? 10 : 14,
       bottom: this.isCompactLandscape ? 6 : 8
     })
   }
 
-  /**
-   * 顶部 4 快捷磁贴：键盘 / 切屏 / 性能 / 触控板·直触
-   */
+  // ===========================================================================
+  // 2. 顶部 4 快捷磁贴（置顶于分类标签栏之上：键盘 / 切屏 / HUD / 触控）
+  // ===========================================================================
   @Builder
   QuickTilesBar() {
-    Row({ space: 8 }) {
+    Row({ space: 7 }) {
       this.QuickTile(
         $r('app.media.ic_keyboard'),
         '键盘',
@@ -885,11 +1547,10 @@ export struct GameMenuDialog {
       )
       this.QuickTile(
         $r('app.media.ic_pulse'),
-        '性能',
-        this.showOverlayLocal,
+        this.getHudQuickLabel(),
+        this.hudModeLocal !== 'off',
         () => {
-          this.viewModel.toggleOverlay();
-          this.showOverlayLocal = this.viewModel.showOverlay;
+          this.cycleHudMode();
         }
       )
       this.QuickTile(
@@ -904,63 +1565,114 @@ export struct GameMenuDialog {
       )
     }
     .width('100%')
-    .padding({ left: 12, right: 12, bottom: this.isCompactLandscape ? 6 : 8 })
+    .padding({ left: 14, right: 14, bottom: this.isCompactLandscape ? 6 : 9 })
   }
 
   @Builder
   QuickTile(icon: Resource, label: string, active: boolean, onClick: () => void) {
-    Column({ space: 3 }) {
+    Column({ space: 4 }) {
       Image(icon)
-        .width(this.isCompactLandscape ? 16 : 18)
-        .height(this.isCompactLandscape ? 16 : 18)
-        .fillColor(active ? StreamMenuColors.OnAccent : StreamMenuColors.TextBright)
+        .width(this.isCompactLandscape ? 15 : 17)
+        .height(this.isCompactLandscape ? 15 : 17)
+        .fillColor(active ? PG.GlacierText : '#A7C4C9')
       Text(label)
         .fontSize(OV_FONT_SM)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(active ? StreamMenuColors.OnAccent : StreamMenuColors.TextMedium)
+        .fontWeight(active ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor(active ? PG.GlacierText : '#D6E6E8')
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .layoutWeight(1)
-    .height(this.isCompactLandscape ? 46 : 54)
+    .height(this.isCompactLandscape ? 44 : 48)
     .justifyContent(FlexAlign.Center)
-    .borderRadius(12)
-    .backgroundColor(active ? StreamMenuColors.AccentBlue : StreamMenuColors.Control)
-    .border({ width: 1, color: active ? StreamMenuColors.BlueBorder : StreamMenuColors.Border })
+    .borderRadius(14)
+    .backgroundColor(active ? PG.GlacierSoftBg : PG.CardBg)
+    .border({ width: 1, color: active ? PG.GlacierSoftBorder : PG.CardBorder })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .onClick(onClick)
   }
 
-  /**
-   * 4 标签页导航栏：屏幕 / 输入 / 连接 / 会话
-   */
+  // ===========================================================================
+  // 3. 嵌入式 4 标签分段栏（Glacier 激活胶囊）
+  // ===========================================================================
   @Builder
   TabSegmentBar() {
-    Row({ space: 4 }) {
-      ForEach(TAB_LABELS, (label: string, idx: number) => {
-        Text(label)
-          .fontSize(OV_FONT_MD)
-          .fontWeight(this.activeTab === idx ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.activeTab === idx ? StreamMenuColors.OnAccent : StreamMenuColors.TextDim)
-          .textAlign(TextAlign.Center)
-          .layoutWeight(1)
-          .height(this.isCompactLandscape ? 28 : 32)
-          .borderRadius(10)
-          .backgroundColor(this.activeTab === idx ? StreamMenuColors.AccentBlue : Color.Transparent)
-          .onClick(() => {
-            this.activeTab = idx;
-            if (idx === TAB_SCREEN && this.hostDisplays.length === 0 && this.callbacks.onRefreshDisplays) {
-              this.refreshHostDisplays();
-            }
-          })
-      }, (label: string, idx: number) => `${idx}_${label}`)
+    Column() {
+      Row({ space: 4 }) {
+        ForEach(TAB_LABELS, (label: string, idx: number) => {
+          Text(label)
+            .fontSize(OV_FONT_MD)
+            .fontWeight(this.activeTab === idx ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.activeTab === idx ? PG.GlacierDark : PG.TextMedium)
+            .textAlign(TextAlign.Center)
+            .layoutWeight(1)
+            .height(this.isCompactLandscape ? 28 : 32)
+            .borderRadius(9)
+            .backgroundColor(this.activeTab === idx ? PG.Glacier : Color.Transparent)
+            .onClick(() => {
+              this.activeTab = idx;
+              if (idx === TAB_SCREEN && this.hostDisplays.length === 0 && this.callbacks.onRefreshDisplays) {
+                this.refreshHostDisplays();
+              }
+            })
+        }, (label: string, idx: number) => `${idx}_${label}`)
+      }
+      .width('100%')
+      .padding(3)
+      .borderRadius(12)
+      .backgroundColor(PG.InsetBg)
+      .border({ width: 1, color: PG.InsetBorder })
     }
     .width('100%')
-    .padding(3)
-    .margin({ left: 12, right: 12, bottom: this.isCompactLandscape ? 4 : 6 })
-    .borderRadius(12)
-    .backgroundColor(StreamMenuColors.Control)
-    .border({ width: 1, color: StreamMenuColors.Border })
+    .padding({ left: 14, right: 14, bottom: this.isCompactLandscape ? 6 : 9 })
+  }
+
+  // ===========================================================================
+  // 5. 底部操作栏（左侧：断开连接，右侧：柔珊瑚退出串流胶囊）
+  // ===========================================================================
+  @Builder
+  DrawerFooter() {
+    Row() {
+      Text('断开连接 ›')
+        .fontSize(OV_FONT_MD)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#A3BCC0')
+        .padding({ top: 6, bottom: 6, right: 8 })
+        .onClick(() => {
+          this.callbacks.onDisconnect();
+          this.callbacks.onClose?.();
+        })
+
+      Blank()
+
+      Row({ space: 5 }) {
+        Text('⏻')
+          .fontSize(OV_FONT_MD)
+          .fontColor(PG.CoralText)
+        Text('退出串流')
+          .fontSize(OV_FONT_MD)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(PG.CoralText)
+      }
+      .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+      .borderRadius(18)
+      .backgroundColor(PG.CoralBg)
+      .border({ width: 1, color: PG.CoralBorder })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+      .onClick(() => {
+        this.callbacks.onQuitGame();
+        this.callbacks.onClose?.();
+      })
+    }
+    .width('100%')
+    .padding({
+      left: 14,
+      right: 14,
+      top: this.isCompactLandscape ? 8 : 10,
+      bottom: this.isCompactLandscape ? 10 : 12
+    })
+    .backgroundColor('#40040A0D')
+    .border({ width: { top: 1 }, color: PG.Divider })
   }
 
   // ===========================================================================
@@ -968,300 +1680,289 @@ export struct GameMenuDialog {
   // ===========================================================================
   @Builder
   ScreenTabContent() {
-    // 被控端息屏 & 超级屏
+    // 1. 显示模式（互斥三态：物理屏 / 超级屏 / 附加屏）
     Column({ space: 8 }) {
       Row() {
-        Column({ space: 2 }) {
-          Text('被控端息屏')
-            .fontSize(OV_FONT_LG)
+        Row({ space: 6 }) {
+          Text('显示模式')
+            .fontSize(OV_FONT_MD)
             .fontWeight(FontWeight.Medium)
-            .fontColor(StreamMenuColors.TextBright)
-          Text('串流期间关闭主机物理显示器以保护隐私与省电')
-            .fontSize(OV_FONT_SM)
-            .fontColor(StreamMenuColors.TextFaint)
+            .fontColor(PG.TextMedium)
+          this.HelpButton('displayMode')
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.hostScreenOffLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(42)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            this.hostScreenOffLocal = isOn;
-            this.callbacks.onToggleHostScreenOff?.(isOn);
-          })
+        Blank()
+        Text(this.isLoadingDisplays ? '刷新中...' : '刷新')
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.Glacier)
+          .onClick(() => this.refreshHostDisplays())
       }
       .width('100%')
 
-      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
-
-      Row() {
-        Column({ space: 2 }) {
-          Text('断开后锁定主机')
-            .fontSize(OV_FONT_LG)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(StreamMenuColors.TextBright)
-          Text('串流退出或断开后自动锁定目标 Windows 主机桌面')
-            .fontSize(OV_FONT_SM)
-            .fontColor(StreamMenuColors.TextFaint)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.lockOnDisconnectLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(42)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            this.lockOnDisconnectLocal = isOn;
-            this.callbacks.onToggleLockOnDisconnect?.(isOn);
-          })
+      Row({ space: 4 }) {
+        this.DisplayModeSegment('物理屏', 'physical')
+        this.DisplayModeSegment(this.isTogglingSuperScreen ? '切换中' : '超级屏', 'super')
+        this.DisplayModeSegment('附加屏', 'virtual')
       }
       .width('100%')
-
-      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
-
-      Row({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('超级屏 (Super Screen)')
-            .fontSize(OV_FONT_LG)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(StreamMenuColors.TextBright)
-          Text(this.superScreenActiveLocal ? '已启用虚拟独占屏，可随时恢复' : '切换至虚拟高刷独占屏并息屏物理显示器')
-            .fontSize(OV_FONT_SM)
-            .fontColor(StreamMenuColors.TextFaint)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Text(this.isTogglingSuperScreen ? '切换中...' : (this.superScreenActiveLocal ? '退出超级屏' : '进入超级屏'))
-          .fontSize(OV_FONT_MD)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(this.superScreenActiveLocal ? '#FEE2E2' : StreamMenuColors.OnAccent)
-          .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-          .borderRadius(12)
-          .backgroundColor(this.superScreenActiveLocal ? '#DC2626' : StreamMenuColors.AccentBlue)
-          .opacity(this.isTogglingSuperScreen ? 0.6 : 1.0)
-          .onClick(async () => {
-            if (this.isTogglingSuperScreen || !this.callbacks.onToggleSuperScreen) return;
-            const targetEnter = !this.superScreenActiveLocal;
-            this.isTogglingSuperScreen = true;
-            try {
-              const ok = await this.callbacks.onToggleSuperScreen(targetEnter);
-              if (ok) {
-                this.superScreenActiveLocal = targetEnter;
-                this.refreshHostDisplays();
-              }
-            } finally {
-              this.isTogglingSuperScreen = false;
-            }
-          })
-      }
-      .width('100%')
+      .padding(3)
+      .borderRadius(11)
+      .backgroundColor(PG.InsetBg)
+      .border({ width: 1, color: PG.InsetBorder })
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
 
-    // 主机屏幕列表 + 刷新 + 扩展虚拟屏
-    Column({ space: 8 }) {
-      Row() {
-        Image($r('app.media.ic_display'))
-          .width(15)
-          .height(15)
-          .fillColor(StreamMenuColors.TextBright)
-        Text(' 主机屏幕列表')
-          .fontSize(OV_FONT_LG)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
-        Blank()
+    // 2. 折叠式当前屏幕选择器（默认单行胶囊，点击展开多屏列表）
+    Column() {
+      Row({ space: 8 }) {
+        Row({ space: 6 }) {
+          Circle()
+            .width(7)
+            .height(7)
+            .fill(this.hostDisplays.length > 0 ? PG.Emerald : PG.TextMuted)
+          Text(this.getActiveDisplay()?.label ?? (this.isLoadingDisplays ? '正在读取屏幕...' : '当前屏幕'))
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PG.TextBright)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 120 })
+          if ((this.getActiveDisplay()?.detail ?? '').length > 0) {
+            Text(this.getActiveDisplay()?.detail ?? '')
+              .fontSize(OV_FONT_XS)
+              .fontColor(PG.TextMedium)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+        }
+        .layoutWeight(1)
+
         Row({ space: 4 }) {
-          Image($r('app.media.ic_refresh'))
-            .width(13)
-            .height(13)
-            .fillColor(StreamMenuColors.AccentBlueText)
-          Text(this.isLoadingDisplays ? '刷新中' : '刷新')
-            .fontSize(OV_FONT_SM)
-            .fontColor(StreamMenuColors.AccentBlueText)
+          Text(this.hostDisplays.length > 0 ? `${this.hostDisplays.length} 台屏幕` : '选择屏幕')
+            .fontSize(OV_FONT_XS)
+            .fontColor(PG.Mint)
+          Text(this.monitorListExpanded ? '▴' : '▾')
+            .fontSize(11)
+            .fontColor(PG.Mint)
         }
         .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-        .borderRadius(10)
-        .backgroundColor(StreamMenuColors.BlueSurface)
-        .onClick(() => this.refreshHostDisplays())
+        .borderRadius(12)
+        .backgroundColor('#12FFFFFF')
       }
       .width('100%')
-
-      if (this.hostDisplays.length === 0) {
-        Text(this.isLoadingDisplays ? '正在获取主机屏幕...' : '暂无可用显示器信息，点击右上角刷新')
-          .fontSize(OV_FONT_SM)
-          .fontColor(StreamMenuColors.TextFaint)
-          .width('100%')
-          .padding({ top: 4, bottom: 4 })
-      } else {
-        Column({ space: 6 }) {
-          ForEach(this.hostDisplays, (item: StreamDisplayItem) => {
-            Row({ space: 8 }) {
-              Column({ space: 2 }) {
-                Row({ space: 5 }) {
-                  Text(item.label)
-                    .fontSize(OV_FONT_MD)
-                    .fontWeight(item.isCapturing ? FontWeight.Bold : FontWeight.Medium)
-                    .fontColor(StreamMenuColors.TextBright)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (item.isPrimary) {
-                    Text('主屏')
-                      .fontSize(OV_FONT_XS)
-                      .fontColor(StreamMenuColors.AccentBlueText)
-                      .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-                      .borderRadius(6)
-                      .backgroundColor(StreamMenuColors.BlueSurface)
-                  }
-                  if (item.isVirtual) {
-                    Text('虚拟')
-                      .fontSize(OV_FONT_XS)
-                      .fontColor(StreamMenuColors.AccentPinkText)
-                      .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-                      .borderRadius(6)
-                      .backgroundColor(StreamMenuColors.PinkSurface)
-                  }
-                }
-                if (item.detail.length > 0) {
-                  Text(item.detail)
-                    .fontSize(OV_FONT_XS)
-                    .fontColor(StreamMenuColors.TextFaint)
-                }
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              Text(item.isCapturing ? '当前捕获' : '切换')
-                .fontSize(OV_FONT_SM)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(item.isCapturing ? StreamMenuColors.Success : StreamMenuColors.TextMedium)
-            }
-            .width('100%')
-            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-            .borderRadius(10)
-            .backgroundColor(item.isCapturing ? StreamMenuColors.SelectedSurface : StreamMenuColors.Control)
-            .border({ width: 1, color: item.isCapturing ? StreamMenuColors.AccentBlue : StreamMenuColors.Border })
-            .onClick(() => this.switchToDisplay(item))
-          }, (item: StreamDisplayItem) => `${item.id}_${item.isCapturing ? '1' : '0'}`)
-        }
-        .width('100%')
-      }
-
-      Row({ space: 8 }) {
-        Text('扩展虚拟屏')
-          .fontSize(OV_FONT_MD)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.AccentBlueText)
-          .textAlign(TextAlign.Center)
-          .layoutWeight(1)
-          .padding({ top: 8, bottom: 8 })
-          .borderRadius(10)
-          .backgroundColor(StreamMenuColors.BlueSurface)
-          .border({ width: 1, color: StreamMenuColors.BlueBorder })
-          .onClick(async () => {
-            if (!this.callbacks.onExtendVirtualDisplay) return;
-            const ok = await this.callbacks.onExtendVirtualDisplay();
-            if (ok) this.refreshHostDisplays();
-          })
-
-        Text('关闭扩展屏')
-          .fontSize(OV_FONT_MD)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.AccentPinkText)
-          .textAlign(TextAlign.Center)
-          .layoutWeight(1)
-          .padding({ top: 8, bottom: 8 })
-          .borderRadius(10)
-          .backgroundColor(StreamMenuColors.PinkSurface)
-          .border({ width: 1, color: StreamMenuColors.PinkBorder })
-          .onClick(async () => {
-            if (!this.callbacks.onCloseVirtualExtension) return;
-            const ok = await this.callbacks.onCloseVirtualExtension();
-            if (ok) this.refreshHostDisplays();
-          })
-      }
-      .width('100%')
-    }
-    .width('100%')
-    .padding(12)
-    .cardStyle()
-
-    // 画面缩放 & 主机 DPI
-    Column({ space: 8 }) {
-      Row() {
-        Image($r('app.media.ic_magnifying_glass'))
-          .width(15)
-          .height(15)
-          .fillColor(StreamMenuColors.TextBright)
-        Text(' 画面缩放与平移')
-          .fontSize(OV_FONT_LG)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
-        Blank()
-        Text('重置画面')
-          .fontSize(OV_FONT_SM)
-          .fontColor(StreamMenuColors.AccentBlueText)
-          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-          .borderRadius(10)
-          .backgroundColor(StreamMenuColors.BlueSurface)
-          .margin({ right: 8 })
-          .onClick(() => {
-            this.callbacks.onResetPanZoom?.();
-          })
-        Toggle({ type: ToggleType.Switch, isOn: this.isPanZoomActiveLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(40)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            if (isOn !== this.isPanZoomActiveLocal) {
-              this.isPanZoomActiveLocal = isOn;
-              this.callbacks.onTogglePanZoom?.();
-            }
-          })
-      }
-      .width('100%')
-
-      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
-
-      Row() {
-        Image($r('app.media.ic_dial'))
-          .width(15)
-          .height(15)
-          .fillColor(StreamMenuColors.TextBright)
-        Text(' 主机显示缩放 (DPI)')
-          .fontSize(OV_FONT_MD)
-          .fontColor(StreamMenuColors.TextMedium)
-        Blank()
-        Text(this.isLoadingDpi ? '读取中...' : (this.dpiScaleOptions?.currentScalePercent ? `${this.dpiScaleOptions.currentScalePercent}%` : '选择档位 ›'))
-          .fontSize(OV_FONT_MD)
-          .fontColor(StreamMenuColors.AccentBlueText)
-      }
-      .width('100%')
-      .padding({ top: 2, bottom: 2 })
+      .padding({ left: 11, right: 11, top: 10, bottom: 10 })
       .onClick(() => {
-        this.openDisplayScalePicker().catch(() => {});
+        this.monitorListExpanded = !this.monitorListExpanded;
+        if (this.monitorListExpanded && this.hostDisplays.length === 0) {
+          this.refreshHostDisplays();
+        }
       })
 
-      if (deviceInfo.deviceType === '2in1') {
-        Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
-        Row() {
-          Text(this.isFullscreen ? '切换窗口模式' : '切换全屏模式')
-            .fontSize(OV_FONT_MD)
-            .fontColor(StreamMenuColors.TextMedium)
-          Blank()
-          Text('切换 ›')
-            .fontSize(OV_FONT_MD)
-            .fontColor(StreamMenuColors.AccentBlueText)
+      if (this.monitorListExpanded) {
+        Column({ space: 6 }) {
+          Row().width('100%').height(1).backgroundColor(PG.Divider)
+
+          if (this.hostDisplays.length === 0) {
+            Text(this.isLoadingDisplays ? '正在获取主机屏幕...' : '暂无可用显示器信息，点击上方刷新重试')
+              .fontSize(OV_FONT_SM)
+              .fontColor(PG.TextMuted)
+              .width('100%')
+              .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+          } else {
+            Column({ space: 5 }) {
+              ForEach(this.hostDisplays, (item: StreamDisplayItem) => {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Row({ space: 5 }) {
+                      Text(item.label)
+                        .fontSize(OV_FONT_MD)
+                        .fontWeight(item.isCapturing ? FontWeight.Bold : FontWeight.Medium)
+                        .fontColor(PG.TextBright)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      if (item.isCapturing) {
+                        Text('● 当前')
+                          .fontSize(10)
+                          .fontColor(PG.Emerald)
+                      }
+                      if (item.isPrimary) {
+                        Text('主屏')
+                          .fontSize(10)
+                          .fontColor(PG.GlacierText)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          .borderRadius(6)
+                          .backgroundColor(PG.GlacierSoftBg)
+                      }
+                      if (item.isVirtual) {
+                        Text('虚拟')
+                          .fontSize(10)
+                          .fontColor(PG.Mint)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          .borderRadius(6)
+                          .backgroundColor(PG.EmeraldBg)
+                      }
+                    }
+                    if (item.detail.length > 0) {
+                      Text(item.detail)
+                        .fontSize(OV_FONT_XS)
+                        .fontColor(PG.TextMuted)
+                    }
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  Text(item.isCapturing ? '已选' : '切换')
+                    .fontSize(OV_FONT_SM)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(item.isCapturing ? PG.Glacier : PG.TextMedium)
+                }
+                .width('100%')
+                .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+                .borderRadius(10)
+                .backgroundColor(item.isCapturing ? PG.GlacierSoftBg : PG.InsetBg)
+                .border({ width: 1, color: item.isCapturing ? PG.GlacierSoftBorder : PG.InsetBorder })
+                .onClick(() => this.switchToDisplay(item))
+              }, (item: StreamDisplayItem) => `${item.id}_${item.isCapturing ? '1' : '0'}`)
+            }
+            .width('100%')
+            .padding({ left: 10, right: 10 })
+          }
+
+          Row({ space: 8 }) {
+            Text('扩展虚拟屏')
+              .fontSize(OV_FONT_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PG.GlacierText)
+              .textAlign(TextAlign.Center)
+              .layoutWeight(1)
+              .padding({ top: 7, bottom: 7 })
+              .borderRadius(9)
+              .backgroundColor(PG.GlacierSoftBg)
+              .border({ width: 1, color: PG.GlacierSoftBorder })
+              .onClick(async () => {
+                if (!this.callbacks.onExtendVirtualDisplay) return;
+                const ok = await this.callbacks.onExtendVirtualDisplay();
+                if (ok) this.refreshHostDisplays();
+              })
+
+            Text('关闭扩展屏')
+              .fontSize(OV_FONT_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PG.CoralText)
+              .textAlign(TextAlign.Center)
+              .layoutWeight(1)
+              .padding({ top: 7, bottom: 7 })
+              .borderRadius(9)
+              .backgroundColor(PG.CoralBg)
+              .border({ width: 1, color: PG.CoralBorder })
+              .onClick(async () => {
+                if (!this.callbacks.onCloseVirtualExtension) return;
+                const ok = await this.callbacks.onCloseVirtualExtension();
+                if (ok) this.refreshHostDisplays();
+              })
+          }
+          .width('100%')
+          .padding({ left: 10, right: 10, bottom: 10 })
         }
         .width('100%')
+        .backgroundColor('#33040A0D')
+      }
+    }
+    .width('100%')
+    .clip(true)
+    .cardStyle()
+
+    // 3. 内联解码器/编码格式选择 + 主机 DPI / 窗口模式
+    Column({ space: 8 }) {
+      Row() {
+        Row({ space: 6 }) {
+          Text('解码方式')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextMedium)
+          this.HelpButton('codec')
+        }
+        Blank()
+        Text(this.videoCodecLocal === '自动' ? '自动 · 硬解' : `${this.videoCodecLocal} · 硬解`)
+          .fontSize(OV_FONT_XS)
+          .fontColor(PG.Emerald)
+      }
+      .width('100%')
+
+      Row({ space: 4 }) {
+        ForEach(CODEC_OPTIONS, (codec: string) => {
+          Text(codec)
+            .fontSize(OV_FONT_SM)
+            .fontWeight(this.videoCodecLocal === codec ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.videoCodecLocal === codec ? PG.GlacierDark : PG.TextMedium)
+            .textAlign(TextAlign.Center)
+            .layoutWeight(1)
+            .padding({ top: 6, bottom: 6 })
+            .borderRadius(8)
+            .backgroundColor(this.videoCodecLocal === codec ? PG.Glacier : Color.Transparent)
+            .onClick(() => this.selectVideoCodec(codec))
+        }, (codec: string) => codec)
+      }
+      .width('100%')
+      .padding(3)
+      .borderRadius(11)
+      .backgroundColor(PG.InsetBg)
+      .border({ width: 1, color: PG.InsetBorder })
+
+      Row().width('100%').height(1).backgroundColor(PG.Divider)
+
+      Row({ space: 8 }) {
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_dial'))
+            .width(14)
+            .height(14)
+            .fillColor(PG.Glacier)
+          Text('主机 DPI')
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.TextBright)
+          Blank()
+          Text(this.isLoadingDpi ? '读取中' : (this.dpiScaleOptions?.currentScalePercent ? `${this.dpiScaleOptions.currentScalePercent}%` : '档位 ›'))
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.Glacier)
+        }
+        .layoutWeight(1)
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.openDisplayScalePicker().catch(() => {});
+        })
+
+        Row({ space: 4 }) {
+          Text('重置缩放')
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.GlacierText)
+        }
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.callbacks.onResetPanZoom?.();
+        })
+      }
+      .width('100%')
+
+      if (deviceInfo.deviceType === '2in1') {
+        Row() {
+          Text(this.isFullscreen ? '切换窗口模式' : '切换全屏模式')
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.TextMedium)
+          Blank()
+          Text('切换 ›')
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.Glacier)
+        }
+        .width('100%')
+        .padding({ top: 4 })
         .onClick(() => {
           this.callbacks.onToggleWindowMode?.();
           this.animateOut();
@@ -1269,8 +1970,190 @@ export struct GameMenuDialog {
       }
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
+
+    // 4. 2 列 Bento 功能磁贴（隐私屏 + 画面缩放）
+    Row({ space: 8 }) {
+      this.BentoFeatureTile(
+        '隐私屏',
+        '熄灭主机屏幕',
+        this.hostScreenOffLocal,
+        'privacy',
+        () => {
+          const next = !this.hostScreenOffLocal;
+          this.hostScreenOffLocal = next;
+          this.callbacks.onToggleHostScreenOff?.(next);
+        }
+      )
+      this.BentoFeatureTile(
+        '画面缩放',
+        '双指缩放平移',
+        this.isPanZoomActiveLocal,
+        'panZoom',
+        () => {
+          this.isPanZoomActiveLocal = !this.isPanZoomActiveLocal;
+          this.callbacks.onTogglePanZoom?.();
+        }
+      )
+    }
+    .width('100%')
+
+    // 5. 画面方向（3 段胶囊）+ 界面浮层（1 行 3 枚正向芯片开关）
+    Column({ space: 9 }) {
+      Row({ space: 8 }) {
+        Text('画面方向')
+          .fontSize(OV_FONT_MD)
+          .fontColor(PG.TextMedium)
+        Blank()
+        Row({ space: 3 }) {
+          this.OrientationModePill('自动', 'auto')
+          this.OrientationModePill('横屏', 'landscape')
+          this.OrientationModePill('竖屏', 'portrait')
+        }
+        .width(166)
+        .padding(3)
+        .borderRadius(9)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+      }
+      .width('100%')
+
+      Row().width('100%').height(1).backgroundColor(PG.Divider)
+
+      Row() {
+        Row({ space: 6 }) {
+          Text('界面浮层')
+            .fontSize(OV_FONT_MD)
+            .fontColor(PG.TextMedium)
+          this.HelpButton('overlayUi')
+        }
+        Blank()
+        Text('亮起 = 开启')
+          .fontSize(10)
+          .fontColor(PG.TextMuted)
+      }
+      .width('100%')
+
+      Row({ space: 6 }) {
+        this.PositiveChip('◐ 自动变暗', this.floatingHandleAutoDimLocal, () => {
+          const next = !this.floatingHandleAutoDimLocal;
+          this.floatingHandleAutoDimLocal = next;
+          this.callbacks.onToggleFloatingHandleAutoDim?.(next);
+        })
+        this.PositiveChip('◉ 左悬浮球', !this.hideLeftFloatingBallLocal, () => {
+          const nextHidden = !this.hideLeftFloatingBallLocal;
+          this.hideLeftFloatingBallLocal = nextHidden;
+          this.callbacks.onToggleHideLeftFloatingBall?.(nextHidden);
+        })
+        this.PositiveChip('▤ 右快捷栏', !this.hideRightQuickDockLocal, () => {
+          const nextHidden = !this.hideRightQuickDockLocal;
+          this.hideRightQuickDockLocal = nextHidden;
+          this.callbacks.onToggleHideRightQuickDock?.(nextHidden);
+        })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(11)
+    .cardStyle()
+  }
+
+  @Builder
+  DisplayModeSegment(label: string, mode: string) {
+    Text(label)
+      .fontSize(OV_FONT_SM)
+      .fontWeight(this.getCurrentDisplayMode() === mode ? FontWeight.Bold : FontWeight.Medium)
+      .fontColor(this.getCurrentDisplayMode() === mode ? PG.GlacierDark : PG.TextMedium)
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .padding({ top: 6, bottom: 6 })
+      .borderRadius(8)
+      .backgroundColor(this.getCurrentDisplayMode() === mode ? PG.Glacier : Color.Transparent)
+      .opacity(this.isTogglingSuperScreen ? 0.7 : 1.0)
+      .onClick(() => {
+        this.selectDisplayMode(mode).catch(() => {});
+      })
+  }
+
+  @Builder
+  OrientationModePill(label: string, mode: 'auto' | 'landscape' | 'portrait') {
+    Text(label)
+      .fontSize(OV_FONT_XS)
+      .fontWeight(this.screenOrientationLocal === mode ? FontWeight.Bold : FontWeight.Medium)
+      .fontColor(this.screenOrientationLocal === mode ? PG.GlacierDark : PG.TextMedium)
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .padding({ top: 5, bottom: 5 })
+      .borderRadius(7)
+      .backgroundColor(this.screenOrientationLocal === mode ? PG.Glacier : Color.Transparent)
+      .onClick(() => {
+        if (this.screenOrientationLocal !== mode) {
+          this.screenOrientationLocal = mode;
+          this.callbacks.onChangeScreenOrientation?.(mode);
+        }
+      })
+  }
+
+  @Builder
+  BentoFeatureTile(
+    title: string,
+    subtitle: string,
+    active: boolean,
+    helpKey: string,
+    onToggle: () => void
+  ) {
+    Column({ space: 7 }) {
+      Row() {
+        Circle()
+          .width(8)
+          .height(8)
+          .fill(active ? PG.Glacier : '#40FFFFFF')
+        Blank()
+        this.HelpButton(helpKey)
+      }
+      .width('100%')
+
+      Column({ space: 2 }) {
+        Text(title)
+          .fontSize(OV_FONT_MD)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(PG.TextBright)
+          .maxLines(1)
+        Text(subtitle)
+          .fontSize(OV_FONT_XS)
+          .fontColor(active ? PG.GlacierText : PG.TextMuted)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+    }
+    .layoutWeight(1)
+    .padding(10)
+    .borderRadius(OV_CARD_RADIUS)
+    .backgroundColor(active ? PG.GlacierSoftBg : PG.CardBg)
+    .border({ width: 1, color: active ? PG.GlacierSoftBorder : PG.CardBorder })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+    .onClick(onToggle)
+  }
+
+  @Builder
+  PositiveChip(label: string, active: boolean, onClick: () => void) {
+    Text(label)
+      .fontSize(OV_FONT_XS)
+      .fontWeight(active ? FontWeight.Bold : FontWeight.Medium)
+      .fontColor(active ? PG.GlacierText : PG.TextMuted)
+      .textAlign(TextAlign.Center)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .layoutWeight(1)
+      .padding({ left: 4, right: 4, top: 7, bottom: 7 })
+      .borderRadius(9)
+      .backgroundColor(active ? PG.GlacierSoftBg : '#0BFFFFFF')
+      .border({ width: 1, color: active ? PG.GlacierSoftBorder : PG.InsetBorder })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+      .onClick(onClick)
   }
 
   // ===========================================================================
@@ -1278,41 +2161,61 @@ export struct GameMenuDialog {
   // ===========================================================================
   @Builder
   InputTabContent() {
-    // 触控模式分段胶囊 + 灵敏度 + 本地光标
-    Column({ space: 8 }) {
+    // 1. 指针与触控 Bento 卡（2 段模式 + 灵敏度 + 2 列 Bento 磁贴）
+    Column({ space: 9 }) {
       Row() {
-        Text('触控模式')
-          .fontSize(OV_FONT_LG)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+        Row({ space: 6 }) {
+          Text('指针与触控')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextMedium)
+          this.HelpButton('touchMode')
+        }
         Blank()
-        Text('更多模式 ›')
-          .fontSize(OV_FONT_SM)
-          .fontColor(StreamMenuColors.AccentBlueText)
+        Text('手势说明')
+          .fontSize(OV_FONT_XS)
+          .fontColor(PG.Glacier)
+          .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+          .borderRadius(8)
+          .backgroundColor(PG.GlacierSoftBg)
+          .margin({ right: 6 })
+          .onClick(() => {
+            const guide = new CustomDialogController({
+              builder: TouchGesturesGuideDialog({}),
+              autoCancel: true,
+              customStyle: true,
+              alignment: DialogAlignment.Center
+            });
+            guide.open();
+          })
+        Text('更多 ›')
+          .fontSize(OV_FONT_XS)
+          .fontColor(PG.Glacier)
           .onClick(() => this.showTouchModeDialog())
       }
       .width('100%')
 
-      Row({ space: 6 }) {
-        this.TouchModePill('触控板', TouchMode.TRACKPAD)
-        this.TouchModePill('直接触控', TouchMode.DIRECT)
+      Row({ space: 4 }) {
+        this.TouchModePill('触控板模式', TouchMode.TRACKPAD)
+        this.TouchModePill('直接点击', TouchMode.DIRECT)
       }
       .width('100%')
       .padding(3)
-      .borderRadius(12)
-      .backgroundColor(StreamMenuColors.Control)
+      .borderRadius(11)
+      .backgroundColor(PG.InsetBg)
+      .border({ width: 1, color: PG.InsetBorder })
 
       // 触控板灵敏度
       Column({ space: 2 }) {
         Row() {
           Text('触控板灵敏度')
-            .fontSize(OV_FONT_MD)
-            .fontColor(StreamMenuColors.TextMedium)
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.TextMedium)
           Blank()
           Text(`${this.touchpadSensitivityLocal.toFixed(1)}x`)
-            .fontSize(OV_FONT_MD)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(StreamMenuColors.AccentBlueText)
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PG.Glacier)
         }
         .width('100%')
 
@@ -1324,9 +2227,9 @@ export struct GameMenuDialog {
           style: SliderStyle.OutSet
         })
           .width('100%')
-          .blockColor(StreamMenuColors.AccentBlue)
-          .trackColor(StreamMenuColors.Track)
-          .selectedColor(StreamMenuColors.AccentBlue)
+          .blockColor(PG.Glacier)
+          .trackColor(PG.Track)
+          .selectedColor(PG.Glacier)
           .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
           .onChange((value: number, mode: SliderChangeMode) => {
             const rounded = Math.round(value * 10) / 10;
@@ -1338,148 +2241,207 @@ export struct GameMenuDialog {
       }
       .width('100%')
 
-      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+      // 2 列内嵌 Bento 开关磁贴（本地光标 + 3D 视角）
+      Row({ space: 8 }) {
+        this.BentoFeatureTile(
+          '本地光标',
+          '低延迟跟手指针',
+          this.showLocalCursorLocal,
+          'localCursor',
+          () => {
+            const next = !this.showLocalCursorLocal;
+            this.showLocalCursorLocal = next;
+            this.callbacks.onToggleLocalCursor?.(next);
+          }
+        )
+        this.BentoFeatureTile(
+          '3D 视角',
+          '相对锁鼠转视角',
+          this.gameLookModeLocal,
+          'gameLook',
+          () => {
+            const next = !this.gameLookModeLocal;
+            this.gameLookModeLocal = next;
+            this.callbacks.onToggleGameLook?.(next);
+          }
+        )
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(11)
+    .cardStyle()
 
-      // 本地光标开关
+    // 2. 键盘与快捷开关（1 行 3 枚正向芯片 + 2x2 工具矩阵）
+    Column({ space: 9 }) {
       Row() {
-        Column({ space: 2 }) {
-          Text('显示本地光标')
+        Row({ space: 6 }) {
+          Text('键盘与快捷开关')
             .fontSize(OV_FONT_MD)
-            .fontColor(StreamMenuColors.TextBright)
-          Text('双光标模式，降低视觉延迟感')
-            .fontSize(OV_FONT_XS)
-            .fontColor(StreamMenuColors.TextFaint)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.showLocalCursorLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(40)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            this.showLocalCursorLocal = isOn;
-            this.callbacks.onToggleLocalCursor?.(isOn);
-          })
-      }
-      .width('100%')
-    }
-    .width('100%')
-    .padding(12)
-    .cardStyle()
-
-    // 快捷动作对：系统键盘 + 发送剪贴板
-    Row({ space: 8 }) {
-      Row({ space: 6 }) {
-        Image($r('app.media.ic_keyboard'))
-          .width(16)
-          .height(16)
-          .fillColor(StreamMenuColors.TextBright)
-        Text('系统键盘')
-          .fontSize(OV_FONT_MD)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
-      }
-      .layoutWeight(1)
-      .height(40)
-      .justifyContent(FlexAlign.Center)
-      .cardStyle()
-      .onClick(() => {
-        this.callbacks.onToggleKeyboard?.();
-        this.animateOut();
-      })
-
-      Row({ space: 6 }) {
-        Image($r('app.media.ic_copy'))
-          .width(16)
-          .height(16)
-          .fillColor(StreamMenuColors.AccentBlueText)
-        Text(this.isSyncingClipboard ? '发送中...' : '发送剪贴板')
-          .fontSize(OV_FONT_MD)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.AccentBlueText)
-      }
-      .layoutWeight(1)
-      .height(40)
-      .justifyContent(FlexAlign.Center)
-      .cardStyle()
-      .onClick(async () => {
-        if (this.isSyncingClipboard || !this.callbacks.onSyncClipboard) return;
-        this.isSyncingClipboard = true;
-        try {
-          await this.callbacks.onSyncClipboard();
-        } finally {
-          this.isSyncingClipboard = false;
-        }
-      })
-    }
-    .width('100%')
-
-    // 远程麦克风（USB/IP / 语音）
-    Column({ space: 6 }) {
-      Row() {
-        Image(this.micActive ? $r('app.media.ic_microphone') : $r('app.media.ic_microphone_slash'))
-          .width(16)
-          .height(16)
-          .fillColor(this.micActive ? StreamMenuColors.Success : StreamMenuColors.TextDim)
-        Column({ space: 2 }) {
-          Text('远程麦克风 (USB/IP / 语音)')
-            .fontSize(OV_FONT_LG)
             .fontWeight(FontWeight.Medium)
-            .fontColor(StreamMenuColors.TextBright)
-          Text(this.micDetail || (this.micActive ? '正在向主机传输麦克风音频' : '点击开关将本机麦克风透传到主机'))
-            .fontSize(OV_FONT_SM)
-            .fontColor(this.micActive ? StreamMenuColors.Success : StreamMenuColors.TextFaint)
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor(PG.TextMedium)
+          this.HelpButton('quickInput')
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-        .margin({ left: 8 })
+        Blank()
+        Text('亮起 = 开启')
+          .fontSize(10)
+          .fontColor(PG.TextMuted)
+      }
+      .width('100%')
 
-        Toggle({ type: ToggleType.Switch, isOn: this.micActive })
-          .selectedColor(StreamMenuColors.Success)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(42)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            if (isOn !== this.micActive) {
-              this.handleToggleMicrophone();
-            }
-          })
+      Row({ space: 6 }) {
+        this.PositiveChip('▤ 底部栏', this.showBottomShortcutBarLocal, () => {
+          const next = !this.showBottomShortcutBarLocal;
+          this.showBottomShortcutBarLocal = next;
+          this.callbacks.onToggleBottomShortcutBar?.(next);
+        })
+        this.PositiveChip('🎮 WASD', this.showVirtualWasdLocal, () => {
+          const next = !this.showVirtualWasdLocal;
+          this.showVirtualWasdLocal = next;
+          this.callbacks.onToggleVirtualWasd?.(next);
+        })
+        this.PositiveChip(this.micActive ? '🎤 麦·开' : '🎤 麦克风', this.micActive, () => {
+          this.handleToggleMicrophone();
+        })
+      }
+      .width('100%')
+
+      if (this.micDetail.length > 0 && this.micActive) {
+        Text(this.micDetail)
+          .fontSize(OV_FONT_XS)
+          .fontColor(PG.Emerald)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+
+      Row().width('100%').height(1).backgroundColor(PG.Divider)
+
+      // 2x2 快捷工具按钮
+      Row({ space: 6 }) {
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_keyboard'))
+            .width(14)
+            .height(14)
+            .fillColor(PG.TextBright)
+          Text('屏幕键盘')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+        }
+        .layoutWeight(1)
+        .height(36)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.callbacks.onToggleKeyboard?.();
+          this.animateOut();
+        })
+
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_copy'))
+            .width(14)
+            .height(14)
+            .fillColor(PG.Glacier)
+          Text(this.isSyncingClipboard ? '发送中...' : '发送剪贴板')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.GlacierText)
+        }
+        .layoutWeight(1)
+        .height(36)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(async () => {
+          if (this.isSyncingClipboard || !this.callbacks.onSyncClipboard) return;
+          this.isSyncingClipboard = true;
+          try {
+            await this.callbacks.onSyncClipboard();
+          } finally {
+            this.isSyncingClipboard = false;
+          }
+        })
+      }
+      .width('100%')
+
+      Row({ space: 6 }) {
+        Row({ space: 6 }) {
+          Text('⚙')
+            .fontSize(13)
+            .fontColor(PG.TextBright)
+          Text('右侧按钮')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+        }
+        .layoutWeight(1)
+        .height(36)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.callbacks.onOpenRightDockEditor?.();
+          this.animateOut();
+        })
+
+        Row({ space: 6 }) {
+          Text('⊕')
+            .fontSize(13)
+            .fontColor(PG.Glacier)
+          Text('WASD 布局')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.GlacierText)
+        }
+        .layoutWeight(1)
+        .height(36)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.callbacks.onEditWasdLayout?.();
+          this.animateOut();
+        })
       }
       .width('100%')
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
 
-    // 常用快捷组合键 + 自定义快捷键
-    this.ShortcutCard()
-
-    // 虚拟自定义按键
-    this.CustomKeyCard()
-
-    // 虚拟手柄 & 体感助手 & 反劫持/USB驱动
+    // 3. 虚拟手柄
     this.VirtualControllerCard()
 
+    // 4. 常用快捷组合键 + 自定义快捷键
+    this.ShortcutCard()
+
+    // 5. 虚拟自定义按键
+    this.CustomKeyCard()
+
+    // 6. 体感助手
     if (this.hasGyroscope) {
       this.GyroAssistCard()
     }
 
+    // 7. 硬件外设 / 按键反劫持
     if (this.keyInterceptorAvailable || this.hasUsbGamepad || this.hasConnectedGamepad) {
       Column({ space: 8 }) {
         if (this.keyInterceptorAvailable) {
           Row() {
-            Image($r('app.media.ic_shield')).width(15).height(15).fillColor(StreamMenuColors.TextBright)
+            Image($r('app.media.ic_shield')).width(15).height(15).fillColor(PG.TextBright)
             Text(' 按键反劫持')
               .fontSize(OV_FONT_MD)
-              .fontColor(StreamMenuColors.TextBright)
+              .fontColor(PG.TextBright)
             Blank()
             Toggle({ type: ToggleType.Switch, isOn: this.keyInterceptorEnabledLocal })
-              .selectedColor(StreamMenuColors.AccentBlue)
-              .switchPointColor(StreamMenuColors.OnAccent)
+              .selectedColor(PG.SwitchOn)
+              .switchPointColor('#F1F5F9')
               .width(40)
               .height(22)
               .onChange((isOn: boolean) => {
@@ -1495,11 +2457,11 @@ export struct GameMenuDialog {
           Row() {
             Text('手柄鼠标模拟')
               .fontSize(OV_FONT_MD)
-              .fontColor(StreamMenuColors.TextMedium)
+              .fontColor(PG.TextMedium)
             Blank()
             Text(this.isMouseEmulationActive ? '已开启 · 切换' : '已关闭 · 开启')
               .fontSize(OV_FONT_SM)
-              .fontColor(StreamMenuColors.AccentBlueText)
+              .fontColor(PG.Glacier)
           }
           .width('100%')
           .onClick(() => {
@@ -1511,11 +2473,11 @@ export struct GameMenuDialog {
           Row() {
             Text('USB 手柄驱动接管')
               .fontSize(OV_FONT_MD)
-              .fontColor(StreamMenuColors.TextMedium)
+              .fontColor(PG.TextMedium)
             Blank()
             Text(this.isUsbDriverMode ? '已接管' : '强制接管 ›')
               .fontSize(OV_FONT_SM)
-              .fontColor(this.isUsbDriverMode ? StreamMenuColors.Success : StreamMenuColors.AccentBlueText)
+              .fontColor(this.isUsbDriverMode ? PG.Emerald : PG.Glacier)
           }
           .width('100%')
           .onClick(() => {
@@ -1528,7 +2490,7 @@ export struct GameMenuDialog {
         }
       }
       .width('100%')
-      .padding(12)
+      .padding(11)
       .cardStyle()
     }
   }
@@ -1536,14 +2498,14 @@ export struct GameMenuDialog {
   @Builder
   TouchModePill(label: string, mode: string) {
     Text(label)
-      .fontSize(OV_FONT_MD)
+      .fontSize(OV_FONT_SM)
       .fontWeight(this.currentTouchMode === mode ? FontWeight.Bold : FontWeight.Medium)
-      .fontColor(this.currentTouchMode === mode ? StreamMenuColors.OnAccent : StreamMenuColors.TextMedium)
+      .fontColor(this.currentTouchMode === mode ? PG.GlacierDark : PG.TextMedium)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
-      .height(30)
-      .borderRadius(9)
-      .backgroundColor(this.currentTouchMode === mode ? StreamMenuColors.AccentBlue : Color.Transparent)
+      .height(28)
+      .borderRadius(8)
+      .backgroundColor(this.currentTouchMode === mode ? PG.Glacier : Color.Transparent)
       .onClick(() => {
         if (this.currentTouchMode !== mode) {
           this.currentTouchMode = mode;
@@ -1557,112 +2519,225 @@ export struct GameMenuDialog {
   // ===========================================================================
   @Builder
   ConnectionTabContent() {
-    // 性能覆盖层 & 网络质量警告 & HDR
+    // 1. 创意 3 卡可视迷你预览 HUD 选择器（关闭 / 简洁 / 详细·REC）
     Column({ space: 8 }) {
       Row() {
-        Image($r('app.media.ic_pulse')).width(15).height(15).fillColor(StreamMenuColors.TextBright)
-        Text(' 性能监控浮层')
-          .fontSize(OV_FONT_LG)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+        Row({ space: 6 }) {
+          Text('性能浮层 (HUD)')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextMedium)
+          this.HelpButton('hud')
+        }
         Blank()
         if (this.viewModel.overlayState.config.isLocked) {
           Text('解锁位置')
-            .fontSize(OV_FONT_SM)
-            .fontColor(StreamMenuColors.AccentBlueText)
-            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .fontSize(OV_FONT_XS)
+            .fontColor(PG.GlacierText)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
             .borderRadius(8)
-            .backgroundColor(StreamMenuColors.BlueSurface)
-            .margin({ right: 8 })
+            .backgroundColor(PG.GlacierSoftBg)
+            .margin({ right: 6 })
             .onClick(() => {
               this.callbacks.onUnlockOverlay?.();
             })
         }
-        Toggle({ type: ToggleType.Switch, isOn: this.showOverlayLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(40)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            if (isOn !== this.viewModel.showOverlay) {
-              this.viewModel.toggleOverlay();
-            }
-            this.showOverlayLocal = this.viewModel.showOverlay;
-          })
+        Text(this.getHudStatusLabel())
+          .fontSize(OV_FONT_XS)
+          .fontColor(PG.Glacier)
       }
       .width('100%')
 
-      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+      Row({ space: 7 }) {
+        // Card 0: 关闭
+        Column({ space: 4 }) {
+          Row() {
+            Row()
+              .width(20)
+              .height(2)
+              .borderRadius(1)
+              .backgroundColor('#40FFFFFF')
+          }
+          .width('100%')
+          .height(30)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(7)
+          .backgroundColor('#091216')
+          .border({ width: 1, color: PG.InsetBorder })
 
-      Row() {
-        Column({ space: 2 }) {
-          Text('网络质量警告')
-            .fontSize(OV_FONT_MD)
-            .fontColor(StreamMenuColors.TextBright)
-          Text('丢包或弱网波动时在画面提示')
-            .fontSize(OV_FONT_XS)
-            .fontColor(StreamMenuColors.TextFaint)
+          Text('关闭')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.hudModeLocal === 'off' ? PG.GlacierText : PG.TextBright)
+          Text('纯净画面')
+            .fontSize(10)
+            .fontColor(PG.TextMuted)
         }
-        .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
+        .padding(7)
+        .borderRadius(12)
+        .backgroundColor(this.hudModeLocal === 'off' ? PG.GlacierSoftBg : '#0AFFFFFF')
+        .border({ width: 1, color: this.hudModeLocal === 'off' ? PG.Glacier : PG.CardBorder })
+        .onClick(() => this.setHudMode('off'))
 
-        Toggle({ type: ToggleType.Switch, isOn: this.networkWarningsLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(40)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            this.networkWarningsLocal = isOn;
-            this.callbacks.onToggleNetworkWarnings?.(isOn);
-          })
-      }
-      .width('100%')
+        // Card 1: 简洁
+        Column({ space: 4 }) {
+          Column() {
+            Row()
+              .width(34)
+              .height(5)
+              .borderRadius(3)
+              .backgroundColor(PG.Glacier)
+          }
+          .width('100%')
+          .height(30)
+          .alignItems(HorizontalAlign.Start)
+          .padding(5)
+          .borderRadius(7)
+          .backgroundColor('#091216')
+          .border({ width: 1, color: PG.InsetBorder })
 
-      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
-
-      Row() {
-        Image($r('app.media.ic_sun')).width(15).height(15).fillColor(StreamMenuColors.AccentGold)
-        Column({ space: 2 }) {
-          Text('HDR 显示切换')
-            .fontSize(OV_FONT_MD)
-            .fontColor(StreamMenuColors.TextBright)
-          Text(this.viewModel.actualHdr ? '当前状态：HDR 已开启 (Win+Alt+B)' : '当前状态：SDR (发送 Win+Alt+B)')
-            .fontSize(OV_FONT_XS)
-            .fontColor(StreamMenuColors.TextFaint)
+          Text('简洁')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.hudModeLocal === 'simple' ? PG.GlacierText : PG.TextBright)
+          Text('FPS·延迟')
+            .fontSize(10)
+            .fontColor(PG.TextMuted)
         }
-        .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
-        .margin({ left: 8 })
+        .padding(7)
+        .borderRadius(12)
+        .backgroundColor(this.hudModeLocal === 'simple' ? PG.GlacierSoftBg : '#0AFFFFFF')
+        .border({ width: 1, color: this.hudModeLocal === 'simple' ? PG.Glacier : PG.CardBorder })
+        .onClick(() => this.setHudMode('simple'))
 
-        Text('切换')
-          .fontSize(OV_FONT_SM)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.AccentBlueText)
-          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-          .borderRadius(10)
-          .backgroundColor(StreamMenuColors.BlueSurface)
-          .onClick(() => {
-            if (this.callbacks.onToggleHdr) {
-              this.callbacks.onToggleHdr();
-            } else {
-              this.sendKeys([VirtualKey.VK_LWIN, VirtualKey.VK_MENU, VirtualKey.VK_B]);
+        // Card 2: 详细·REC（含红色 REC 呼吸圆点）
+        Column({ space: 4 }) {
+          Stack({ alignContent: Alignment.TopEnd }) {
+            Column({ space: 3 }) {
+              Row()
+                .width(28)
+                .height(4)
+                .borderRadius(2)
+                .backgroundColor(PG.Emerald)
+              Row()
+                .width(24)
+                .height(2)
+                .borderRadius(1)
+                .backgroundColor(PG.Glacier)
+              Row()
+                .width(20)
+                .height(2)
+                .borderRadius(1)
+                .backgroundColor(PG.Glacier)
             }
-            this.animateOut();
-          })
+            .width('100%')
+            .height('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(5)
+
+            Circle()
+              .width(6)
+              .height(6)
+              .fill(PG.RecDot)
+              .margin({ top: 4, right: 4 })
+          }
+          .width('100%')
+          .height(30)
+          .borderRadius(7)
+          .backgroundColor('#091216')
+          .border({ width: 1, color: PG.InsetBorder })
+
+          Text('详细·REC')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.hudModeLocal === 'detailed' ? PG.GlacierText : PG.TextBright)
+          Text('全链路日志')
+            .fontSize(10)
+            .fontColor(PG.TextMuted)
+        }
+        .layoutWeight(1)
+        .padding(7)
+        .borderRadius(12)
+        .backgroundColor(this.hudModeLocal === 'detailed' ? PG.GlacierSoftBg : '#0AFFFFFF')
+        .border({ width: 1, color: this.hudModeLocal === 'detailed' ? PG.Glacier : PG.CardBorder })
+        .onClick(() => this.setHudMode('detailed'))
       }
       .width('100%')
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
 
-    // 码率与智能 ABR
+    // 2. 动态码率（预设胶囊 + 精细滑块）
     this.BitrateCard()
 
-    // 音频振动
+    // 3. 网络保护 2 列 Bento 磁贴（弱网提醒 + 丢包保画质）
+    Row({ space: 8 }) {
+      this.BentoFeatureTile(
+        '弱网提醒',
+        '高丢包时横幅提示',
+        this.networkWarningsLocal,
+        'netWarn',
+        () => {
+          const next = !this.networkWarningsLocal;
+          this.networkWarningsLocal = next;
+          this.callbacks.onToggleNetworkWarnings?.(next);
+        }
+      )
+      this.BentoFeatureTile(
+        '丢包保画质',
+        '避免文字突然发糊',
+        this.holdQualityOnLossLocal,
+        'holdQuality',
+        () => {
+          this.toggleHoldQualityOnLoss().catch(() => {});
+        }
+      )
+    }
+    .width('100%')
+
+    // 4. HDR 显示切换
+    Row({ space: 8 }) {
+      Image($r('app.media.ic_sun')).width(15).height(15).fillColor(PG.Gold)
+      Column({ space: 2 }) {
+        Text('HDR 显示切换')
+          .fontSize(OV_FONT_MD)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PG.TextBright)
+        Text(this.viewModel.actualHdr ? '当前状态：HDR 已开启 (Win+Alt+B)' : '当前状态：SDR (发送 Win+Alt+B)')
+          .fontSize(OV_FONT_XS)
+          .fontColor(PG.TextMuted)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('切换 ›')
+        .fontSize(OV_FONT_SM)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(PG.GlacierText)
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+        .borderRadius(9)
+        .backgroundColor(PG.GlacierSoftBg)
+        .border({ width: 1, color: PG.GlacierSoftBorder })
+        .onClick(() => {
+          if (this.callbacks.onToggleHdr) {
+            this.callbacks.onToggleHdr();
+          } else {
+            this.sendKeys([VirtualKey.VK_LWIN, VirtualKey.VK_MENU, VirtualKey.VK_B]);
+          }
+          this.animateOut();
+        })
+    }
+    .width('100%')
+    .padding(11)
+    .cardStyle()
+
+    // 5. 音频振动
     this.AudioVibrationCard()
 
-    // Sunshine 超级指令
+    // 6. Sunshine 超级指令
     if (this.superCmds.length > 0) {
       this.SuperCmdCard()
     }
@@ -1673,69 +2748,87 @@ export struct GameMenuDialog {
   // ===========================================================================
   @Builder
   SessionTabContent() {
-    // 锁屏自动解锁
-    Column({ space: 8 }) {
+    // 1. 实时会话遥测摘要卡
+    Column({ space: 6 }) {
       Row() {
-        Image($r('app.media.ic_lock_key_open'))
-          .width(16)
-          .height(16)
-          .fillColor(StreamMenuColors.AccentGold)
-        Column({ space: 2 }) {
-          Text('锁屏自动解锁')
-            .fontSize(OV_FONT_LG)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(StreamMenuColors.TextBright)
-          Text(this.hasAutoUnlockCredential
-            ? '已为当前主机保存解锁凭据，点击立即解锁锁屏'
-            : '请先在主机详情/设置中配置解锁密码或 PIN')
-            .fontSize(OV_FONT_SM)
-            .fontColor(StreamMenuColors.TextFaint)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-        .margin({ left: 8 })
+        Text('帧率 / 码率')
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.TextMuted)
+        Blank()
+        Text(`${Math.round(this.viewModel.performanceStats?.fps ?? this.viewModel.streamConfig?.fps ?? 0)} FPS · ${this.formatBitrate(this.currentBitrate)}`)
+          .fontSize(OV_FONT_SM)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PG.Emerald)
+      }
+      .width('100%')
 
-        Text(this.isTriggeringUnlock ? '解锁中...' : '触发解锁')
-          .fontSize(OV_FONT_MD)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(StreamMenuColors.OnAccent)
-          .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-          .borderRadius(12)
-          .backgroundColor(StreamMenuColors.AccentBlue)
-          .opacity(this.isTriggeringUnlock ? 0.6 : 1.0)
-          .onClick(async () => {
-            if (this.isTriggeringUnlock || !this.callbacks.onTriggerAutoUnlock) return;
-            this.isTriggeringUnlock = true;
-            try {
-              await this.callbacks.onTriggerAutoUnlock();
-            } finally {
-              this.isTriggeringUnlock = false;
-            }
-          })
+      Row() {
+        Text('网络延迟 / 解码')
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.TextMuted)
+        Blank()
+        Text(`${Math.round(this.viewModel.performanceStats?.networkLatency ?? 0)} ms · ${(this.viewModel.performanceStats?.latency ?? 0).toFixed(1)} ms`)
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.TextBright)
+      }
+      .width('100%')
+
+      Row() {
+        Text('丢包 / 丢帧')
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.TextMuted)
+        Blank()
+        Text(`${(this.viewModel.performanceStats?.packetLoss ?? 0).toFixed(1)}% · ${this.viewModel.performanceStats?.droppedFrames ?? 0}`)
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.TextBright)
       }
       .width('100%')
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
 
-    // 后台保活 & Auto PiP
-    Column({ space: 8 }) {
+    // 2. 2 列 Bento 磁贴（自动画中画 + 断连锁主机）
+    Row({ space: 8 }) {
+      this.BentoFeatureTile(
+        '自动画中画',
+        '切后台缩成小窗',
+        this.autoPipLocal,
+        'pip',
+        () => {
+          const next = !this.autoPipLocal;
+          this.autoPipLocal = next;
+          this.callbacks.onToggleAutoPip?.(next);
+        }
+      )
+      this.BentoFeatureTile(
+        '断连锁主机',
+        '退出自动 Win+L',
+        this.lockOnDisconnectLocal,
+        'lockDisc',
+        () => {
+          const next = !this.lockOnDisconnectLocal;
+          this.lockOnDisconnectLocal = next;
+          this.callbacks.onToggleLockOnDisconnect?.(next);
+        }
+      )
+    }
+    .width('100%')
+
+    // 3. 后台保活 + 快捷工具对（文件传输 / 锁屏自动解锁）
+    Column({ space: 9 }) {
       Row() {
-        Column({ space: 2 }) {
+        Row({ space: 6 }) {
           Text('后台保活')
             .fontSize(OV_FONT_MD)
-            .fontColor(StreamMenuColors.TextBright)
-          Text('切换应用时保持串流连接不中断')
-            .fontSize(OV_FONT_XS)
-            .fontColor(StreamMenuColors.TextFaint)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+          this.HelpButton('bgKeep')
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
+        Blank()
         Toggle({ type: ToggleType.Switch, isOn: this.backgroundTaskLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
+          .selectedColor(PG.SwitchOn)
+          .switchPointColor('#F1F5F9')
           .width(40)
           .height(22)
           .onChange((isOn: boolean) => {
@@ -1745,46 +2838,80 @@ export struct GameMenuDialog {
       }
       .width('100%')
 
-      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+      Row().width('100%').height(1).backgroundColor(PG.Divider)
 
-      Row() {
-        Column({ space: 2 }) {
-          Text('自动画中画 (Auto PiP)')
-            .fontSize(OV_FONT_MD)
-            .fontColor(StreamMenuColors.TextBright)
-          Text('返回桌面时自动缩为悬浮小窗继续观看')
-            .fontSize(OV_FONT_XS)
-            .fontColor(StreamMenuColors.TextFaint)
+      Row({ space: 8 }) {
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_save_rounded'))
+            .width(15)
+            .height(15)
+            .fillColor(PG.Glacier)
+          Text('文件传输')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
         }
-        .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
+        .height(38)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.callbacks.onOpenInStreamTransfer?.();
+          this.animateOut();
+        })
 
-        Toggle({ type: ToggleType.Switch, isOn: this.autoPipLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(40)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            this.autoPipLocal = isOn;
-            this.callbacks.onToggleAutoPip?.(isOn);
-          })
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_lock_key_open'))
+            .width(15)
+            .height(15)
+            .fillColor(PG.Gold)
+          Text(this.isTriggeringUnlock ? '解锁中...' : '锁屏解锁')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+        }
+        .layoutWeight(1)
+        .height(38)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .opacity(this.isTriggeringUnlock ? 0.6 : 1.0)
+        .onClick(async () => {
+          if (this.isTriggeringUnlock || !this.callbacks.onTriggerAutoUnlock) return;
+          this.isTriggeringUnlock = true;
+          try {
+            await this.callbacks.onTriggerAutoUnlock();
+          } finally {
+            this.isTriggeringUnlock = false;
+          }
+        })
       }
       .width('100%')
+
+      if (!this.hasAutoUnlockCredential) {
+        Text('提示：可在主机详情/设置中预先配置 Windows 锁屏密码或 PIN')
+          .fontSize(10)
+          .fontColor(PG.TextMuted)
+          .width('100%')
+      }
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
 
-    // 会话底部动作：断开连接 & 退出应用
+    // 4. 会话操作按钮：断开连接 & 退出应用
     Column({ space: 8 }) {
       Button('断开连接（主机继续运行）')
         .width('100%')
         .height(40)
         .fontSize(OV_FONT_MD)
         .fontWeight(FontWeight.Medium)
-        .fontColor(StreamMenuColors.AccentBlueText)
-        .backgroundColor(StreamMenuColors.BlueSurface)
-        .border({ width: 1, color: StreamMenuColors.BlueBorder })
+        .fontColor(PG.GlacierText)
+        .backgroundColor(PG.GlacierSoftBg)
+        .border({ width: 1, color: PG.GlacierSoftBorder })
         .borderRadius(12)
         .onClick(() => {
           this.callbacks.onDisconnect();
@@ -1796,8 +2923,9 @@ export struct GameMenuDialog {
         .height(40)
         .fontSize(OV_FONT_MD)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#FEE2E2')
-        .backgroundColor('#DC2626')
+        .fontColor(PG.CoralText)
+        .backgroundColor(PG.CoralBg)
+        .border({ width: 1, color: PG.CoralBorder })
         .borderRadius(12)
         .onClick(() => {
           this.callbacks.onQuitGame();
@@ -1805,7 +2933,7 @@ export struct GameMenuDialog {
         })
     }
     .width('100%')
-    .padding({ top: 4 })
+    .padding({ top: 2 })
   }
 
   // ===========================================================================
@@ -1815,47 +2943,46 @@ export struct GameMenuDialog {
   ShortcutCard() {
     Column({ space: 8 }) {
       Row() {
-        Image($r('app.media.ic_lightning')).width(15).height(15).fillColor(StreamMenuColors.TextBright)
+        Image($r('app.media.ic_lightning')).width(14).height(14).fillColor(PG.Glacier)
         Text(' 快捷键')
-          .fontSize(OV_FONT_LG)
+          .fontSize(OV_FONT_MD)
           .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+          .fontColor(PG.TextBright)
         Blank()
         Text(this.isEditMode ? '✓' : '✎')
           .fontSize(12)
-          .fontColor(this.isEditMode ? StreamMenuColors.Success : StreamMenuColors.TextBright)
+          .fontColor(this.isEditMode ? PG.Emerald : PG.GlacierText)
           .fontWeight(FontWeight.Bold)
           .width(24)
           .height(24)
           .textAlign(TextAlign.Center)
           .borderRadius(12)
-          .backgroundColor(this.isEditMode ? StreamMenuColors.SuccessSurface : StreamMenuColors.BlueSurface)
+          .backgroundColor(this.isEditMode ? PG.EmeraldBg : PG.GlacierSoftBg)
           .margin({ right: 6 })
           .onClick(() => { this.isEditMode = !this.isEditMode; })
         Text('＋')
           .fontSize(14)
-          .fontColor(StreamMenuColors.TextBright)
+          .fontColor(PG.GlacierText)
           .fontWeight(FontWeight.Bold)
           .width(24)
           .height(24)
           .textAlign(TextAlign.Center)
           .borderRadius(12)
-          .backgroundColor(StreamMenuColors.BlueSurface)
+          .backgroundColor(PG.GlacierSoftBg)
           .onClick(() => this.showAddShortcutMenu())
       }
       .width('100%')
 
-      // 内置常用组合键
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-        ForEach(BUILTIN_SHORTCUTS, (item: BuiltinShortcutItem) => {
+        ForEach(BUILTIN_SHORTCUTS, (item: BuiltinShortcutItem, index: number) => {
           Text(item.label)
-            .fontSize(OV_FONT_SM)
+            .fontSize(OV_FONT_XS)
             .fontWeight(FontWeight.Medium)
-            .fontColor(StreamMenuColors.TextBright)
-            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-            .borderRadius(12)
-            .backgroundColor(StreamMenuColors.Control)
-            .border({ width: 1, color: StreamMenuColors.Border })
+            .fontColor(index === 0 ? PG.GlacierText : PG.TextBright)
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .borderRadius(10)
+            .backgroundColor(index === 0 ? PG.GlacierSoftBg : PG.InsetBg)
+            .border({ width: 1, color: index === 0 ? PG.GlacierSoftBorder : PG.InsetBorder })
             .margin({ right: 6, bottom: 6 })
             .onClick(() => {
               this.sendKeys(item.keys);
@@ -1866,7 +2993,7 @@ export struct GameMenuDialog {
       .width('100%')
 
       if (this.shortcuts.length > 0) {
-        Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+        Row().width('100%').height(1).backgroundColor(PG.Divider)
         Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
           ForEach(this.shortcuts, (shortcut: Shortcut) => {
             this.ShortcutPill(shortcut)
@@ -1876,7 +3003,7 @@ export struct GameMenuDialog {
       }
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
   }
 
@@ -1887,19 +3014,19 @@ export struct GameMenuDialog {
         if (shortcut.icon) {
           Text(shortcut.icon).fontSize(OV_FONT_SM).margin({ right: 4 })
         }
-        Text(shortcut.name).fontSize(OV_FONT_SM).fontColor(StreamMenuColors.TextBright)
+        Text(shortcut.name).fontSize(OV_FONT_SM).fontColor(PG.TextBright)
       }
       .height(26)
       .alignItems(VerticalAlign.Center)
       .padding({ left: 10, right: this.isEditMode ? 14 : 10 })
-      .backgroundColor(this.shortcutSurfaceColor(shortcut.color || '#9DABB2'))
+      .backgroundColor(this.shortcutSurfaceColor(shortcut.color || '#8EC5D0'))
       .border({
         width: this.isEditMode && this.dragOverIndex === this.shortcuts.indexOf(shortcut) ? 2 : 1,
         color: this.isEditMode && this.dragOverIndex === this.shortcuts.indexOf(shortcut)
-          ? StreamMenuColors.Success
-          : this.shortcutBorderColor(shortcut.color || '#9DABB2')
+          ? PG.Emerald
+          : this.shortcutBorderColor(shortcut.color || '#8EC5D0')
       })
-      .borderRadius(12)
+      .borderRadius(11)
 
       if (this.isEditMode) {
         Text('×')
@@ -1938,15 +3065,15 @@ export struct GameMenuDialog {
   CustomKeyCard() {
     Column({ space: 8 }) {
       Row() {
-        Image($r('app.media.ic_crown')).width(14).height(14).fillColor(StreamMenuColors.AccentGold)
+        Image($r('app.media.ic_crown')).width(14).height(14).fillColor(PG.Gold)
         Text(' 自定义虚拟按键')
-          .fontSize(OV_FONT_LG)
+          .fontSize(OV_FONT_MD)
           .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+          .fontColor(PG.TextBright)
         Blank()
         Toggle({ type: ToggleType.Switch, isOn: this.showCustomKeysLocal })
-          .selectedColor(StreamMenuColors.AccentPink)
-          .switchPointColor(StreamMenuColors.OnAccent)
+          .selectedColor(PG.SwitchOn)
+          .switchPointColor('#F1F5F9')
           .width(40)
           .height(22)
           .onChange((isOn: boolean) => {
@@ -1963,12 +3090,12 @@ export struct GameMenuDialog {
           Row({ space: 6 }) {
             ForEach(this.customKeyProfileNames, (name: string) => {
               Text(name)
-                .fontSize(OV_FONT_SM)
+                .fontSize(OV_FONT_XS)
                 .fontWeight(name === this.customKeyActiveProfile ? FontWeight.Bold : FontWeight.Medium)
-                .fontColor(name === this.customKeyActiveProfile ? StreamMenuColors.OnAccent : StreamMenuColors.TextMedium)
+                .fontColor(name === this.customKeyActiveProfile ? PG.GlacierDark : PG.TextMedium)
                 .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                .borderRadius(10)
-                .backgroundColor(name === this.customKeyActiveProfile ? StreamMenuColors.AccentBlue : StreamMenuColors.Control)
+                .borderRadius(9)
+                .backgroundColor(name === this.customKeyActiveProfile ? PG.Glacier : PG.InsetBg)
                 .onClick(() => {
                   if (name !== this.customKeyActiveProfile) {
                     this.customKeyActiveProfile = name;
@@ -1983,42 +3110,45 @@ export struct GameMenuDialog {
         .width('100%')
       }
 
-      Row({ space: 8 }) {
+      Row({ space: 6 }) {
         Text('编辑布局')
-          .fontSize(OV_FONT_SM)
+          .fontSize(OV_FONT_XS)
           .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.AccentPinkText)
+          .fontColor(PG.GlacierText)
           .textAlign(TextAlign.Center)
           .layoutWeight(1)
           .padding({ top: 6, bottom: 6 })
-          .borderRadius(10)
-          .backgroundColor(StreamMenuColors.PinkSurface)
+          .borderRadius(9)
+          .backgroundColor(PG.GlacierSoftBg)
+          .border({ width: 1, color: PG.GlacierSoftBorder })
           .onClick(() => {
             this.callbacks.onEditCustomKeys?.();
             this.animateOut();
           })
         Text('导出')
-          .fontSize(OV_FONT_SM)
+          .fontSize(OV_FONT_XS)
           .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.AccentBlueText)
+          .fontColor(PG.TextBright)
           .textAlign(TextAlign.Center)
           .layoutWeight(1)
           .padding({ top: 6, bottom: 6 })
-          .borderRadius(10)
-          .backgroundColor(StreamMenuColors.BlueSurface)
+          .borderRadius(9)
+          .backgroundColor(PG.InsetBg)
+          .border({ width: 1, color: PG.InsetBorder })
           .onClick(() => {
             this.callbacks.onExportCustomKeys?.();
             this.animateOut();
           })
         Text('导入')
-          .fontSize(OV_FONT_SM)
+          .fontSize(OV_FONT_XS)
           .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.AccentBlueText)
+          .fontColor(PG.TextBright)
           .textAlign(TextAlign.Center)
           .layoutWeight(1)
           .padding({ top: 6, bottom: 6 })
-          .borderRadius(10)
-          .backgroundColor(StreamMenuColors.BlueSurface)
+          .borderRadius(9)
+          .backgroundColor(PG.InsetBg)
+          .border({ width: 1, color: PG.InsetBorder })
           .onClick(() => {
             this.callbacks.onImportCustomKeys?.();
             this.animateOut();
@@ -2027,7 +3157,7 @@ export struct GameMenuDialog {
       .width('100%')
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
   }
 
@@ -2035,15 +3165,18 @@ export struct GameMenuDialog {
   VirtualControllerCard() {
     Column({ space: 8 }) {
       Row() {
-        Image($r('app.media.ic_game_controller')).width(15).height(15).fillColor(StreamMenuColors.TextBright)
-        Text(' 虚拟手柄')
-          .fontSize(OV_FONT_LG)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_game_controller')).width(15).height(15).fillColor(PG.Glacier)
+          Text('虚拟手柄')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+          this.HelpButton('gamepad')
+        }
         Blank()
         Toggle({ type: ToggleType.Switch, isOn: this.showControllerLocal })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
+          .selectedColor(PG.SwitchOn)
+          .switchPointColor('#F1F5F9')
           .width(40)
           .height(22)
           .onChange((isOn: boolean) => {
@@ -2057,11 +3190,11 @@ export struct GameMenuDialog {
 
       if (this.showControllerLocal) {
         Row() {
-          Text('触摸穿透').fontSize(OV_FONT_MD).fontColor(StreamMenuColors.TextMedium)
+          Text('触摸穿透').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
           Blank()
           Toggle({ type: ToggleType.Switch, isOn: this.touchPassthroughLocal })
-            .selectedColor(StreamMenuColors.AccentBlue)
-            .switchPointColor(StreamMenuColors.OnAccent)
+            .selectedColor(PG.SwitchOn)
+            .switchPointColor('#F1F5F9')
             .width(36)
             .height(20)
             .onChange((isOn: boolean) => {
@@ -2073,11 +3206,11 @@ export struct GameMenuDialog {
 
         Column({ space: 2 }) {
           Row() {
-            Text('透明度').fontSize(OV_FONT_SM).fontColor(StreamMenuColors.TextMedium)
+            Text('透明度').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
             Blank()
             Text(`${Math.round(this.controllerOpacityLocal * 100)}%`)
               .fontSize(OV_FONT_SM)
-              .fontColor(StreamMenuColors.AccentBlueText)
+              .fontColor(PG.Glacier)
           }
           .width('100%')
           Slider({
@@ -2088,9 +3221,9 @@ export struct GameMenuDialog {
             style: SliderStyle.OutSet
           })
             .width('100%')
-            .blockColor(StreamMenuColors.AccentBlue)
-            .trackColor(StreamMenuColors.Track)
-            .selectedColor(StreamMenuColors.AccentBlue)
+            .blockColor(PG.Glacier)
+            .trackColor(PG.Track)
+            .selectedColor(PG.Glacier)
             .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
             .onChange((value: number) => {
               this.controllerOpacityLocal = value / 100;
@@ -2101,11 +3234,11 @@ export struct GameMenuDialog {
 
         Column({ space: 2 }) {
           Row() {
-            Text('大小').fontSize(OV_FONT_SM).fontColor(StreamMenuColors.TextMedium)
+            Text('大小').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
             Blank()
             Text(`${Math.round(this.controllerScaleLocal * 100)}%`)
               .fontSize(OV_FONT_SM)
-              .fontColor(StreamMenuColors.AccentBlueText)
+              .fontColor(PG.Glacier)
           }
           .width('100%')
           Slider({
@@ -2116,9 +3249,9 @@ export struct GameMenuDialog {
             style: SliderStyle.OutSet
           })
             .width('100%')
-            .blockColor(StreamMenuColors.AccentBlue)
-            .trackColor(StreamMenuColors.Track)
-            .selectedColor(StreamMenuColors.AccentBlue)
+            .blockColor(PG.Glacier)
+            .trackColor(PG.Track)
+            .selectedColor(PG.Glacier)
             .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
             .onChange((value: number) => {
               this.controllerScaleLocal = Math.round(value) / 100;
@@ -2126,10 +3259,39 @@ export struct GameMenuDialog {
             })
         }
         .width('100%')
+
+        Row({ space: 8 }) {
+          Button('编辑手柄位置')
+            .layoutWeight(1)
+            .height(34)
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.GlacierText)
+            .backgroundColor(PG.GlacierSoftBg)
+            .border({ width: 1, color: PG.GlacierSoftBorder })
+            .borderRadius(9)
+            .onClick(() => {
+              this.callbacks.onEditGamepadPosition?.();
+              this.animateOut();
+            })
+
+          Button('重置位置')
+            .layoutWeight(1)
+            .height(34)
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.TextMedium)
+            .backgroundColor(PG.InsetBg)
+            .border({ width: 1, color: PG.InsetBorder })
+            .borderRadius(9)
+            .onClick(() => {
+              this.callbacks.onResetGamepadPosition?.();
+            })
+        }
+        .width('100%')
+        .padding({ top: 2 })
       }
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
   }
 
@@ -2137,15 +3299,15 @@ export struct GameMenuDialog {
   GyroAssistCard() {
     Column({ space: 8 }) {
       Row() {
-        Image($r('app.media.ic_game_controller')).width(15).height(15).fillColor(StreamMenuColors.TextBright)
+        Image($r('app.media.ic_game_controller')).width(15).height(15).fillColor(PG.Glacier)
         Text(' 体感助手 (陀螺仪)')
-          .fontSize(OV_FONT_LG)
+          .fontSize(OV_FONT_MD)
           .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+          .fontColor(PG.TextBright)
         Blank()
         Toggle({ type: ToggleType.Switch, isOn: this.gyroEnabled })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
+          .selectedColor(PG.SwitchOn)
+          .switchPointColor('#F1F5F9')
           .width(40)
           .height(22)
           .onChange((isOn: boolean) => {
@@ -2159,9 +3321,9 @@ export struct GameMenuDialog {
       if (this.gyroEnabled) {
         Column({ space: 2 }) {
           Row() {
-            Text('灵敏度').fontSize(OV_FONT_SM).fontColor(StreamMenuColors.TextMedium)
+            Text('灵敏度').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
             Blank()
-            Text(`${this.gyroSensitivity.toFixed(1)}x`).fontSize(OV_FONT_SM).fontColor(StreamMenuColors.AccentBlueText)
+            Text(`${this.gyroSensitivity.toFixed(1)}x`).fontSize(OV_FONT_SM).fontColor(PG.Glacier)
           }
           .width('100%')
           Slider({
@@ -2172,9 +3334,9 @@ export struct GameMenuDialog {
             style: SliderStyle.OutSet
           })
             .width('100%')
-            .blockColor(StreamMenuColors.AccentBlue)
-            .trackColor(StreamMenuColors.Track)
-            .selectedColor(StreamMenuColors.AccentBlue)
+            .blockColor(PG.Glacier)
+            .trackColor(PG.Track)
+            .selectedColor(PG.Glacier)
             .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
             .onChange((value: number, mode: SliderChangeMode) => {
               this.gyroSensitivity = Math.round(value * 10) / 10;
@@ -2196,7 +3358,7 @@ export struct GameMenuDialog {
       }
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
   }
 
@@ -2205,11 +3367,11 @@ export struct GameMenuDialog {
     Text(label)
       .fontSize(OV_FONT_SM)
       .fontWeight(this.gyroActivationKey === key ? FontWeight.Bold : FontWeight.Normal)
-      .fontColor(this.gyroActivationKey === key ? StreamMenuColors.TextBright : StreamMenuColors.TextDim)
+      .fontColor(this.gyroActivationKey === key ? PG.GlacierDark : PG.TextMedium)
       .padding({ left: 14, right: 14, top: 5, bottom: 5 })
-      .borderRadius(10)
-      .backgroundColor(this.gyroActivationKey === key ? StreamMenuColors.SelectedSurface : StreamMenuColors.Control)
-      .border({ width: 1, color: this.gyroActivationKey === key ? StreamMenuColors.AccentBlue : StreamMenuColors.Border })
+      .borderRadius(9)
+      .backgroundColor(this.gyroActivationKey === key ? PG.Glacier : PG.InsetBg)
+      .border({ width: 1, color: this.gyroActivationKey === key ? PG.Glacier : PG.InsetBorder })
       .onClick(() => {
         this.gyroActivationKey = key;
         GyroAssistService.getInstance().setActivationKey(key);
@@ -2219,45 +3381,45 @@ export struct GameMenuDialog {
 
   @Builder
   BitrateCard() {
-    Column({ space: 6 }) {
+    Column({ space: 8 }) {
       Row() {
-        Image($r('app.media.ic_chart_bar')).width(15).height(15).fillColor(StreamMenuColors.TextBright)
-        Text(' 实时码率')
-          .fontSize(OV_FONT_LG)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+        Row({ space: 6 }) {
+          Text('动态码率')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextMedium)
+          this.HelpButton('bitrate')
+        }
         Blank()
-        Text(this.formatBitrate(this.currentBitrate))
-          .fontSize(OV_FONT_MD)
-          .fontColor(StreamMenuColors.AccentPinkText)
+        Text(this.abrEnabled ? `自动 · ${this.formatBitrate(this.currentBitrate)}` : this.formatBitrate(this.currentBitrate))
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.TextBright)
           .fontWeight(FontWeight.Bold)
       }
       .width('100%')
 
-      Row() {
-        Text('智能自适应码率 (ABR)')
-          .fontSize(OV_FONT_MD)
-          .fontColor(StreamMenuColors.TextMedium)
-        Blank()
-        Toggle({ type: ToggleType.Switch, isOn: this.abrEnabled })
-          .selectedColor(StreamMenuColors.AccentBlue)
-          .switchPointColor(StreamMenuColors.OnAccent)
-          .width(40)
-          .height(22)
-          .onChange(async (isOn: boolean) => {
-            this.abrEnabled = isOn;
-            if (isOn) {
-              await this.viewModel.startAbr('balanced');
-              ToastQueue.show({ message: '智能码率已启用', duration: 2000 });
-            } else {
-              await this.viewModel.stopAbr();
-              ToastQueue.show({ message: '智能码率已关闭', duration: 2000 });
-              this.currentBitrate = this.viewModel.getCurrentBitrate();
-              this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
-            }
-          })
+      // 4 档快速胶囊（自动 / 15M / 35M / 80M）
+      Row({ space: 4 }) {
+        ForEach(BITRATE_PRESETS, (preset: string) => {
+          Text(preset)
+            .fontSize(OV_FONT_SM)
+            .fontWeight(this.getActiveBitratePreset() === preset ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.getActiveBitratePreset() === preset ? PG.GlacierDark : PG.TextMedium)
+            .textAlign(TextAlign.Center)
+            .layoutWeight(1)
+            .padding({ top: 6, bottom: 6 })
+            .borderRadius(8)
+            .backgroundColor(this.getActiveBitratePreset() === preset ? PG.Glacier : Color.Transparent)
+            .onClick(() => {
+              this.selectBitratePreset(preset).catch(() => {});
+            })
+        }, (preset: string) => preset)
       }
       .width('100%')
+      .padding(3)
+      .borderRadius(11)
+      .backgroundColor(PG.InsetBg)
+      .border({ width: 1, color: PG.InsetBorder })
 
       if (!this.abrEnabled) {
         Slider({
@@ -2268,9 +3430,9 @@ export struct GameMenuDialog {
           style: SliderStyle.OutSet
         })
           .width('100%')
-          .blockColor(StreamMenuColors.AccentPink)
-          .trackColor(StreamMenuColors.Track)
-          .selectedColor(StreamMenuColors.AccentPink)
+          .blockColor(PG.Glacier)
+          .trackColor(PG.Track)
+          .selectedColor(PG.Glacier)
           .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
           .onChange((value: number, mode: SliderChangeMode) => {
             this.bitrateSliderValue = value;
@@ -2280,36 +3442,36 @@ export struct GameMenuDialog {
           })
 
         Row() {
-          Text('0.5 Mbps').fontSize(OV_FONT_XS).fontColor(StreamMenuColors.TextDim)
+          Text('0.5 Mbps').fontSize(OV_FONT_XS).fontColor(PG.TextMuted)
           Blank()
           Text(this.isAdjustingBitrate ? '调整中...' : this.formatBitrate(this.sliderValueToBitrate(this.bitrateSliderValue)))
             .fontSize(OV_FONT_SM)
-            .fontColor(StreamMenuColors.AccentPinkText)
+            .fontColor(PG.Glacier)
             .fontWeight(FontWeight.Bold)
           Blank()
-          Text('200 Mbps').fontSize(OV_FONT_XS).fontColor(StreamMenuColors.TextDim)
+          Text('200 Mbps').fontSize(OV_FONT_XS).fontColor(PG.TextMuted)
         }
         .width('100%')
       }
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
   }
 
   @Builder
   AudioVibrationCard() {
-    Column({ space: 6 }) {
+    Column({ space: 7 }) {
       Row() {
-        Image($r('app.media.ic_pulse')).width(15).height(15).fillColor(StreamMenuColors.TextBright)
+        Image($r('app.media.ic_pulse')).width(14).height(14).fillColor(PG.Glacier)
         Text(' 音频振动')
-          .fontSize(OV_FONT_LG)
+          .fontSize(OV_FONT_MD)
           .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+          .fontColor(PG.TextBright)
         Blank()
         Toggle({ type: ToggleType.Switch, isOn: this.audioVibrationEnabled })
-          .selectedColor(StreamMenuColors.AccentPink)
-          .switchPointColor(StreamMenuColors.OnAccent)
+          .selectedColor(PG.SwitchOn)
+          .switchPointColor('#F1F5F9')
           .width(40)
           .height(22)
           .onChange((isOn: boolean) => {
@@ -2327,9 +3489,9 @@ export struct GameMenuDialog {
         .width('100%')
 
         Row() {
-          Text('强度').fontSize(OV_FONT_SM).fontColor(StreamMenuColors.TextMedium)
+          Text('强度').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
           Blank()
-          Text(`${this.audioVibrationStrength}%`).fontSize(OV_FONT_SM).fontColor(StreamMenuColors.AccentPinkText)
+          Text(`${this.audioVibrationStrength}%`).fontSize(OV_FONT_SM).fontColor(PG.Glacier)
         }
         .width('100%')
 
@@ -2341,9 +3503,9 @@ export struct GameMenuDialog {
           style: SliderStyle.OutSet
         })
           .width('100%')
-          .blockColor(StreamMenuColors.AccentPink)
-          .trackColor(StreamMenuColors.Track)
-          .selectedColor(StreamMenuColors.AccentPink)
+          .blockColor(PG.Glacier)
+          .trackColor(PG.Track)
+          .selectedColor(PG.Glacier)
           .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
           .onChange((value: number, mode: SliderChangeMode) => {
             this.audioVibrationStrength = Math.max(10, Math.min(100, Math.round(value / 5) * 5));
@@ -2353,7 +3515,7 @@ export struct GameMenuDialog {
       }
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
   }
 
@@ -2362,13 +3524,13 @@ export struct GameMenuDialog {
     Text(label)
       .fontSize(OV_FONT_SM)
       .fontWeight(this.audioVibrationSceneMode === sceneMode ? FontWeight.Bold : FontWeight.Normal)
-      .fontColor(this.audioVibrationSceneMode === sceneMode ? StreamMenuColors.TextBright : StreamMenuColors.TextDim)
+      .fontColor(this.audioVibrationSceneMode === sceneMode ? PG.GlacierDark : PG.TextMedium)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .padding({ top: 6, bottom: 6 })
-      .borderRadius(10)
-      .backgroundColor(this.audioVibrationSceneMode === sceneMode ? StreamMenuColors.SelectedSurface : StreamMenuColors.Control)
-      .border({ width: 1, color: this.audioVibrationSceneMode === sceneMode ? StreamMenuColors.AccentBlue : StreamMenuColors.Border })
+      .borderRadius(9)
+      .backgroundColor(this.audioVibrationSceneMode === sceneMode ? PG.Glacier : PG.InsetBg)
+      .border({ width: 1, color: this.audioVibrationSceneMode === sceneMode ? PG.Glacier : PG.InsetBorder })
       .onClick(() => {
         if (this.audioVibrationSceneMode === sceneMode) return;
         this.audioVibrationSceneMode = sceneMode;
@@ -2380,11 +3542,11 @@ export struct GameMenuDialog {
   SuperCmdCard() {
     Column({ space: 6 }) {
       Row() {
-        Image($r('app.media.ic_crosshair')).width(15).height(15).fillColor(StreamMenuColors.TextBright)
+        Image($r('app.media.ic_crosshair')).width(14).height(14).fillColor(PG.Glacier)
         Text(' 服务端预设指令')
-          .fontSize(OV_FONT_LG)
+          .fontSize(OV_FONT_MD)
           .fontWeight(FontWeight.Medium)
-          .fontColor(StreamMenuColors.TextBright)
+          .fontColor(PG.TextBright)
       }
       .width('100%')
 
@@ -2392,11 +3554,11 @@ export struct GameMenuDialog {
         ForEach(this.superCmds, (cmd: SuperCmd) => {
           Text(cmd.name)
             .fontSize(OV_FONT_SM)
-            .fontColor(StreamMenuColors.TextBright)
+            .fontColor(PG.TextBright)
             .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .borderRadius(12)
-            .backgroundColor(StreamMenuColors.Control)
-            .border({ width: 1, color: StreamMenuColors.Border })
+            .borderRadius(10)
+            .backgroundColor(PG.InsetBg)
+            .border({ width: 1, color: PG.InsetBorder })
             .margin({ right: 6, bottom: 6 })
             .onClick(() => {
               this.callbacks.onSendSuperCmd?.(cmd.id);
@@ -2407,7 +3569,7 @@ export struct GameMenuDialog {
       .width('100%')
     }
     .width('100%')
-    .padding(12)
+    .padding(11)
     .cardStyle()
   }
 }

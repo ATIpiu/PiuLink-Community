@@ -213,14 +213,26 @@ pub fn install_user(opts: &InstallUserOptions) -> Result<InstallUserResult, Stri
         }
         let dst = dest_bin_dir.join(bin);
         if !opts.dry_run {
-            fs::copy(&src, &dst).map_err(|e| {
+            let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+            fs::copy(&src, &tmp).map_err(|e| {
                 format!(
                     "failed to copy '{}' to '{}': {e}",
                     src.display(),
-                    dst.display()
+                    tmp.display()
                 )
             })?;
-            set_mode(&dst, 0o755)?;
+            if let Err(e) = set_mode(&tmp, 0o755) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!(
+                    "failed to atomically replace '{}' from '{}': {e}",
+                    dst.display(),
+                    tmp.display()
+                ));
+            }
         }
         installed_binaries.push(dst.display().to_string());
     }
@@ -337,10 +349,26 @@ pub fn uninstall_user(opts: &UninstallUserOptions) -> Result<UninstallUserResult
         }
     }
 
+    // Always remove ephemeral cache directories on uninstall while preserving config/pairings.
+    for cache_dir in [
+        home_dir.join(".cache/piulink"),
+        home_dir.join(".cache/piulink-linux"),
+    ] {
+        if cache_dir.exists() {
+            if !opts.dry_run {
+                fs::remove_dir_all(&cache_dir)
+                    .map_err(|e| format!("failed to remove '{}': {e}", cache_dir.display()))?;
+            }
+            removed_paths.push(cache_dir.display().to_string());
+        }
+    }
+
     if opts.purge_config {
         for dir in [
             home_dir.join(".config/piulink"),
             home_dir.join(".local/share/piulink-linux"),
+            home_dir.join(".local/share/piulink"),
+            home_dir.join(".local/state/piulink"),
         ] {
             if dir.exists() {
                 if !opts.dry_run {

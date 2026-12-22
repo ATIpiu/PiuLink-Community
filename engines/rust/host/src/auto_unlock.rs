@@ -1,6 +1,9 @@
 #![cfg(windows)]
 
 use std::{
+    env,
+    fs,
+    path::PathBuf,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -9,6 +12,7 @@ use zeroize::Zeroizing;
 
 const MAX_CREDENTIAL_CHARS: usize = 128;
 const COOLDOWN: Duration = Duration::from_secs(10);
+const AUTO_UNLOCK_ENV: &str = "PIULINK_AUTO_UNLOCK_AGENT";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -75,12 +79,79 @@ pub(crate) fn valid_credential(credential: &str) -> bool {
         && !credential.contains('\0')
 }
 
+fn parse_env_toggle(value: Option<&str>) -> Option<bool> {
+    let trimmed = value?.trim();
+    if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        return Some(false);
+    }
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        return Some(true);
+    }
+    None
+}
+
+pub(crate) fn env_toggle() -> Option<bool> {
+    parse_env_toggle(env::var(AUTO_UNLOCK_ENV).ok().as_deref())
+}
+
+pub(crate) fn parse_prefs_auto_unlock_enabled(raw: &str) -> Option<bool> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    val.get("autoUnlockEnabled")
+        .and_then(|v| v.as_bool())
+        .or_else(|| val.get("autoUnlockAgent").and_then(|v| v.as_bool()))
+}
+
+fn resolve_auto_unlock_enabled(env_value: Option<&str>, prefs_json: Option<&str>) -> bool {
+    if let Some(enabled) = parse_env_toggle(env_value) {
+        return enabled;
+    }
+    if let Some(enabled) = prefs_json.and_then(parse_prefs_auto_unlock_enabled) {
+        return enabled;
+    }
+    true
+}
+
+fn host_prefs_path() -> Option<PathBuf> {
+    let base = env::var_os("PIULINK_PROFILE_LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()))?;
+    Some(
+        PathBuf::from(base)
+            .join("PiuLink")
+            .join("RustHost")
+            .join("host-prefs.json"),
+    )
+}
+
+pub(crate) fn auto_unlock_agent_enabled() -> bool {
+    let env_val = env::var(AUTO_UNLOCK_ENV).ok();
+    let prefs_raw = if parse_env_toggle(env_val.as_deref()).is_some() {
+        None
+    } else {
+        host_prefs_path().and_then(|p| fs::read_to_string(p).ok())
+    };
+    resolve_auto_unlock_enabled(env_val.as_deref(), prefs_raw.as_deref())
+}
+
 pub(crate) fn can_auto_unlock() -> bool {
-    crate::media::session_locked() || crate::media::secure_desktop_active()
+    auto_unlock_agent_enabled()
+        && (crate::media::session_locked() || crate::media::secure_desktop_active())
 }
 
 pub(crate) fn trigger(credential: Zeroizing<String>) -> Outcome {
     if !valid_credential(&credential) {
+        return Outcome::Unavailable;
+    }
+    if !auto_unlock_agent_enabled() {
+        eprintln!("Auto-unlock unavailable: disabled by autoUnlockEnabled setting");
         return Outcome::Unavailable;
     }
     if !can_auto_unlock() {
@@ -118,13 +189,14 @@ fn run_sequence(credential: Zeroizing<String>) {
             return;
         }
         eprintln!("Auto-unlock: starting unlock sequence (attempt {})", attempt + 1);
+        crate::secure_input_client::reset_connection();
         crate::display_power::wake();
         let _ = crate::secure_input_client::wake_display();
         thread::sleep(Duration::from_millis(if attempt == 0 { 500 } else { 700 }));
         if !can_auto_unlock() {
             return;
         }
-        if let Err(err) = crate::input::send_secure_vk(0x20) {
+        if let Err(err) = crate::input::send_desktop_vk(0x20) {
             eprintln!("Auto-unlock curtain dismiss could not be delivered: {err}");
             return;
         }
@@ -190,5 +262,53 @@ mod tests {
         guard.finish();
         assert!(!guard.try_begin(t0 + Duration::from_secs(5)));
         assert!(guard.try_begin(t0 + COOLDOWN + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn auto_unlock_toggle_parses_env_and_prefs_with_safe_default() {
+        assert_eq!(parse_env_toggle(None), None);
+        assert_eq!(parse_env_toggle(Some("")), None);
+        assert_eq!(parse_env_toggle(Some("maybe")), None);
+        assert_eq!(parse_env_toggle(Some("0")), Some(false));
+        assert_eq!(parse_env_toggle(Some(" false ")), Some(false));
+        assert_eq!(parse_env_toggle(Some("1")), Some(true));
+        assert_eq!(parse_env_toggle(Some("TRUE")), Some(true));
+
+        assert_eq!(parse_prefs_auto_unlock_enabled(r#"{"autoUnlockEnabled":false}"#), Some(false));
+        assert_eq!(parse_prefs_auto_unlock_enabled("\u{feff}{\"autoUnlockEnabled\":true}"), Some(true));
+        // Legacy key compatibility and precedence of autoUnlockEnabled over autoUnlockAgent.
+        assert_eq!(parse_prefs_auto_unlock_enabled(r#"{"autoUnlockAgent":false}"#), Some(false));
+        assert_eq!(parse_prefs_auto_unlock_enabled("\u{feff}{\"autoUnlockAgent\":true}"), Some(true));
+        assert_eq!(
+            parse_prefs_auto_unlock_enabled(r#"{"autoUnlockEnabled":false,"autoUnlockAgent":true}"#),
+            Some(false)
+        );
+        assert_eq!(parse_prefs_auto_unlock_enabled(r#"{"sessionGuardian":false}"#), None);
+        assert_eq!(parse_prefs_auto_unlock_enabled("not json"), None);
+
+        // Default is enabled when neither env nor preference key is present.
+        assert!(resolve_auto_unlock_enabled(None, None));
+        assert!(resolve_auto_unlock_enabled(None, Some(r#"{"sessionGuardian":false}"#)));
+        // Preferences disable when env is unset or unrecognized.
+        assert!(!resolve_auto_unlock_enabled(None, Some(r#"{"autoUnlockEnabled":false}"#)));
+        assert!(!resolve_auto_unlock_enabled(None, Some(r#"{"autoUnlockAgent":false}"#)));
+        assert!(!resolve_auto_unlock_enabled(Some("invalid"), Some(r#"{"autoUnlockEnabled":false}"#)));
+        // Explicit env overrides preferences.
+        assert!(!resolve_auto_unlock_enabled(Some("0"), Some(r#"{"autoUnlockEnabled":true}"#)));
+        assert!(resolve_auto_unlock_enabled(Some("1"), Some(r#"{"autoUnlockEnabled":false}"#)));
+    }
+
+    #[test]
+    fn trigger_and_can_auto_unlock_respect_env_disable() {
+        let prev = env::var_os(AUTO_UNLOCK_ENV);
+        env::set_var(AUTO_UNLOCK_ENV, "0");
+        let can = can_auto_unlock();
+        let outcome = trigger(Zeroizing::new("123456".into()));
+        match prev {
+            Some(v) => env::set_var(AUTO_UNLOCK_ENV, v),
+            None => env::remove_var(AUTO_UNLOCK_ENV),
+        }
+        assert!(!can);
+        assert_eq!(outcome, Outcome::Unavailable);
     }
 }

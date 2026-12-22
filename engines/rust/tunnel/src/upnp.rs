@@ -9,10 +9,13 @@ use tokio::net::UdpSocket;
 const DEFAULT_LEASE_SECS: u32 = 3600;
 const PORTMAP_TOTAL_TIMEOUT: Duration = Duration::from_millis(3000);
 const UPNP_HTTP_TIMEOUT: Duration = Duration::from_millis(1500);
-const SSDP_INITIAL_WAIT: Duration = Duration::from_millis(400);
-const SSDP_COLLECT_WINDOW: Duration = Duration::from_millis(50);
-const NAT_PMP_TIMEOUT: Duration = Duration::from_millis(500);
-const PCP_TIMEOUT: Duration = Duration::from_millis(500);
+const SSDP_INITIAL_WAIT: Duration = Duration::from_millis(1100);
+const SSDP_COLLECT_WINDOW: Duration = Duration::from_millis(150);
+const SSDP_RETRY_AFTER: Duration = Duration::from_millis(350);
+const NAT_PMP_TIMEOUT: Duration = Duration::from_millis(900);
+const NAT_PMP_RETRY_AFTER: Duration = Duration::from_millis(300);
+const PCP_TIMEOUT: Duration = Duration::from_millis(900);
+const PCP_RETRY_AFTER: Duration = Duration::from_millis(300);
 
 const SSDP_ST_IGD2: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:2";
 const SSDP_ST_IGD1: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1";
@@ -122,6 +125,13 @@ pub async fn try_map_port(
     .flatten()
 }
 
+fn bind_upnp_tokio_udp(local_ip: Ipv4Addr) -> Option<UdpSocket> {
+    let std_sock = std::net::UdpSocket::bind(SocketAddr::from((local_ip, 0))).ok()?;
+    crate::net_iface::disable_udp_connreset(&std_sock);
+    std_sock.set_nonblocking(true).ok()?;
+    UdpSocket::from_std(std_sock).ok()
+}
+
 async fn try_nat_pmp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
     try_nat_pmp_on_target(SocketAddr::new(IpAddr::V4(gw), 5351), local_ip, internal_port).await
 }
@@ -131,7 +141,7 @@ async fn try_nat_pmp_on_target(
     local_ip: Ipv4Addr,
     internal_port: u16,
 ) -> Option<UpnpLease> {
-    let sock = UdpSocket::bind(SocketAddr::from((local_ip, 0))).await.ok()?;
+    let sock = bind_upnp_tokio_udp(local_ip)?;
 
     // Pipeline external address request and UDP MAP request back-to-back on the
     // same socket so both replies arrive in a single RTT.
@@ -147,15 +157,44 @@ async fn try_nat_pmp_on_target(
     sock.send_to(&map_req, target).await.ok()?;
 
     let deadline = tokio::time::Instant::now() + NAT_PMP_TIMEOUT;
+    let retry_at = tokio::time::Instant::now() + NAT_PMP_RETRY_AFTER;
+    let mut retried = false;
     let mut buf = [0u8; 64];
     let mut got_ext_ip: Option<Ipv4Addr> = None;
     let mut got_ext_port: Option<u16> = None;
 
-    for _ in 0..8 {
-        let Ok(Ok((n, src))) =
-            tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
-        else {
+    for _ in 0..32 {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             break;
+        }
+        let step_deadline = if !retried && now < retry_at {
+            retry_at.min(deadline)
+        } else {
+            deadline
+        };
+        let (n, src) = match tokio::time::timeout_at(step_deadline, sock.recv_from(&mut buf)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) if crate::net_iface::is_transient_udp_recv_error(&err) => {
+                if crate::net_iface::is_network_down_udp_error(&err) {
+                    tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                }
+                continue;
+            }
+            Ok(Err(_)) => break,
+            Err(_) => {
+                if !retried && tokio::time::Instant::now() < deadline {
+                    retried = true;
+                    if got_ext_ip.is_none() {
+                        let _ = sock.send_to(&ext_req, target).await;
+                    }
+                    if got_ext_port.is_none() {
+                        let _ = sock.send_to(&map_req, target).await;
+                    }
+                    continue;
+                }
+                break;
+            }
         };
         if src != target || n < 4 || buf[0] != 0 {
             continue;
@@ -199,8 +238,15 @@ async fn try_nat_pmp_on_target(
 }
 
 async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
-    let sock = UdpSocket::bind(SocketAddr::from((local_ip, 0))).await.ok()?;
-    let target = SocketAddr::new(IpAddr::V4(gw), 5351);
+    try_pcp_on_target(SocketAddr::new(IpAddr::V4(gw), 5351), local_ip, internal_port).await
+}
+
+async fn try_pcp_on_target(
+    target: SocketAddr,
+    local_ip: Ipv4Addr,
+    internal_port: u16,
+) -> Option<UpnpLease> {
+    let sock = bind_upnp_tokio_udp(local_ip)?;
 
     let mut req = [0u8; 60];
     req[0] = 2; // PCP version 2
@@ -222,36 +268,64 @@ async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option
     req[55] = 0xff;
 
     sock.send_to(&req, target).await.ok()?;
+    let deadline = tokio::time::Instant::now() + PCP_TIMEOUT;
+    let retry_at = tokio::time::Instant::now() + PCP_RETRY_AFTER;
+    let mut retried = false;
     let mut resp = [0u8; 96];
-    let (n, src) = tokio::time::timeout(PCP_TIMEOUT, sock.recv_from(&mut resp))
-        .await
-        .ok()?
-        .ok()?;
-    if src != target
-        || n < 60
-        || resp[0] != 2
-        || resp[1] != 0x81
-        || resp[3] != 0
-        || resp[24..36] != nonce
-    {
-        return None;
+
+    for _ in 0..32 {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step_deadline = if !retried && now < retry_at {
+            retry_at.min(deadline)
+        } else {
+            deadline
+        };
+        let (n, src) = match tokio::time::timeout_at(step_deadline, sock.recv_from(&mut resp)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) if crate::net_iface::is_transient_udp_recv_error(&err) => {
+                if crate::net_iface::is_network_down_udp_error(&err) {
+                    tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                }
+                continue;
+            }
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                if !retried && tokio::time::Instant::now() < deadline {
+                    retried = true;
+                    let _ = sock.send_to(&req, target).await;
+                    continue;
+                }
+                return None;
+            }
+        };
+        if src != target || n < 60 || resp[0] != 2 || resp[1] != 0x81 || resp[24..36] != nonce {
+            continue;
+        }
+        if resp[3] != 0 {
+            return None;
+        }
+        let lifetime = u32::from_be_bytes([resp[4], resp[5], resp[6], resp[7]]);
+        let ext_port = u16::from_be_bytes([resp[42], resp[43]]);
+        if lifetime == 0
+            || ext_port == 0
+            || resp[44..56] != [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+        {
+            return None;
+        }
+        let ext_ip = Ipv4Addr::new(resp[56], resp[57], resp[58], resp[59]);
+        if !is_public_ipv4(ext_ip) {
+            return None;
+        }
+        return Some(UpnpLease {
+            external: SocketAddr::new(IpAddr::V4(ext_ip), ext_port),
+            protocol: "pcp",
+        });
     }
-    let lifetime = u32::from_be_bytes([resp[4], resp[5], resp[6], resp[7]]);
-    let ext_port = u16::from_be_bytes([resp[42], resp[43]]);
-    if lifetime == 0
-        || ext_port == 0
-        || resp[44..56] != [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
-    {
-        return None;
-    }
-    let ext_ip = Ipv4Addr::new(resp[56], resp[57], resp[58], resp[59]);
-    if !is_public_ipv4(ext_ip) {
-        return None;
-    }
-    Some(UpnpLease {
-        external: SocketAddr::new(IpAddr::V4(ext_ip), ext_port),
-        protocol: "pcp",
-    })
+
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,12 +412,19 @@ fn build_msearch_packet(st: &str) -> String {
     )
 }
 
+fn should_start_ssdp_collect(disc: &SsdpDiscovery, gw: Option<Ipv4Addr>) -> bool {
+    // Do not let non-IGD LAN devices (smart TVs, printers, NAS, speakers) replying
+    // quickly to `ssdp:all` clamp the discovery window before the router responds.
+    disc.rank() <= 3 || gw == Some(disc.router_ip)
+}
+
 fn try_upnp_igd(
     gw: Option<Ipv4Addr>,
     local_ip: Ipv4Addr,
     internal_port: u16,
 ) -> Option<UpnpLease> {
     let sock = std::net::UdpSocket::bind(SocketAddr::from((local_ip, 0))).ok()?;
+    crate::net_iface::disable_udp_connreset(&sock);
     let ssdp_targets = [SSDP_ST_IGD2, SSDP_ST_IGD1, SSDP_ST_ALL];
 
     // Send unicast M-SEARCH to the default gateway first to punch through host
@@ -362,30 +443,70 @@ fn try_upnp_igd(
         let _ = sock.send_to(msg.as_bytes(), "239.255.255.250:1900");
     }
 
-    let initial_deadline = Instant::now() + SSDP_INITIAL_WAIT;
+    let start = Instant::now();
+    let initial_deadline = start + SSDP_INITIAL_WAIT;
+    let retry_at = start + SSDP_RETRY_AFTER;
+    let mut retried_unicast = false;
     let mut collect_deadline: Option<Instant> = None;
     let mut buf = [0u8; 2048];
     let mut discoveries = Vec::new();
 
-    for _ in 0..32 {
+    while discoveries.len() < 32 {
+        let now = Instant::now();
         let deadline = collect_deadline.unwrap_or(initial_deadline);
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        if now >= deadline {
+            break;
+        }
+        let step_deadline = if collect_deadline.is_none() && !retried_unicast && gw.is_some() && now < retry_at {
+            retry_at.min(deadline)
+        } else {
+            deadline
+        };
+        let Some(remaining) = step_deadline.checked_duration_since(now) else {
             break;
         };
         if remaining.is_zero() {
             break;
         }
         sock.set_read_timeout(Some(remaining)).ok()?;
-        let Ok((n, src)) = sock.recv_from(&mut buf) else {
-            break;
+        let (n, src) = match sock.recv_from(&mut buf) {
+            Ok(pair) => pair,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if collect_deadline.is_none() && !retried_unicast {
+                    retried_unicast = true;
+                    if let Some(gw_ip) = gw {
+                        let gw_target = SocketAddr::new(IpAddr::V4(gw_ip), 1900);
+                        for st in [SSDP_ST_IGD2, SSDP_ST_IGD1] {
+                            let msg = build_msearch_packet(st);
+                            let _ = sock.send_to(msg.as_bytes(), gw_target);
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            Err(err)
+                if crate::net_iface::is_transient_udp_recv_error(&err)
+                    && Instant::now() < deadline =>
+            {
+                if crate::net_iface::is_network_down_udp_error(&err) {
+                    std::thread::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF);
+                }
+                continue;
+            }
+            Err(_) => break,
         };
         let IpAddr::V4(src_ip) = src.ip() else {
             continue;
         };
         let text = String::from_utf8_lossy(&buf[..n]);
         if let Some(disc) = parse_ssdp_response(&text, src_ip) {
+            let triggers_collect = should_start_ssdp_collect(&disc, gw);
             discoveries.push(disc);
-            if collect_deadline.is_none() {
+            if triggers_collect && collect_deadline.is_none() {
                 collect_deadline = Some(Instant::now() + SSDP_COLLECT_WINDOW);
             }
         }
@@ -405,7 +526,11 @@ fn try_upnp_igd(
         .into();
 
     for disc in discoveries {
-        let Ok(desc_res) = agent.get(&disc.location).call() else {
+        let Ok(desc_res) = agent
+            .get(&disc.location)
+            .header("Connection", "close")
+            .call()
+        else {
             continue;
         };
         if desc_res.status() != 200 {
@@ -482,6 +607,7 @@ fn get_external_ip(agent: &ureq::Agent, control_url: &str, service_type: &str) -
     );
     let ip_res = agent
         .post(control_url)
+        .header("Connection", "close")
         .header("Content-Type", "text/xml; charset=\"utf-8\"")
         .header(
             "SOAPAction",
@@ -542,6 +668,7 @@ fn send_port_mapping_soap(
     );
     let Ok(res) = agent
         .post(control_url)
+        .header("Connection", "close")
         .header("Content-Type", "text/xml; charset=\"utf-8\"")
         .header("SOAPAction", &format!("\"{service_type}#{action_name}\""))
         .send(soap_body.as_bytes())
@@ -670,10 +797,13 @@ fn igd_service_priority(service_type: &str) -> Option<u8> {
         Some(3)
     } else if st.eq_ignore_ascii_case(URN_LEGACY_WAN_PPP_CONN_1) {
         Some(4)
-    } else if st.contains("WANIPConnection") || st.contains("WANPPPConnection") {
-        Some(5)
     } else {
-        None
+        let lower = st.to_ascii_lowercase();
+        if lower.contains("wanipconnection") || lower.contains("wanpppconnection") {
+            Some(5)
+        } else {
+            None
+        }
     }
 }
 
@@ -728,12 +858,12 @@ fn find_igd_services(xml: &str) -> Vec<IgdService> {
                 extract_xml_tag(block, "controlURL"),
             ) {
                 let st_trimmed = st.trim();
-                let ctrl_trimmed = ctrl.trim();
+                let ctrl_trimmed = unescape_xml_basic(ctrl.trim());
                 if !ctrl_trimmed.is_empty() {
                     if let Some(priority) = igd_service_priority(st_trimmed) {
                         let candidate = IgdService {
                             service_type: st_trimmed.to_owned(),
-                            control_url: ctrl_trimmed.to_owned(),
+                            control_url: ctrl_trimmed,
                             priority,
                         };
                         if !services.contains(&candidate) {
@@ -752,6 +882,17 @@ fn find_igd_services(xml: &str) -> Vec<IgdService> {
     services
 }
 
+fn unescape_xml_basic(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let bytes = xml.as_bytes();
     let tag_bytes = tag.as_bytes();
@@ -762,6 +903,13 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
         };
         let lt = i + rel_lt;
         let rest = &xml[lt + 1..];
+        if rest.starts_with("!--") {
+            let Some(end_rel) = rest[3..].find("-->") else {
+                break;
+            };
+            i = lt + 1 + 3 + end_rel + 3;
+            continue;
+        }
         if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('!') {
             i = lt + 1;
             continue;
@@ -1086,9 +1234,117 @@ mod tests {
             .await
             .expect("pipelined NAT-PMP should succeed");
         assert_eq!(lease.protocol, "nat-pmp");
+        assert_eq!(lease.external, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 54321));
+        srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn ssdp_collect_ignores_non_igd_non_gateway_devices() {
+        let gw = Ipv4Addr::new(192, 168, 1, 1);
+        let tv = SsdpDiscovery {
+            location: "http://192.168.1.55:8080/dlna.xml".to_owned(),
+            router_ip: Ipv4Addr::new(192, 168, 1, 55),
+            usn: "uuid:tv::urn:schemas-upnp-org:device:MediaRenderer:1".to_owned(),
+            st: "ssdp:all".to_owned(),
+        };
+        let router_root = SsdpDiscovery {
+            location: "http://192.168.1.1:5000/rootDesc.xml".to_owned(),
+            router_ip: gw,
+            usn: "uuid:gw::upnp:rootdevice".to_owned(),
+            st: "ssdp:all".to_owned(),
+        };
+        let igd2_other = SsdpDiscovery {
+            location: "http://192.168.1.2:5000/igd2.xml".to_owned(),
+            router_ip: Ipv4Addr::new(192, 168, 1, 2),
+            usn: "uuid:gw2::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+            st: SSDP_ST_IGD2.to_owned(),
+        };
+        assert!(!should_start_ssdp_collect(&tv, Some(gw)));
+        assert!(should_start_ssdp_collect(&router_root, Some(gw)));
+        assert!(should_start_ssdp_collect(&igd2_other, Some(gw)));
+        assert!(SSDP_INITIAL_WAIT >= Duration::from_millis(1000));
+        assert!(SSDP_COLLECT_WINDOW >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn xml_tag_skips_comments_and_unescapes_control_url_and_case_insensitive_service() {
+        let xml = r#"
+        <root>
+          <!-- <NewExternalIPAddress>100.64.0.1</NewExternalIPAddress> -->
+          <NewExternalIPAddress>203.0.113.7</NewExternalIPAddress>
+          <device>
+            <serviceList>
+              <service>
+                <serviceType>urn:custom:service:wanipconnection:1</serviceType>
+                <controlURL>/upnp/control?svc=wan&amp;v=1</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>"#;
+        assert_eq!(
+            extract_xml_tag(xml, "NewExternalIPAddress").as_deref(),
+            Some("203.0.113.7")
+        );
+        let svcs = find_igd_services(xml);
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].control_url, "/upnp/control?svc=wan&v=1");
+        assert_eq!(svcs[0].priority, 5);
+    }
+
+    #[tokio::test]
+    async fn pcp_ignores_stray_and_bad_nonce_packets_and_validates_rfc6887() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut req = [0u8; 96];
+            let (n, dst) = server.recv_from(&mut req).await.unwrap();
+            assert_eq!(n, 60);
+            assert_eq!(req[0], 2);
+            assert_eq!(req[1], 1);
+            assert_eq!(req[36], 17); // UDP
+            let internal_port = u16::from_be_bytes([req[40], req[41]]);
+            assert_eq!(internal_port, 41234);
+            let nonce = &req[24..36];
+
+            // 1) Send a short garbage packet that must be ignored.
+            server.send_to(&[2u8, 0x81, 0, 0], dst).await.unwrap();
+
+            // 2) Send a valid-length response with a wrong nonce that must be ignored.
+            let mut bad = [0u8; 60];
+            bad[0] = 2;
+            bad[1] = 0x81;
+            bad[4..8].copy_from_slice(&3600u32.to_be_bytes());
+            bad[24..36].fill(0xaa);
+            bad[42..44].copy_from_slice(&55555u16.to_be_bytes());
+            bad[54] = 0xff;
+            bad[55] = 0xff;
+            bad[56..60].copy_from_slice(&[203, 0, 113, 9]);
+            server.send_to(&bad, dst).await.unwrap();
+
+            // 3) Send the real RFC 6887 MAP response matching nonce.
+            let mut ok = [0u8; 60];
+            ok[0] = 2;
+            ok[1] = 0x81;
+            ok[3] = 0;
+            ok[4..8].copy_from_slice(&3600u32.to_be_bytes());
+            ok[24..36].copy_from_slice(nonce);
+            ok[36] = 17;
+            ok[40..42].copy_from_slice(&internal_port.to_be_bytes());
+            ok[42..44].copy_from_slice(&51234u16.to_be_bytes());
+            ok[54] = 0xff;
+            ok[55] = 0xff;
+            ok[56..60].copy_from_slice(&[203, 0, 113, 99]);
+            server.send_to(&ok, dst).await.unwrap();
+        });
+
+        let lease = try_pcp_on_target(server_addr, Ipv4Addr::LOCALHOST, 41234)
+            .await
+            .expect("PCP should ignore stray/bad-nonce packets and succeed");
+        assert_eq!(lease.protocol, "pcp");
         assert_eq!(
             lease.external,
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 54321)
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)), 51234)
         );
         srv_task.await.unwrap();
     }

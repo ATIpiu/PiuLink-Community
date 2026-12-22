@@ -4,11 +4,16 @@ use std::{
     fs,
     io,
     mem::size_of,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
+    process::Command as ProcessCommand,
     ptr::{null, null_mut},
     sync::Mutex,
     thread,
+    time::Duration,
 };
 
 use windows_sys::Win32::{
@@ -184,7 +189,7 @@ fn inspect_devnode_status(device: u32) -> (Option<u32>, DeviceState) {
     (Some(device), classify_status(flags, problem))
 }
 
-fn inspect() -> (Option<u32>, DeviceState) {
+fn inspect_with_instance() -> (Option<u32>, Option<String>, DeviceState) {
     let mut device = 0;
     let instance = wide(INSTANCE);
     match unsafe { CM_Locate_DevNodeW(&mut device, instance.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } {
@@ -205,18 +210,20 @@ fn inspect() -> (Option<u32>, DeviceState) {
             ))
             .is_some_and(|(ids, name)| owns_properties(ids, name));
             if !owned {
-                return (None, DeviceState::Unhealthy);
+                return (None, None, DeviceState::Unhealthy);
             }
-            return inspect_devnode_status(device);
+            let (dev, state) = inspect_devnode_status(device);
+            return (dev, Some(INSTANCE.to_string()), state);
         }
         CR_NO_SUCH_DEVNODE => {}
-        _ => return (None, DeviceState::Unhealthy),
+        _ => return (None, None, DeviceState::Unhealthy),
     }
 
     // Fallback: allow-listed user-installed MikeTheTech Virtual Display Driver
     // under ROOT\DISPLAY\<4-hex> whose HardwareID matches ROOT\MttVDD.
     for index in 0u32..32 {
-        let candidate = wide(&format!(r"ROOT\DISPLAY\{index:04X}"));
+        let candidate_str = format!(r"ROOT\DISPLAY\{index:04X}");
+        let candidate = wide(&candidate_str);
         let mut dev = 0;
         if unsafe { CM_Locate_DevNodeW(&mut dev, candidate.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
             != CR_SUCCESS
@@ -232,10 +239,207 @@ fn inspect() -> (Option<u32>, DeviceState) {
         )
         .is_some_and(has_allowed_hardware_id);
         if is_mttvdd {
-            return inspect_devnode_status(dev);
+            let (d, state) = inspect_devnode_status(dev);
+            return (d, Some(candidate_str), state);
         }
     }
-    (None, DeviceState::Absent)
+    (None, None, DeviceState::Absent)
+}
+
+fn inspect() -> (Option<u32>, DeviceState) {
+    let (dev, _, state) = inspect_with_instance();
+    (dev, state)
+}
+
+fn locate_phantom_mttvdd() -> Option<String> {
+    let mut candidates = Vec::with_capacity(33);
+    candidates.push(INSTANCE.to_string());
+    for index in 0u32..32 {
+        candidates.push(format!(r"ROOT\DISPLAY\{index:04X}"));
+    }
+    for candidate_str in candidates {
+        let candidate = wide(&candidate_str);
+        let mut dev = 0;
+        if unsafe { CM_Locate_DevNodeW(&mut dev, candidate.as_ptr(), CM_LOCATE_DEVNODE_PHANTOM) }
+            != CR_SUCCESS
+        {
+            continue;
+        }
+        let mut ids = [0; 256];
+        let is_mttvdd = property(
+            dev,
+            &DEVPKEY_Device_HardwareIds,
+            DEVPROP_TYPE_STRING_LIST,
+            &mut ids,
+        )
+        .is_some_and(has_allowed_hardware_id);
+        if is_mttvdd {
+            return Some(candidate_str);
+        }
+    }
+    None
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn resolve_pnputil_path() -> PathBuf {
+    let system32 = env::var("SystemRoot")
+        .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
+    if system32.is_file() {
+        system32
+    } else {
+        PathBuf::from("pnputil.exe")
+    }
+}
+
+fn find_driver_store_vdd_inf_in(repo_dir: &Path, want_arm64: bool) -> Option<PathBuf> {
+    let entries = fs::read_dir(repo_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !dname.starts_with("mttvdd.inf_") {
+            continue;
+        }
+        let arch_matches = if want_arm64 {
+            dname.contains("_arm64_")
+        } else {
+            dname.contains("_amd64_")
+        };
+        if !arch_matches {
+            continue;
+        }
+        if let Ok(files) = fs::read_dir(&p) {
+            for f in files.flatten() {
+                let fp = f.path();
+                if fp.is_file()
+                    && f.file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("mttvdd.inf")
+                {
+                    return Some(fp);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_vdd_inf() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors().take(4) {
+            for rel in [
+                "drivers\\display\\MttVDD.inf",
+                "display\\MttVDD.inf",
+                "MttVDD.inf",
+            ] {
+                let candidate = ancestor.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let repo = env::var("SystemRoot")
+        .map(|r| {
+            PathBuf::from(r)
+                .join("System32")
+                .join("DriverStore")
+                .join("FileRepository")
+        })
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository"));
+    find_driver_store_vdd_inf_in(&repo, cfg!(target_arch = "aarch64"))
+}
+
+fn reenumerate_root_devnode() {
+    unsafe {
+        let mut root = 0;
+        if CM_Locate_DevNodeW(&mut root, null_mut(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS {
+            let _ = CM_Reenumerate_DevNode(root, CM_REENUMERATE_SYNCHRONOUS);
+        }
+    }
+}
+
+fn rebuild_vdd_from_driver_store(stale_instance_id: &str) -> bool {
+    let Some(inf) = find_vdd_inf() else {
+        eprintln!(
+            "PiuLink owned_vdd_broker: cannot rebuild phantom/unhealthy VDD ({stale_instance_id}): MttVDD.inf not found"
+        );
+        return false;
+    };
+    let pnputil = resolve_pnputil_path();
+    let inf_str = inf.to_string_lossy().into_owned();
+    eprintln!(
+        "PiuLink owned_vdd_broker: attempting 1167/phantom rebuild for {stale_instance_id} using {inf_str}"
+    );
+
+    let rm = ProcessCommand::new(&pnputil)
+        .args(["/remove-device", stale_instance_id])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(out) = rm {
+        if !matches!(out.status.code(), Some(0 | 259 | 1168 | 3010)) {
+            eprintln!(
+                "PiuLink owned_vdd_broker: pnputil /remove-device {stale_instance_id} returned {:?}",
+                out.status.code()
+            );
+        }
+    }
+
+    let inst = ProcessCommand::new(&pnputil)
+        .args(["/add-driver", &inf_str, "/install"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match inst {
+        Ok(out) if matches!(out.status.code(), Some(0 | 259 | 3010)) => {}
+        Ok(out) => {
+            eprintln!(
+                "PiuLink owned_vdd_broker: pnputil /add-driver failed (exit {:?})",
+                out.status.code()
+            );
+            return false;
+        }
+        Err(err) => {
+            eprintln!("PiuLink owned_vdd_broker: failed to spawn pnputil /add-driver: {err}");
+            return false;
+        }
+    }
+
+    let _ = ProcessCommand::new(&pnputil)
+        .args(["/scan-devices"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    reenumerate_root_devnode();
+    thread::sleep(Duration::from_millis(500));
+
+    let (dev, new_id, state) = inspect_with_instance();
+    if state == DeviceState::Started {
+        eprintln!(
+            "PiuLink owned_vdd_broker: rebuilt VDD {:?} is Started",
+            new_id
+        );
+        return true;
+    }
+    if let Some(device) = dev {
+        let rc = unsafe { CM_Enable_DevNode(device, 0) };
+        if rc == CR_SUCCESS {
+            thread::sleep(Duration::from_millis(300));
+            let after = inspect().1;
+            eprintln!(
+                "PiuLink owned_vdd_broker: rebuilt VDD {:?} enabled -> {:?}",
+                new_id, after
+            );
+            return after == DeviceState::Started;
+        }
+    }
+    eprintln!(
+        "PiuLink owned_vdd_broker: rebuild finished but VDD state is still {:?}",
+        state
+    );
+    false
 }
 
 struct LocalAllocation(*mut c_void);
@@ -321,9 +525,12 @@ fn event() -> io::Result<OwnedHandle> {
 pub(crate) struct OwnedDisplayPipe(OwnedHandle);
 
 impl OwnedDisplayPipe {
-    pub(crate) fn bind(id: &str, token: &OwnedHandle) -> io::Result<Self> {
+    pub(crate) fn bind(id: &str, token: &OwnedHandle, explicit_sid: Option<&str>) -> io::Result<Self> {
         let name = wide(&format!(r"\\.\pipe\PiuLinkOwnedDisplay-{id}"));
-        let sid = logon_sid(token)?;
+        let sid = match explicit_sid {
+            Some(s) => s.to_string(),
+            None => logon_sid(token)?,
+        };
         // CreateFileW also needs read-attributes access to open the client
         // handle. Use individual rights so the logon cannot create an
         // additional pipe instance or change the security descriptor.
@@ -402,28 +609,143 @@ fn is_worker(connected_pid: u32, worker_pid: u32, worker_alive: bool) -> bool {
     worker_alive && worker_pid != 0 && connected_pid == worker_pid
 }
 
-// Device settings are provisioned from the bundled XML by the installer/UI.
-// The service must not rewrite shared vendor configuration when it starts.
-pub(crate) fn heal_failed_mttvdd_on_startup() {
-    let (device, _) = inspect();
-    let Some(device) = device else { return; };
-    let mut flags = 0;
-    let mut problem = 0;
-    if unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, device, 0) } != CR_SUCCESS
-        || !needs_startup_recovery(problem)
-    {
-        return;
-    }
-    unsafe {
-        if CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK) == CR_SUCCESS {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            let _ = CM_Enable_DevNode(device, 0);
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupVddAction {
+    NoOp,
+    ClearStaleLeaseMarker,
+    HealAndKeepStarted,
+    HealAndDisableIdle,
 }
 
 fn needs_startup_recovery(problem: u32) -> bool {
     problem == CM_PROB_FAILED_POST_START
+}
+
+fn plan_startup_vdd_action(
+    problem: Option<u32>,
+    has_phantom: bool,
+    has_lease_marker: bool,
+) -> StartupVddAction {
+    match problem {
+        Some(CM_PROB_DISABLED) => {
+            if has_lease_marker {
+                StartupVddAction::ClearStaleLeaseMarker
+            } else {
+                StartupVddAction::NoOp
+            }
+        }
+        Some(p) if needs_startup_recovery(p) => {
+            if has_lease_marker {
+                StartupVddAction::HealAndKeepStarted
+            } else {
+                StartupVddAction::HealAndDisableIdle
+            }
+        }
+        Some(_) => StartupVddAction::NoOp,
+        None if has_phantom => {
+            if has_lease_marker {
+                StartupVddAction::HealAndKeepStarted
+            } else {
+                StartupVddAction::HealAndDisableIdle
+            }
+        }
+        None => StartupVddAction::NoOp,
+    }
+}
+
+fn disable_healed_idle_vdd(marker: &Path) {
+    if let (Some(healed_dev), DeviceState::Started) = inspect() {
+        let _ = unsafe { CM_Disable_DevNode(healed_dev, CM_DISABLE_UI_NOT_OK) };
+    }
+    let _ = fs::remove_file(marker);
+}
+
+// Device settings are provisioned from the bundled XML by the installer/UI.
+// The service must not rewrite shared vendor configuration when it starts.
+pub(crate) fn heal_failed_mttvdd_on_startup() {
+    let Ok(_operation) = DEVICE_OPERATION.lock() else {
+        return;
+    };
+    let marker = lease_marker_path();
+    let has_marker = marker.is_file();
+    let (device, instance_id, state) = inspect_with_instance();
+    if let Some(device) = device {
+        let mut flags = 0;
+        let mut problem = 0;
+        if unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, device, 0) } != CR_SUCCESS {
+            return;
+        }
+        match plan_startup_vdd_action(Some(problem), false, has_marker) {
+            StartupVddAction::NoOp => return,
+            StartupVddAction::ClearStaleLeaseMarker => {
+                eprintln!(
+                    "PiuLink owned_vdd_broker: VDD ({:?}) is already cleanly disabled; removing stale lease marker",
+                    instance_id
+                );
+                let _ = fs::remove_file(&marker);
+                return;
+            }
+            action @ (StartupVddAction::HealAndKeepStarted
+            | StartupVddAction::HealAndDisableIdle) => {
+                eprintln!(
+                    "PiuLink owned_vdd_broker: startup self-check detected unhealthy VDD ({:?}, state={:?}, problem={problem})",
+                    instance_id, state
+                );
+                let mut recovered = false;
+                unsafe {
+                    if CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK) == CR_SUCCESS {
+                        thread::sleep(Duration::from_millis(400));
+                        if CM_Enable_DevNode(device, 0) == CR_SUCCESS {
+                            recovered = true;
+                        } else {
+                            reenumerate_root_devnode();
+                            recovered = CM_Enable_DevNode(device, 0) == CR_SUCCESS;
+                        }
+                    }
+                }
+                if !recovered || inspect().1 != DeviceState::Started {
+                    if let Some(id) = instance_id.as_deref() {
+                        let _ = rebuild_vdd_from_driver_store(id);
+                    }
+                }
+                if action == StartupVddAction::HealAndDisableIdle {
+                    disable_healed_idle_vdd(&marker);
+                }
+                return;
+            }
+        }
+    }
+
+    // If normal PnP lookup saw Absent, check for a phantom (disconnected) MttVDD
+    // node left behind by a prior persisted disable + reboot (error 1167).
+    let Some(phantom_id) = locate_phantom_mttvdd() else {
+        if state == DeviceState::Absent && has_marker {
+            let _ = fs::remove_file(&marker);
+        }
+        return;
+    };
+    let action = plan_startup_vdd_action(None, true, has_marker);
+    eprintln!(
+        "PiuLink owned_vdd_broker: startup self-check detected phantom VDD ({phantom_id}); attempting automatic recovery"
+    );
+    reenumerate_root_devnode();
+    thread::sleep(Duration::from_millis(300));
+    let mut healed = false;
+    if let (Some(dev), _, st) = inspect_with_instance() {
+        if st == DeviceState::Started {
+            healed = true;
+        } else if unsafe { CM_Enable_DevNode(dev, 0) } == CR_SUCCESS
+            && inspect().1 == DeviceState::Started
+        {
+            healed = true;
+        }
+    }
+    if !healed {
+        let _ = rebuild_vdd_from_driver_store(&phantom_id);
+    }
+    if action == StartupVddAction::HealAndDisableIdle {
+        disable_healed_idle_vdd(&marker);
+    }
 }
 
 impl Server {
@@ -495,8 +817,13 @@ impl Server {
         if !self.peer_is_worker() {
             return REFUSED;
         }
-        let (device, state) = inspect();
+        let (device, instance_id, state) = inspect_with_instance();
         let marker = lease_marker_path();
+        if request == Command::Status && state == DeviceState::Absent && locate_phantom_mttvdd().is_some() {
+            // Report a disconnected phantom MttVDD as Disabled so the worker knows a virtual
+            // display is installed and will issue Enable (which runs automatic 1167 recovery).
+            return [0, DeviceState::Disabled as u8];
+        }
         match request.change_from(state) {
             Ok(None) => {
                 if matches!(state, DeviceState::Absent | DeviceState::Disabled) {
@@ -509,18 +836,50 @@ impl Server {
                 if !self.peer_is_worker() {
                     return REFUSED;
                 }
+                // Use non-persistent disable for on-demand lease teardown so a subsequent
+                // reboot never turns ROOT\DISPLAY\* into a disconnected phantom (error 1167).
                 let result = unsafe {
                     if enable {
                         CM_Enable_DevNode(device, 0)
                     } else {
-                        CM_Disable_DevNode(device, CM_DISABLE_PERSIST | CM_DISABLE_UI_NOT_OK)
+                        CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK)
                     }
                 };
                 if result != CR_SUCCESS {
-                    return REFUSED;
+                    if enable {
+                        reenumerate_root_devnode();
+                        let retry = unsafe { CM_Enable_DevNode(device, 0) };
+                        if retry != CR_SUCCESS {
+                            let rebuilt = instance_id
+                                .as_deref()
+                                .is_some_and(rebuild_vdd_from_driver_store);
+                            if !rebuilt {
+                                return REFUSED;
+                            }
+                        }
+                    } else {
+                        return REFUSED;
+                    }
                 }
             }
-            Err(()) => return REFUSED,
+            Err(()) => {
+                // On Enable, attempt automatic recovery if the MttVDD node is Unhealthy
+                // (e.g. WUDFRd crash) or became a disconnected phantom after reboot.
+                if request == Command::Enable {
+                    let target_id = instance_id.or_else(locate_phantom_mttvdd);
+                    if let Some(id) = target_id {
+                        if !self.peer_is_worker() {
+                            return REFUSED;
+                        }
+                        if rebuild_vdd_from_driver_store(&id) {
+                            let after = inspect().1;
+                            update_lease_marker(&marker, request, DeviceState::Disabled, after);
+                            return [0, after as u8];
+                        }
+                    }
+                }
+                return REFUSED;
+            }
         }
         // Accept the PnP result and return current observed state. The worker
         // verifies the final settled state independently.
@@ -652,6 +1011,37 @@ mod tests {
         assert!(needs_startup_recovery(CM_PROB_FAILED_POST_START));
         assert!(!needs_startup_recovery(0));
         assert!(!needs_startup_recovery(CM_PROB_DISABLED));
+
+        // Disabled MttVDD with a stale lease marker must clear the stale marker, NEVER re-enable VDD.
+        assert_eq!(
+            plan_startup_vdd_action(Some(CM_PROB_DISABLED), false, true),
+            StartupVddAction::ClearStaleLeaseMarker
+        );
+        assert_eq!(
+            plan_startup_vdd_action(Some(CM_PROB_DISABLED), false, false),
+            StartupVddAction::NoOp
+        );
+        assert_eq!(
+            plan_startup_vdd_action(Some(0), false, true),
+            StartupVddAction::NoOp
+        );
+        // Post-start failure or phantom 1167 without an active lease heals and returns to Disabled.
+        assert_eq!(
+            plan_startup_vdd_action(Some(CM_PROB_FAILED_POST_START), false, false),
+            StartupVddAction::HealAndDisableIdle
+        );
+        assert_eq!(
+            plan_startup_vdd_action(None, true, false),
+            StartupVddAction::HealAndDisableIdle
+        );
+        assert_eq!(
+            plan_startup_vdd_action(Some(CM_PROB_FAILED_POST_START), false, true),
+            StartupVddAction::HealAndKeepStarted
+        );
+        assert_eq!(
+            plan_startup_vdd_action(None, true, true),
+            StartupVddAction::HealAndKeepStarted
+        );
     }
 
     #[test]
@@ -674,6 +1064,28 @@ mod tests {
         update_lease_marker(&marker, Command::Status, DeviceState::Started, DeviceState::Absent);
         assert!(!marker.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_matching_arch_mttvdd_inf_in_driver_store() {
+        let dir = env::temp_dir().join(format!("piulink-vdd-inf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let amd64_dir = dir.join("mttvdd.inf_amd64_1234567890abcdef");
+        let arm64_dir = dir.join("mttvdd.inf_arm64_fedcba0987654321");
+        fs::create_dir_all(&amd64_dir).unwrap();
+        fs::create_dir_all(&arm64_dir).unwrap();
+        fs::write(amd64_dir.join("MttVDD.inf"), b"[Version]\n").unwrap();
+        fs::write(arm64_dir.join("MttVDD.inf"), b"[Version]\n").unwrap();
+
+        assert_eq!(
+            find_driver_store_vdd_inf_in(&dir, false),
+            Some(amd64_dir.join("MttVDD.inf"))
+        );
+        assert_eq!(
+            find_driver_store_vdd_inf_in(&dir, true),
+            Some(arm64_dir.join("MttVDD.inf"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

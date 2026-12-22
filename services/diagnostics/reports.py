@@ -15,8 +15,9 @@ def level(row):
     code = row["code"]
     if code in ("legacy.warning", "stream.android.video_stalled") or code.endswith(("cleanup_failed", "notification_failed")):
         return "warning"
-    if (code.startswith(("connect.", "crash.", "exit.")) or code.endswith((".error", "_failed", "_unhandled"))
-            or code in ("legacy.severe", "transfer.host.failed")):
+    if (code.startswith(("connect.", "crash.", "exit.")) or code.endswith((".error", "_failed", ".failed", "_unhandled"))
+            or code in ("legacy.severe", "legacy.error", "transfer.host.failed", "pair.rejected",
+                        "host.service_stopped", "host.port_blocked", "host.credential_missing", "host.gpu_error")):
         return "error"
     return "debug" if code == "legacy.debug" else "info"
 
@@ -29,9 +30,11 @@ def selected(row):
 
 def summary(row):
     parts = [level(row), row["code"]]
-    for key in ("reason", "status", "port", "elapsedMs", "value"):
+    for key in ("reason", "status", "port", "elapsedMs", "symbol", "value"):
         if key in row:
             parts.append(f"{key}={row[key]}")
+    if row.get("detail"):
+        parts.append(f"detail={row['detail'][:120]}")
     return " ".join(parts)
 
 

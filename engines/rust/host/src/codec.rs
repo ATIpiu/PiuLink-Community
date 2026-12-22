@@ -201,7 +201,9 @@ impl Backend {
             Self::QuickSync => {
                 command.args([
                     "-preset",
-                    options.qsv_preset.unwrap_or("medium"),
+                    options.qsv_preset.unwrap_or("veryfast"),
+                    "-low_power",
+                    if options.qsv_low_power.unwrap_or(true) { "1" } else { "0" },
                     "-async_depth",
                     "1",
                     "-forced_idr",
@@ -224,7 +226,7 @@ impl Backend {
                 let quality = amf.quality.unwrap_or("balanced");
                 let enforce_hrd = if amf.enforce_hrd.unwrap_or(false) { "true" } else { "false" };
                 let preencode = if amf.preanalysis.unwrap_or(false) { "true" } else { "false" };
-                let vbaq = if amf.vbaq.unwrap_or(true) { "true" } else { "false" };
+                let vbaq = if amf.vbaq.unwrap_or(false) { "true" } else { "false" };
                 let bufsize = format!("{}k", (kbps / fps.max(1)).max(1));
                 command.args([
                     "-usage",
@@ -1014,7 +1016,7 @@ mod option_tests {
             ("-coder", "cabac"),
             ("-profile:v", "high"),
             ("-latency", "1"),
-            ("-vbaq", "true"),
+            ("-vbaq", "false"),
             ("-preencode", "false"),
             ("-frame_skipping", "0"),
             ("-filler_data", "false"),
@@ -1030,7 +1032,7 @@ mod option_tests {
         assert!(has(&amf_hevc, "-gops_per_idr", "1"));
         assert!(has(&amf_hevc, "-header_insertion_mode", "idr"));
         assert!(has(&amf_hevc, "-level", "5.1"));
-        assert!(has(&amf_hevc, "-vbaq", "true"));
+        assert!(has(&amf_hevc, "-vbaq", "false"));
         assert!(has(&amf_hevc, "-async_depth", "1"));
         let amf_av1 = args(Backend::AmdVce, Codec::Av1);
         assert!(has(&amf_av1, "-latency", "lowest_latency"));
@@ -1038,10 +1040,18 @@ mod option_tests {
         assert!(has(&amf_av1, "-bf", "0"));
 
         let qsv = args(Backend::QuickSync, Codec::Avc);
-        assert!(has(&qsv, "-preset", "faster") && has(&qsv, "-cavlc", "1"));
+        assert!(has(&qsv, "-preset", "faster") && has(&qsv, "-cavlc", "1") && has(&qsv, "-low_power", "1"));
         assert!(!qsv.iter().any(|arg| arg == "-quality"));
         let qsv_hevc = args(Backend::QuickSync, Codec::Hevc);
         assert!(!qsv_hevc.iter().any(|arg| arg == "-cavlc"));
+        assert!(has(&qsv_hevc, "-low_power", "1"));
+
+        let qsv_defaults = VideoSettings::read("").encoder_options;
+        let mut qsv_def_cmd = Command::new("ffmpeg");
+        assert!(Backend::QuickSync.configure(&mut qsv_def_cmd, Codec::Hevc, 1920, 1080, 3000, 60, 0, qsv_defaults));
+        let qsv_def_args: Vec<_> = qsv_def_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(has(&qsv_def_args, "-preset", "veryfast"));
+        assert!(has(&qsv_def_args, "-low_power", "1"));
     }
 
     #[test]
@@ -1054,7 +1064,7 @@ mod option_tests {
         assert!(has(&h264_args, "-usage", "ultralowlatency"));
         assert!(has(&h264_args, "-rc", "vbr_latency"));
         assert!(has(&h264_args, "-quality", "balanced"));
-        assert!(has(&h264_args, "-vbaq", "true"));
+        assert!(has(&h264_args, "-vbaq", "false"));
         assert!(has(&h264_args, "-profile:v", "high"));
         assert!(has(&h264_args, "-bufsize", "1000k"));
 

@@ -10,7 +10,6 @@ function Get-RoleRoot($role) {
 }
 $hostRoot = Get-RoleRoot 'Host'
 $clientRoot = Get-RoleRoot 'Client'
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $serviceFiles = @{
     PiuLinkRustStream = @("$hostRoot\engine\piulink-stream-service.exe")
     SunshineService = @("$hostRoot\engine\tools\PiuLink.Engine.Service.exe","$hostRoot\engine\tools\sunshinesvc.exe")
@@ -48,9 +47,86 @@ function Get-OwnedProcesses {
             $_.ExecutablePath.StartsWith($clientRoot+'\',[StringComparison]::OrdinalIgnoreCase))
     }
 }
+$runKeys = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+)
+$startupValueNames = @('PiuLinkHost','PiuLink Host','PiuLink','PiuLinkClient','PiuLink Client')
+function Test-OwnedStartupCommand([string]$cmd) {
+    if ([string]::IsNullOrWhiteSpace($cmd)) { return $false }
+    $expected = @(
+        """$hostRoot\PiuLink.Host.exe""",
+        """$hostRoot\PiuLink.Host.exe"" --silent",
+        """$hostRoot\PiuLink.Host.exe"" --sign-in",
+        """$clientRoot\PiuLink.Client.Rust.exe""",
+        """$clientRoot\PiuLink.Client.Rust.exe"" --silent"
+    )
+    if ($cmd -in $expected) { return $true }
+    $cmd.IndexOf($hostRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        $cmd.IndexOf($clientRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        $cmd -match 'PiuLink\.Host\.exe|PiuLink\.Client(\.Rust)?\.exe'
+}
+function Get-OwnedScheduledTasks {
+    try {
+        @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'PiuLink*' })
+    } catch {
+        @()
+    }
+}
 function Get-Startup {
-    $cmd = (Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).'PiuLink Host'
-    return $cmd -in @("""$hostRoot\PiuLink.Host.exe""","""$hostRoot\PiuLink.Host.exe"" --silent","""$hostRoot\PiuLink.Host.exe"" --sign-in")
+    foreach ($rk in $runKeys) {
+        $run = Get-ItemProperty -LiteralPath $rk -ErrorAction SilentlyContinue
+        if (!$run) { continue }
+        foreach ($name in $startupValueNames) {
+            $prop = $run.PSObject.Properties[$name]
+            if ($prop -and (Test-OwnedStartupCommand ([string]$prop.Value))) { return $true }
+        }
+    }
+    return @(Get-OwnedScheduledTasks).Count -gt 0
+}
+function Invoke-Sc([string[]]$Arguments) {
+    $params = @{ FilePath = "$env:SystemRoot\System32\sc.exe"; ArgumentList = $Arguments; WindowStyle = 'Hidden'; PassThru = $true; Wait = $true }
+    if (!(Is-Elevated)) { $params.Verb = 'RunAs' }
+    Start-Process @params
+}
+function Remove-StartupEntries {
+    foreach ($name in $startupValueNames) {
+        $run = Get-ItemProperty -LiteralPath $runKeys[0] -ErrorAction SilentlyContinue
+        if ($run -and $run.PSObject.Properties[$name] -and (Test-OwnedStartupCommand ([string]$run.$name))) {
+            Remove-ItemProperty -LiteralPath $runKeys[0] -Name $name -ErrorAction SilentlyContinue
+        }
+    }
+    $machineCleanup = {
+        param($keys, $names)
+        foreach ($rk in $keys) {
+            foreach ($n in $names) {
+                Remove-ItemProperty -LiteralPath $rk -Name $n -ErrorAction SilentlyContinue
+            }
+        }
+        Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'PiuLink*' } | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    $needsMachine = @(Get-OwnedScheduledTasks).Count -gt 0
+    if (!$needsMachine) {
+        foreach ($rk in $runKeys[1..($runKeys.Length - 1)]) {
+            $run = Get-ItemProperty -LiteralPath $rk -ErrorAction SilentlyContinue
+            if (!$run) { continue }
+            foreach ($name in $startupValueNames) {
+                $prop = $run.PSObject.Properties[$name]
+                if ($prop -and (Test-OwnedStartupCommand ([string]$prop.Value))) { $needsMachine = $true; break }
+            }
+        }
+    }
+    if ($needsMachine) {
+        if (Is-Elevated) {
+            & $machineCleanup $runKeys[1..($runKeys.Length - 1)] $startupValueNames
+        } else {
+            $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+            $cmd = "foreach(`$rk in 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'){foreach(`$n in 'PiuLinkHost','PiuLink Host','PiuLink','PiuLinkClient','PiuLink Client'){Remove-ItemProperty -LiteralPath `$rk -Name `$n -ErrorAction SilentlyContinue}}; Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { `$_.TaskName -like 'PiuLink*' } | Unregister-ScheduledTask -Confirm:`$false -ErrorAction SilentlyContinue"
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+            $null = Start-Process -FilePath $shell -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+        }
+    }
 }
 function Get-Suite {
     Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object {
@@ -65,20 +141,43 @@ function Assert-PlainPath($path) {
     }
 }
 function Remove-UserFolders {
-    foreach ($relative in @('ATIPiu Labs\PiuLink Host','ATIPiu Labs\PiuLink Client','PiuLink\GameStream','PiuLink\Invitations','PiuLink\Installers','PiuLink\Updates','PiuLink\send-queue')) {
+    foreach ($relative in @(
+        'ATIPiu Labs\PiuLink Host',
+        'ATIPiu Labs\PiuLink Client',
+        'PiuLink\RustHost',
+        'PiuLink\RustAudioRecovery',
+        'PiuLink\TerminalHistory',
+        'PiuLink\DisplayRecovery',
+        'PiuLink\GameStream',
+        'PiuLink\Invitations',
+        'PiuLink\Installers',
+        'PiuLink\Updates',
+        'PiuLink\send-queue',
+        'PiuLink\default-stream-settings.json'
+    )) {
         $path = [IO.Path]::GetFullPath((Join-Path $local $relative))
         if (!$path.StartsWith($local+'\',[StringComparison]::OrdinalIgnoreCase)) { throw '用户目录无效' }
         Assert-PlainPath $path
         if (!(Test-Path -LiteralPath $path)) { continue }
-        $pending = New-Object 'System.Collections.Generic.Stack[string]'
-        $pending.Push($path)
-        while ($pending.Count) {
-            foreach ($item in Get-ChildItem -Force -LiteralPath $pending.Pop()) {
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "文件夹含有链接，已保留：$relative" }
-                if ($item.PSIsContainer) { $pending.Push($item.FullName) }
+        $rootItem = Get-Item -Force -LiteralPath $path
+        if ($rootItem.PSIsContainer) {
+            $pending = New-Object 'System.Collections.Generic.Stack[string]'
+            $pending.Push($path)
+            while ($pending.Count) {
+                foreach ($item in Get-ChildItem -Force -LiteralPath $pending.Pop()) {
+                    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "文件夹含有链接，已保留：$relative" }
+                    if ($item.PSIsContainer) { $pending.Push($item.FullName) }
+                }
             }
+            Remove-Item -LiteralPath $path -Recurse -Force
+        } else {
+            Remove-Item -LiteralPath $path -Force
         }
-        Remove-Item -LiteralPath $path -Recurse -Force
+    }
+    $piulinkRoot = [IO.Path]::GetFullPath((Join-Path $local 'PiuLink'))
+    if ((Test-Path -LiteralPath $piulinkRoot) -and -not (Get-ChildItem -Force -LiteralPath $piulinkRoot -ErrorAction SilentlyContinue)) {
+        Assert-PlainPath $piulinkRoot
+        Remove-Item -LiteralPath $piulinkRoot -Force
     }
     foreach ($key in @('HKCU:\Software\ATIPiu Labs\PiuLink Host','HKCU:\Software\ATIPiu Labs\PiuLink Client')) {
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse }
@@ -170,17 +269,30 @@ function Remove-Product {
     Remove-RegisteredRoles
     foreach ($service in Get-OwnedService) {
         $serviceName = $service.Name
-        foreach ($action in 'stop','delete') {
-            if (!(Get-OwnedService $serviceName)) { break }
-            $p = Start-Process -FilePath "$env:SystemRoot\System32\sc.exe" -Verb RunAs -ArgumentList $action,$serviceName -WindowStyle Hidden -PassThru -Wait
-            if ($p.ExitCode -ne 0 -and !($action -eq 'stop' -and $p.ExitCode -eq 1062)) { throw "Windows 服务清理失败（$($p.ExitCode)）。" }
+        # Clear SCM failure recovery before stopping so Windows does not auto-restart the service.
+        $null = Invoke-Sc @('failure', $serviceName, 'reset=', '0', 'actions=', '')
+        $null = Invoke-Sc @('failureflag', $serviceName, '0')
+        $stopProc = Invoke-Sc @('stop', $serviceName)
+        if ($stopProc.ExitCode -ne 0 -and $stopProc.ExitCode -notin 1060,1062) {
+            throw "Windows 服务停止失败（$($stopProc.ExitCode)）。"
+        }
+        for ($i = 0; $i -lt 20; $i++) {
+            $svcState = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+            if (!$svcState -or $svcState.State -eq 'Stopped') { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (Get-OwnedService $serviceName) {
+            $delProc = Invoke-Sc @('delete', $serviceName)
+            if ($delProc.ExitCode -notin 0,1060,1072) {
+                throw "Windows 服务清理失败（$($delProc.ExitCode)）。"
+            }
         }
     }
     foreach ($record in Get-OwnedProcesses) {
         $process = Get-Process -Id $record.ProcessId -ErrorAction SilentlyContinue
         if ($process -and $process.Path -eq $record.ExecutablePath) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
     }
-    if (Get-Startup) { Remove-ItemProperty -LiteralPath $runKey -Name 'PiuLink Host' }
+    Remove-StartupEntries
     $after = Get-Inventory
     if ($after.ReceiverFirewallRules) { throw '仍有 PiuLink 接收端防火墙放行记录，请重试卸载与清理。' }
     if ($after.Service -or $after.Processes -or $after.Startup -or $after.Suite -or $after.EngineProgram -or $after.HostProgram -or $after.ClientProgram) {
@@ -194,7 +306,7 @@ if ($Uninstall) { Remove-Product; return }
 Add-Type -AssemblyName System.Windows.Forms
 $ask = [Windows.Forms.MessageBox]::Show("将卸载 PiuLink 并检查后台服务、进程、开机启动项和防火墙放行记录。正在进行的远控会断开。继续吗？",'卸载与清理','OKCancel','Question','Button2')
 if ($ask -ne 'OK') { return }
-$data = [Windows.Forms.MessageBox]::Show("同时删除当前 Windows 用户的 PiuLink 设置、保存的电脑、客户端身份和下载缓存？选择「否」可在重装后继续使用。主机配对、备份和显示恢复记录会保留。",'清理个人数据','YesNoCancel','Question','Button2')
+$data = [Windows.Forms.MessageBox]::Show("同时删除当前 Windows 用户的 PiuLink 设置、Host 配对/证书/密钥（RustHost）、历史日志、恢复记录和下载缓存？选择「否」可在重装后继续使用。",'清理个人数据','YesNoCancel','Question','Button2')
 if ($data -eq 'Cancel') { return }
 $ClearUserData = $data -eq 'Yes'
 try { $null = Remove-Product; [void][Windows.Forms.MessageBox]::Show('已卸载。已检查 PiuLink 后台进程、服务、当前用户开机启动项及接收端防火墙放行记录。','PiuLink') }

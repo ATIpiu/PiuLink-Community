@@ -21,11 +21,14 @@ members = [
     "apps/linux-host/rust-host",
     "apps/linux-client/rust-client",
 ]
+# Excluded because these crates are built as standalone workspaces or require platform-specific toolchains/patches:
+# - macos-host: macOS-only ScreenCaptureKit / VideoToolbox / CoreAudio capture host (also referenced via path dep on macOS).
+# - macos-player: standalone macOS native player workspace (`apps/macos-client/installers/build-bundle.py`).
+# - portable: standalone staticlib workspace with `nix-shim` patch for mobile/desktop cross-compilation.
 exclude = [
-    "apps/windows-host/rust/*",
     "engines/rust/integration/macos-host",
+    "engines/rust/integration/macos-player",
     "engines/rust/integration/portable",
-    "piulink-android/rust/*",
 ]
 
 # Size-optimized release profile for host/client binaries.
@@ -39,6 +42,8 @@ panic = "abort"
 # Size/JNI-optimized release profile for Android native libraries (libmoonlight-core.so).
 [profile.release-android]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
+lto = true
+codegen-units = 1
 panic = "abort"
 strip = "symbols"

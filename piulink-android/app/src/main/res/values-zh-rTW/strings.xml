@@ -285,6 +285,10 @@
     <string name="pair_host_rejected">主機拒絕配對（錯誤碼 %1$d）。請在電腦上開啟 PiuLink 被控端，檢查裝置授權後再試。</string>
     <string name="stream_launch_rejected">主機拒絕本次串流。請在電腦上檢查裝置授權。</string>
     <string name="stream_launch_rejected_403">電腦拒絕了本次串流請求（HTTP 403）。可能是電腦未解鎖、剛重新啟動，或該裝置授權已失效。請在電腦端解鎖並在 PiuLink 被控端確認授權後重試，必要時重新配對。</string>
+    <string name="stream_launch_rejected_403_unauthenticated">電腦未認可目前裝置的配對憑證（HTTP 403）。請在電腦端 PiuLink 檢查已配對裝置，若曾重設或移除授權，請重新配對。</string>
+    <string name="stream_launch_rejected_403_permit_missing">電腦端本次開流授權尚未就緒或已過期（HTTP 403），常見於電腦剛重新啟動或處於鎖定/PIN 畫面。無需刪除配對，請稍候或解鎖電腦後直接重試。</string>
+    <string name="stream_launch_rejected_403_display_not_prepared">電腦端顯示準備尚未就緒（HTTP 403），可能是虛擬螢幕或螢幕切換未完成。無需刪除配對，請檢查電腦顯示狀態後直接重試。</string>
+    <string name="stream_launch_rejected_403_gate_not_ready">電腦端開流審批與顯示準備尚未就緒（HTTP 403），常見於電腦剛啟動或處於鎖定/PIN 畫面。無需刪除配對，請解鎖電腦並確認 PiuLink 被控端運作正常後重試。</string>
     <string name="stream_launch_disconnected">開啟桌面時網路連線中斷。請重新連線後再試。</string>
     <string name="stream_launch_timeout">主機未及時回應啟動請求。</string>
     <string name="stream_launch_tls">無法驗證與主機的安全連線。請檢查配對與主機身分。</string>
@@ -303,6 +307,7 @@
     <string name="gamepad_mode_host">使用主機設定</string>
     <string name="gamepad_mode_auto">依連接的手把自動選擇</string>
     <string name="gamepad_mode_unavailable">主機未提供要求的手把模式。本次使用主機設定。</string>
+    <string name="gamepad_host_driver_missing">電腦端未偵測到虛擬手把驅動（ViGEmBus）或已停用手把輸入，請在電腦端 PiuLink 主機安裝 ViGEmBus 驅動後重連。</string>
     <string name="mic_checking_host">正在檢查主機麥克風…</string>
     <string name="microphone_backend_title">主機麥克風後端</string>
     <string name="microphone_backend_summary">使用主機預設設定，或只將聲音傳送至指定的虛擬麥克風後端。</string>
@@ -316,4 +321,19 @@
     <string name="settings_auto_unlock_status_saved">已配置</string>
     <string name="settings_auto_unlock_status_unset">未設置</string>
     <string name="update_open_website">前往官網下載</string>
+<string name="stream_gesture_drag_hint">拖動</string>
+    <string name="stream_gesture_scroll_hint">捲動</string>
+    <string name="perf_row_video">畫面</string>
+    <string name="perf_row_transport">傳輸</string>
+    <string name="perf_row_decode">解碼</string>
+    <string name="perf_row_rate">碼率</string>
+    <string name="perf_row_mode">策略</string>
+    <string name="perf_video_detail">請求 %1$d · 接收 %2$.0f · 渲染 %3$.0f FPS</string>
+    <string name="perf_transport_value">%1$.1f Mbps</string>
+    <string name="perf_transport_detail">丟幀 %1$.1f%% · RTT %2$d±%3$d ms</string>
+    <string name="perf_rate_value">P25 %1$s</string>
+    <string name="perf_rate_detail">預算 %1$.1f Mbps · 目標 %2$s</string>
+    <string name="perf_rate_unsupported_value">預算 %1$.1f Mbps</string>
+    <string name="perf_rate_unsupported_detail">Host 目標不可用</string>
+    <string name="perf_mode_detail">內容調碼 %1$s</string>
 </resources>

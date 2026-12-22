@@ -68,6 +68,97 @@ pub(super) fn render_script_wiring() -> String {
       document.getElementById('host-detail-panel').style.display = 'none';
     }});
     document.getElementById('btn-refresh-sessions').addEventListener('click', refreshSessions);
+    document.getElementById('ctrl-privacy-screen').addEventListener('change', (e) => {{
+      const enabled = !!e.target.checked;
+      const prefPs = document.getElementById('pref-privacy-screen');
+      if (prefPs) prefPs.checked = enabled;
+      sendStreamControl(
+        {{ command: 'setPrivacyScreen', enabled }},
+        enabled
+          ? (CURRENT_LANG.startsWith('zh') ? '已开启隐私屏' : 'Privacy screen enabled')
+          : (CURRENT_LANG.startsWith('zh') ? '已关闭隐私屏' : 'Privacy screen disabled')
+      );
+    }});
+    document.getElementById('ctrl-lock-disconnect').addEventListener('change', (e) => {{
+      const enabled = !!e.target.checked;
+      const prefLd = document.getElementById('pref-lock-on-disconnect');
+      if (prefLd) prefLd.checked = enabled;
+      sendStreamControl(
+        {{ command: 'setLockOnDisconnect', enabled }},
+        enabled
+          ? (CURRENT_LANG.startsWith('zh') ? '已启用断开后锁定主机' : 'Lock host on disconnect enabled')
+          : (CURRENT_LANG.startsWith('zh') ? '已关闭断开后锁定主机' : 'Lock host on disconnect disabled')
+      );
+    }});
+    document.getElementById('btn-ctrl-bitrate').addEventListener('click', () => {{
+      const kbps = Number(document.getElementById('ctrl-bitrate-select').value) || 20000;
+      const prefBr = document.getElementById('pref-bitrate');
+      if (prefBr) prefBr.value = String(kbps);
+      sendStreamControl(
+        {{ command: 'setBitrateKbps', value: kbps }},
+        (CURRENT_LANG.startsWith('zh') ? '已调整码率至 ' : 'Bitrate set to ') + kbps + ' kbps'
+      );
+    }});
+    document.getElementById('btn-ctrl-mute').addEventListener('click', (e) => {{
+      e.currentTarget.classList.toggle('p-primary');
+      sendStreamControl({{ command: 'toggleMute' }}, CURRENT_LANG.startsWith('zh') ? '已切换静音状态' : 'Toggled mute');
+    }});
+    document.getElementById('btn-ctrl-view-only').addEventListener('click', (e) => {{
+      e.currentTarget.classList.toggle('p-primary');
+      sendStreamControl({{ command: 'toggleViewOnly' }}, CURRENT_LANG.startsWith('zh') ? '已切换仅观看模式' : 'Toggled view-only mode');
+    }});
+    document.getElementById('btn-ctrl-stats').addEventListener('click', () => {{
+      sendStreamControl({{ command: 'toggleStats' }}, CURRENT_LANG.startsWith('zh') ? '已切换性能 HUD' : 'Toggled stats HUD');
+    }});
+    document.getElementById('btn-ctrl-fullscreen').addEventListener('click', () => {{
+      sendStreamControl({{ command: 'toggleFullscreen' }}, CURRENT_LANG.startsWith('zh') ? '已切换全屏' : 'Toggled fullscreen');
+    }});
+    document.getElementById('btn-ctrl-files').addEventListener('click', async () => {{
+      const sid = activeControlSessionId();
+      const active = ACTIVE_SESSIONS.find(s => s.sessionId === sid) || ACTIVE_SESSIONS.find(s => s.running);
+      switchTab('files');
+      const sel = document.getElementById('file-target-host');
+      if (sel && active && active.hostUuid && Array.from(sel.options).some(o => o.value === active.hostUuid)) {{
+        sel.value = active.hostUuid;
+      }}
+      await loadRemoteRoots();
+    }});
+    document.getElementById('btn-ctrl-disconnect').addEventListener('click', async () => {{
+      await sendStreamControl({{ command: 'stop' }}, CURRENT_LANG.startsWith('zh') ? '已断开串流' : 'Disconnected stream');
+      await refreshSessions();
+    }});
+    document.querySelectorAll('[data-chord-cad]').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        sendStreamControl({{ command: 'sendCtrlAltDel' }}, 'Sent Ctrl+Alt+Del');
+      }});
+    }});
+    document.querySelectorAll('[data-chord-vk]').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        const vk = Number(btn.getAttribute('data-chord-vk')) || 0;
+        const modifiers = Number(btn.getAttribute('data-chord-mod')) || 0;
+        sendStreamControl({{ command: 'sendKeyChord', vk, modifiers }}, 'Sent ' + btn.textContent.trim());
+      }});
+    }});
+    document.getElementById('btn-sc-add').addEventListener('click', async () => {{
+      const vkSel = document.getElementById('sc-key-vk');
+      const vk = Number(vkSel.value) || 0;
+      const keyName = vkSel.options[vkSel.selectedIndex]?.textContent || '';
+      let modifiers = 0;
+      const parts = [];
+      if (document.getElementById('sc-mod-ctrl').checked) {{ modifiers |= 2; parts.push('Ctrl'); }}
+      if (document.getElementById('sc-mod-alt').checked) {{ modifiers |= 4; parts.push('Alt'); }}
+      if (document.getElementById('sc-mod-shift').checked) {{ modifiers |= 1; parts.push('Shift'); }}
+      if (document.getElementById('sc-mod-win').checked) {{ modifiers |= 8; parts.push('Win'); }}
+      parts.push(keyName);
+      const customLabel = document.getElementById('sc-label').value.trim();
+      const label = customLabel || parts.join('+');
+      try {{
+        await api('shortcuts', {{ action: 'add', label, vk, modifiers, keyName }});
+        document.getElementById('sc-label').value = '';
+        toast((CURRENT_LANG.startsWith('zh') ? '已保存自定义快捷键: ' : 'Saved custom shortcut: ') + label);
+        await refreshCustomShortcuts();
+      }} catch (e) {{ toast(e.message, true); }}
+    }});
     document.getElementById('btn-lh-refresh').addEventListener('click', refreshLocalHost);
     document.getElementById('btn-lh-start').addEventListener('click', async () => {{
       try {{ await api('local-host/start', {{}}); toast('Local host started'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
@@ -78,6 +169,32 @@ pub(super) fn render_script_wiring() -> String {
     document.querySelectorAll('[data-lh-mode]').forEach(b => b.addEventListener('click', async () => {{
       try {{ await api('local-host/mode', {{ mode: b.getAttribute('data-lh-mode') }}); toast('Mode updated'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }}));
+    const btnVddCreate = document.getElementById('btn-lh-vdd-create');
+    if (btnVddCreate) {{
+      btnVddCreate.addEventListener('click', async () => {{
+        const resSel = document.getElementById('lh-vdd-res');
+        const resolution = resSel ? resSel.value : '1920x1080@60';
+        btnVddCreate.disabled = true;
+        try {{
+          const r = await api('local-host/virtual-display', {{ action: 'create', resolution }});
+          toast((r && r.message) || '虚拟屏已创建');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+        finally {{ btnVddCreate.disabled = false; }}
+      }});
+    }}
+    const btnVddRemove = document.getElementById('btn-lh-vdd-remove');
+    if (btnVddRemove) {{
+      btnVddRemove.addEventListener('click', async () => {{
+        btnVddRemove.disabled = true;
+        try {{
+          const r = await api('local-host/virtual-display', {{ action: 'remove' }});
+          toast((r && r.message) || '虚拟屏已移除');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+        finally {{ btnVddRemove.disabled = false; }}
+      }});
+    }}
     document.getElementById('btn-lh-invite-enable').addEventListener('click', async () => {{
       try {{ await api('local-host/invite', {{ action: 'enable' }}); toast('Invite enabled'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }});
@@ -164,6 +281,37 @@ pub(super) fn render_script_wiring() -> String {
         document.getElementById('ssh-output').textContent = (res.stdout || '') + (res.stderr ? '\n[stderr]\n' + res.stderr : '');
       }} catch (e) {{ toast(e.message, true); }}
     }});
+    document.getElementById('btn-file-upload').addEventListener('click', async () => {{
+      const btn = document.getElementById('btn-file-upload');
+      const hostUuid = document.getElementById('file-target-host').value;
+      const localPath = document.getElementById('file-local-path').value.trim();
+      if (!localPath) {{
+        toast(CURRENT_LANG.startsWith('zh') ? '请先输入本地文件路径' : 'Please enter a local file path', true);
+        return;
+      }}
+      btn.disabled = true;
+      setFileTransferStatus(CURRENT_LANG.startsWith('zh') ? '正在通过 mTLS 上传文件…' : 'Uploading file over mTLS…');
+      try {{
+        const res = await api('files/upload', {{ hostUuid, localPath }});
+        const name = res.upload ? res.upload.fileName : localPath;
+        toast((CURRENT_LANG.startsWith('zh') ? '上传完成: ' : 'Uploaded: ') + name);
+        await refreshFiles();
+      }} catch (e) {{
+        toast(e.message, true);
+        await refreshFiles().catch(() => {{}});
+      }} finally {{
+        btn.disabled = false;
+        setFileTransferStatus('');
+      }}
+    }});
+    document.getElementById('btn-remote-roots').addEventListener('click', loadRemoteRoots);
+    document.getElementById('btn-remote-refresh').addEventListener('click', () => {{
+      if (REMOTE_BROWSE_PATH) loadRemoteDir(REMOTE_BROWSE_PATH);
+      else loadRemoteRoots();
+    }});
+    document.getElementById('btn-remote-up').addEventListener('click', () => {{
+      if (REMOTE_PARENT_PATH) loadRemoteDir(REMOTE_PARENT_PATH);
+    }});
     document.getElementById('btn-file-enqueue').addEventListener('click', async () => {{
       try {{
         await api('files/enqueue', {{
@@ -199,22 +347,83 @@ pub(super) fn render_script_wiring() -> String {
         toast(isZh ? '已恢复默认打洞服务器' : 'Default rendezvous servers restored');
       }} catch (e) {{ toast(e.message, true); }}
     }});
+    const resPresetEl = document.getElementById('pref-res-preset');
+    const prefWEl = document.getElementById('pref-width');
+    const prefHEl = document.getElementById('pref-height');
+    const syncResPreset = () => {{
+      if (!resPresetEl || !prefWEl || !prefHEl) return;
+      if (resPresetEl.value === 'match_client') return;
+      const val = `${{Number(prefWEl.value)}}x${{Number(prefHEl.value)}}`;
+      const matched = Array.from(resPresetEl.options).some(o => o.value === val);
+      resPresetEl.value = matched ? val : 'custom';
+    }};
+    if (resPresetEl) {{
+      resPresetEl.addEventListener('change', () => {{
+        if (resPresetEl.value === 'match_client') {{
+          const screen = currentClientScreenSize();
+          if (prefWEl) {{ prefWEl.value = String(screen.width); prefWEl.disabled = true; }}
+          if (prefHEl) {{ prefHEl.value = String(screen.height); prefHEl.disabled = true; }}
+        }} else {{
+          if (prefWEl) prefWEl.disabled = false;
+          if (prefHEl) prefHEl.disabled = false;
+          if (resPresetEl.value !== 'custom') {{
+            const [w, h] = resPresetEl.value.split('x');
+            if (prefWEl) prefWEl.value = w;
+            if (prefHEl) prefHEl.value = h;
+          }}
+        }}
+      }});
+    }}
+    if (prefWEl) prefWEl.addEventListener('input', () => syncResPreset());
+    if (prefHEl) prefHEl.addEventListener('input', () => syncResPreset());
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
+      const isZh = CURRENT_LANG.startsWith('zh');
+      const isMatchClient = resPresetEl && resPresetEl.value === 'match_client';
+      const w = Number(document.getElementById('pref-width').value);
+      const h = Number(document.getElementById('pref-height').value);
+      if (!isMatchClient && (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 7680 || h < 320 || h > 7680 || w % 2 !== 0 || h % 2 !== 0)) {{
+        toast(isZh ? '分辨率须为偶数宽高（320–7680）' : 'Resolution must be even integers (320–7680)', true);
+        return;
+      }}
+      const resolutionMode = resPresetEl && resPresetEl.value === 'match_client' ? 'match_client' : 'fixed';
       try {{
-        await api('prefs/save', {{
-          width: Number(document.getElementById('pref-width').value),
-          height: Number(document.getElementById('pref-height').value),
+        const payload = {{
+          resolutionMode: isMatchClient ? 'match_client' : 'fixed',
           fps: Number(document.getElementById('pref-fps').value),
           bitrateKbps: Number(document.getElementById('pref-bitrate').value),
           codec: document.getElementById('pref-codec').value,
           audioConfig: document.getElementById('pref-audio').value,
           framePacing: document.getElementById('pref-pacing').value,
           hdrEnabled: document.getElementById('pref-hdr').checked
-        }});
+        }};
+        if (!isMatchClient) {{
+          payload.width = w;
+          payload.height = h;
+        }}
+        await api('prefs/save', payload);
+        syncResPreset();
         toast('Stream preferences saved');
       }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-diag-refresh').addEventListener('click', refreshDiagnostics);
+    [
+      ['pref-smart-super-screen', 'smartSuperScreen'],
+      ['pref-privacy-screen', 'privacyScreen'],
+      ['pref-lock-on-disconnect', 'lockOnDisconnect'],
+      ['pref-capture-system-keys', 'captureSystemKeys'],
+    ].forEach(([elId, key]) => {{
+      const el = document.getElementById(elId);
+      if (el) {{
+        el.addEventListener('change', async () => {{
+          const isZh = CURRENT_LANG.startsWith('zh');
+          try {{
+            const savedUi = await api('ui-prefs', {{ [key]: !!el.checked }});
+            syncInStreamControlsFromPrefs(null, savedUi);
+            toast(isZh ? '偏好已保存' : 'Preference saved');
+          }} catch (e) {{ toast(e.message, true); }}
+        }});
+      }}
+    }});
 
     // ===== Linux Host First-Install Onboarding Wizard =====
     let obStep = 0;
@@ -244,8 +453,8 @@ pub(super) fn render_script_wiring() -> String {
       '【AI诊断/日志】已运行 piulink-suite doctor 或 AI 诊断排查，附带诊断 JSON 与 ~/.local/share/piulink/logs/host.log';
 
     function obCard(title, body, extraHtml = '') {{
-      return `<div style="padding:12px 14px;border-radius:12px;margin-bottom:9px;background:rgba(128,128,128,0.08);border:1px solid rgba(128,128,128,0.2);">
-        <div style="font-size:13.5px;font-weight:600;margin-bottom:4px;">${{title}}</div>
+      return `<div style="padding:13px 15px;border-radius:12px;margin-bottom:10px;background:var(--soft);border:1px solid var(--line);">
+        <div style="font-size:13.5px;font-weight:620;margin-bottom:4px;color:var(--text);">${{title}}</div>
         <div class="pl-muted" style="font-size:12.5px;line-height:1.65;">${{body}}</div>
         ${{extraHtml}}
       </div>`;
@@ -262,24 +471,24 @@ pub(super) fn render_script_wiring() -> String {
 
       const badge = document.getElementById('ob-badge');
       if (obAllowSkip) {{
-        badge.style.background = 'rgba(35,75,83,0.12)';
-        badge.style.border = '1px solid rgba(35,75,83,0.28)';
-        badge.style.color = 'inherit';
-        badge.textContent = '随时可跳过 · 可在「本机被控端 → 新手引导」再次查看';
+        badge.style.background = 'var(--tint)';
+        badge.style.border = '1px solid transparent';
+        badge.style.color = 'var(--blue)';
+        badge.textContent = '随时可跳过 · 可在「设置 → 本机被控 → 新手引导」再次查看';
       }} else {{
-        badge.style.background = 'rgba(217,119,6,0.14)';
-        badge.style.border = '1px solid rgba(217,119,6,0.38)';
-        badge.style.color = '#D97706';
+        badge.style.background = 'var(--sand)';
+        badge.style.border = '1px solid transparent';
+        badge.style.color = 'var(--warn)';
         badge.textContent = '首次安装必读 · 请依次了解 5 步核心用法（完成后不再自动弹出）';
       }}
 
       document.getElementById('ob-pills').innerHTML = OB_STEPS.map((label, i) => {{
         const st = i === s
-          ? 'background:#234B53;color:#fff;border:1px solid #234B53;font-weight:600;'
+          ? 'background:var(--accent);color:#fff;border:1px solid var(--accent);font-weight:600;'
           : i < s
-            ? 'background:rgba(22,163,74,0.14);color:#16A34A;border:1px solid rgba(22,163,74,0.35);'
-            : 'background:transparent;color:#64748b;border:1px solid rgba(128,128,128,0.25);';
-        return `<span style="font-size:11.5px;padding:4px 9px;border-radius:9px;${{st}}">${{escapeHtml(label)}}</span>`;
+            ? 'background:var(--mint);color:var(--live);border:1px solid transparent;'
+            : 'background:var(--soft);color:var(--sub);border:1px solid var(--line);';
+        return `<span style="font-size:11.5px;padding:4px 9px;border-radius:8px;${{st}}">${{escapeHtml(label)}}</span>`;
       }}).join('');
 
       let html = '';
@@ -395,7 +604,7 @@ pub(super) fn render_script_wiring() -> String {
     applyI18n();
     if (TOKEN) {{
       refreshHosts().catch(() => {{}});
-      if (!SMOKE_MODE && !VERIFY_ALL_BUTTONS) {{
+      if (!SMOKE && !VERIFY_ALL_BUTTONS) {{
         api('onboarding/status').then(r => {{
           if (r && r.firstInstallPending) openHostOnboarding(false);
         }}).catch(() => {{}});
@@ -674,6 +883,76 @@ pub(super) fn render_script_wiring() -> String {
         }}, 120);
       }}
     }}
+  }})();
+  (function initPiuLinkNotices() {{
+    const stack = document.getElementById('pl-notices-stack');
+    if (!stack || typeof api !== 'function') return;
+    let state = {{ announcements: [], update: null }};
+    const escHtml = (s) => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    function render() {{
+      const parts = [];
+      if (state.update && state.update.version) {{
+        const v = escHtml(state.update.version);
+        const cur = escHtml(state.update.currentVersion || '');
+        const url = escHtml(state.update.url || 'https://blog.atipiu.org/piulink/');
+        parts.push(
+          `<div class="p-update-banner" role="status">` +
+            `<div class="p-notice-copy">` +
+              `<div class="p-notice-title">发现新版本 v${{v}}</div>` +
+              `<div class="p-notice-body">当前版本 v${{cur}}，建议前往下载页更新以获取最新修复。</div>` +
+            `</div>` +
+            `<div class="p-notice-actions">` +
+              `<a class="p-btn p-primary p-notice-btn" href="${{url}}" target="_blank" rel="noopener">立即更新</a>` +
+              `<button class="p-btn p-secondary p-notice-btn" type="button" data-skip-ver="${{v}}">跳过此版本</button>` +
+            `</div>` +
+          `</div>`
+        );
+      }}
+      for (const item of (state.announcements || []).slice(0, 3)) {{
+        const id = escHtml(item.id);
+        parts.push(
+          `<div class="p-announcement-card" role="note">` +
+            `<div class="p-notice-copy">` +
+              `<div class="p-notice-title">${{escHtml(item.title)}}</div>` +
+              `<div class="p-notice-body">${{escHtml(item.body)}}</div>` +
+            `</div>` +
+            `<button class="p-notice-close" type="button" aria-label="关闭公告" data-dismiss-ann="${{id}}">×</button>` +
+          `</div>`
+        );
+      }}
+      if (!parts.length) {{
+        stack.style.display = 'none';
+        stack.innerHTML = '';
+        return;
+      }}
+      stack.innerHTML = parts.join('');
+      stack.style.display = 'flex';
+      stack.querySelectorAll('[data-dismiss-ann]').forEach((btn) => {{
+        btn.addEventListener('click', () => {{
+          const id = btn.getAttribute('data-dismiss-ann');
+          state.announcements = state.announcements.filter((a) => a.id !== id);
+          render();
+          api('notices/dismiss', {{ id }}).catch(() => {{}});
+        }});
+      }});
+      stack.querySelectorAll('[data-skip-ver]').forEach((btn) => {{
+        btn.addEventListener('click', () => {{
+          const version = btn.getAttribute('data-skip-ver');
+          state.update = null;
+          render();
+          api('notices/skip-update', {{ version }}).catch(() => {{}});
+        }});
+      }});
+    }}
+    api('notices/fetch', {{ lang: (typeof CURRENT_LANG === 'string' && CURRENT_LANG) || 'zh-CN' }})
+      .then((res) => {{
+        if (res && typeof res === 'object') {{
+          state.announcements = Array.isArray(res.announcements) ? res.announcements : [];
+          state.update = (res.update && res.update.version) ? res.update : null;
+          render();
+        }}
+      }})
+      .catch(() => {{}});
   }})();
   </script>
 </body>

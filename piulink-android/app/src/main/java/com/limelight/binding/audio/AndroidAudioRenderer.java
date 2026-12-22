@@ -128,17 +128,15 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
             switch (i) {
                 case 0:
-                case 2:
-                    bufferSize = bytesPerFrame * 2;
-                    break;
-
                 case 1:
+                case 2:
                 case 3:
-                    // Try the larger buffer size
+                    // Never request a sub-minimum 10 ms buffer; use at least max(minBuffer, 4 frames)
+                    // rounded to a whole frame to prevent constant underrun crackling over Wi-Fi/P2P.
                     bufferSize = Math.max(AudioTrack.getMinBufferSize(sampleRate,
                             channelConfig,
                             AudioFormat.ENCODING_PCM_16BIT),
-                            bytesPerFrame * 2);
+                            bytesPerFrame * 4);
 
                     // Round to next frame
                     bufferSize = (((bufferSize + (bytesPerFrame - 1)) / bytesPerFrame) * bytesPerFrame);
@@ -191,7 +189,24 @@ public class AndroidAudioRenderer implements AudioRenderer {
         // This callback runs on the native UDP receive worker. Leave excess audio behind
         // when the device buffer is full so subsequent network packets remain current.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            track.write(audioData, 0, audioData.length, AudioTrack.WRITE_NON_BLOCKING);
+            int offset = 0;
+            int remaining = audioData.length;
+            for (int attempt = 0; attempt < 4 && remaining > 0; attempt++) {
+                int written = track.write(audioData, offset, remaining, AudioTrack.WRITE_NON_BLOCKING);
+                if (written < 0) {
+                    break;
+                }
+                offset += written;
+                remaining -= written;
+                if (remaining > 0 && attempt < 3) {
+                    try {
+                        Thread.sleep(2);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
         } else {
             int bytes = audioData.length * 2;
             if (legacyWriteBuffer == null || legacyWriteBuffer.capacity() < bytes) {

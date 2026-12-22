@@ -7,7 +7,7 @@
                 <shape android:shape="rectangle">
                     <size android:width="42dp" android:height="22dp" />
                     <corners android:radius="999dp" />
-                    <solid android:color="#668EC5D0" />
+                    <solid android:color="#665BB8A9" />
                 </shape>
             </item>
             <item android:left="22dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
@@ -38,14 +38,14 @@
         </layer-list>
     </item>
 
-    <!-- Checked & Enabled (Always Plan B Glacier Accent #8EC5D0) -->
+    <!-- Checked & Enabled (Pearl Mist Teal #5BB8A9) -->
     <item android:state_checked="true">
         <layer-list>
             <item>
                 <shape android:shape="rectangle">
                     <size android:width="42dp" android:height="22dp" />
                     <corners android:radius="999dp" />
-                    <solid android:color="@color/plan_b_stream_accent" />
+                    <solid android:color="#5BB8A9" />
                 </shape>
             </item>
             <item android:left="22dp" android:top="2dp" android:right="2dp" android:bottom="2dp">

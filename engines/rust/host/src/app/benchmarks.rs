@@ -1,4 +1,6 @@
-use crate::app::runtime::{is_valid_configured_port, next_connection, parse_configured_port};
+use crate::app::runtime::{
+    is_valid_configured_port, next_connection, parse_configured_port, rewrite_host_conf_port_text,
+};
 use crate::identity::Identity;
 use crate::{
     admin_browse, bootstrap, identity, media_crypto, parse_http_content_length, ConnectionGuard,
@@ -239,4 +241,15 @@ fn configured_port_validates_collisions_handles_bom_and_uses_last_wins() {
 
     // Only colliding/invalid ports yields None.
     assert_eq!(parse_configured_port("port = 48011\nport = 48018\n"), None);
+
+    // Migrating legacy port 47989 preserves all other settings and comments.
+    let migrated = rewrite_host_conf_port_text(
+        "\u{feff}# user comment\ncapture = wgc\nport = 47989\nmin_threads = 2\n",
+        48989,
+    );
+    assert_eq!(parse_configured_port(&migrated), Some(48989));
+    assert!(migrated.contains("# user comment"));
+    assert!(migrated.contains("capture = wgc"));
+    assert!(migrated.contains("min_threads = 2"));
+    assert!(!migrated.contains("47989"));
 }

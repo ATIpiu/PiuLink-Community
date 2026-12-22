@@ -123,7 +123,7 @@ pub(super) struct HostShared {
     pub(super) stdin: Option<ChildStdin>,
     pub(super) ready: bool,
     pub(super) host_identity: Option<String>,
-    pub(super) pending_req: Option<PendingIpcRequest>,
+    pub(super) pending_reqs: Vec<PendingIpcRequest>,
     pub(super) pending_approval: Option<PendingApproval>,
     pub(super) pending_approval_can_trust: bool,
     pub(super) active_session_peer: Option<String>,
@@ -137,6 +137,11 @@ pub(super) struct HostShared {
     pub(super) last_invite_renew: Instant,
     pub(super) approval_auth_result: Option<Result<super::stream::AccessAuthOutcome, String>>,
     pub(super) stream_last_error: Option<String>,
+    pub(super) live_session_id: Option<String>,
+    pub(super) live_telemetry: Option<crate::state::LiveTelemetry>,
+    pub(super) active_stream_host: Option<String>,
+    pub(super) active_stream_app: Option<String>,
+    pub(super) super_screen_isolate: Option<bool>,
 }
 
 impl Default for HostShared {
@@ -146,7 +151,7 @@ impl Default for HostShared {
             stdin: None,
             ready: false,
             host_identity: None,
-            pending_req: None,
+            pending_reqs: Vec::new(),
             pending_approval: None,
             pending_approval_can_trust: false,
             active_session_peer: None,
@@ -160,6 +165,11 @@ impl Default for HostShared {
             last_invite_renew: Instant::now(),
             approval_auth_result: None,
             stream_last_error: None,
+            live_session_id: None,
+            live_telemetry: None,
+            active_stream_host: None,
+            active_stream_app: None,
+            super_screen_isolate: None,
         }
     }
 }
@@ -178,7 +188,7 @@ impl MacRuntime {
             if g.stdin.is_none() {
                 return Err("PiuLinkHost 未运行。".into());
             }
-            g.pending_req = Some(PendingIpcRequest {
+            g.pending_reqs.push(PendingIpcRequest {
                 req_id: req_id.clone(),
                 prefix: reply_prefix.to_owned(),
                 tx,
@@ -188,7 +198,7 @@ impl MacRuntime {
                 writeln!(stdin, "{line}").and_then(|_| stdin.flush())
             };
             if let Err(e) = write_res {
-                g.pending_req = None;
+                g.pending_reqs.retain(|p| p.req_id != req_id);
                 return Err(format!("发送指令到 PiuLinkHost 失败：{e}"));
             }
         }
@@ -197,9 +207,7 @@ impl MacRuntime {
             .map_err(|_| "PiuLinkHost 响应超时。".to_owned());
         if res.is_err() {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if g.pending_req.as_ref().is_some_and(|p| p.req_id == req_id) {
-                g.pending_req = None;
-            }
+            g.pending_reqs.retain(|p| p.req_id != req_id);
         }
         res
     }
@@ -230,10 +238,19 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
         g.dirty = true;
         return;
     }
-    if let Some(peer) = line
-        .strip_prefix("Client session active: ")
-        .or_else(|| line.strip_prefix("Client paired: "))
-    {
+    if let Some(flag) = line.strip_prefix("Super screen isolate: ") {
+        if let Ok(enabled) = flag.trim().parse::<bool>() {
+            g.super_screen_isolate = Some(enabled);
+            g.dirty = true;
+        }
+        return;
+    }
+    if line.starts_with("Client paired: ") {
+        g.needs_device_refresh = true;
+        g.dirty = true;
+        return;
+    }
+    if let Some(peer) = line.strip_prefix("Client session active: ") {
         g.active_session_peer = Some(peer.trim().to_owned());
         g.needs_device_refresh = true;
         if g.awdl_suppress_enabled && !g.awdl_paused {
@@ -255,7 +272,7 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
         g.dirty = true;
         return;
     }
-    if line.starts_with("Client session ended") {
+    if line.starts_with("Client session ended") || line.starts_with("Session guardian released ") {
         g.active_session_peer = None;
         if g.awdl_paused {
             g.awdl_paused = false;
@@ -288,19 +305,18 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
         return;
     }
 
-    let mut matched = false;
-    if let Some(ref pending) = g.pending_req {
-        if let Some(rest) = line.strip_prefix(&pending.prefix) {
-            if let Some((req_id, json_payload)) = rest.split_once(' ') {
-                if req_id.eq_ignore_ascii_case(&pending.req_id) {
-                    let _ = pending.tx.send(json_payload.to_owned());
-                    matched = true;
-                }
-            }
+    if let Some(idx) = g.pending_reqs.iter().position(|pending| {
+        line.strip_prefix(&pending.prefix)
+            .and_then(|rest| rest.split_once(' '))
+            .is_some_and(|(req_id, _)| req_id.eq_ignore_ascii_case(&pending.req_id))
+    }) {
+        let pending = g.pending_reqs.swap_remove(idx);
+        if let Some((_, json_payload)) = line
+            .strip_prefix(&pending.prefix)
+            .and_then(|rest| rest.split_once(' '))
+        {
+            let _ = pending.tx.send(json_payload.to_owned());
         }
-    }
-    if matched {
-        g.pending_req = None;
         return;
     }
 
@@ -308,4 +324,41 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
         g.logs.remove(0);
     }
     g.logs.push(line.to_owned());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_ended_clears_pending_and_flags_device_refresh() {
+        let shared = Arc::new(Mutex::new(HostShared::default()));
+        {
+            let mut g = shared.lock().unwrap();
+            g.pending_approval = Some(PendingApproval {
+                id: "req-123".into(),
+                device_name: "Test Mac".into(),
+            });
+            g.needs_device_refresh = false;
+        }
+        handle_host_stdout_line(&shared, "Device access approval ended req-123");
+        let g = shared.lock().unwrap();
+        assert!(g.pending_approval.is_none());
+        assert!(g.needs_device_refresh);
+        assert!(g.dirty);
+    }
+
+    #[test]
+    fn super_screen_isolate_stdout_event_updates_shared_state() {
+        let shared = Arc::new(Mutex::new(HostShared::default()));
+        handle_host_stdout_line(&shared, "Super screen isolate: false");
+        {
+            let g = shared.lock().unwrap();
+            assert_eq!(g.super_screen_isolate, Some(false));
+            assert!(g.dirty);
+        }
+        handle_host_stdout_line(&shared, "Super screen isolate: true");
+        let g = shared.lock().unwrap();
+        assert_eq!(g.super_screen_isolate, Some(true));
+    }
 }

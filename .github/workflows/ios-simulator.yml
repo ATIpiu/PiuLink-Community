@@ -105,5 +105,6 @@ jobs:
             ${{ runner.temp }}/startup.png
             ${{ runner.temp }}/pairing.zip
             ${{ runner.temp }}/protected-summary.json
+            # Legacy directory name still written by apps/ios-client/simulator-tests/with-peer.sh:5
             ${{ runner.temp }}/sunshine-test/phone.png
             ${{ runner.temp }}/Controls.xcresult/

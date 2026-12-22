@@ -171,6 +171,8 @@ public class PreferenceConfiguration {
     public String requestedMicrophoneBackend;
     public boolean smallIconMode, multiController, usbDriver, flipFaceButtons;
     public boolean onscreenController;
+    public boolean oscRightStickMouseLook;
+    public boolean nativeMultiTouch;
     public boolean onlyL3R3;
     public boolean showGuideButton;
     public boolean enableHdr;
@@ -199,6 +201,10 @@ public class PreferenceConfiguration {
     public boolean gamepadMotionSensors;
     public boolean gamepadTouchpadAsMouse;
     public boolean gamepadMotionSensorsFallbackToDevice;
+
+    public static boolean usePortraitStream(int width, int height, boolean television) {
+        return !television && width > 0 && height > width;
+    }
 
     public static boolean isNativeResolution(int width, int height) {
         // It's not a native resolution if it matches an existing resolution option
@@ -274,12 +280,49 @@ public class PreferenceConfiguration {
         }
     }
 
+    public static int[] parseResolutionString(String resString) {
+        if (resString == null) {
+            return null;
+        }
+        String trimmed = resString.trim();
+        int sep = trimmed.indexOf('x');
+        if (sep <= 0 || sep != trimmed.lastIndexOf('x') || sep >= trimmed.length() - 1) {
+            return null;
+        }
+        try {
+            int w = Integer.parseInt(trimmed.substring(0, sep).trim());
+            int h = Integer.parseInt(trimmed.substring(sep + 1).trim());
+            if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w & 1) != 0 || (h & 1) != 0) {
+                return null;
+            }
+            return new int[] { w, h };
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
     private static int getWidthFromResolutionString(String resString) {
-        return Integer.parseInt(resString.split("x")[0]);
+        int[] parsed = parseResolutionString(resString);
+        if (parsed != null) {
+            return parsed[0];
+        }
+        try {
+            return Math.max(320, Math.min(8192, Integer.parseInt(resString.split("x")[0].trim()) & ~1));
+        } catch (Exception ignored) {
+            return 1920;
+        }
     }
 
     private static int getHeightFromResolutionString(String resString) {
-        return Integer.parseInt(resString.split("x")[1]);
+        int[] parsed = parseResolutionString(resString);
+        if (parsed != null) {
+            return parsed[1];
+        }
+        try {
+            return Math.max(240, Math.min(8192, Integer.parseInt(resString.split("x")[1].trim()) & ~1));
+        } catch (Exception ignored) {
+            return 1080;
+        }
     }
 
     private static int roundDownToEven(int value) {
@@ -314,25 +357,6 @@ public class PreferenceConfiguration {
         int[] resolution = calculateSmartDisplayResolution(physicalWidth, physicalHeight);
         config.width = resolution[0];
         config.height = resolution[1];
-    }
-
-    private static void clampFreeResolution(PreferenceConfiguration config) {
-        int longEdge = Math.max(config.width, config.height);
-        int shortEdge = Math.min(config.width, config.height);
-        double scale = Math.min(
-                (double)FREE_MAX_LONG_EDGE / longEdge,
-                (double)FREE_MAX_SHORT_EDGE / shortEdge);
-
-        int cappedLongEdge = roundDownToEven((int)Math.floor(longEdge * scale));
-        int cappedShortEdge = roundDownToEven((int)Math.floor(shortEdge * scale));
-        if (config.width >= config.height) {
-            config.width = cappedLongEdge;
-            config.height = cappedShortEdge;
-        }
-        else {
-            config.width = cappedShortEdge;
-            config.height = cappedLongEdge;
-        }
     }
 
     private static String getResolutionString(int width, int height) {
@@ -452,20 +476,6 @@ public class PreferenceConfiguration {
                 .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString()).apply();
     }
 
-    public static void saveDisplayDefaults(Context context, int width, int height, int fps) {
-        if (width < 640 || height < 360 || fps < 30 || fps > 360) {
-            throw new IllegalArgumentException("Invalid stream display mode");
-        }
-        // Explicit mode selection must win over legacy migration and automatic phone-size matching.
-        PreferenceManager.getDefaultSharedPreferences(context).edit()
-                .remove(LEGACY_RES_FPS_PREF_STRING)
-                .putString(RESOLUTION_PREF_STRING, width + "x" + height)
-                .putString(FPS_PREF_STRING, Integer.toString(fps))
-                .putBoolean(SMART_DISPLAY_PREF_STRING, false)
-                .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString())
-                .apply();
-    }
-
     private static FormatOption getVideoFormatValue(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
 
@@ -583,6 +593,8 @@ public class PreferenceConfiguration {
     public void reloadTouchPreferences(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
         touchscreenTrackpad = prefs.getBoolean(TOUCHSCREEN_TRACKPAD_PREF_STRING, DEFAULT_TOUCHSCREEN_TRACKPAD);
+        nativeMultiTouch = prefs.getBoolean("checkbox_native_multi_touch", false);
+        oscRightStickMouseLook = prefs.getBoolean("checkbox_osc_right_stick_mouse_look", false);
         String speed = prefs.getString(TOUCHPAD_SPEED_PREF, "100");
         String[] supportedSpeeds = context.getResources().getStringArray(R.array.touchpad_pointer_speed_values);
         touchpadSpeedPercent = java.util.Arrays.asList(supportedSpeeds).contains(speed)
@@ -677,7 +689,11 @@ public class PreferenceConfiguration {
 
             config.width = PreferenceConfiguration.getWidthFromResolutionString(resStr);
             config.height = PreferenceConfiguration.getHeightFromResolutionString(resStr);
-            config.fps = Integer.parseInt(prefs.getString(FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+            try {
+                config.fps = Integer.parseInt(prefs.getString(FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+            } catch (NumberFormatException ignored) {
+                config.fps = Integer.parseInt(PreferenceConfiguration.DEFAULT_FPS);
+            }
         }
 
         if (!prefs.contains(SMALL_ICONS_PREF_STRING)) {
@@ -766,6 +782,8 @@ public class PreferenceConfiguration {
         config.vibrateFallbackToDeviceStrength = prefs.getInt(VIBRATE_FALLBACK_STRENGTH_PREF_STRING, DEFAULT_VIBRATE_FALLBACK_STRENGTH);
         config.flipFaceButtons = prefs.getBoolean(FLIP_FACE_BUTTONS_PREF_STRING, DEFAULT_FLIP_FACE_BUTTONS);
         config.autoTextKeyboard = prefs.getBoolean("checkbox_auto_text_keyboard", true);
+        config.oscRightStickMouseLook = prefs.getBoolean("checkbox_osc_right_stick_mouse_look", false);
+        config.nativeMultiTouch = prefs.getBoolean("checkbox_native_multi_touch", false);
         config.reloadTouchPreferences(context);
         config.enableLatencyToast = prefs.getBoolean(LATENCY_TOAST_PREF_STRING, DEFAULT_LATENCY_TOAST);
         config.localCursor = prefs.getBoolean(LOCAL_CURSOR_PREF_STRING, DEFAULT_LOCAL_CURSOR);

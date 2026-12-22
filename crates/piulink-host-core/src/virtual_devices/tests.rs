@@ -1,6 +1,7 @@
 use super::*;
+use std::cell::RefCell;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -34,6 +35,7 @@ fn msi_and_setup_audio_actions_persist_state() {
 
     let mgr = VirtualDeviceManager::new(dir.join("vdev.json"), vec![pkg_dir]);
     assert!(mgr.has_mic_package());
+    assert!(!mgr.has_display_package());
 
     let s1 = mgr.dispatch_flag("--msi-install-display").unwrap();
     assert_eq!(s1.display_phase.as_deref(), Some("installed"));
@@ -64,6 +66,13 @@ fn msi_and_setup_audio_actions_persist_state() {
     let status = mgr.probe();
     assert!(status.mic_has_package);
     assert!(!status.vdd_status.is_empty());
+
+    let display_dir = dir.join("drivers").join("display");
+    fs::create_dir_all(&display_dir).unwrap();
+    fs::write(display_dir.join("MttVDD.inf"), b"; test inf").unwrap();
+    let mgr_with_display =
+        VirtualDeviceManager::new(dir.join("vdev.json"), vec![dir.join("drivers")]);
+    assert!(mgr_with_display.has_display_package());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -124,6 +133,21 @@ fn vdd_instance_id_allowlist_and_xml_helpers_work() {
 }
 
 #[test]
+fn stale_package_directory_uses_existing_driver_settings_only() {
+    let root = temp_dir("stale-vdd-path");
+    let configured = root.join("removed-package");
+    let fallback = root.join("driver");
+    use super::vdd_settings::settings_location;
+    assert_eq!(settings_location(&configured, &fallback), configured);
+    fs::create_dir(&fallback).unwrap();
+    fs::write(fallback.join("vdd_settings.xml"), "<vdd_settings/>").unwrap();
+    assert_eq!(settings_location(&configured, &fallback), fallback);
+    fs::create_dir(&configured).unwrap();
+    assert_eq!(settings_location(&configured, &fallback), configured);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn provision_vdd_settings_copies_and_upgrades_from_driver_dir() {
     let dir = temp_dir("vdd-provision");
     let driver_dir = dir.join("drivers").join("display");
@@ -141,6 +165,10 @@ fn provision_vdd_settings_copies_and_upgrades_from_driver_dir() {
     let provisioned = fs::read_to_string(target_dir.join("vdd_settings.xml")).unwrap();
     assert!(provisioned.contains("<width>1920</width>"));
     assert!(provisioned.contains("<width>2560</width>"));
+    assert!(provisioned.split("</resolution>").any(|block| {
+        block.contains("<width>1440</width>") && block.contains("<height>2160</height>")
+    }));
+    assert!(!provision_vdd_settings_from_dir(&inf, &target_dir).unwrap());
     assert!(provisioned.contains("<g_refresh_rate>120</g_refresh_rate>"));
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -152,4 +180,264 @@ fn provision_vdd_settings_copies_and_upgrades_from_driver_dir() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vdd_1167_recovery_trigger_only_on_enable_1167() {
+    assert!(vdd::should_attempt_1167_recovery(true, Some(1167)));
+    assert!(!vdd::should_attempt_1167_recovery(false, Some(1167)));
+    assert!(!vdd::should_attempt_1167_recovery(true, Some(5)));
+    assert!(!vdd::should_attempt_1167_recovery(true, Some(1)));
+    assert!(!vdd::should_attempt_1167_recovery(true, Some(3010)));
+    assert!(!vdd::should_attempt_1167_recovery(true, None));
+
+    assert!(vdd::is_remove_device_ignorable_exit(Some(0)));
+    assert!(vdd::is_remove_device_ignorable_exit(Some(3010)));
+    assert!(vdd::is_remove_device_ignorable_exit(Some(259)));
+    assert!(vdd::is_remove_device_ignorable_exit(Some(1168)));
+    assert!(!vdd::is_remove_device_ignorable_exit(Some(5)));
+    assert!(!vdd::is_remove_device_ignorable_exit(Some(1)));
+    assert!(!vdd::is_remove_device_ignorable_exit(None));
+}
+
+#[test]
+fn vdd_1167_recovery_orchestration_removes_reinstalls_and_retries_enable() {
+    let steps = RefCell::new(Vec::new());
+    let recovered = vdd::recover_vdd_1167_with_ops(
+        r"ROOT\DISPLAY\0000",
+        |inst| {
+            steps.borrow_mut().push(format!("remove:{inst}"));
+            Ok(())
+        },
+        || {
+            steps.borrow_mut().push("reinstall_and_scan".to_string());
+            Ok(())
+        },
+        || {
+            steps.borrow_mut().push("resolve".to_string());
+            Some(r"ROOT\DISPLAY\PIULINK".to_string())
+        },
+        |target| {
+            steps.borrow_mut().push(format!("enable:{target}"));
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(recovered, r"ROOT\DISPLAY\PIULINK");
+    assert_eq!(
+        *steps.borrow(),
+        vec![
+            r"remove:ROOT\DISPLAY\0000",
+            "reinstall_and_scan",
+            "resolve",
+            r"enable:ROOT\DISPLAY\PIULINK",
+        ]
+    );
+
+    // Fatal remove failure aborts before reinstall or enable retry.
+    let aborted_steps = RefCell::new(Vec::new());
+    let err = vdd::recover_vdd_1167_with_ops(
+        r"ROOT\DISPLAY\0000",
+        |_| anyhow::bail!("access denied"),
+        || {
+            aborted_steps.borrow_mut().push("reinstall");
+            Ok(())
+        },
+        || Some(r"ROOT\DISPLAY\PIULINK".to_string()),
+        |_| {
+            aborted_steps.borrow_mut().push("enable");
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("access denied"));
+    assert!(aborted_steps.borrow().is_empty());
+
+    // Missing device after reinstall/scan fails without calling enable.
+    let mut enable_called = false;
+    let err = vdd::recover_vdd_1167_with_ops(
+        r"ROOT\DISPLAY\0000",
+        |_| Ok(()),
+        || Ok(()),
+        || None,
+        |_| {
+            enable_called = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(!enable_called);
+    assert!(err.to_string().contains("no MttVDD device appeared"));
+
+    // Disallowed instance ID is rejected before calling enable.
+    let mut disallowed_enable = false;
+    let err = vdd::recover_vdd_1167_with_ops(
+        r"ROOT\DISPLAY\0000",
+        |_| Ok(()),
+        || Ok(()),
+        || Some(r"PCI\VEN_10DE\0000".to_string()),
+        |_| {
+            disallowed_enable = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(!disallowed_enable);
+    assert!(err.to_string().contains("safety allow-list"));
+}
+
+#[test]
+fn find_driver_store_vdd_inf_selects_matching_arch() {
+    let dir = temp_dir("vdd-driverstore");
+    let amd64_dir = dir.join("mttvdd.inf_amd64_deadbeef");
+    let arm64_dir = dir.join("mttvdd.inf_arm64_cafebabe");
+    fs::create_dir_all(&amd64_dir).unwrap();
+    fs::create_dir_all(&arm64_dir).unwrap();
+    let amd64_inf = amd64_dir.join("MttVDD.inf");
+    let arm64_inf = arm64_dir.join("MttVDD.inf");
+    fs::write(&amd64_inf, "; amd64").unwrap();
+    fs::write(&arm64_inf, "; arm64").unwrap();
+
+    assert_eq!(
+        vdd::find_driver_store_vdd_inf_in(&dir, false).as_deref(),
+        Some(amd64_inf.as_path())
+    );
+    assert_eq!(
+        vdd::find_driver_store_vdd_inf_in(&dir, true).as_deref(),
+        Some(arm64_inf.as_path())
+    );
+
+    // Cross-arch fallback must be rejected when only the opposite architecture exists.
+    let _ = fs::remove_dir_all(&amd64_dir);
+    assert_eq!(vdd::find_driver_store_vdd_inf_in(&dir, false), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_1167_recovery_ps_script_handles_devcon_pnputil_and_scan() {
+    let pnputil = Path::new(r"C:\Windows\System32\pnputil.exe");
+    let inf = Path::new(r"C:\Drivers\MttVDD.inf");
+    let devcon = Path::new(r"C:\Drivers\devcon.exe");
+
+    let without_inf = vdd::build_1167_recovery_ps_script(pnputil, r"ROOT\DISPLAY\0000", None, None);
+    assert!(!without_inf.contains("/remove-device"));
+    assert!(without_inf.contains("No compatible MttVDD driver INF"));
+
+    let with_devcon =
+        vdd::build_1167_recovery_ps_script(pnputil, r"ROOT\DISPLAY\0000", Some(inf), Some(devcon));
+    assert!(with_devcon.contains(r"/remove-device 'ROOT\DISPLAY\0000'"));
+    assert!(with_devcon.contains(r"& 'C:\Drivers\devcon.exe' install 'C:\Drivers\MttVDD.inf' 'Root\MttVDD'"));
+    assert!(with_devcon.contains(r"/scan-devices"));
+    assert!(with_devcon.contains(r"if (-not $targetId) { exit 1167 }"));
+    assert!(with_devcon.contains(r"/enable-device $targetId"));
+
+    let with_pnputil_only =
+        vdd::build_1167_recovery_ps_script(pnputil, r"ROOT\DISPLAY\0000", Some(inf), None);
+    assert!(with_pnputil_only.contains(r"/remove-device 'ROOT\DISPLAY\0000'"));
+    assert!(with_pnputil_only.contains(r"/add-driver 'C:\Drivers\MttVDD.inf' /install"));
+    assert!(with_pnputil_only.contains(r"/scan-devices"));
+    assert!(with_pnputil_only.contains(r"/enable-device $targetId"));
+}
+
+#[test]
+fn matches_vdd_adapter_handles_hw_variants_and_friendly_names() {
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\MttVDD"), ""));
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\VirtualDisplayDriver"), ""));
+    assert!(vdd::matches_vdd_adapter(None, "PiuLink Virtual Display"));
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\DISPLAY\0001"), "Virtual Display Driver"));
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\DISPLAY\0002"), "MikeTheTech Virtual Monitor"));
+    assert!(vdd::matches_vdd_adapter(Some(r"ROOT\MTTVDD\0000"), "VDD by MTT"));
+    assert!(vdd::matches_vdd_adapter(None, "IddSampleDriver"));
+    assert!(!vdd::matches_vdd_adapter(Some(r"PCI\VEN_10DE"), "NVIDIA GeForce RTX 4090"));
+    assert!(!vdd::matches_vdd_adapter(None, "Generic PnP Monitor"));
+}
+
+#[test]
+fn select_best_vdd_candidate_preserves_phantom_installed_adapter() {
+    let phantom = vdd::VddDeviceInfo {
+        installed: true,
+        enabled: false,
+        state_known: false,
+        instance_id: Some(r"ROOT\DISPLAY\0000".to_string()),
+        display_name: "Virtual Display Driver".to_string(),
+        problem_code: None,
+    };
+    let chosen = vdd::select_best_vdd_candidate(vec![phantom.clone()]);
+    assert!(chosen.installed);
+    assert_eq!(chosen.instance_id.as_deref(), Some(r"ROOT\DISPLAY\0000"));
+    assert!(!chosen.enabled);
+
+    let enabled = vdd::VddDeviceInfo {
+        installed: true,
+        enabled: true,
+        state_known: true,
+        instance_id: Some(r"ROOT\DISPLAY\PIULINK".to_string()),
+        display_name: "PiuLink Virtual Display".to_string(),
+        problem_code: None,
+    };
+    let chosen2 = vdd::select_best_vdd_candidate(vec![phantom, enabled]);
+    assert!(chosen2.installed && chosen2.enabled);
+    assert_eq!(chosen2.instance_id.as_deref(), Some(r"ROOT\DISPLAY\PIULINK"));
+}
+
+#[test]
+fn vdd_instance_id_allowlist_accepts_display_and_mttvdd_roots() {
+    assert!(vdd::is_allowed_vdd_instance_id(r"ROOT\DISPLAY\0000"));
+    assert!(vdd::is_allowed_vdd_instance_id(r"ROOT\DISPLAY\PIULINK"));
+    assert!(vdd::is_allowed_vdd_instance_id(r"ROOT\MTTVDD\0000"));
+    assert!(!vdd::is_allowed_vdd_instance_id(r"PCI\VEN_10DE\0000"));
+    assert!(!vdd::is_allowed_vdd_instance_id(r"ROOT\DISPLAY\bad;cmd"));
+}
+
+#[test]
+fn vdd_release_download_urls_include_official_and_mirror_fallbacks() {
+    let x64_urls = vdd::vdd_release_download_urls(false);
+    assert!(x64_urls.len() >= 2);
+    assert!(x64_urls[0].contains("VirtualDisplayDriver-x64.Driver.Only.zip"));
+    assert!(x64_urls.iter().skip(1).any(|u| u.contains("gh-proxy.com")));
+
+    let arm64_urls = vdd::vdd_release_download_urls(true);
+    assert!(arm64_urls[0].contains("VirtualDisplayDriver-ARM64.Driver.Only.zip"));
+}
+
+#[test]
+fn vdd_missing_inf_error_gives_clear_chinese_guidance_when_winget_missing() {
+    let msg = vdd::format_vdd_install_missing_inf_error(true, "", " (no winget)", " (net err)");
+    assert!(msg.contains("未安装 WinGet"));
+    assert!(msg.contains("官方驱动页"));
+    assert!(!msg.contains("program not found"));
+}
+
+#[test]
+fn find_vdd_assets_in_dir_locates_nested_inf_and_settings() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-vdd-assets-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let nested = dir.join("SignedDrivers").join("x64").join("VDD");
+    std::fs::create_dir_all(&nested).unwrap();
+    let inf_path = nested.join("MttVDD.inf");
+    let xml_path = dir.join("vdd_settings.xml");
+    std::fs::write(&inf_path, b"[Version]\n").unwrap();
+    std::fs::write(&xml_path, b"<vdd_settings/>\n").unwrap();
+
+    let (inf, devcon, settings) = vdd::find_vdd_assets_in_dir(&dir, false);
+    assert_eq!(inf, Some(inf_path));
+    assert_eq!(devcon, None);
+    assert_eq!(settings, Some(xml_path));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn setup_api_error_explains_untrusted_authenticode_publisher() {
+    let err = std::io::Error::from_raw_os_error(-536870334);
+    let msg = vdd_setup::format_setup_api_error("SetupCopyOEMInfW", &err);
+    assert!(msg.contains("0xE0000242"));
+    assert!(msg.contains("ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED"));
+    assert!(msg.contains("SetupCopyOEMInfW failed:"));
+    assert!(vdd_setup::format_setup_api_code(Some(5)).is_none());
 }

@@ -12,12 +12,12 @@ pub struct Mapping {
 
 pub fn mappings(base: u16) -> [Mapping; 6] {
     [
-        (21, "TCP", "Sunshine - RTSP"),
-        (9, "UDP", "Sunshine - Video"),
-        (11, "UDP", "Sunshine - Audio"),
-        (10, "UDP", "Sunshine - Control"),
-        (0, "TCP", "Sunshine - Client HTTP"),
-        (-5, "TCP", "Sunshine - Client HTTPS"),
+        (21, "TCP", "PiuLink - RTSP"),
+        (9, "UDP", "PiuLink - Video"),
+        (11, "UDP", "PiuLink - Audio"),
+        (10, "UDP", "PiuLink - Control"),
+        (0, "TCP", "PiuLink - Client HTTP"),
+        (-5, "TCP", "PiuLink - Client HTTPS"),
     ]
     .map(|(offset, protocol, description)| Mapping {
         port: base

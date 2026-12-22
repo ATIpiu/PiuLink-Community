@@ -1,0 +1,387 @@
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::CommandProposal;
+
+pub const MAX_COMMAND_BYTES: usize = 512;
+pub const MAX_OUTPUT_BYTES: usize = 4096;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 严格校验单行排障命令：拒绝空命令、超长、CR/LF、控制字符与 ANSI 转义序列。
+pub fn validate_single_line_command(command: &str) -> Result<(), &'static str> {
+    if command.trim().is_empty() {
+        return Err("command must not be empty");
+    }
+    if command.len() > MAX_COMMAND_BYTES {
+        return Err("command exceeds 512 bytes");
+    }
+    if command.contains('\r') || command.contains('\n') {
+        return Err("command must be single-line");
+    }
+    if command.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("command must not contain control characters");
+    }
+    if command.contains("\u{1b}[") {
+        return Err("command must not contain ANSI escape sequences");
+    }
+    Ok(())
+}
+
+/// 校验完整的命令建议（单行校验 + 必须有中文/非空说明）。
+pub fn validate_command_proposal(proposal: &CommandProposal) -> Result<(), &'static str> {
+    validate_single_line_command(&proposal.cmd)?;
+    if proposal.explanation.trim().is_empty() {
+        return Err("command explanation must not be empty");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandExecutionResult {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub sanitized_output: String,
+}
+
+/// 在用户明确点击确认/回车后，于用户本机执行已校验的单行 PowerShell 命令。
+/// 输出会立即脱敏并截断至 MAX_OUTPUT_BYTES。
+pub fn execute_confirmed_command(command: &str) -> Result<CommandExecutionResult, String> {
+    validate_single_line_command(command).map_err(|e| format!("命令校验未通过：{e}"))?;
+
+    let mut child = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            command,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("启动本机 PowerShell 失败：{e}"))?;
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if started.elapsed() >= COMMAND_TIMEOUT {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(format!("等待命令执行失败：{e}")),
+        }
+    };
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("读取命令输出失败：{e}"))?;
+
+    let mut combined = String::new();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        combined.push_str(stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n[stderr]\n");
+        }
+        combined.push_str(stderr.trim_end());
+    }
+    if timed_out {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str("[执行超时：超过 20 秒已自动中止]");
+    }
+    if combined.trim().is_empty() {
+        combined.push_str("(命令已执行，无标准输出)");
+    }
+
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(if timed_out { -1 } else { 1 });
+    Ok(CommandExecutionResult {
+        exit_code,
+        timed_out,
+        sanitized_output: sanitize_and_truncate_output(&combined, MAX_OUTPUT_BYTES),
+    })
+}
+
+/// 脱敏输出（用户名路径、密钥/Token 字段、公网 IPv4）并智能截断（优先保留错误行 + 末尾）。
+pub fn sanitize_and_truncate_output(raw: &str, max_bytes: usize) -> String {
+    let mut text = strip_ansi_sequences(raw);
+    text = redact_windows_user_paths(&text);
+    text = redact_secrets(&text);
+    text = redact_public_ipv4(&text);
+    truncate_keeping_priority_lines(&text, max_bytes)
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn redact_windows_user_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let lower_prefix = rest.get(..8).map(|s| s.to_ascii_lowercase());
+        if matches!(lower_prefix.as_deref(), Some(":\\users\\") | Some(":/users/")) && i >= 1 {
+            // Append `:\Users\`
+            out.push_str(&rest[..8]);
+            i += 8;
+            let sep = bytes[i - 1] as char;
+            // Skip username segment until next separator or whitespace
+            let start = i;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' || b == b'/' || b.is_ascii_whitespace() || b == b'"' || b == b'\'' {
+                    break;
+                }
+                i += 1;
+            }
+            if i > start {
+                out.push_str("<USER>");
+            } else {
+                let _ = sep;
+            }
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_secrets(input: &str) -> String {
+    let mut result_lines = Vec::new();
+    for line in input.lines() {
+        let mut s = line.to_string();
+        for prefix in ["sk-", "ghp_", "gho_", "AKIA", "Bearer "] {
+            s = redact_prefixed_token(&s, prefix);
+        }
+        let lower = s.to_ascii_lowercase();
+        for key in ["password=", "password:", "token=", "token:", "secret=", "api_key=", "apikey="] {
+            if let Some(pos) = lower.find(key) {
+                let val_start = pos + key.len();
+                let mut val_end = val_start;
+                let rest_bytes = s.as_bytes();
+                while val_end < rest_bytes.len() && rest_bytes[val_end].is_ascii_whitespace() {
+                    val_end += 1;
+                }
+                let tok_start = val_end;
+                while val_end < rest_bytes.len()
+                    && !rest_bytes[val_end].is_ascii_whitespace()
+                    && rest_bytes[val_end] != b','
+                    && rest_bytes[val_end] != b';'
+                    && rest_bytes[val_end] != b'"'
+                {
+                    val_end += 1;
+                }
+                if val_end > tok_start {
+                    s.replace_range(tok_start..val_end, "<REDACTED>");
+                }
+            }
+        }
+        result_lines.push(s);
+    }
+    result_lines.join("\n")
+}
+
+fn redact_prefixed_token(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(prefix) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + prefix.len()..];
+        let tok_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || *b == b'.')
+            .count();
+        if tok_len >= 8 {
+            if prefix == "Bearer " {
+                out.push_str("Bearer <REDACTED>");
+            } else {
+                out.push_str("<REDACTED>");
+            }
+            rest = &after[tok_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_public_ipv4(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let token = &input[start..i];
+            if let Some(masked) = maybe_mask_public_ip(token) {
+                out.push_str(&masked);
+            } else {
+                out.push_str(token);
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn maybe_mask_public_ip(token: &str) -> Option<String> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let octets: Vec<u8> = parts.iter().filter_map(|p| p.parse::<u8>().ok()).collect();
+    if octets.len() != 4 {
+        return None;
+    }
+    let [a, b, _, _] = [octets[0], octets[1], octets[2], octets[3]];
+    let is_private_or_local = a == 10
+        || a == 127
+        || a == 0
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 100 && (64..=127).contains(&b));
+    if is_private_or_local {
+        None
+    } else {
+        Some(format!("{a}.{b}.x.x"))
+    }
+}
+
+fn truncate_keeping_priority_lines(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let lines: Vec<&str> = input.lines().collect();
+    let mut priority: Vec<&str> = Vec::new();
+    for line in &lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error")
+            || lower.contains("warn")
+            || lower.contains("fail")
+            || line.contains("失败")
+            || line.contains("异常")
+            || lower.contains("exception")
+            || lower.contains("denied")
+        {
+            priority.push(line);
+        }
+    }
+
+    let mut out = String::new();
+    if !priority.is_empty() {
+        out.push_str("[关键错误/告警行]\n");
+        let budget = max_bytes / 2;
+        for line in priority {
+            if out.len() + line.len() + 1 > budget {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("[输出末尾]\n");
+    }
+
+    let remaining = max_bytes.saturating_sub(out.len() + 24);
+    let mut tail_start = input.len().saturating_sub(remaining);
+    while tail_start < input.len() && !input.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start > 0 {
+        out.push_str("...[已截断]...\n");
+    }
+    out.push_str(&input[tail_start..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_single_line_commands() {
+        assert!(validate_single_line_command("piulink-host.exe status").is_ok());
+        assert!(validate_single_line_command("").is_err());
+        assert!(validate_single_line_command("echo 1\necho 2").is_err());
+        assert!(validate_single_line_command("echo 1\r").is_err());
+        assert!(validate_single_line_command("whoami\x03").is_err());
+        assert!(validate_single_line_command("echo \x1b[31mred").is_err());
+        assert!(validate_single_line_command(&"a".repeat(513)).is_err());
+    }
+
+    #[test]
+    fn sanitizes_paths_tokens_and_public_ips() {
+        let raw = r#"User path C:\Users\Alice\AppData\Local\PiuLink
+Bearer eyJhbGciOiJIUzI1NiJ9.abcdef
+token=supersecrettoken123
+sk-1234567890abcdef1234
+LAN 192.168.1.30 and loopback 127.0.0.1 and WAN 47.93.41.226"#;
+        let clean = sanitize_and_truncate_output(raw, 4096);
+        assert!(clean.contains(r"C:\Users\<USER>\AppData"));
+        assert!(!clean.contains("Alice"));
+        assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!clean.contains("supersecrettoken123"));
+        assert!(!clean.contains("sk-1234567890"));
+        assert!(clean.contains("192.168.1.30"));
+        assert!(clean.contains("127.0.0.1"));
+        assert!(clean.contains("47.93.x.x"));
+        assert!(!clean.contains("47.93.41.226"));
+    }
+
+    #[test]
+    fn truncates_preserving_error_lines() {
+        let mut big = String::new();
+        big.push_str("ERROR: port 48989 bind failed\n");
+        for i in 0..300 {
+            big.push_str(&format!("info line number {i} padding padding padding\n"));
+        }
+        let res = sanitize_and_truncate_output(&big, 512);
+        assert!(res.len() <= 560);
+        assert!(res.contains("ERROR: port 48989 bind failed"));
+    }
+}

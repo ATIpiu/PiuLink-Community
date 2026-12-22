@@ -71,6 +71,7 @@ pub(crate) struct Sessions {
     media: MediaUdp,
     registry: Mutex<SessionRegistry>,
     virtual_displays: Option<Arc<Mutex<VirtualDisplays>>>,
+    super_screen_isolate: AtomicBool,
 }
 
 impl Sessions {
@@ -89,6 +90,7 @@ impl Sessions {
             media: MediaUdp::default(),
             registry: Mutex::default(),
             virtual_displays: None,
+            super_screen_isolate: AtomicBool::new(false),
         }
     }
 
@@ -125,6 +127,14 @@ impl Sessions {
 
     pub(crate) fn guardian_enabled(&self) -> bool {
         self.registry.lock().unwrap().guardian_enabled
+    }
+
+    pub(crate) fn set_super_screen_isolate(&self, enabled: bool) {
+        self.super_screen_isolate.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn super_screen_isolate_enabled(&self) -> bool {
+        self.super_screen_isolate.load(Ordering::Acquire)
     }
 
     pub(crate) fn poll_guardian(&self, now: Instant) -> Option<Uuid> {
@@ -397,6 +407,7 @@ impl Sessions {
         change: DesktopChange,
         width: u32,
         height: u32,
+        fps: Option<u32>,
     ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
         self.prepared_capture_update(
             owner,
@@ -406,6 +417,7 @@ impl Sessions {
                 change,
                 width,
                 height,
+                fps,
             }),
         )
     }
@@ -479,10 +491,65 @@ impl Sessions {
         application: LaunchApplication,
         preparation: Option<Preparation>,
     ) -> Result<u16> {
-        let display = preparation
+        let mut display = preparation
             .map(|lease| lease.display)
             .or(self.display)
             .unwrap_or_else(Input::main_display);
+        let mode = Mode::parse(query.get("mode").context("missing video mode")?)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut launch_virtual_guard: Option<VirtualDisplayScope<'_>> = None;
+        if !self.headless && self.super_screen_isolate.load(Ordering::Acquire) {
+            if let Some(manager) = self.virtual_displays.as_deref() {
+                let already_virtual = manager.lock().unwrap().contains(display);
+                if !already_virtual {
+                    let target_virtual = {
+                        let mut virtuals = manager.lock().unwrap();
+                        if let Some(existing) = virtuals.displays().first() {
+                            Some((existing.id, false))
+                        } else if virtuals.unavailable_reason().is_none() {
+                            match virtuals.create_session(
+                                mode.width,
+                                mode.height,
+                                mode.fps,
+                                stop.clone(),
+                            ) {
+                                Ok(vid) => Some((vid, true)),
+                                Err(err) => {
+                                    eprintln!("Auto super-screen virtual display creation failed ({err}); falling back to display {display}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((vid, created)) = target_virtual {
+                        if created {
+                            launch_virtual_guard = Some(VirtualDisplayScope {
+                                manager: Some(manager),
+                                session: stop.clone(),
+                                disarmed: false,
+                            });
+                        }
+                        let until = Instant::now() + Duration::from_millis(1500);
+                        let mut ready = self.display_available(vid);
+                        while !ready && Instant::now() < until {
+                            thread::sleep(Duration::from_millis(50));
+                            ready = self.display_available(vid);
+                        }
+                        if ready {
+                            display = vid;
+                        } else if created {
+                            eprintln!("Auto super-screen virtual display {vid} did not become ready in time; falling back to display {display}");
+                            if let Some(mut guard) = launch_virtual_guard.take() {
+                                guard.disarmed = true;
+                            }
+                            let _ = manager.lock().unwrap().remove(vid);
+                        }
+                    }
+                }
+            }
+        }
         if !self.headless {
             let _ = display_power::wake_and_wait_active(display, Duration::from_millis(1500));
         }
@@ -490,7 +557,6 @@ impl Sessions {
             self.display_available(display),
             "Selected display is unavailable"
         );
-        let mode = Mode::parse(query.get("mode").context("missing video mode")?)?;
         let hdr = match query.get("hdrmode").map(String::as_str) {
             None => None,
             Some("0") => Some(false),
@@ -569,7 +635,6 @@ impl Sessions {
             registry.used_keys.len() < 65_536 && registry.used_keys.insert(fingerprint),
             "session requires a fresh key"
         );
-        let stop = Arc::new(AtomicBool::new(false));
         let local_address = |offset| local.with_port(self.base_port + offset);
         let rtsp = network::listen(local_address(21), 16).context("RTSP listener")?;
         rtsp.set_nonblocking(true)?;
@@ -667,11 +732,17 @@ impl Sessions {
                 let _virtual_scope = VirtualDisplayScope {
                     manager: virtual_displays.as_deref(),
                     session: session.stop.clone(),
+                    disarmed: false,
                 };
                 if let Err(error) = session.run(virtual_displays.as_deref()) {
                     eprintln!("Streaming ended: {error:#}");
                 }
+                println!("Client session ended");
             })?;
+        // Ownership of the session-scoped virtual display is now transferred to the worker thread.
+        if let Some(mut guard) = launch_virtual_guard.take() {
+            guard.disarmed = true;
+        }
         registry.last_launch = Some(SessionRetainedLaunch {
             id,
             owner: owner.to_vec(),
@@ -812,10 +883,14 @@ fn display_available(
 struct VirtualDisplayScope<'a> {
     manager: Option<&'a Mutex<VirtualDisplays>>,
     session: Arc<AtomicBool>,
+    disarmed: bool,
 }
 
 impl Drop for VirtualDisplayScope<'_> {
     fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
         self.session.store(true, Ordering::Release);
         if let Some(manager) = self.manager {
             manager.lock().unwrap().clear_session(&self.session);

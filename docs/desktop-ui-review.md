@@ -1,3 +1,6 @@
+> [!NOTE]
+> 本文为早期跨桌面端 Avalonia / WPF 阶段的界面与功能审阅快照。当前全端已切换为纯 Rust 主线（Windows Dioxus/WebView2、macOS 原生 Cocoa/WKWebView、Linux GTK3/WebKit2GTK，并已包含 macOS Host 与 Linux 整合版 GUI）。
+
 # PiuLink 界面与功能审阅
 
 本轮覆盖 Windows Client、Windows Host、macOS Client、Linux Client、Linux Host 和 iOS Client。macOS 与 Linux 的控制端共享 Avalonia 实现。Windows 客户端和主机端也有各自的独立启动路径。平台原生设备、应用签名、系统权限与完整串流单独验收。
@@ -40,13 +43,16 @@
 - 目前仓库没有 macOS Host。若要在 macOS 被控，需要单独实现采集、编码、屏幕录制与辅助功能授权、输入注入和服务生命周期。控制端包装无法提供这些能力。
 - iOS 源码已包含客户端和有限接收能力，仍需原生检查桌面端对标能力，包括文件、SSH 和 Host 显示管理。
 
-## 可复现检查
+## 可复现检查（历史命令存档）
+
+以下历史 `.NET / Avalonia` 测试命令对应的工程路径已随纯 Rust 迁移移除，现行测试统一使用根仓 `cargo test` 及各平台构建脚本：
 
 ```text
-dotnet run -c Release --project apps/macos-client/tests/PiuLink.Desktop.Ui.Tests -- work/cross-desktop-review
-dotnet run -c Release --project apps/windows-client/tests/PiuLink.Client.Ui.Tests -- work/windows-ui-review
-dotnet build -c Release apps/linux-host/src/PiuLink.Host.Linux
-bash apps/linux-host/tests/invite-service.sh apps/linux-host/src/PiuLink.Host.Linux/bin/Release/net8.0/PiuLink.Host.Linux.dll
+# 已移除的历史命令（仅留档）：
+# dotnet run -c Release --project apps/macos-client/tests/PiuLink.Desktop.Ui.Tests -- work/cross-desktop-review
+# dotnet run -c Release --project apps/windows-client/tests/PiuLink.Client.Ui.Tests -- work/windows-ui-review
+# dotnet build -c Release apps/linux-host/src/PiuLink.Host.Linux
+# bash apps/linux-host/tests/invite-service.sh apps/linux-host/src/PiuLink.Host.Linux/bin/Release/net8.0/PiuLink.Host.Linux.dll
 ```
 
 Avalonia 检查会打开窗口并输出截图，需要图形会话。Windows 留存的共享界面截图只能说明本次实际渲染的结果。macOS 原生运行需要 macOS 和 Xcode，iOS XCTest 需要 Apple 模拟器，Linux 原生主机与桌面测试需运行实际 Linux 图形会话。

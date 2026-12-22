@@ -205,8 +205,15 @@ impl PlayerConfig {
         if self.endpoint.trim().is_empty() {
             return Err("missing --endpoint (or endpoint in stdin JSON)".to_string());
         }
-        if self.width == 0 || self.height == 0 || self.width > 7680 || self.height > 4320 {
-            return Err(format!("invalid stream dimensions {}x{}", self.width, self.height));
+        if !(320..=8192).contains(&self.width)
+            || !(240..=8192).contains(&self.height)
+            || self.width % 2 != 0
+            || self.height % 2 != 0
+        {
+            return Err(format!(
+                "invalid stream dimensions {}x{} (must be even, W 320-8192, H 240-8192)",
+                self.width, self.height
+            ));
         }
         if self.fps == 0 || self.fps > 360 {
             return Err(format!("invalid fps {}", self.fps));

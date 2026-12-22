@@ -226,13 +226,21 @@ pub fn fec_percentage(config: &str) -> u32 {
         .unwrap_or(20)
 }
 
-/// Sunshine defaults to 10 seconds. The sentinel `-1` means keep that default.
+/// Defaults to 20 seconds (`DEFAULT_PING_TIMEOUT`). The sentinel `-1` keeps that default.
+/// `0` is rejected because a zero deadline would immediately expire before accepting RTSP.
 pub fn ping_timeout(config: &str) -> Duration {
-    let milliseconds = option(config, "ping_timeout")
+    let parsed = option(config, "ping_timeout")
         // Intentionally use strict decimal parsing. Pinned Sunshine's byte
         // accumulator interprets a one-byte typo such as `x` as 72 ms.
-        .and_then(|value| value.trim().parse::<i32>().ok())
-        .filter(|value| *value >= -1)
+        .and_then(|value| value.trim().parse::<i32>().ok());
+    if parsed == Some(0) {
+        eprintln!(
+            "Config: ping_timeout=0 is invalid and would block RTSP; using default {} ms",
+            DEFAULT_PING_TIMEOUT.as_millis()
+        );
+    }
+    let milliseconds = parsed
+        .filter(|value| *value == -1 || *value >= 1)
         .unwrap_or(-1);
     if milliseconds == -1 {
         DEFAULT_PING_TIMEOUT
@@ -266,7 +274,28 @@ pub fn locale(config: &str) -> String {
     // accepting a locale. In particular, "zh # comment" falls back to "en".
     entries(config)
         .find_map(|(key, value)| (key == "locale").then_some(value))
-        .filter(|value| LOCALES.contains(&value.as_str()))
+        .and_then(|value| {
+            let normalized = value.replace('-', "_");
+            if let Some(matched) = LOCALES
+                .iter()
+                .find(|candidate| candidate.eq_ignore_ascii_case(&normalized))
+            {
+                return Some((*matched).to_string());
+            }
+            if normalized.eq_ignore_ascii_case("zh_CN")
+                || normalized.eq_ignore_ascii_case("zh_SG")
+                || normalized.eq_ignore_ascii_case("zh_Hans")
+            {
+                return Some("zh".to_string());
+            }
+            if normalized.eq_ignore_ascii_case("zh_HK")
+                || normalized.eq_ignore_ascii_case("zh_MO")
+                || normalized.eq_ignore_ascii_case("zh_Hant")
+            {
+                return Some("zh_TW".to_string());
+            }
+            None
+        })
         .unwrap_or_else(|| "en".into())
 }
 
@@ -292,6 +321,7 @@ pub struct EncoderOptions {
     pub amf: AmfOptions,
     pub qsv_preset: Option<&'static str>,
     pub qsv_cavlc: Option<bool>,
+    pub qsv_low_power: Option<bool>,
     pub software_av1_preset: Option<&'static str>,
 }
 
@@ -388,6 +418,7 @@ impl EncoderOptions {
                 Some("auto") => Some(false),
                 _ => entropy("qsv_coder"),
             },
+            qsv_low_power: optional_bool(config, "qsv_low_power"),
             software_av1_preset: software_av1
                 .then(|| svtav1_preset(option(config, "sw_preset").as_deref())),
         }
@@ -434,7 +465,7 @@ impl VideoSettings {
             None => {
                 if let Some(raw) = option(config, "capture") {
                     eprintln!(
-                        "Warning: ignoring unrecognized capture option {raw:?} in sunshine.conf; falling back to auto"
+                        "Warning: ignoring unrecognized capture option {raw:?} in host.conf; falling back to auto"
                     );
                 }
                 None
@@ -532,13 +563,13 @@ mod display_config_tests {
     fn ping_timeout_uses_the_configured_default_sentinel_and_bounds() {
         assert_eq!(ping_timeout(""), Duration::from_secs(20));
         assert_eq!(ping_timeout("ping_timeout=-1"), Duration::from_secs(20));
-        assert_eq!(ping_timeout("ping_timeout=0"), Duration::ZERO);
+        assert_eq!(ping_timeout("ping_timeout=0"), Duration::from_secs(20));
         assert_eq!(ping_timeout("ping_timeout=1"), Duration::from_millis(1));
         assert_eq!(
             ping_timeout("ping_timeout=2147483647"),
             Duration::from_millis(i32::MAX as u64)
         );
-        for value in ["-2", "2147483648", "not-a-number", "x"] {
+        for value in ["-2", "0", "2147483648", "not-a-number", "x"] {
             assert_eq!(
                 ping_timeout(&format!("ping_timeout={value}")),
                 Duration::from_secs(20),

@@ -7,6 +7,7 @@
 #include <exdisp.h>
 #include <wrl/client.h>
 #include <comdef.h>
+#include <map>
 #include <string>
 #include <vector>
 #include <BootstrapperApplicationTypes.h>
@@ -125,18 +126,36 @@ void PlanInstallFolder(const Role& role, BOOL& cancel) {
     if (FAILED(engine->SetVariableString(L"InstallFolder", root.c_str(), FALSE))) CancelInvalidLocation(cancel);
 }
 UpgradePlan upgradePlan;
+std::map<std::wstring, int> cacheAcquireRetries;
+
+bool IsTransientCacheLockError(HRESULT hr) {
+    return hr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) ||
+           hr == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION) ||
+           hr == HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
+}
 
 void RemoveOwnedStartup() {
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                       0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
-    wchar_t command[32768]{};
-    DWORD bytes = sizeof(command);
-    if (RegGetValueW(key, nullptr, L"PiuLink Host", RRF_RT_REG_SZ, nullptr, command, &bytes) == ERROR_SUCCESS) {
-        const auto quoted = L"\"" + roles[0].path + L"\"";
-        if (!_wcsicmp(command, quoted.c_str()) || !_wcsicmp(command, (quoted + L" --silent").c_str()) ||
-            !_wcsicmp(command, (quoted + L" --sign-in").c_str()))
-            RegDeleteValueW(key, L"PiuLink Host");
+    const wchar_t* valueNames[] = {L"PiuLink Host", L"PiuLinkHost", L"PiuLink"};
+    const auto hostQuoted = L"\"" + roles[0].path + L"\"";
+    const auto clientQuoted = L"\"" + roles[1].path + L"\"";
+    for (const wchar_t* valueName : valueNames) {
+        wchar_t command[32768]{};
+        DWORD bytes = sizeof(command);
+        if (RegGetValueW(key, nullptr, valueName, RRF_RT_REG_SZ, nullptr, command, &bytes) == ERROR_SUCCESS) {
+            const bool matchesHost =
+                !_wcsicmp(command, hostQuoted.c_str()) ||
+                !_wcsicmp(command, (hostQuoted + L" --silent").c_str()) ||
+                !_wcsicmp(command, (hostQuoted + L" --sign-in").c_str());
+            const bool matchesClient =
+                !_wcsicmp(command, clientQuoted.c_str()) ||
+                !_wcsicmp(command, (clientQuoted + L" --silent").c_str());
+            if (matchesHost || matchesClient) {
+                RegDeleteValueW(key, valueName);
+            }
+        }
     }
     RegCloseKey(key);
 }
@@ -253,8 +272,48 @@ void WaitForPidsToExit(const std::vector<DWORD>& pids, DWORD timeoutMs) {
     }
 }
 
+bool IsCompanionExecutable(const Role& role, const wchar_t* exeName) {
+    if (&role == &roles[1]) {
+        return _wcsicmp(exeName, L"PiuLink.Client.Rust.exe") == 0 ||
+               _wcsicmp(exeName, L"PiuLink.Client.exe") == 0 ||
+               _wcsicmp(exeName, L"PiuLink-Stream-Rust.exe") == 0 ||
+               _wcsicmp(exeName, L"piulink-direct.exe") == 0 ||
+               _wcsicmp(exeName, L"piulink.exe") == 0;
+    }
+    return _wcsicmp(exeName, L"PiuLink.Host.exe") == 0 ||
+           _wcsicmp(exeName, L"piulink-stream-host.exe") == 0 ||
+           _wcsicmp(exeName, L"piulink-web-host.exe") == 0 ||
+           _wcsicmp(exeName, L"piulink-direct.exe") == 0;
+}
+
+std::vector<DWORD> CollectRoleCompanionPids(const Role& role) {
+    std::vector<DWORD> pids;
+    const auto roleFolder = InstalledRoleFolder(role);
+    if (roleFolder.empty()) return pids;
+    const auto folderPrefix = roleFolder + L"\\";
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return pids;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (!IsCompanionExecutable(role, entry.szExeFile)) continue;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        if (!process) continue;
+        wchar_t path[32768];
+        DWORD length = ARRAYSIZE(path);
+        if (QueryFullProcessImageNameW(process, 0, path, &length) &&
+            length >= folderPrefix.size() &&
+            _wcsnicmp(path, folderPrefix.c_str(), folderPrefix.size()) == 0) {
+            pids.push_back(entry.th32ProcessID);
+        }
+        CloseHandle(process);
+    }
+    CloseHandle(snapshot);
+    return pids;
+}
+
 void CloseRunningRole(const Role& role) {
-    auto pids = CollectSessionPids(role);
+    auto pids = CollectRoleCompanionPids(role);
     if (pids.empty()) return;
 
     if (&role == &roles[0] && GetFileAttributesW(role.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -268,13 +327,13 @@ void CloseRunningRole(const Role& role) {
             CloseHandle(pi.hProcess);
         }
         WaitForPidsToExit(pids, 2500);
-        pids = CollectSessionPids(role);
+        pids = CollectRoleCompanionPids(role);
     }
 
     if (!pids.empty()) {
         EnumWindows(PostCloseMatchingWindow, reinterpret_cast<LPARAM>(&pids));
         WaitForPidsToExit(pids, 1500);
-        pids = CollectSessionPids(role);
+        pids = CollectRoleCompanionPids(role);
     }
 
     for (DWORD pid : pids) {
@@ -373,19 +432,49 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
                 }
             } catch (const std::bad_alloc&) { plan.fCancel = TRUE; }
         }
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONCACHEBEGIN) {
+        cacheAcquireRetries.clear();
+        return S_OK;
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONCACHEACQUIRECOMPLETE) {
+        const auto& acquire = *static_cast<const BA_ONCACHEACQUIRECOMPLETE_ARGS*>(args);
+        auto& result = *static_cast<BA_ONCACHEACQUIRECOMPLETE_RESULTS*>(results);
+        std::wstring key = acquire.wzPackageOrContainerId ? acquire.wzPackageOrContainerId : L"";
+        key.push_back(L'|');
+        if (acquire.wzPayloadId) key.append(acquire.wzPayloadId);
+        if (SUCCEEDED(acquire.hrStatus)) {
+            cacheAcquireRetries.erase(key);
+            return S_OK;
+        }
+        if (IsTransientCacheLockError(acquire.hrStatus)) {
+            int& attempts = cacheAcquireRetries[key];
+            if (attempts < 15) {
+                ++attempts;
+                wchar_t msg[256];
+                swprintf_s(msg, L"PiuLink suite cache retry %d/15 for %s (0x%08lx; waiting for file lock/AV scan to clear).",
+                           attempts, key.c_str(), static_cast<unsigned long>(acquire.hrStatus));
+                engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, msg);
+                Sleep(2000);
+                result.action = BOOTSTRAPPER_CACHEACQUIRECOMPLETE_ACTION_RETRY;
+                return S_OK;
+            }
+        }
+        return E_NOTIMPL;
     } else if (message == BA_FUNCTIONS_MESSAGE_ONEXECUTEPACKAGEBEGIN) {
         const auto& pkg = *static_cast<const BA_ONEXECUTEPACKAGEBEGIN_ARGS*>(args);
         if (pkg.fExecute && !wcscmp(pkg.wzPackageId, L"Host"))
             removingHost = pkg.action == BOOTSTRAPPER_ACTION_STATE_UNINSTALL;
         if (!pkg.fExecute || (pkg.action != BOOTSTRAPPER_ACTION_STATE_INSTALL &&
-            pkg.action != BOOTSTRAPPER_ACTION_STATE_REPAIR && pkg.action != BOOTSTRAPPER_ACTION_STATE_MINOR_UPGRADE))
+            pkg.action != BOOTSTRAPPER_ACTION_STATE_REPAIR &&
+            pkg.action != BOOTSTRAPPER_ACTION_STATE_MINOR_UPGRADE &&
+            pkg.action != BOOTSTRAPPER_ACTION_STATE_UNINSTALL))
             return S_OK;
         for (auto& role : roles) {
             if (wcscmp(pkg.wzPackageId, role.package) != 0) continue;
             const DWORD pid = RunningInThisSession(role);
-            role.resume = pid != 0;
-            if (pid) {
-                Log(role, L"was running", pid);
+            role.resume = (pid != 0) && (pkg.action != BOOTSTRAPPER_ACTION_STATE_UNINSTALL);
+            const auto allPids = CollectRoleCompanionPids(role);
+            if (pid || !allPids.empty()) {
+                Log(role, L"was running", pid ? pid : allPids.front());
                 CloseRunningRole(role);
                 Log(role, L"closed before upgrade", RunningInThisSession(role));
             }

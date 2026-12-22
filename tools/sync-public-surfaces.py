@@ -5,6 +5,7 @@ from datetime import date
 import json
 from pathlib import Path
 import re
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_URL = "https://github.com/ATIpiu/PiuLink-Community"
@@ -86,13 +87,16 @@ def sync_catalog(channels: dict, release_date: str) -> None:
     )
     package_specs = [
         ("win-suite", None),
+        ("win-assist", None),
         ("android-client", None),
         ("android-arm64", None),
         ("mac-arm64", None),
         ("mac-x64", None),
+        ("mac-assist", None),
         ("ios-client", None),
         ("harmony-client", None),
         ("linux-suite", None),
+        ("linux-assist", None),
     ]
     for pkg_id, portable_id in package_specs:
         text = update_package_block(
@@ -125,13 +129,16 @@ def sync_device(channels: dict) -> None:
 def sync_integrity(channels: dict) -> None:
     keys = [
         "win-suite",
+        "win-assist",
         "android-client",
         "android-arm64",
         "mac-arm64",
         "mac-x64",
+        "mac-assist",
         "ios-client",
         "harmony-client",
         "linux-suite",
+        "linux-assist",
     ]
     integrity = {}
     for key in keys:
@@ -165,7 +172,7 @@ def sync_readme(channels: dict) -> None:
         ),
         (
             r"\| macOS \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
-            f'| macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [{channels["mac-arm64"]["version"]}]({REPO_URL}/releases/tag/{channels["mac-arm64"]["tag"]}) |',
+            f'| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [{channels["mac-arm64"]["version"]}]({REPO_URL}/releases/tag/{channels["mac-arm64"]["tag"]}) |',
             "README macOS row",
         ),
         (
@@ -173,24 +180,36 @@ def sync_readme(channels: dict) -> None:
             f'| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [{channels["linux-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["linux-suite"]["tag"]}) |',
             "README Linux row",
         ),
+        (
+            r"\| HarmonyOS（鸿蒙原生） \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
+            f'| HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [{channels["harmony-client"]["version"]}]({REPO_URL}/releases/tag/{channels["harmony-client"]["tag"]}) |',
+            "README HarmonyOS row",
+        ),
     ]
     for pattern, replacement, label in table_rows:
         text = replace_once(text, pattern, replacement, label)
 
     optional_updates = [
         (
-            r"\| 鸿蒙 \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
-            f'| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [{channels["harmony-client"]["version"]}]({REPO_URL}/releases/tag/{channels["harmony-client"]["tag"]}) |',
+            r"(\| macOS \| )\d+\.\d+\.\d+",
+            rf'\g<1>{channels["mac-arm64"]["version"]}',
+            "README macOS capability version",
         ),
-        (r"(\| macOS \| )\d+\.\d+\.\d+", rf'\g<1>{channels["mac-arm64"]["version"]}'),
-        (r"(\| iOS / iPadOS \| )\d+\.\d+\.\d+", rf'\g<1>{channels["ios-client"]["version"]}'),
+        (
+            r"(\| iOS / iPadOS \| )\d+\.\d+\.\d+",
+            rf'\g<1>{channels["ios-client"]["version"]}',
+            "README iOS capability version",
+        ),
         (
             r"(\| HarmonyOS NEXT \| 原生客户端 )\d+\.\d+\.\d+",
             rf'\g<1>{channels["harmony-client"]["version"]}',
+            "README HarmonyOS NEXT capability version",
         ),
     ]
-    for pattern, replacement in optional_updates:
-        text = re.sub(pattern, replacement, text, count=1)
+    for pattern, replacement, label in optional_updates:
+        text, count = re.subn(pattern, replacement, text, count=1)
+        if count == 0:
+            print(f"warning: optional README pattern did not match: {label}", file=sys.stderr)
 
     path.write_text(text, "utf-8", newline="\n")
 

@@ -82,6 +82,15 @@ impl AppleAppController {
                 self.state.host_settings.port = p;
                 self.state.host_settings.custom_port_enabled = p != 48989;
                 self.state.host_settings.custom_port = (p != 48989).then_some(p);
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    let local_ips = crate::mac_runtime::local_rfc1918_ipv4s();
+                    self.state.host_settings.addresses = if local_ips.is_empty() {
+                        vec![format!("127.0.0.1:{p}")]
+                    } else {
+                        local_ips.iter().map(|ip| format!("{ip}:{p}")).collect()
+                    };
+                }
                 DispatchResult::ok(action, format!("已应用主机端口 {p}。"))
             }
             "host-toggle-pwd" => {
@@ -140,23 +149,35 @@ impl AppleAppController {
                     return Some(DispatchResult::err(action, msg));
                 }
                 if action == "host-approval-trust" && self.state.host_settings.has_password {
-                    let verified = payload.get("passwordVerified").and_then(Value::as_bool).unwrap_or(false);
-                    let supplied_pwd = payload.get("password").and_then(Value::as_str);
+                    let supplied_pwd = payload
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let pre_verified = payload
+                        .get("passwordVerified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     #[cfg(target_os = "macos")]
-                    if let (Some(ref rt), Some(pwd)) = (&self.mac_rt, supplied_pwd) {
-                        if let Err(err) = rt.verify_password(pwd) {
-                            self.state.form_error = Some(err.clone());
-                            return Some(DispatchResult::err(action, err));
+                    if let Some(ref rt) = self.mac_rt {
+                        if let Some(pwd) = supplied_pwd {
+                            if let Err(err) = rt.verify_password(pwd) {
+                                self.state.form_error = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        } else {
+                            let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                            res.requires_password_verification = true;
+                            self.state.form_error = Some(res.message.clone());
+                            return Some(res);
                         }
-                    } else if !verified {
+                    } else if !pre_verified && supplied_pwd.is_none() {
                         let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                         res.requires_password_verification = true;
                         self.state.form_error = Some(res.message.clone());
                         return Some(res);
                     }
                     #[cfg(not(target_os = "macos"))]
-                    if !verified {
-                        let _ = supplied_pwd;
+                    if !pre_verified && supplied_pwd.is_none() {
                         let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                         res.requires_password_verification = true;
                         self.state.form_error = Some(res.message.clone());
@@ -278,14 +299,24 @@ impl AppleAppController {
             }
             "host-paired-toggle" => {
                 let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                let mut _next_enabled = true;
-                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
-                    _next_enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(!d.enabled);
-                    d.enabled = _next_enabled;
-                }
+                let next_enabled = self
+                    .state
+                    .host_settings
+                    .authorized_devices
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| payload.get("enabled").and_then(Value::as_bool).unwrap_or(!d.enabled))
+                    .unwrap_or_else(|| payload.get("enabled").and_then(Value::as_bool).unwrap_or(true));
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.set_device_enabled(id, _next_enabled);
+                    if let Err(err) = rt.set_device_enabled(id, next_enabled) {
+                        let msg = format!("切换设备启用状态失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return Some(DispatchResult::err(action, msg));
+                    }
+                }
+                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
+                    d.enabled = next_enabled;
                 }
                 DispatchResult::ok(action, "已切换设备启用状态。")
             }
@@ -293,7 +324,11 @@ impl AppleAppController {
                 let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.unpair_device(id);
+                    if let Err(err) = rt.unpair_device(id) {
+                        let msg = format!("移除已配对设备失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return Some(DispatchResult::err(action, msg));
+                    }
                 }
                 self.state.host_settings.authorized_devices.retain(|d| d.id != id);
                 DispatchResult::ok(action, "已移除已配对设备。")
@@ -301,7 +336,11 @@ impl AppleAppController {
             "host-paired-revoke-all" => {
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.unpair_all_devices();
+                    if let Err(err) = rt.unpair_all_devices() {
+                        let msg = format!("清空已配对设备失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return Some(DispatchResult::err(action, msg));
+                    }
                 }
                 self.state.host_settings.authorized_devices.clear();
                 DispatchResult::ok(action, "已清空所有已配对设备。")
@@ -321,35 +360,26 @@ impl AppleAppController {
                     self.state.form_error = Some(msg.into());
                     return Some(DispatchResult::err(action, msg));
                 }
-                let verified = payload
-                    .get("passwordVerified")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let supplied_pwd = payload
+                let Some(pwd) = payload
                     .get("password")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty())
+                else {
+                    let mut res =
+                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                    res.requires_password_verification = true;
+                    self.state.form_error = Some(res.message.clone());
+                    return Some(res);
+                };
                 #[cfg(target_os = "macos")]
-                if let (Some(ref rt), Some(pwd)) = (&self.mac_rt, supplied_pwd) {
+                if let Some(ref rt) = self.mac_rt {
                     if let Err(err) = rt.verify_password(pwd) {
                         self.state.form_error = Some(err.clone());
                         return Some(DispatchResult::err(action, err));
                     }
-                } else if !verified {
-                    let mut res =
-                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
-                    res.requires_password_verification = true;
-                    self.state.form_error = Some(res.message.clone());
-                    return Some(res);
                 }
                 #[cfg(not(target_os = "macos"))]
-                if !verified && supplied_pwd.is_none() {
-                    let mut res =
-                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
-                    res.requires_password_verification = true;
-                    self.state.form_error = Some(res.message.clone());
-                    return Some(res);
-                }
+                let _ = pwd;
                 let clean = Self::strip_device_prefix(raw);
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {

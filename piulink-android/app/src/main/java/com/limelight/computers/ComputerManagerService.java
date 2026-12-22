@@ -133,6 +133,52 @@ public class ComputerManagerService extends Service {
         }
     }
 
+    public static void clearPairingForComputer(String uuid) {
+        if (uuid == null || uuid.isEmpty()) return;
+        ComputerManagerService service = activeService;
+        if (service == null) return;
+        service.clearPairingInternal(uuid);
+    }
+
+    private void clearPairingInternal(String uuid) {
+        ComputerDetails updated = null;
+        synchronized (pollingTuples) {
+            for (PollingTuple tuple : pollingTuples) {
+                if (uuid.equalsIgnoreCase(tuple.computer.uuid)) {
+                    synchronized (tuple.networkLock) {
+                        tuple.computer.pairState = PairingManager.PairState.NOT_PAIRED;
+                        tuple.computer.serverCert = null;
+                        updated = tuple.computer;
+                    }
+                    break;
+                }
+            }
+        }
+        DirectInviteTunnel.close(uuid);
+        clearWarmedDesktop();
+        if (getLocalDatabaseReference()) {
+            try {
+                if (updated == null) {
+                    ComputerDetails saved = dbManager.getComputerByUUID(uuid);
+                    if (saved != null) {
+                        saved.pairState = PairingManager.PairState.NOT_PAIRED;
+                        saved.serverCert = null;
+                        updated = saved;
+                    }
+                }
+                if (updated != null) {
+                    dbManager.updateComputer(updated);
+                }
+            } finally {
+                releaseLocalDatabaseReference();
+            }
+        }
+        ComputerManagerListener currentListener = listener;
+        if (updated != null && currentListener != null) {
+            currentListener.notifyComputerUpdated(updated);
+        }
+    }
+
     private void releaseBackgroundBinding() {
         lifecycleHandler.removeCallbacks(expireBackgroundPolling);
         homeInBackground = false;
@@ -253,6 +299,7 @@ public class ComputerManagerService extends Service {
                     if (oldUuid != null && !oldUuid.equalsIgnoreCase(details.uuid)) {
                         selectedRoutes.remove(oldUuid.toLowerCase(java.util.Locale.ROOT));
                         inviteRetries.remove(oldUuid);
+                        storeInvitation(oldUuid, null);
                         DirectInviteTunnel.close(oldUuid);
                         com.limelight.piulink.access.DeviceAccessFlow.forget(this, oldUuid);
                         ConnectionHistory.forget(this, oldUuid);
@@ -825,24 +872,18 @@ public class ComputerManagerService extends Service {
             ComputerManagerService.this.listener = listener;
         }
 
-        public boolean canAddNewComputer() {
-            synchronized (pollingTuples) {
-                return hasCapacityForNewHostLocked();
-            }
-        }
-
-        public int getSavedComputerCount() {
-            synchronized (pollingTuples) {
-                return pollingTuples.size();
-            }
-        }
-
         public void removeComputer(ComputerDetails computer) {
             ComputerManagerService.this.removeComputer(computer);
         }
 
         public void clearDismissedMdnsHosts() {
             clearAllMdnsDismissed();
+            DiscoveryService.DiscoveryBinder discovery = discoveryBinder;
+            if (discovery != null && pollingActive) {
+                for (MdnsComputer computer : discovery.getComputerSet()) {
+                    enqueueDiscoveredMdnsComputer(computer);
+                }
+            }
         }
 
         public void pauseHomePolling() {
@@ -899,25 +940,6 @@ public class ComputerManagerService extends Service {
             }
         }
 
-        public void persistPairedCertificate(String uuid) {
-            synchronized (pollingTuples) {
-                for (PollingTuple tuple : pollingTuples) {
-                    if (uuid.equalsIgnoreCase(tuple.computer.uuid)) {
-                        // Pairing updates the certificate on the shared ComputerDetails instance.
-                        // Persist it immediately instead of waiting for a later serverinfo poll,
-                        // which may be interrupted while Sunshine finishes the pairing exchange.
-                        if (getLocalDatabaseReference()) {
-                            try {
-                                dbManager.updateComputer(tuple.computer);
-                            } finally {
-                                releaseLocalDatabaseReference();
-                            }
-                        }
-                        return;
-                    }
-                }
-            }
-        }
     }
 
     @Override
@@ -1009,21 +1031,34 @@ public class ComputerManagerService extends Service {
         }
     }
 
+    private enum AutoDiscoveryOutcome {
+        ADDED,
+        SUPPRESSED,
+        RETRYABLE_FAILURE
+    }
+
+    private void enqueueDiscoveredMdnsComputer(MdnsComputer computer) {
+        if (computer == null) {
+            return;
+        }
+        ComputerDetails details = new ComputerDetails();
+
+        // Populate the computer template with mDNS info
+        if (computer.getLocalAddress() != null && !NetHelper.isBenchmarkOrFakeIp(computer.getLocalAddress())) {
+            details.localAddress = new ComputerDetails.AddressTuple(computer.getLocalAddress().getHostAddress(), computer.getPort());
+        }
+        if (computer.getIpv6Address() != null && !NetHelper.isBenchmarkOrFakeIp(computer.getIpv6Address())) {
+            details.ipv6Address = new ComputerDetails.AddressTuple(computer.getIpv6Address().getHostAddress(), computer.getPort());
+        }
+
+        addDiscoveredComputerWithRetry(details);
+    }
+
     private MdnsDiscoveryListener createDiscoveryListener() {
         return new MdnsDiscoveryListener() {
             @Override
             public void notifyComputerAdded(MdnsComputer computer) {
-                ComputerDetails details = new ComputerDetails();
-
-                // Populate the computer template with mDNS info
-                if (computer.getLocalAddress() != null && !NetHelper.isBenchmarkOrFakeIp(computer.getLocalAddress())) {
-                    details.localAddress = new ComputerDetails.AddressTuple(computer.getLocalAddress().getHostAddress(), computer.getPort());
-                }
-                if (computer.getIpv6Address() != null && !NetHelper.isBenchmarkOrFakeIp(computer.getIpv6Address())) {
-                    details.ipv6Address = new ComputerDetails.AddressTuple(computer.getIpv6Address().getHostAddress(), computer.getPort());
-                }
-
-                addDiscoveredComputerWithRetry(details);
+                enqueueDiscoveredMdnsComputer(computer);
             }
 
             @Override
@@ -1048,7 +1083,8 @@ public class ComputerManagerService extends Service {
                 // The interface may already be ready. Only delay after a failed first attempt.
                 for (int attempt = 1; attempt <= MDNS_MAX_POLL_ATTEMPTS && pollingActive; attempt++) {
                     ComputerDetails attemptDetails = new ComputerDetails(discoveredDetails);
-                    if (addComputerBlocking(attemptDetails, false, true)) {
+                    AutoDiscoveryOutcome outcome = addComputerBlockingInternal(attemptDetails, false, true);
+                    if (outcome == AutoDiscoveryOutcome.ADDED || outcome == AutoDiscoveryOutcome.SUPPRESSED) {
                         return;
                     }
 
@@ -1124,6 +1160,10 @@ public class ComputerManagerService extends Service {
     }
 
     private boolean addComputerBlocking(ComputerDetails fakeDetails, boolean alreadyDiscovered, boolean fromAutoDiscovery) throws InterruptedException {
+        return addComputerBlockingInternal(fakeDetails, alreadyDiscovered, fromAutoDiscovery) == AutoDiscoveryOutcome.ADDED;
+    }
+
+    private AutoDiscoveryOutcome addComputerBlockingInternal(ComputerDetails fakeDetails, boolean alreadyDiscovered, boolean fromAutoDiscovery) throws InterruptedException {
         boolean reservedNewHost = false;
         try {
             // We cannot use runPoll() here because it will attempt to persist the state of the
@@ -1132,8 +1172,9 @@ public class ComputerManagerService extends Service {
                 if (fakeDetails.uuid != null) {
                     String normalizedUuid = fakeDetails.uuid.toLowerCase(java.util.Locale.ROOT);
                     if (fromAutoDiscovery) {
-                        if (removedComputerUuids.contains(normalizedUuid)) {
-                            return false;
+                        if (removedComputerUuids.contains(normalizedUuid) || isMdnsDismissed(fakeDetails.uuid)) {
+                            LimeLog.info("Auto-discovered PC " + fakeDetails.uuid + " was previously removed/dismissed; skipping until refresh or manual add");
+                            return AutoDiscoveryOutcome.SUPPRESSED;
                         }
                     } else {
                         clearMdnsDismissed(fakeDetails.uuid);
@@ -1148,7 +1189,7 @@ public class ComputerManagerService extends Service {
                     for (PollingTuple tuple : pollingTuples) {
                         if (tuple.computer.uuid.equalsIgnoreCase(fakeDetails.uuid)) {
                             if (fakeDetails.serverCert != null && tuple.computer.serverCert != null &&
-                                    !fakeDetails.serverCert.equals(tuple.computer.serverCert)) return false;
+                                    !fakeDetails.serverCert.equals(tuple.computer.serverCert)) return AutoDiscoveryOutcome.SUPPRESSED;
                             if (fakeDetails.serverCert == null) fakeDetails.serverCert = tuple.computer.serverCert;
                             existingHost = true;
                             break;
@@ -1166,11 +1207,12 @@ public class ComputerManagerService extends Service {
                     if (!existingHost) {
                         if (fromAutoDiscovery && (isMdnsDismissed(fakeDetails.uuid) ||
                                 (fakeDetails.uuid != null && removedComputerUuids.contains(fakeDetails.uuid.toLowerCase(java.util.Locale.ROOT))))) {
-                            return false;
+                            LimeLog.info("Auto-discovered PC " + fakeDetails.uuid + " was previously removed/dismissed; skipping until refresh or manual add");
+                            return AutoDiscoveryOutcome.SUPPRESSED;
                         }
                         if (!hasCapacityForNewHostLocked()) {
                             LimeLog.info("Free tier host limit reached; ignoring new PC " + fakeDetails.uuid);
-                            return false;
+                            return AutoDiscoveryOutcome.SUPPRESSED;
                         }
                         pendingHostUuids.add(fakeDetails.uuid);
                         reservedNewHost = true;
@@ -1182,20 +1224,30 @@ public class ComputerManagerService extends Service {
                 ComputerDetails.AddressTuple exactAddress = fakeDetails.manualAddress != null
                         ? fakeDetails.manualAddress
                         : fakeDetails.activeAddress;
-                if (!runPoll(fakeDetails, true, 0, alreadyDiscovered ? exactAddress : null)) return false;
+                if (!runPoll(fakeDetails, true, 0, alreadyDiscovered ? exactAddress : null)) return AutoDiscoveryOutcome.RETRYABLE_FAILURE;
             }
 
             // If the machine is reachable, it was successful
             if (fakeDetails.state == ComputerDetails.State.ONLINE) {
-                LimeLog.info("New PC ("+fakeDetails.name+") is UUID "+fakeDetails.uuid);
+                synchronized (pollingTuples) {
+                    if (fromAutoDiscovery && fakeDetails.uuid != null) {
+                        String normalizedUuid = fakeDetails.uuid.toLowerCase(java.util.Locale.ROOT);
+                        if (removedComputerUuids.contains(normalizedUuid) || isMdnsDismissed(fakeDetails.uuid)) {
+                            LimeLog.info("Auto-discovered PC " + fakeDetails.uuid + " was removed during poll; skipping add");
+                            return AutoDiscoveryOutcome.SUPPRESSED;
+                        }
+                    }
 
-                // Add before releasing the capacity reservation so a concurrent discovery cannot
-                // pass the Free-tier capacity check in between persistence and tuple creation.
-                addTuple(fakeDetails, true);
+                    LimeLog.info("New PC ("+fakeDetails.name+") is UUID "+fakeDetails.uuid);
+
+                    // Add before releasing the capacity reservation so a concurrent discovery cannot
+                    // pass the Free-tier capacity check in between persistence and tuple creation.
+                    addTuple(fakeDetails, true);
+                }
                 rememberRoutes(fakeDetails);
-                return true;
+                return AutoDiscoveryOutcome.ADDED;
             }
-            return false;
+            return AutoDiscoveryOutcome.RETRYABLE_FAILURE;
         } finally {
             if (reservedNewHost) {
                 synchronized (pollingTuples) {
@@ -1247,6 +1299,7 @@ public class ComputerManagerService extends Service {
         synchronized (dismissedMdnsLock) {
             getSharedPreferences(PREFS_DISMISSED_MDNS, MODE_PRIVATE).edit().remove(KEY_DISMISSED_MDNS_UUIDS).apply();
         }
+        removedComputerUuids.clear();
     }
 
     private boolean isMdnsDismissed(String uuid) {
@@ -1266,19 +1319,21 @@ public class ComputerManagerService extends Service {
         String normalizedUuid = computer.uuid.toLowerCase(java.util.Locale.ROOT);
         removedComputerUuids.add(normalizedUuid);
         markMdnsDismissed(computer.uuid);
-        if (!getLocalDatabaseReference()) {
-            return;
-        }
-
-        // Remove it from the database
-        synchronized (computerDbLock) {
-            dbManager.deleteComputer(computer);
+        if (getLocalDatabaseReference()) {
+            try {
+                // Remove it from the database
+                synchronized (computerDbLock) {
+                    dbManager.deleteComputer(computer);
+                }
+            } finally {
+                releaseLocalDatabaseReference();
+            }
         }
         storeInvitation(computer.uuid, null);
         com.limelight.piulink.access.DeviceAccessFlow.forget(this, computer.uuid);
         ConnectionHistory.forget(this, computer.uuid);
         inviteRetries.remove(computer.uuid);
-        selectedRoutes.remove(computer.uuid.toLowerCase(java.util.Locale.ROOT));
+        selectedRoutes.remove(normalizedUuid);
         DirectInviteTunnel.close(computer.uuid);
         clearWarmedDesktop();
 
@@ -1296,8 +1351,6 @@ public class ComputerManagerService extends Service {
                 }
             }
         }
-
-        releaseLocalDatabaseReference();
     }
 
     private boolean getLocalDatabaseReference() {
@@ -1861,18 +1914,6 @@ public class ComputerManagerService extends Service {
             }
 
             return thread == Thread.currentThread() && !Thread.currentThread().isInterrupted();
-        }
-
-        private PollingTuple getPollingTuple(ComputerDetails details) {
-            synchronized (pollingTuples) {
-                for (PollingTuple tuple : pollingTuples) {
-                    if (details.uuid.equalsIgnoreCase(tuple.computer.uuid)) {
-                        return tuple;
-                    }
-                }
-            }
-
-            return null;
         }
 
         public synchronized void start() {

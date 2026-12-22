@@ -1,14 +1,17 @@
 use super::manager::{validate_local_inbox_path, validate_no_reparse_components, FileTransferManager};
-use super::{TRANSFER_MAGIC_DIR, TRANSFER_MAGIC_FILE};
+use super::{TRANSFER_ARCHIVE_MAGIC_DIR, TRANSFER_MAGIC_DIR, TRANSFER_MAGIC_FILE};
 use crate::access_authority::DeviceAccessAuthority;
 use crate::tls_identity::{compute_cert_sha256_upper, HostTlsIdentity};
 use anyhow::{bail, Result};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -20,6 +23,27 @@ pub struct FileTransferTlsServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+const MAX_ACTIVE_TRANSFER_CONNECTIONS: usize = 16;
+
+struct TransferConnectionSlotGuard(Arc<AtomicUsize>);
+
+impl TransferConnectionSlotGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_ACTIVE_TRANSFER_CONNECTIONS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self(active.clone()))
+    }
+}
+
+impl Drop for TransferConnectionSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl FileTransferTlsServer {
@@ -35,17 +59,29 @@ impl FileTransferTlsServer {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let active_connections = Arc::new(AtomicUsize::new(0));
 
         let thread = thread::spawn(move || {
+            let mut accept_backoff = Duration::from_millis(50);
+            let mut accept_error_streak: u32 = 0;
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        accept_backoff = Duration::from_millis(50);
+                        accept_error_streak = 0;
+                        let Some(slot_guard) =
+                            TransferConnectionSlotGuard::try_acquire(&active_connections)
+                        else {
+                            drop(stream);
+                            continue;
+                        };
                         let mgr = manager.clone();
                         let auth = authority.clone();
                         let cfg = tls_config.clone();
                         let _ = thread::Builder::new()
                             .name("ft-tls-conn".to_string())
                             .spawn(move || {
+                                let _slot = slot_guard;
                                 let _ = handle_tls_transfer(stream, &mgr, &auth, cfg);
                             });
                     }
@@ -53,9 +89,20 @@ impl FileTransferTlsServer {
                         thread::sleep(Duration::from_millis(25));
                     }
                     Err(e) if is_transient_accept_error(&e) => {
-                        thread::sleep(Duration::from_millis(50));
+                        accept_error_streak = accept_error_streak.saturating_add(1);
+                        if accept_error_streak == 1 || accept_error_streak % 20 == 0 {
+                            eprintln!(
+                                "[piulink-host] file transfer accept error (streak={accept_error_streak}, backoff={}ms): {e}",
+                                accept_backoff.as_millis()
+                            );
+                        }
+                        thread::sleep(accept_backoff);
+                        accept_backoff = (accept_backoff * 2).min(Duration::from_secs(1));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        eprintln!("[piulink-host] file transfer listener fatal accept error: {e}");
+                        break;
+                    }
                 }
             }
         });
@@ -115,13 +162,22 @@ impl Drop for FileTransferTlsServer {
     }
 }
 
+fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
 fn sanitize_transfer_filename(raw: &str) -> String {
     let base = Path::new(raw)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("received-file")
         .trim();
-    let cleaned: String = base
+    let mut cleaned: String = base
         .chars()
         .map(|c| {
             if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
@@ -132,18 +188,104 @@ fn sanitize_transfer_filename(raw: &str) -> String {
             }
         })
         .collect();
+    cleaned = cleaned.trim_end_matches([' ', '.']).to_string();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "received-file".to_string()
-    } else {
-        cleaned
+        return "received-file".to_string();
     }
+    if is_reserved_windows_name(&cleaned) {
+        cleaned.insert(0, '_');
+    }
+    // Truncate to at most 180 UTF-16 code units, preserving extension when possible.
+    if cleaned.encode_utf16().count() > 180 {
+        let ext = Path::new(&cleaned)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let ext_units = ext.encode_utf16().count();
+        let budget = 180usize.saturating_sub(ext_units);
+        let stem = Path::new(&cleaned)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let mut truncated = String::new();
+        let mut used = 0usize;
+        for ch in stem.chars() {
+            let u = ch.len_utf16();
+            if used + u > budget {
+                break;
+            }
+            truncated.push(ch);
+            used += u;
+        }
+        cleaned = format!("{truncated}{ext}");
+    }
+    cleaned
+}
+
+const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+#[cfg(windows)]
+fn move_unique(old: &Path, new: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let old = wide(old);
+    let new = wide(new);
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(80 | 183)) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, error));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_unique(old: &Path, new: &Path) -> io::Result<()> {
+    fs::hard_link(old, new)?;
+    fs::remove_file(old)
+}
+
+fn files_have_same_content(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return false;
+    }
+    fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+        let mut f = fs::File::open(path).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Some(hasher.finalize().into())
+    }
+    matches!((file_sha256(a), file_sha256(b)), (Some(ha), Some(hb)) if ha == hb)
 }
 
 fn commit_unique_file(temp_path: &Path, inbox_dir: &Path, file_name: &str) -> Result<PathBuf> {
     let candidate = inbox_dir.join(file_name);
-    if !candidate.exists() {
-        fs::rename(temp_path, &candidate)?;
-        return Ok(candidate);
+    match move_unique(temp_path, &candidate) {
+        Ok(()) => return Ok(candidate),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if files_have_same_content(temp_path, &candidate) {
+                let _ = fs::remove_file(temp_path);
+                return Ok(candidate);
+            }
+        }
+        Err(err) => return Err(err.into()),
     }
     let stem = Path::new(file_name)
         .file_stem()
@@ -153,16 +295,17 @@ fn commit_unique_file(temp_path: &Path, inbox_dir: &Path, file_name: &str) -> Re
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    for idx in 1..=9999u32 {
+    for idx in 2..=10_000u32 {
         let name = if ext.is_empty() {
             format!("{stem} ({idx})")
         } else {
             format!("{stem} ({idx}).{ext}")
         };
         let next = inbox_dir.join(name);
-        if !next.exists() {
-            fs::rename(temp_path, &next)?;
-            return Ok(next);
+        match move_unique(temp_path, &next) {
+            Ok(()) => return Ok(next),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
     }
     bail!("Exhausted unique filename attempts in inbox.");
@@ -188,15 +331,26 @@ fn handle_tls_transfer(
         return Ok(());
     };
     let peer_fp = compute_cert_sha256_upper(peer_cert);
-    let is_paired = {
+    let (is_trusted_in_authority, is_known_in_authority) = {
         let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
         guard.reload_from_disk();
-        guard
+        let dev = guard
             .devices()
             .iter()
-            .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&peer_fp))
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(&peer_fp));
+        (dev.is_some_and(|d| d.trusted), dev.is_some())
     };
-    if !is_paired {
+    let cfg = manager.load_or_create()?;
+    // A peer removed from DeviceAccessAuthority must not retain file-transfer access
+    // solely through a stale entry in file-transfer.json.
+    let is_paired_in_transfer_mgr = is_known_in_authority
+        && cfg.peers.iter().any(|p| {
+            !p.certificate_fingerprint.is_empty()
+                && p.certificate_fingerprint.eq_ignore_ascii_case(&peer_fp)
+                && !p.token.is_empty()
+                && p.token.as_bytes().ct_eq(cfg.token.as_bytes()).unwrap_u8() == 1
+        });
+    if !is_trusted_in_authority && !is_paired_in_transfer_mgr {
         let _ = tls.write_all(&[0u8]);
         return Ok(());
     }
@@ -213,8 +367,16 @@ fn handle_tls_transfer(
     let name_len = u16::from_be_bytes([header[12], header[13]]) as usize;
     let size = i64::from_be_bytes(header[14..22].try_into()?);
 
-    let cfg = manager.load_or_create()?;
-    let max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
+    let cfg_max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
+    let max_bytes = if is_dir {
+        if cfg_max_bytes == 0 {
+            MAX_DIRECTORY_BYTES
+        } else {
+            cfg_max_bytes.min(MAX_DIRECTORY_BYTES)
+        }
+    } else {
+        cfg_max_bytes
+    };
     if !(8..=128).contains(&device_len)
         || !(32..=128).contains(&token_len)
         || !(1..=512).contains(&name_len)
@@ -311,57 +473,108 @@ fn validate_safe_rel_subpath(raw: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
+fn create_unique_dir(inbox_dir: &Path, dir_name: &str) -> Result<PathBuf> {
+    let first = inbox_dir.join(dir_name);
+    match fs::create_dir(&first) {
+        Ok(()) => return Ok(first),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err.into()),
+    }
+    for idx in 2..=10_000u32 {
+        let candidate = inbox_dir.join(format!("{dir_name} ({idx})"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!("Exhausted unique directory attempts in inbox.");
+}
+
 fn unpack_directory_stream(temp_path: &Path, inbox_dir: &Path, dir_name: &str) -> Result<PathBuf> {
     let mut f = File::open(temp_path)?;
-    let mut count_buf = [0u8; 4];
-    f.read_exact(&mut count_buf)?;
-    let count = u32::from_be_bytes(count_buf);
-    if count > 10_000 {
-        bail!("Directory transfer exceeds maximum file count.");
+    let archive_len = f.metadata()?.len();
+    if archive_len < (TRANSFER_ARCHIVE_MAGIC_DIR.len() as u64) + 1 {
+        bail!("Directory archive is truncated.");
+    }
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic != TRANSFER_ARCHIVE_MAGIC_DIR {
+        bail!("Invalid directory archive magic (expected PIUTREE1).");
     }
 
-    let mut target_root = inbox_dir.join(dir_name);
-    if target_root.exists() {
-        for idx in 1..=9999u32 {
-            let candidate = inbox_dir.join(format!("{dir_name} ({idx})"));
-            if !candidate.exists() {
-                target_root = candidate;
-                break;
+    let target_root = create_unique_dir(inbox_dir, dir_name)?;
+    let unpack_res: Result<()> = (|| {
+        use std::collections::HashSet;
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut entries = 0usize;
+        let mut unpacked_bytes = (TRANSFER_ARCHIVE_MAGIC_DIR.len() as u64) + 1;
+        let mut tag_buf = [0u8; 1];
+        loop {
+            f.read_exact(&mut tag_buf)?;
+            match tag_buf[0] {
+                0 => {
+                    let mut extra = [0u8; 1];
+                    if f.read(&mut extra)? != 0 {
+                        bail!("Unexpected trailing bytes after PIUTREE1 end tag.");
+                    }
+                    break;
+                }
+                1 | 2 => {
+                    entries += 1;
+                    if entries > 65_536 {
+                        bail!("Directory transfer exceeds maximum entry count.");
+                    }
+                    let mut len_buf = [0u8; 2];
+                    f.read_exact(&mut len_buf)?;
+                    let path_len = u16::from_be_bytes(len_buf) as usize;
+                    if path_len == 0 || path_len > 4096 {
+                        bail!("Invalid entry path length in directory transfer.");
+                    }
+                    let mut path_bytes = vec![0u8; path_len];
+                    f.read_exact(&mut path_bytes)?;
+                    let rel_str = std::str::from_utf8(&path_bytes)?;
+                    let rel = validate_safe_rel_subpath(rel_str)?;
+                    let key = rel.to_string_lossy().to_ascii_lowercase();
+                    if !seen_paths.insert(key) {
+                        bail!("Duplicate entry path in directory transfer.");
+                    }
+                    let dest = target_root.join(&rel);
+                    if tag_buf[0] == 1 {
+                        fs::create_dir_all(&dest)?;
+                        validate_no_reparse_components(&dest)?;
+                    } else {
+                        let mut size_buf = [0u8; 8];
+                        f.read_exact(&mut size_buf)?;
+                        let mut remaining = u64::from_be_bytes(size_buf);
+                        unpacked_bytes = unpacked_bytes.saturating_add(remaining);
+                        if unpacked_bytes > archive_len {
+                            bail!("Directory archive entry size exceeds archive length.");
+                        }
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                            validate_no_reparse_components(parent)?;
+                        }
+                        let mut out = OpenOptions::new().write(true).create_new(true).open(&dest)?;
+                        let mut buf = [0u8; 65536];
+                        while remaining > 0 {
+                            let chunk = (remaining as usize).min(buf.len());
+                            f.read_exact(&mut buf[..chunk])?;
+                            out.write_all(&buf[..chunk])?;
+                            remaining -= chunk as u64;
+                        }
+                        out.flush()?;
+                    }
+                }
+                _ => bail!("Invalid record tag in PIUTREE1 directory archive."),
             }
         }
-    }
-    fs::create_dir_all(&target_root)?;
+        Ok(())
+    })();
 
-    for _ in 0..count {
-        let mut len_buf = [0u8; 2];
-        f.read_exact(&mut len_buf)?;
-        let path_len = u16::from_be_bytes(len_buf) as usize;
-        if path_len == 0 || path_len > 512 {
-            bail!("Invalid entry path length in directory transfer.");
-        }
-        let mut path_bytes = vec![0u8; path_len];
-        f.read_exact(&mut path_bytes)?;
-        let rel_str = std::str::from_utf8(&path_bytes)?;
-        let rel = validate_safe_rel_subpath(rel_str)?;
-
-        let mut size_buf = [0u8; 8];
-        f.read_exact(&mut size_buf)?;
-        let mut remaining = u64::from_be_bytes(size_buf);
-
-        let dest = target_root.join(&rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-            validate_no_reparse_components(parent)?;
-        }
-        let mut out = OpenOptions::new().write(true).create_new(true).open(&dest)?;
-        let mut buf = [0u8; 65536];
-        while remaining > 0 {
-            let chunk = (remaining as usize).min(buf.len());
-            f.read_exact(&mut buf[..chunk])?;
-            out.write_all(&buf[..chunk])?;
-            remaining -= chunk as u64;
-        }
-        out.flush()?;
+    if let Err(err) = unpack_res {
+        let _ = fs::remove_dir_all(&target_root);
+        return Err(err);
     }
     Ok(target_root)
 }

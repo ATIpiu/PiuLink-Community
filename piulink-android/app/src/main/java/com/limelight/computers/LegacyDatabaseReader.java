@@ -30,26 +30,42 @@ public class LegacyDatabaseReader {
         // too. To disambiguate, we'll need to prefix them with a string
         // greater than the allowable IP address length.
         try {
-            details.localAddress = new ComputerDetails.AddressTuple(InetAddress.getByAddress(c.getBlob(2)).getHostAddress(), NvHTTP.DEFAULT_HTTP_PORT);
-            LimeLog.warning("DB: Legacy local address for " + details.name);
+            byte[] localBlob = c.getBlob(2);
+            if (localBlob != null) {
+                details.localAddress = new ComputerDetails.AddressTuple(InetAddress.getByAddress(localBlob).getHostAddress(), NvHTTP.DEFAULT_HTTP_PORT);
+                LimeLog.warning("DB: Legacy local address for " + details.name);
+            } else {
+                String stringData = c.getString(2);
+                if (stringData != null && stringData.startsWith(ADDRESS_PREFIX)) {
+                    details.localAddress = new ComputerDetails.AddressTuple(stringData.substring(ADDRESS_PREFIX.length()), NvHTTP.DEFAULT_HTTP_PORT);
+                }
+            }
         } catch (UnknownHostException e) {
             // This is probably a hostname/address with the prefix string
             String stringData = c.getString(2);
             if (stringData != null && stringData.startsWith(ADDRESS_PREFIX)) {
-                details.localAddress = new ComputerDetails.AddressTuple(c.getString(2).substring(ADDRESS_PREFIX.length()), NvHTTP.DEFAULT_HTTP_PORT);
+                details.localAddress = new ComputerDetails.AddressTuple(stringData.substring(ADDRESS_PREFIX.length()), NvHTTP.DEFAULT_HTTP_PORT);
             } else {
                 LimeLog.severe("DB: Corrupted local address for " + details.name);
             }
         }
 
         try {
-            details.remoteAddress = new ComputerDetails.AddressTuple(InetAddress.getByAddress(c.getBlob(3)).getHostAddress(), NvHTTP.DEFAULT_HTTP_PORT);
-            LimeLog.warning("DB: Legacy remote address for " + details.name);
+            byte[] remoteBlob = c.getBlob(3);
+            if (remoteBlob != null) {
+                details.remoteAddress = new ComputerDetails.AddressTuple(InetAddress.getByAddress(remoteBlob).getHostAddress(), NvHTTP.DEFAULT_HTTP_PORT);
+                LimeLog.warning("DB: Legacy remote address for " + details.name);
+            } else {
+                String stringData = c.getString(3);
+                if (stringData != null && stringData.startsWith(ADDRESS_PREFIX)) {
+                    details.remoteAddress = new ComputerDetails.AddressTuple(stringData.substring(ADDRESS_PREFIX.length()), NvHTTP.DEFAULT_HTTP_PORT);
+                }
+            }
         } catch (UnknownHostException e) {
             // This is probably a hostname/address with the prefix string
             String stringData = c.getString(3);
             if (stringData != null && stringData.startsWith(ADDRESS_PREFIX)) {
-                details.remoteAddress = new ComputerDetails.AddressTuple(c.getString(3).substring(ADDRESS_PREFIX.length()), NvHTTP.DEFAULT_HTTP_PORT);
+                details.remoteAddress = new ComputerDetails.AddressTuple(stringData.substring(ADDRESS_PREFIX.length()), NvHTTP.DEFAULT_HTTP_PORT);
             } else {
                 LimeLog.severe("DB: Corrupted remote address for " + details.name);
             }
@@ -71,10 +87,16 @@ public class LegacyDatabaseReader {
         try (final Cursor c = db.rawQuery("SELECT * FROM " + COMPUTER_TABLE_NAME, null)) {
             LinkedList<ComputerDetails> computerList = new LinkedList<>();
             while (c.moveToNext()) {
-                ComputerDetails details = getComputerFromCursor(c);
+                ComputerDetails details;
+                try {
+                    details = getComputerFromCursor(c);
+                } catch (RuntimeException e) {
+                    LimeLog.warning("DB: Skipping malformed legacy host row: " + e.getClass().getSimpleName());
+                    continue;
+                }
 
                 // If a critical field is corrupt or missing, skip the database entry
-                if (details.uuid == null) {
+                if (details == null || details.uuid == null || details.uuid.trim().isEmpty()) {
                     continue;
                 }
 

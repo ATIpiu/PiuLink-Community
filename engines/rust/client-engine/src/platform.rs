@@ -12,6 +12,13 @@ pub trait VideoSink {
         receive_time_ms: i64,
         enqueue_time_ms: i64,
     ) -> i32;
+
+    /// Returns the cumulative count of decoded output frames produced by this sink,
+    /// distinct from input decode units merely accepted by `submit_decode_unit`.
+    /// Returns `None` if this sink cannot observe decoded output progress directly.
+    fn decoded_frame_count(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub trait AudioSink {

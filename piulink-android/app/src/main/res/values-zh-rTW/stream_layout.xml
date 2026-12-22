@@ -6,6 +6,7 @@
     <string name="layout_hide_bar">展開鍵盤時收起快速鍵列</string>
     <string name="layout_function_row">顯示功能鍵列（F1–F12）</string>
     <string name="layout_lock_mods">鎖定組合鍵，再點一次取消</string>
+    <string name="stream_right_dock_visible">顯示右側懸浮按鈕（含螢幕鍵盤）</string>
     <string name="layout_reverse_dock">將螢幕按鈕排在鍵盤上方</string>
     <string name="layout_total_height">含間距總高度約 %1$d dp</string>
     <string name="layout_default">預設值</string>

@@ -8,6 +8,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.utils.TouchDialog;
 import java.io.IOException;
@@ -15,20 +16,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import okio.ByteString;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
-import okhttp3.Call;
-import okhttp3.Callback;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
-import okhttp3.ResponseBody;
+import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -36,11 +30,8 @@ import org.json.JSONObject;
 public final class Announcements extends LinearLayout {
     private static final int BYTE_LIMIT = 16_384;
     private static final String DISMISSED = "dismissed_items";
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
-            .followRedirects(false).followSslRedirects(false).callTimeout(5, TimeUnit.SECONDS).build();
-    private static final Request FEED = new Request.Builder()
-            .url("https://atipiu.github.io/PiuLink-Community/announcements.json")
-            .header("Cache-Control", "no-cache").build();
+    private static final String FEED_URL = "https://atipiu.github.io/PiuLink-Community/announcements.json";
+    private static final java.util.concurrent.ExecutorService BG = Executors.newSingleThreadExecutor();
     private final SharedPreferences preferences;
     private long lastAttempt = -60_000;
 
@@ -63,17 +54,34 @@ public final class Announcements extends LinearLayout {
         if (!isAttachedToWindow() || now - lastAttempt < 60_000) return;
         lastAttempt = now;
         final Locale locale = currentLocale();
-        HTTP.newCall(FEED).enqueue(new Callback() {
-            @Override public void onFailure(Call call, IOException error) { }
-
-            @Override public void onResponse(Call call, Response response) {
-                try (Response closed = response) {
-                    ResponseBody body = closed.body();
-                    if (!closed.isSuccessful() || body == null || body.source().request(BYTE_LIMIT + 1)) return;
-                    List<Item> items = readItems(new JSONObject(body.source().readUtf8()), locale);
-                    if (items != null) post(() -> { if (isAttachedToWindow()) showItems(items); });
-                } catch (IOException | JSONException ignored) {
+        BG.execute(() -> {
+            try {
+                JSONObject rpc = new JSONObject();
+                rpc.put("url", FEED_URL);
+                rpc.put("method", "GET");
+                rpc.put("timeoutMs", 5000);
+                rpc.put("followRedirects", false);
+                String raw = PiuLinkRustBridge.invoke("publicHttpsRequest", rpc.toString());
+                JSONObject resp = new JSONObject(raw);
+                if (!resp.optBoolean("ok", false)) {
+                    LimeLog.warning("Announcements Rust refresh failed: " + resp.optString("error"));
+                    return;
                 }
+                JSONObject data = resp.optJSONObject("data");
+                int code = data != null ? data.optInt("status", 0) : 0;
+                String body = data != null ? data.optString("body", "") : "";
+                if (code < 200 || code >= 300) {
+                    LimeLog.warning("Announcements refresh returned HTTP " + code);
+                    return;
+                }
+                if (body.isEmpty() || body.length() > BYTE_LIMIT) {
+                    LimeLog.warning("Announcements response empty or exceeded size limit");
+                    return;
+                }
+                List<Item> items = readItems(new JSONObject(body), locale);
+                if (items != null) post(() -> { if (isAttachedToWindow()) showItems(items); });
+            } catch (Exception error) {
+                LimeLog.warning("Announcements parse/read failed: " + error.getMessage());
             }
         });
     }
@@ -209,7 +217,7 @@ public final class Announcements extends LinearLayout {
                 // The feed has no item IDs. An edited announcement should be visible again.
                 String content = title.length() + ":" + title + body;
                 byte[] digest = MessageDigest.getInstance("SHA-256").digest(content.getBytes(StandardCharsets.UTF_8));
-                key = ByteString.of(digest).base64();
+                key = java.util.Base64.getEncoder().encodeToString(digest);
             } catch (NoSuchAlgorithmException unavailable) {
                 throw new AssertionError(unavailable);
             }

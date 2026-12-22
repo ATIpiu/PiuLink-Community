@@ -61,11 +61,14 @@ impl State {
         if !repeated {
             match code {
                 b'M' => self.toggle_mouse_mode(window),
-                b'X' => self.toggle_fullscreen(window),
+                b'X' => {
+                    self.toggle_fullscreen(window);
+                    super::state::save_display_mode_preference(self.windowed.get().is_some());
+                }
                 b'P' => self.toggle_compact(window),
                 b'W' => self.toggle_view_only(window),
                 b'S' => {
-                    self.controls.stats.fetch_xor(true, Ordering::Relaxed);
+                    self.controls.cycle_hud_mode();
                 }
                 b'C' if self.absolute.get() => self.toggle_cursor(),
                 b'L' if self.compact.get().is_none() => {
@@ -229,7 +232,7 @@ impl State {
     }
 
     pub(super) unsafe fn move_mouse(&self, window: HWND, (x, y): (i32, i32)) {
-        if self.absolute.get() {
+        if self.absolute.get() && !self.relative_mouse.active() {
             if let Some(ratio) = self.video_bounds(window) {
                 if x >= ratio.left && x < ratio.right && y >= ratio.top && y < ratio.bottom {
                     self.enqueue(Input::Position {

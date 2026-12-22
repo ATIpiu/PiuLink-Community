@@ -48,7 +48,7 @@ fn print_port_table(config: &HostConfig) {
     println!(
         "Base HTTP port: {} (config: {})",
         ports.http,
-        config.sunshine_conf_path().display()
+        config.host_conf_path().display()
     );
     println!("  TCP {:<5}  HTTPS pairing & control", ports.https);
     println!("  TCP {:<5}  HTTP discovery (/serverinfo)", ports.http);
@@ -208,16 +208,24 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
                 let mut req = WireRequest::simple("hostAction");
                 req.action_name = Some("repairDesktop".to_string());
                 if let Ok(reply) = LocalAccessClient::send(&pipe_name, &req, 1500) {
-                    if reply.error.is_none() {
-                        println!("Desktop recovery complete (via running Host).");
-                        return Ok(0);
+                    if let Some(err) = reply.error {
+                        eprintln!("{err}");
+                        return Ok(1);
                     }
+                    let msg = reply
+                        .action_message
+                        .unwrap_or_else(|| "Desktop recovery complete (via running Host).".to_string());
+                    println!("{msg}");
+                    return Ok(0);
                 }
             }
             let config = make_config();
             let report = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"))
                 .repair_desktop()?;
             println!("{}", report.message);
+            if !report.succeeded {
+                return Ok(1);
+            }
             Ok(0)
         }
         "probe" => {

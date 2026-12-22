@@ -93,10 +93,17 @@ impl MouseButtons {
         mut emit: impl FnMut(u8, bool) -> Result<(), E>,
     ) -> Result<(), E> {
         self.cancel_pending();
-        while let Some(&code) = self.held.first() {
-            self.send(code, true, &mut emit)?;
+        let buttons = self.held.iter().copied().collect::<Vec<_>>();
+        let mut first_err: Option<E> = None;
+        for code in buttons {
+            if let Err(err) = self.send(code, true, &mut emit) {
+                first_err.get_or_insert(err);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn finish_left_release<E>(

@@ -46,12 +46,29 @@ function Deploy-VpsDelta([string]$DistDir, [string]$HostName, [string]$Slug) {
         throw 'Refusing VPS deployment: dist/index.html does not use /piulink/assets/.'
     }
     $includeItems = @('index.html', 'assets')
-    if (Test-Path -LiteralPath (Join-Path $DistDir 'help') -PathType Container) {
+    $hasHelp = Test-Path -LiteralPath (Join-Path $DistDir 'help') -PathType Container
+    $hasSitemap = Test-Path -LiteralPath (Join-Path $DistDir 'sitemap.xml') -PathType Leaf
+    $hasAnnouncements = Test-Path -LiteralPath (Join-Path $DistDir 'announcements.json') -PathType Leaf
+    if ($hasHelp) {
         $includeItems += 'help'
     }
-    if (Test-Path -LiteralPath (Join-Path $DistDir 'sitemap.xml') -PathType Leaf) {
+    if ($hasSitemap) {
         $includeItems += 'sitemap.xml'
     }
+    if ($hasAnnouncements) {
+        $includeItems += 'announcements.json'
+    }
+    $removeTargets = @('"$rel/piulink/assets"', '"$rel/piulink/index.html"')
+    if ($hasHelp) {
+        $removeTargets += '"$rel/piulink/help"'
+    }
+    if ($hasSitemap) {
+        $removeTargets += '"$rel/piulink/sitemap.xml"'
+    }
+    if ($hasAnnouncements) {
+        $removeTargets += '"$rel/piulink/announcements.json"'
+    }
+    $removeCmd = "rm -rf $($removeTargets -join ' ')"
     $deltaTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-delta-$Slug.tgz"
     $remoteTgz = "/tmp/piulink-delta-$Slug.tgz"
     & tar -C $DistDir -czf $deltaTgz @includeItems
@@ -65,14 +82,21 @@ suffix=`$(cut -d- -f1 /proc/sys/kernel/random/uuid)
 rel="/var/www/atipiu-blog/releases/piulink-$Slug-`$suffix"
 mkdir -p "`$rel"
 cp -al /var/www/atipiu-blog/current/. "`$rel/"
-rm -rf "`$rel/piulink/assets" "`$rel/piulink/index.html"
+$removeCmd
 tar -xzf "$remoteTgz" -C "`$rel/piulink"
 chmod -R a+rX "`$rel/piulink/assets"
+[ -d "`$rel/piulink/help" ] && chmod -R a+rX "`$rel/piulink/help"
 chmod 644 "`$rel/piulink/index.html"
 [ -f "`$rel/piulink/sitemap.xml" ] && chmod 644 "`$rel/piulink/sitemap.xml"
+[ -f "`$rel/piulink/announcements.json" ] && chmod 644 "`$rel/piulink/announcements.json"
 ln -sfn "`$rel" /var/www/atipiu-blog/current_tmp
 mv -Tf /var/www/atipiu-blog/current_tmp /var/www/atipiu-blog/current
 rm -f "$remoteTgz"
+cur_real=`$(readlink -f /var/www/atipiu-blog/current)
+ls -1dt /var/www/atipiu-blog/releases/piulink-* 2>/dev/null | tail -n +5 | while IFS= read -r old_rel; do
+  [ "`$old_rel" = "`$cur_real" ] && continue
+  rm -rf "`$old_rel"
+done
 readlink /var/www/atipiu-blog/current
 "@
         & ssh $HostName ($remoteScript -replace "`r", '')
@@ -125,8 +149,15 @@ try {
             'sites/downloads/src/catalog.js',
             'sites/downloads/src/device.js',
             'sites/downloads/src/Experience.jsx',
+            'sites/downloads/src/Icons.jsx',
             'sites/downloads/src/mirrors.jsx',
             'sites/downloads/src/release-integrity.json',
+            'updates/channels.json',
+            'updates/channels.json.sig',
+            'updates/maps',
+            'tools/sync-public-surfaces.py',
+            'tools/Publish-PublicSurfaces.ps1',
+            'docs/user-guide/troubleshooting.md',
             'README.md'
         )
         & git add -- @stagedPaths
@@ -144,7 +175,7 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed.' }
             $headSha = ($headShaRaw | Out-String).Trim()
             $runId = ''
-            for ($attempt = 0; $attempt -lt 12; $attempt++) {
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
                 Start-Sleep -Seconds 3
                 $runsRaw = & gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch $Branch --limit 5 --json databaseId,headSha
                 if ($LASTEXITCODE -ne 0) { throw 'gh run list failed.' }
@@ -152,10 +183,11 @@ try {
                 $matched = $runs | Where-Object { $_.headSha -eq $headSha } | Select-Object -First 1
                 if ($matched) { $runId = [string]$matched.databaseId; break }
             }
-            if ($runId) {
-                & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
-                if ($LASTEXITCODE -ne 0) { throw 'website.yml workflow failed.' }
+            if (-not $runId) {
+                throw "Timed out waiting for website.yml workflow run for commit $headSha."
             }
+            & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
+            if ($LASTEXITCODE -ne 0) { throw 'website.yml workflow failed.' }
             & node (Join-Path $SiteDir 'tools\check-live-seo.mjs')
             if ($LASTEXITCODE -ne 0) { throw 'check-live-seo.mjs failed.' }
         }

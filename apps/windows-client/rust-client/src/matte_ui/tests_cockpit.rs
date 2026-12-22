@@ -85,17 +85,41 @@ use super::tests_helpers::*;
             );
         }
 
-        // Clean 5-tab bar directly under top status bar
+        // V6.6 design tokens & aligned Annotated Section Grid CSS must be present
+        for v66_marker in [
+            "#f5f7fb",
+            "#0e1420",
+            "#181f2e",
+            "#315fdf",
+            "#3261e7",
+            "#e5eaf1",
+            "#2c374b",
+            ".v6-roleseg",
+            ".v6-subtabs",
+            ".sec-row",
+        ] {
+            assert!(
+                css.contains(v66_marker),
+                "missing V6.6 design marker in FULL_MATTE_CSS: {v66_marker}"
+            );
+        }
+
+        // V6.6 3-scope role switcher + crisp 4-tab Host sub-tabs directly in .v6-set-top
+        for role_label in ["控制远端", "本机被控", "通用与诊断"] {
+            assert!(
+                collector.has_text(role_label),
+                "missing V6.6 role switcher label: {role_label}"
+            );
+        }
         for tab_label in [
-            "概览与安全",
-            "视频与编码",
-            "显示与音频",
+            "安全与访问",
+            "编码与采集",
+            "屏幕与声音",
             "网络与传输",
-            "文件与服务",
         ] {
             assert!(
                 collector.has_text(tab_label),
-                "missing Host Cockpit tab label: {tab_label}"
+                "missing Host Cockpit V6.6 sub-tab label: {tab_label}"
             );
         }
 
@@ -140,7 +164,9 @@ use super::tests_helpers::*;
         assert!(!client_dom.has_class("pl-modal-backdrop"));
         assert!(!client_dom.has_text("客户端设置"));
         assert!(!client_dom.has_text("被控端设置"));
-        assert!(client_dom.has_text("画面与连接"));
+        assert!(client_dom.has_text("画面与声音"));
+        assert!(client_dom.has_text("输入与外设"));
+        assert!(client_dom.has_class("sec-row"));
     }
 
     #[test]
@@ -680,7 +706,7 @@ use super::tests_helpers::*;
             *props.probe.lock().unwrap() = Some(state);
             rsx! {
                 div {
-                    { render_host_settings_body(state) }
+                    InWindowSettingsCockpit { state }
                 }
             }
         }
@@ -713,14 +739,13 @@ use super::tests_helpers::*;
         let mut collector = MutationAttrCollector::default();
         dom.rebuild(&mut collector);
 
-        // Verify 2-column Bento grid CSS class and all 5 tab buttons exist
+        // Verify V6.6 Host sub-tab buttons exist in .v6-set-top
         assert!(collector.has_class("p-host-bento-grid"));
         for tab_act in [
             "host-tab-security",
             "host-tab-video",
             "host-tab-display",
             "host-tab-network",
-            "host-tab-files",
         ] {
             assert!(
                 collector.has_data_act(tab_act),
@@ -728,12 +753,11 @@ use super::tests_helpers::*;
             );
         }
 
-        // Click through every tab and verify host_tab transitions cleanly
+        // Click through every Host sub-tab and verify host_tab transitions cleanly
         for (act, expected_tab) in [
             ("host-tab-video", HostSettingsTab::VideoEncoder),
             ("host-tab-display", HostSettingsTab::DisplayRuntime),
             ("host-tab-network", HostSettingsTab::Network),
-            ("host-tab-files", HostSettingsTab::FilesService),
             ("host-tab-security", HostSettingsTab::Security),
         ] {
             let id = *collector
@@ -962,4 +986,394 @@ use super::tests_helpers::*;
             "Hero Bento must only appear on Tab 1 (概览与安全), not duplicated on Tab 2"
         );
         assert!(c2.has_data_act("host-engine-encoder"));
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_v66_visual_audit_html() {
+        use std::collections::HashMap;
+        use dioxus::dioxus_core::{AttributeValue, ElementId, Template, TemplateAttribute, TemplateNode, WriteMutations};
+        use crate::matte_icons::{Icon, IconKind, PiuLinkMark};
+
+        #[derive(Clone, Debug)]
+        enum HtmlNode {
+            Element {
+                tag: String,
+                attrs: Vec<(String, String)>,
+                raw_html: Option<String>,
+                children: Vec<usize>,
+            },
+            Text(String),
+            Placeholder,
+        }
+
+        struct HtmlDom {
+            nodes: Vec<HtmlNode>,
+            id_map: HashMap<ElementId, usize>,
+            stack: Vec<usize>,
+            root_id: usize,
+        }
+
+        impl HtmlDom {
+            fn new() -> Self {
+                let mut id_map = HashMap::new();
+                id_map.insert(ElementId(0), 0);
+                Self {
+                    nodes: vec![HtmlNode::Element {
+                        tag: "div".into(),
+                        attrs: vec![("id".into(), "root".into())],
+                        raw_html: None,
+                        children: Vec::new(),
+                    }],
+                    id_map,
+                    stack: Vec::new(),
+                    root_id: 0,
+                }
+            }
+
+            fn alloc(&mut self, node: HtmlNode) -> usize {
+                let idx = self.nodes.len();
+                self.nodes.push(node);
+                idx
+            }
+
+            fn build_template_node(&mut self, node: &TemplateNode) -> usize {
+                match node {
+                    TemplateNode::Element { tag, attrs, children, .. } => {
+                        let mut a = Vec::new();
+                        for attr in *attrs {
+                            if let TemplateAttribute::Static { name, value, .. } = attr {
+                                a.push(((*name).to_string(), (*value).to_string()));
+                            }
+                        }
+                        let mut ch = Vec::new();
+                        for c in *children {
+                            ch.push(self.build_template_node(c));
+                        }
+                        self.alloc(HtmlNode::Element {
+                            tag: (*tag).to_string(),
+                            attrs: a,
+                            raw_html: None,
+                            children: ch,
+                        })
+                    }
+                    TemplateNode::Text { text } => self.alloc(HtmlNode::Text((*text).to_string())),
+                    TemplateNode::Dynamic { .. } => self.alloc(HtmlNode::Placeholder),
+                }
+            }
+
+            fn resolve_path(&self, root: usize, path: &[u8]) -> usize {
+                let mut cur = root;
+                for &step in path {
+                    if let HtmlNode::Element { children, .. } = &self.nodes[cur] {
+                        cur = children[step as usize];
+                    }
+                }
+                cur
+            }
+
+            fn replace_child_in_parents(&mut self, target: usize, replacement: &[usize]) {
+                for node in &mut self.nodes {
+                    if let HtmlNode::Element { children, .. } = node {
+                        if let Some(pos) = children.iter().position(|&c| c == target) {
+                            children.splice(pos..=pos, replacement.iter().copied());
+                            return;
+                        }
+                    }
+                }
+            }
+
+            fn render_node(&self, idx: usize, out: &mut String) {
+                match &self.nodes[idx] {
+                    HtmlNode::Placeholder => {}
+                    HtmlNode::Text(t) => {
+                        for ch in t.chars() {
+                            match ch {
+                                '&' => out.push_str("&amp;"),
+                                '<' => out.push_str("&lt;"),
+                                '>' => out.push_str("&gt;"),
+                                _ => out.push(ch),
+                            }
+                        }
+                    }
+                    HtmlNode::Element { tag, attrs, raw_html, children } => {
+                        out.push('<');
+                        out.push_str(tag);
+                        for (k, v) in attrs {
+                            if k == "dangerous_inner_html" {
+                                continue;
+                            }
+                            if matches!(k.as_str(), "checked" | "disabled" | "selected" | "readonly" | "hidden") {
+                                if v == "true" || v == k {
+                                    out.push(' ');
+                                    out.push_str(k);
+                                }
+                                continue;
+                            }
+                            out.push(' ');
+                            out.push_str(k);
+                            out.push_str("=\"");
+                            for ch in v.chars() {
+                                match ch {
+                                    '&' => out.push_str("&amp;"),
+                                    '"' => out.push_str("&quot;"),
+                                    '<' => out.push_str("&lt;"),
+                                    '>' => out.push_str("&gt;"),
+                                    _ => out.push(ch),
+                                }
+                            }
+                            out.push('"');
+                        }
+                        if matches!(tag.as_str(), "input" | "br" | "hr" | "img" | "meta" | "link") {
+                            out.push_str("/>");
+                            return;
+                        }
+                        out.push('>');
+                        if let Some(raw) = raw_html {
+                            out.push_str(raw);
+                        } else {
+                            for &c in children {
+                                self.render_node(c, out);
+                            }
+                        }
+                        out.push_str("</");
+                        out.push_str(tag);
+                        out.push('>');
+                    }
+                }
+            }
+        }
+
+        impl WriteMutations for HtmlDom {
+            fn append_children(&mut self, id: ElementId, m: usize) {
+                let parent = self.id_map[&id];
+                let start = self.stack.len() - m;
+                let kids: Vec<usize> = self.stack.drain(start..).collect();
+                if let HtmlNode::Element { children, .. } = &mut self.nodes[parent] {
+                    children.extend(kids);
+                }
+            }
+            fn assign_node_id(&mut self, path: &'static [u8], id: ElementId) {
+                let top = *self.stack.last().unwrap();
+                let target = self.resolve_path(top, path);
+                self.id_map.insert(id, target);
+            }
+            fn create_placeholder(&mut self, id: ElementId) {
+                let idx = self.alloc(HtmlNode::Placeholder);
+                self.id_map.insert(id, idx);
+                self.stack.push(idx);
+            }
+            fn create_text_node(&mut self, value: &str, id: ElementId) {
+                let idx = self.alloc(HtmlNode::Text(value.to_string()));
+                self.id_map.insert(id, idx);
+                self.stack.push(idx);
+            }
+            fn load_template(&mut self, template: Template, index: usize, id: ElementId) {
+                let idx = self.build_template_node(&template.roots[index]);
+                self.id_map.insert(id, idx);
+                self.stack.push(idx);
+            }
+            fn replace_node_with(&mut self, id: ElementId, m: usize) {
+                let target = self.id_map[&id];
+                let start = self.stack.len() - m;
+                let repl: Vec<usize> = self.stack.drain(start..).collect();
+                self.replace_child_in_parents(target, &repl);
+            }
+            fn replace_placeholder_with_nodes(&mut self, path: &'static [u8], m: usize) {
+                let start = self.stack.len() - m;
+                let repl: Vec<usize> = self.stack.drain(start..).collect();
+                let top = *self.stack.last().unwrap();
+                let target = self.resolve_path(top, path);
+                self.replace_child_in_parents(target, &repl);
+            }
+            fn insert_nodes_after(&mut self, _id: ElementId, _m: usize) {}
+            fn insert_nodes_before(&mut self, _id: ElementId, _m: usize) {}
+            fn set_attribute(&mut self, name: &'static str, _ns: Option<&'static str>, value: &AttributeValue, id: ElementId) {
+                let idx = self.id_map[&id];
+                let val_str = match value {
+                    AttributeValue::Text(s) => Some(s.clone()),
+                    AttributeValue::Bool(b) => Some(b.to_string()),
+                    AttributeValue::Int(i) => Some(i.to_string()),
+                    AttributeValue::Float(f) => Some(f.to_string()),
+                    AttributeValue::None => None,
+                    _ => None,
+                };
+                if let HtmlNode::Element { attrs, raw_html, .. } = &mut self.nodes[idx] {
+                    if name == "dangerous_inner_html" {
+                        *raw_html = val_str;
+                        return;
+                    }
+                    attrs.retain(|(k, _)| k != name);
+                    if let Some(v) = val_str {
+                        attrs.push((name.to_string(), v));
+                    }
+                }
+            }
+            fn set_node_text(&mut self, value: &str, id: ElementId) {
+                let idx = self.id_map[&id];
+                self.nodes[idx] = HtmlNode::Text(value.to_string());
+            }
+            fn create_event_listener(&mut self, _name: &'static str, _id: ElementId) {}
+            fn remove_event_listener(&mut self, _name: &'static str, _id: ElementId) {}
+            fn remove_node(&mut self, _id: ElementId) {}
+            fn push_root(&mut self, id: ElementId) {
+                let idx = self.id_map[&id];
+                self.stack.push(idx);
+            }
+        }
+
+        #[component]
+        fn FullPageAuditHarness(props: HarnessProps) -> Element {
+            let state = use_signal(move || {
+                props.init.lock().unwrap().take().expect("audit state")
+            });
+            let s = state.read();
+            let root_classes = s.root_classes();
+            let in_settings_cockpit = s.modal == ModalKind::Settings;
+            let in_files_view = s.modal == ModalKind::Transfer;
+            drop(s);
+            rsx! {
+                div {
+                    id: "piulink-demo",
+                    class: "{root_classes}",
+                    "data-piu-theme": "light",
+                    div { id: "p-stage",
+                        section { id: "p-window", class: "p-windows",
+                            header { id: "p-titlebar", class: "v6-top",
+                                div { class: "v6-topinner",
+                                    div { class: "p-brand-wrap",
+                                        button { r#type: "button", class: "v6-brand-btn",
+                                            span { class: "v6-brand-mark", PiuLinkMark { size: 17 } }
+                                            span { "PiuLink" }
+                                        }
+                                    }
+                                    nav { class: "v6-mainnav",
+                                        button { r#type: "button", class: if !in_settings_cockpit && !in_files_view { "v6-navbtn is-on" } else { "v6-navbtn" },
+                                            Icon { kind: IconKind::Monitor, size: 17 }
+                                            span { "我的设备" }
+                                        }
+                                        button { r#type: "button", class: if in_files_view { "v6-navbtn is-on" } else { "v6-navbtn" },
+                                            Icon { kind: IconKind::Folder, size: 17 }
+                                            span { "文件传输" }
+                                        }
+                                        button { r#type: "button", class: if in_settings_cockpit { "v6-navbtn is-on" } else { "v6-navbtn" },
+                                            Icon { kind: IconKind::Settings2, size: 17 }
+                                            span { "设置" }
+                                        }
+                                    }
+                                    div { class: "v6-topacts",
+                                        button { r#type: "button", class: "v6-check-btn",
+                                            span { class: "v6-check-dot" }
+                                            span { "设备自查" }
+                                        }
+                                    }
+                                }
+                                div { class: "v6-win-controls",
+                                    button { r#type: "button", class: "p-icon-button", Icon { kind: IconKind::Minus, size: 15 } }
+                                    button { r#type: "button", class: "p-icon-button", Icon { kind: IconKind::Square, size: 13 } }
+                                    button { r#type: "button", class: "p-icon-button is-close", Icon { kind: IconKind::X, size: 15 } }
+                                }
+                            }
+                            main { id: "p-home",
+                                if in_settings_cockpit {
+                                    InWindowSettingsCockpit { state }
+                                } else if in_files_view {
+                                    FileTransferPage { state }
+                                } else {
+                                    HomeContent { state }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let out_dir = std::env::var("PIULINK_V66_DUMP_DIR")
+            .unwrap_or_else(|_| r"C:\Users\15227\.gemini\antigravity\brain\c0bd2396-f334-4989-9188-ea0998e1af80\scratch\v66_audit".to_string());
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let render_to_file = |name: &str, state: MatteUiState| {
+            let props = HarnessProps {
+                init: Arc::new(Mutex::new(Some(state))),
+                render_menu: false,
+                render_modal: false,
+            };
+            let mut dom = VirtualDom::new_with_props(FullPageAuditHarness, props);
+            let mut writer = HtmlDom::new();
+            dom.rebuild(&mut writer);
+            let mut body = String::new();
+            writer.render_node(writer.root_id, &mut body);
+            let css = &*FULL_MATTE_CSS;
+            let html = format!(
+                "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"/><style>html,body{{margin:0;padding:0;height:100%;background:#f5f7fb;}}*,*::before,*::after{{animation:none!important;transition:none!important;}}{css}</style></head><body>{body}</body></html>"
+            );
+            std::fs::write(format!("{out_dir}\\{name}.html"), html).unwrap();
+        };
+
+        // 1. Home (invite off, 4 devices like p01.png)
+        let (mut s_home, _rx) = populated_state();
+        s_home.devices = vec![
+            sample_device("d1", "ATIPIU-5090", "192.168.1.50"),
+            sample_device("d2", "MacBook Air", "100.64.0.12"),
+            sample_device("d3", "atipiu-home", "192.168.1.30"),
+            sample_device("d4", "Studio PC", "192.168.1.88"),
+        ];
+        s_home.selected_id = "d1".into();
+        s_home.local_host.enabled = false;
+        s_home.local_host.link = None;
+        s_home.local_host.approval_id = None;
+        s_home.local_host.active_stream_count = 0;
+        render_to_file("01_home", s_home);
+
+        // 2. Home (invite on)
+        let (mut s_home_qr, _rx) = populated_state();
+        s_home_qr.devices = vec![
+            sample_device("d1", "ATIPIU-5090", "192.168.1.50"),
+            sample_device("d2", "MacBook Air", "100.64.0.12"),
+            sample_device("d3", "atipiu-home", "192.168.1.30"),
+        ];
+        s_home_qr.selected_id = "d1".into();
+        s_home_qr.local_host.approval_id = None;
+        s_home_qr.local_host.active_stream_count = 0;
+        render_to_file("02_home_invite_on", s_home_qr);
+
+        // 3. Files page (p29_2k.png)
+        let (mut s_files, _rx) = populated_state();
+        s_files.devices = vec![
+            sample_device("d1", "ATIPIU-5090", "192.168.1.50"),
+            sample_device("d2", "MacBook Air", "100.64.0.12"),
+            sample_device("d3", "atipiu-home", "192.168.1.30"),
+        ];
+        s_files.selected_id = "d1".into();
+        s_files.modal = ModalKind::Transfer;
+        render_to_file("03_files", s_files);
+
+        // 4. Settings -> Client -> Stream (p04_2k.png)
+        let (mut s_cs, _rx) = populated_state();
+        s_cs.modal = ModalKind::Settings;
+        s_cs.settings_scope = SettingsScope::Client;
+        s_cs.settings_tab = SettingsTab::Stream;
+        render_to_file("04_settings_client_stream", s_cs);
+
+        // 5. Settings -> Host -> Security (p07_2k.png)
+        let (mut s_hs, _rx) = populated_state();
+        s_hs.modal = ModalKind::Settings;
+        s_hs.settings_scope = SettingsScope::Host;
+        s_hs.host_tab = HostSettingsTab::Security;
+        render_to_file("05_settings_host_security", s_hs);
+
+        // 6. Settings -> Host -> VideoEncoder (p08_2k.png)
+        let (mut s_hv, _rx) = populated_state();
+        s_hv.modal = ModalKind::Settings;
+        s_hv.settings_scope = SettingsScope::Host;
+        s_hv.host_tab = HostSettingsTab::VideoEncoder;
+        render_to_file("06_settings_host_video", s_hv);
+
+        // 7. Settings -> General -> Appearance
+        let (mut s_ga, _rx) = populated_state();
+        s_ga.modal = ModalKind::Settings;
+        s_ga.settings_scope = SettingsScope::Client;
+        s_ga.settings_tab = SettingsTab::Appearance;
+        render_to_file("07_settings_general", s_ga);
     }

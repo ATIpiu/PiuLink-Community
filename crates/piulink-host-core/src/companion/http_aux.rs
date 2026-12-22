@@ -4,7 +4,7 @@ use super::inventory::utc_rfc3339_plus_secs;
 use super::types::*;
 use crate::clipboard::set_clipboard_text;
 use crate::file_transfer::FileTransferPairResponse;
-use crate::microphone::{MicrophoneSlotGuard, RemoteMicrophoneOutput, FRAME_BYTES};
+use crate::microphone::{MicrophoneOutput, MicrophoneSlotGuard, FRAME_BYTES};
 use crate::ssh::SshManager;
 use base64::Engine as _;
 use serde::Deserialize;
@@ -40,25 +40,389 @@ pub(super) fn handle_input_status_route<S: TerminalHttpStream>(
             None
         };
 
-        let is_mic_probe = parsed_val
+        let action = parsed_val
             .as_ref()
             .and_then(|v| v.get("action").and_then(|a| a.as_str()))
-            == Some("virtualMicrophoneUse");
+            .unwrap_or("")
+            .to_string();
+        let capabilities_only = parsed_val
+            .as_ref()
+            .and_then(|v| v.get("capabilitiesOnly").and_then(|c| c.as_bool()))
+            .unwrap_or(false);
         if let Some(val) = parsed_val {
             *ctx.last_input_status
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(val);
         }
 
-        if is_mic_probe {
-            write_json_response(reader.into_inner(), 200, &ctx.microphone_capability_json())
-        } else {
-            write_json_response(
+        match action.as_str() {
+            "virtualMicrophoneUse" => write_json_response(
+                reader.into_inner(),
+                200,
+                &ctx.microphone_input_status_json(capabilities_only),
+            ),
+            "textFocus" => {
+                let active = match ctx.text_focus_probe.as_ref() {
+                    Some(probe) => probe(),
+                    None => crate::input_focus::text_focus_active(),
+                };
+                write_json_response(
+                    reader.into_inner(),
+                    200,
+                    &serde_json::json!({ "active": active }),
+                )
+            }
+            "viewportCaret" | "viewportPointer" => {
+                let (pointer, caret) = query_viewport_geometry();
+                let point_json = |pt: Option<(f64, f64)>| match pt {
+                    Some((x, y)) => serde_json::json!({ "x": x, "y": y }),
+                    None => serde_json::Value::Null,
+                };
+                write_json_response(
+                    reader.into_inner(),
+                    200,
+                    &serde_json::json!({
+                        "pointer": point_json(pointer),
+                        "caret": point_json(caret),
+                    }),
+                )
+            }
+            _ => write_json_response(
                 reader.into_inner(),
                 200,
                 &serde_json::json!({"status": "accepted"}),
-            )
+            ),
         }
+}
+
+fn normalize_screen_point(
+    px: i32,
+    py: i32,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> Option<(f64, f64)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let nx = ((px - origin_x) as f64 / width as f64).clamp(0.0, 1.0);
+    let ny = ((py - origin_y) as f64 / height as f64).clamp(0.0, 1.0);
+    Some((nx, ny))
+}
+
+// UI Automation control type constants (Windows UIAutomationClient.h)
+const UIA_COMBOBOX_CONTROL_TYPE: i32 = 50003;
+const UIA_EDIT_CONTROL_TYPE: i32 = 50004;
+const UIA_DOCUMENT_CONTROL_TYPE: i32 = 50030;
+const UIA_PANE_CONTROL_TYPE: i32 = 50033;
+const UIA_WINDOW_CONTROL_TYPE: i32 = 50032;
+const UIA_CUSTOM_CONTROL_TYPE: i32 = 50025;
+const UIA_GROUP_CONTROL_TYPE: i32 = 50026;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct UiaFocusInfo {
+    control_type: i32,
+    is_enabled: Option<bool>,
+    is_password: bool,
+    class_name: String,
+    is_value_pattern_available: bool,
+    value_is_read_only: Option<bool>,
+    is_text_pattern_available: bool,
+    is_text_edit_pattern_available: bool,
+}
+
+fn is_known_editor_class(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "edit"
+            | "richedit"
+            | "richedit20a"
+            | "richedit20w"
+            | "richedit50w"
+            | "richeditd2dpt"
+            | "scintilla"
+            | "tedit"
+            | "tmemo"
+            | "trichedit"
+            | "textbox"
+            | "_wwg"
+    ) || lower.starts_with("richedit")
+}
+
+fn is_win32_editable_class(class_name: &str, style: u32) -> bool {
+    const ES_READONLY: u32 = 0x0800;
+    if !is_known_editor_class(class_name) {
+        return false;
+    }
+    let lower = class_name.trim().to_ascii_lowercase();
+    if lower == "edit" || lower.starts_with("richedit") {
+        return (style & ES_READONLY) == 0;
+    }
+    true
+}
+
+fn is_uia_generic_container(control_type: i32) -> bool {
+    matches!(
+        control_type,
+        UIA_PANE_CONTROL_TYPE
+            | UIA_WINDOW_CONTROL_TYPE
+            | UIA_CUSTOM_CONTROL_TYPE
+            | UIA_GROUP_CONTROL_TYPE
+    )
+}
+
+fn classify_uia_text_focus(info: &UiaFocusInfo) -> bool {
+    if info.is_enabled == Some(false) {
+        return false;
+    }
+    if info.is_password {
+        return true;
+    }
+    match info.control_type {
+        UIA_EDIT_CONTROL_TYPE => info.value_is_read_only != Some(true),
+        UIA_DOCUMENT_CONTROL_TYPE => {
+            if info.value_is_read_only == Some(true) {
+                return false;
+            }
+            info.is_text_edit_pattern_available
+                || (info.is_value_pattern_available && info.value_is_read_only == Some(false))
+                || (info.is_text_pattern_available && info.value_is_read_only == Some(false))
+                || is_known_editor_class(&info.class_name)
+        }
+        UIA_COMBOBOX_CONTROL_TYPE => {
+            info.is_value_pattern_available && info.value_is_read_only == Some(false)
+        }
+        _ => info.is_text_edit_pattern_available && info.value_is_read_only != Some(true),
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiaFocusOutcome {
+    Active,
+    Inactive,
+    GenericContainer,
+}
+
+#[cfg(windows)]
+fn variant_as_bool(v: &windows::Win32::System::Variant::VARIANT) -> Option<bool> {
+    bool::try_from(v).ok()
+}
+
+#[cfg(windows)]
+fn query_uia_text_focus() -> Option<UiaFocusOutcome> {
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, UIA_IsTextEditPatternAvailablePropertyId,
+        UIA_IsTextPatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+        UIA_ValueIsReadOnlyPropertyId,
+    };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = if hr.is_ok() {
+        true
+    } else if hr == RPC_E_CHANGED_MODE {
+        false
+    } else {
+        return None;
+    };
+    let _guard = ComGuard(need_uninit);
+
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let elem = unsafe { automation.GetFocusedElement() }.ok()?;
+
+    let control_type = unsafe { elem.CurrentControlType() }.ok()?.0;
+    let is_enabled = unsafe { elem.CurrentIsEnabled() }.ok().map(|b| b.as_bool());
+    let is_password = unsafe { elem.CurrentIsPassword() }
+        .ok()
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let class_name = unsafe { elem.CurrentClassName() }
+        .ok()
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+
+    let is_value_pattern_available = unsafe {
+        elem.GetCurrentPropertyValue(UIA_IsValuePatternAvailablePropertyId)
+    }
+    .ok()
+    .and_then(|v| variant_as_bool(&v))
+    .unwrap_or(false);
+
+    let value_is_read_only = unsafe {
+        elem.GetCurrentPropertyValue(UIA_ValueIsReadOnlyPropertyId)
+    }
+    .ok()
+    .and_then(|v| variant_as_bool(&v));
+
+    let is_text_pattern_available = unsafe {
+        elem.GetCurrentPropertyValue(UIA_IsTextPatternAvailablePropertyId)
+    }
+    .ok()
+    .and_then(|v| variant_as_bool(&v))
+    .unwrap_or(false);
+
+    let is_text_edit_pattern_available = unsafe {
+        elem.GetCurrentPropertyValue(UIA_IsTextEditPatternAvailablePropertyId)
+    }
+    .ok()
+    .and_then(|v| variant_as_bool(&v))
+    .unwrap_or(false);
+
+    let info = UiaFocusInfo {
+        control_type,
+        is_enabled,
+        is_password,
+        class_name,
+        is_value_pattern_available,
+        value_is_read_only,
+        is_text_pattern_available,
+        is_text_edit_pattern_available,
+    };
+
+    if classify_uia_text_focus(&info) {
+        Some(UiaFocusOutcome::Active)
+    } else if is_uia_generic_container(info.control_type) {
+        Some(UiaFocusOutcome::GenericContainer)
+    } else {
+        Some(UiaFocusOutcome::Inactive)
+    }
+}
+
+#[cfg(windows)]
+fn query_win32_text_focus() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW,
+        GetWindowThreadProcessId, GUITHREADINFO, GUI_CARETBLINKING, GWL_STYLE,
+    };
+
+    let fg = unsafe { GetForegroundWindow() };
+    let tid = if !fg.is_null() {
+        unsafe { GetWindowThreadProcessId(fg, std::ptr::null_mut()) }
+    } else {
+        0
+    };
+
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let mut ok = unsafe { GetGUIThreadInfo(tid, &mut info) };
+    if ok == 0 && tid != 0 {
+        ok = unsafe { GetGUIThreadInfo(0, &mut info) };
+    }
+    if ok != 0 && (!info.hwndCaret.is_null() || (info.flags & GUI_CARETBLINKING) != 0) {
+        return true;
+    }
+
+    let target = if ok != 0 && !info.hwndFocus.is_null() {
+        info.hwndFocus
+    } else {
+        fg
+    };
+    if target.is_null() {
+        return false;
+    }
+
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(target, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+    let style = unsafe { GetWindowLongW(target, GWL_STYLE) } as u32;
+    is_win32_editable_class(&class_name, style)
+}
+
+#[cfg(windows)]
+fn query_text_focus_active() -> bool {
+    match query_uia_text_focus() {
+        Some(UiaFocusOutcome::Active) => true,
+        Some(UiaFocusOutcome::Inactive) => false,
+        Some(UiaFocusOutcome::GenericContainer) | None => query_win32_text_focus(),
+    }
+}
+
+#[cfg(not(windows))]
+fn query_text_focus_active() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn query_viewport_geometry() -> (Option<(f64, f64)>, Option<(f64, f64)>) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GUITHREADINFO, SM_CXSCREEN,
+        SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    let (origin_x, origin_y, width, height) = unsafe {
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw > 0 && vh > 0 {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                vw,
+                vh,
+            )
+        } else {
+            (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        }
+    };
+
+    let pointer = unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            normalize_screen_point(pt.x, pt.y, origin_x, origin_y, width, height)
+        } else {
+            None
+        }
+    };
+
+    let caret = unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut info) != 0 && !info.hwndCaret.is_null() {
+            let mut pt = POINT {
+                x: (info.rcCaret.left + info.rcCaret.right) / 2,
+                y: (info.rcCaret.top + info.rcCaret.bottom) / 2,
+            };
+            if ClientToScreen(info.hwndCaret, &mut pt) != 0 {
+                normalize_screen_point(pt.x, pt.y, origin_x, origin_y, width, height)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    (pointer, caret)
+}
+
+#[cfg(not(windows))]
+fn query_viewport_geometry() -> (Option<(f64, f64)>, Option<(f64, f64)>) {
+    (None, None)
 }
 
 pub(super) fn handle_displays_microphone_route<S: TerminalHttpStream>(
@@ -288,7 +652,7 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
             .is_some_and(|v| v == "piulink-microphone-v1")
             && headers
                 .get("connection")
-                .is_some_and(|v| v.eq_ignore_ascii_case("Upgrade"))
+                .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("upgrade")))
             && session_id.is_some();
         if !upgrade_ok {
             return write_json_response(
@@ -297,7 +661,11 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
                 &serde_json::json!({"error": "invalid_microphone_request"}),
             );
         }
-        if let Some(backend) = headers.get("x-piulink-microphone-backend") {
+        let requested_backend = headers
+            .get("x-piulink-microphone-backend")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        if let Some(backend) = requested_backend {
             if backend != "usbip" && backend != "wasapi" {
                 return write_json_response(
                     reader.into_inner(),
@@ -313,22 +681,58 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
                 &serde_json::json!({"error": "microphone_busy"}),
             );
         };
-        let output = match RemoteMicrophoneOutput::open() {
+        let preferred_backend = requested_backend.map(str::to_string).or_else(|| {
+            ctx.microphone_selected_backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
+        let mut output = match MicrophoneOutput::open(preferred_backend.as_deref()) {
             Ok(out) => out,
-            Err(_) => {
+            Err(err) => {
+                eprintln!("[piulink-host] virtual microphone open failed: {err}");
                 return write_json_response(
                     reader.into_inner(),
                     503,
-                    &serde_json::json!({"error": "virtual_microphone_unavailable"}),
+                    &serde_json::json!({
+                        "error": "virtual_microphone_unavailable",
+                        "detail": err.to_string(),
+                    }),
                 );
             }
         };
+        let active_backend = output.backend();
+        *ctx.microphone_active_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(active_backend.to_string());
+        *ctx.microphone_active_usb_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = output.usb_in_use_probe();
+
+        struct ActiveMicCleanup<'a>(&'a CompanionContext);
+        impl Drop for ActiveMicCleanup<'_> {
+            fn drop(&mut self) {
+                *self
+                    .0
+                    .microphone_active_backend
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .0
+                    .microphone_active_usb_probe
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _cleanup = ActiveMicCleanup(ctx);
+
         let encoded_name = base64::engine::general_purpose::STANDARD
             .encode(output.recording_device_name().as_bytes());
         let upgrade_resp = format!(
             "HTTP/1.1 101 Switching Protocols\r\n\
              Connection: Upgrade\r\n\
              Upgrade: piulink-microphone-v1\r\n\
+             X-PiuLink-Microphone-Backend: {active_backend}\r\n\
              X-PiuLink-Input: {encoded_name}\r\n\r\n"
         );
         if reader.get_mut().write_all(upgrade_resp.as_bytes()).is_err()
@@ -336,10 +740,12 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
         {
             return Ok(());
         }
+        let _ = reader.get_mut().set_microphone_streaming_mode();
         let mut frame = [0u8; FRAME_BYTES];
         let mut frames_until_ack: u8 = 1;
         while reader.read_exact(&mut frame).is_ok() {
-            if output.write_frame(&frame).is_err() {
+            if let Err(err) = output.write_frame(&frame) {
+                eprintln!("[piulink-host] virtual microphone write failed: {err}");
                 break;
             }
             frames_until_ack -= 1;
@@ -355,13 +761,70 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
         Ok(())
 }
 
+#[cfg(test)]
+fn is_loopback_host_header(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bare = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        addr
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+}
+
+#[cfg(test)]
+fn is_allowed_loopback_caller(
+    peer_ip: IpAddr,
+    headers: &HashMap<String, String>,
+) -> bool {
+    if !canonical_peer_ip(peer_ip).is_loopback() {
+        return false;
+    }
+    if let Some(host) = headers.get("host") {
+        if !is_loopback_host_header(host) {
+            return false;
+        }
+    }
+    if headers.contains_key("origin") || headers.contains_key("referer") {
+        return false;
+    }
+    if let Some(site) = headers.get("sec-fetch-site") {
+        if !site.trim().eq_ignore_ascii_case("none") {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn handle_ssh_route<S: TerminalHttpStream>(
     ctx: &CompanionContext,
     reader: BufReader<&mut S>,
     paired_tls: bool,
-    peer_ip: IpAddr,
+    _peer_ip: IpAddr,
+    _headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-        if !paired_tls && !canonical_peer_ip(peer_ip).is_loopback() {
+        // Never allow unauthenticated loopback access: P2P direct-invite tunnels
+        // forward remote TCP 48011 streams to 127.0.0.1:48011.
+        if !paired_tls {
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -388,9 +851,12 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
     mut reader: BufReader<&mut S>,
     content_length: usize,
     paired_tls: bool,
-    peer_ip: IpAddr,
+    _peer_ip: IpAddr,
+    _headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-        if !paired_tls && !canonical_peer_ip(peer_ip).is_loopback() {
+        // Never allow unauthenticated loopback access: P2P direct-invite tunnels
+        // forward remote TCP 48011 streams to 127.0.0.1:48011.
+        if !paired_tls {
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -509,7 +975,12 @@ pub(super) fn handle_transfer_pair_route<S: TerminalHttpStream>(
             );
         }
         let name = req.device_name.trim();
-        if req.device_id.trim().len() < 8
+        let device_id = req.device_id.trim();
+        let valid_device_id = (8..=128).contains(&device_id.len())
+            && device_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !valid_device_id
             || name.is_empty()
             || name.len() > 80
             || name.chars().any(char::is_control)
@@ -573,4 +1044,346 @@ pub(super) fn handle_transfer_pair_route<S: TerminalHttpStream>(
                 }),
             ),
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_transfer::FileTransferManager;
+    use std::io::Cursor;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    struct MockStream {
+        reader: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl MockStream {
+        fn new(body: &[u8]) -> Self {
+            Self {
+                reader: Cursor::new(body.to_vec()),
+                written: Vec::new(),
+            }
+        }
+
+        fn parse_response(&self) -> (u16, serde_json::Value) {
+            let text = String::from_utf8_lossy(&self.written);
+            let (head, body) = text
+                .split_once("\r\n\r\n")
+                .expect("HTTP response should contain header/body separator");
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .expect("HTTP status line should contain numeric status");
+            let json = serde_json::from_str(body).expect("response body should be valid JSON");
+            (status, json)
+        }
+    }
+
+    impl Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reader.read(buf)
+        }
+    }
+
+    impl Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TerminalHttpStream for MockStream {
+        fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-http-aux-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loopback_host_header_accepts_only_loopback_hosts() {
+        for valid in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:48011",
+            "127.0.0.1",
+            "127.0.0.1:48011",
+            "[::1]",
+            "[::1]:48011",
+            " 127.0.0.1:8080 ",
+        ] {
+            assert!(is_loopback_host_header(valid), "expected valid: {valid:?}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            "evil.example",
+            "evil.example:48011",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "[::1",
+            "[::1]extra",
+            "[::1]:abc",
+            "127.0.0.1:abc",
+            "127.0.0.2",
+            "0.0.0.0",
+        ] {
+            assert!(
+                !is_loopback_host_header(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_loopback_caller_blocks_browser_csrf_and_rebinding() {
+        let lo_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lo_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let mapped_lo = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+
+        // Valid loopback CLI callers without Origin/Referer.
+        let mut h_cli = HashMap::new();
+        assert!(is_allowed_loopback_caller(lo_v4, &h_cli));
+        assert!(is_allowed_loopback_caller(lo_v6, &h_cli));
+        assert!(is_allowed_loopback_caller(mapped_lo, &h_cli));
+        h_cli.insert("host".to_string(), "127.0.0.1:48011".to_string());
+        assert!(is_allowed_loopback_caller(lo_v4, &h_cli));
+
+        // Allow Sec-Fetch-Site: none (case-insensitive, trimmed).
+        let mut h_none = h_cli.clone();
+        h_none.insert("sec-fetch-site".to_string(), " None ".to_string());
+        assert!(is_allowed_loopback_caller(lo_v4, &h_none));
+
+        // Block non-loopback peer IP.
+        assert!(!is_allowed_loopback_caller(lan_ip, &h_cli));
+
+        // Block DNS-rebinding Host header.
+        let mut h_rebind = HashMap::new();
+        h_rebind.insert("host".to_string(), "attacker.example:48011".to_string());
+        assert!(!is_allowed_loopback_caller(lo_v4, &h_rebind));
+
+        // Block Origin header.
+        let mut h_origin = h_cli.clone();
+        h_origin.insert("origin".to_string(), "http://attacker.example".to_string());
+        assert!(!is_allowed_loopback_caller(lo_v4, &h_origin));
+
+        // Block Referer header.
+        let mut h_referer = h_cli.clone();
+        h_referer.insert(
+            "referer".to_string(),
+            "http://attacker.example/page".to_string(),
+        );
+        assert!(!is_allowed_loopback_caller(lo_v4, &h_referer));
+
+        // Block Sec-Fetch-Site: cross-site (and same-site / same-origin).
+        for site in ["cross-site", "same-site", "same-origin"] {
+            let mut h_site = h_cli.clone();
+            h_site.insert("sec-fetch-site".to_string(), site.to_string());
+            assert!(
+                !is_allowed_loopback_caller(lo_v4, &h_site),
+                "expected blocked Sec-Fetch-Site: {site}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_pair_validates_device_id_length_and_charset() {
+        let dir = temp_dir("pair-device-id");
+        let ft = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"));
+        let mut ctx = CompanionContext::new("AA".repeat(32));
+        ctx.file_transfer = Some(ft);
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let peer_fp = "BB".repeat(32);
+
+        let send = |device_id: &str| -> (u16, serde_json::Value) {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "transport": "tls-v2",
+                "deviceId": device_id,
+                "deviceName": "Test Phone",
+            }))
+            .unwrap();
+            let mut stream = MockStream::new(&body);
+            let reader = BufReader::new(&mut stream);
+            handle_transfer_pair_route(
+                &ctx,
+                reader,
+                body.len(),
+                true,
+                peer_ip,
+                Some(&peer_fp),
+            )
+            .unwrap();
+            stream.parse_response()
+        };
+
+        // Boundary lengths: 7 rejected, 8 accepted, 128 accepted, 129 rejected.
+        let id7 = "a".repeat(7);
+        let id8 = "a".repeat(8);
+        let id128 = "b".repeat(128);
+        let id129 = "b".repeat(129);
+
+        let (s7, j7) = send(&id7);
+        assert_eq!(s7, 400, "length 7 should fail: {j7}");
+        assert_eq!(j7["error"], "invalid_request");
+
+        let (s8, j8) = send(&id8);
+        assert_eq!(s8, 200, "length 8 should pass: {j8}");
+        assert_eq!(j8["status"], "ready");
+
+        let (s128, j128) = send(&id128);
+        assert_eq!(s128, 200, "length 128 should pass: {j128}");
+        assert_eq!(j128["status"], "ready");
+
+        let (s129, j129) = send(&id129);
+        assert_eq!(s129, 400, "length 129 should fail: {j129}");
+        assert_eq!(j129["error"], "invalid_request");
+
+        // Invalid charsets rejected.
+        for bad in ["device id", "device.id", "device/id", "device:id", "设备id1234"] {
+            let (status, json) = send(bad);
+            assert_eq!(status, 400, "expected invalid charset for {bad:?}: {json}");
+            assert_eq!(json["error"], "invalid_request");
+        }
+
+        // Valid charset (alphanumeric, '-', '_') accepted.
+        let (status, json) = send("Dev_09-azAZ");
+        assert_eq!(status, 200, "expected valid charset to pass: {json}");
+        assert_eq!(json["status"], "ready");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn microphone_route_accepts_comma_separated_connection_upgrade() {
+        let ctx = CompanionContext::new("test-fingerprint");
+        ctx.microphone_active.store(true, Ordering::SeqCst);
+
+        let mut headers = HashMap::new();
+        headers.insert("upgrade".to_string(), "piulink-microphone-v1".to_string());
+        headers.insert("connection".to_string(), "keep-alive, Upgrade".to_string());
+        headers.insert(
+            "x-piulink-session".to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+
+        let mut stream = MockStream::new(b"");
+        handle_microphone_route(&ctx, BufReader::new(&mut stream), true, &headers).unwrap();
+        let (status, json) = stream.parse_response();
+        assert_eq!(status, 409, "expected upgrade header check to pass and hit busy slot: {json}");
+        assert_eq!(json["error"], "microphone_busy");
+
+        // Missing upgrade token should still be rejected with 400.
+        headers.insert("connection".to_string(), "keep-alive".to_string());
+        let mut stream2 = MockStream::new(b"");
+        handle_microphone_route(&ctx, BufReader::new(&mut stream2), true, &headers).unwrap();
+        let (status2, json2) = stream2.parse_response();
+        assert_eq!(status2, 400);
+        assert_eq!(json2["error"], "invalid_microphone_request");
+    }
+
+    #[test]
+    fn normalize_screen_point_clamps_and_handles_virtual_origin() {
+        assert_eq!(normalize_screen_point(960, 540, 0, 0, 1920, 1080), Some((0.5, 0.5)));
+        assert_eq!(normalize_screen_point(-960, 540, -1920, 0, 3840, 1080), Some((0.25, 0.5)));
+        assert_eq!(normalize_screen_point(-50, 2000, 0, 0, 1920, 1080), Some((0.0, 1.0)));
+        assert_eq!(normalize_screen_point(10, 10, 0, 0, 0, 1080), None);
+    }
+
+    #[test]
+    fn classify_uia_text_focus_distinguishes_editable_and_readonly_controls() {
+        // Editable Edit control (Win32 Edit / Chrome input / WPF TextBox)
+        assert!(classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_EDIT_CONTROL_TYPE,
+            is_enabled: Some(true),
+            value_is_read_only: Some(false),
+            ..Default::default()
+        }));
+        // Read-only Edit control must not trigger keyboard
+        assert!(!classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_EDIT_CONTROL_TYPE,
+            is_enabled: Some(true),
+            value_is_read_only: Some(true),
+            ..Default::default()
+        }));
+        // Disabled Edit control must not trigger keyboard
+        assert!(!classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_EDIT_CONTROL_TYPE,
+            is_enabled: Some(false),
+            ..Default::default()
+        }));
+        // Password box triggers keyboard
+        assert!(classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_CUSTOM_CONTROL_TYPE,
+            is_enabled: Some(true),
+            is_password: true,
+            ..Default::default()
+        }));
+        // Read-only browser Document (plain webpage) must not trigger keyboard
+        assert!(!classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_DOCUMENT_CONTROL_TYPE,
+            is_enabled: Some(true),
+            is_text_pattern_available: true,
+            value_is_read_only: Some(true),
+            ..Default::default()
+        }));
+        // Editable Document (contenteditable / modern Notepad / Word) triggers keyboard
+        assert!(classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_DOCUMENT_CONTROL_TYPE,
+            is_enabled: Some(true),
+            is_text_edit_pattern_available: true,
+            ..Default::default()
+        }));
+        assert!(classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_DOCUMENT_CONTROL_TYPE,
+            is_enabled: Some(true),
+            class_name: "RichEditD2DPT".into(),
+            ..Default::default()
+        }));
+        // Editable vs read-only ComboBox
+        assert!(classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_COMBOBOX_CONTROL_TYPE,
+            is_enabled: Some(true),
+            is_value_pattern_available: true,
+            value_is_read_only: Some(false),
+            ..Default::default()
+        }));
+        assert!(!classify_uia_text_focus(&UiaFocusInfo {
+            control_type: UIA_COMBOBOX_CONTROL_TYPE,
+            is_enabled: Some(true),
+            is_value_pattern_available: true,
+            value_is_read_only: Some(true),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn win32_editable_class_checks_known_editors_and_readonly_style() {
+        assert!(is_win32_editable_class("Edit", 0));
+        assert!(!is_win32_editable_class("Edit", 0x0800));
+        assert!(is_win32_editable_class("RICHEDIT50W", 0));
+        assert!(!is_win32_editable_class("RICHEDIT50W", 0x0800));
+        assert!(is_win32_editable_class("Scintilla", 0));
+        assert!(!is_win32_editable_class("Chrome_WidgetWin_1", 0));
+        assert!(!is_win32_editable_class("Button", 0));
+    }
 }

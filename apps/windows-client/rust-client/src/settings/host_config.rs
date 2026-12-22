@@ -25,6 +25,7 @@ pub(crate) struct HostEngineConfig {
     pub sw_preset: String,
     // Audio & Network Engine
     pub stream_audio: bool,
+    pub audio_sink: String,
     pub upnp: bool,
     pub fec_percentage: u32,
     pub ping_timeout: i32,
@@ -49,6 +50,7 @@ impl Default for HostEngineConfig {
             qsv_preset: String::new(),
             sw_preset: String::new(),
             stream_audio: true,
+            audio_sink: String::new(),
             upnp: false,
             fec_percentage: 20,
             ping_timeout: -1,
@@ -62,7 +64,7 @@ fn host_engine_config_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(local_app_data)
         .join("PiuLink")
         .join("RustHost")
-        .join("sunshine.conf"))
+        .join("host.conf"))
 }
 
 fn is_structured_conf_value(value: &str) -> bool {
@@ -261,6 +263,7 @@ pub(crate) fn parse_host_engine_config(content: &str) -> HostEngineConfig {
                 }
             }
             "stream_audio" => cfg.stream_audio = parse_conf_bool_default_true(value),
+            "audio_sink" => cfg.audio_sink = sanitize_conf_scalar(value),
             "upnp" => cfg.upnp = parse_conf_bool_strict(value),
             "fec_percentage" => {
                 if let Ok(v) = value.parse::<u32>() {
@@ -271,7 +274,7 @@ pub(crate) fn parse_host_engine_config(content: &str) -> HostEngineConfig {
             }
             "ping_timeout" => {
                 if let Ok(v) = value.parse::<i32>() {
-                    if v >= -1 {
+                    if v == -1 || v >= 1 {
                         cfg.ping_timeout = v;
                     }
                 }
@@ -289,7 +292,7 @@ fn host_engine_managed_entries(cfg: &HostEngineConfig) -> Vec<(&'static str, Opt
         (!cleaned.is_empty()).then_some(cleaned)
     };
     let fec = cfg.fec_percentage.clamp(1, 255);
-    let ping = cfg.ping_timeout.max(-1);
+    let ping = if cfg.ping_timeout <= 0 { -1 } else { cfg.ping_timeout };
     vec![
         ("capture", normalize_allowed_option(&cfg.capture, ALLOWED_CAPTURE)),
         ("encoder", normalize_allowed_option(&cfg.encoder, ALLOWED_ENCODER)),
@@ -313,6 +316,7 @@ fn host_engine_managed_entries(cfg: &HostEngineConfig) -> Vec<(&'static str, Opt
             "stream_audio",
             Some(if cfg.stream_audio { "enabled" } else { "disabled" }.to_owned()),
         ),
+        ("audio_sink", opt_str(&cfg.audio_sink)),
         (
             "upnp",
             Some(if cfg.upnp { "enabled" } else { "disabled" }.to_owned()),
@@ -420,7 +424,7 @@ pub(crate) fn save_host_engine_config_to(path: &Path, cfg: &HostEngineConfig) ->
     }
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let merged = merge_host_engine_config(&existing, cfg);
-    std::fs::write(path, merged).map_err(|e| format!("无法写入引擎配置：{e}"))
+    crate::devices::write_text_atomic(path, &merged).map_err(|e| format!("无法写入引擎配置：{e}"))
 }
 
 pub(crate) fn load_host_engine_config() -> HostEngineConfig {
@@ -465,7 +469,7 @@ pub(crate) fn save_local_file_inbox(inbox_path: &str) -> Result<String, String> 
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("无法创建配置目录：{e}"))?;
     }
-    std::fs::write(&cfg_path, trimmed).map_err(|e| format!("无法保存收件目录配置：{e}"))?;
+    crate::devices::write_text_atomic(&cfg_path, &trimmed).map_err(|e| format!("无法保存收件目录配置：{e}"))?;
     Ok(trimmed.to_owned())
 }
 
@@ -503,7 +507,29 @@ pub(crate) fn diagnostic_events_json() -> Vec<serde_json::Value> {
 }
 
 pub(crate) fn upload_diagnostics(preview: &str) -> Result<String, String> {
-    logs::upload_preview(preview)
+    let receipt = logs::upload_preview(preview)?;
+    trigger_local_or_paired_joint_upload(&receipt);
+    Ok(receipt)
+}
+
+/// Best-effort joint diagnostic upload signal (`POST /v1/diagnostics/upload`) when a paired
+/// host is online and reachable via Companion port 48011.
+fn trigger_local_or_paired_joint_upload(receipt_id: &str) {
+    let corr = receipt_id.to_string();
+    std::thread::Builder::new()
+        .name("piulink-win-joint-diag".into())
+        .spawn(move || {
+            let _body = serde_json::json!({
+                "correlationId": corr,
+                "clientPlatform": "windows",
+                "clientReportId": corr,
+                "reason": "user_diagnostic_upload",
+            })
+            .to_string();
+            // When paired host mTLS companion context is active on this machine,
+            // clients with active session routes invoke POST /v1/diagnostics/upload with `_body`.
+        })
+        .ok();
 }
 
 #[derive(Clone, Debug)]

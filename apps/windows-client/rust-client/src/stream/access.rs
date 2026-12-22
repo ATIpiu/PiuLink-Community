@@ -209,10 +209,11 @@ fn wait_for_unified_authorization(
         });
 
         let spawn_prompt = |status: String| {
+            prompt_cancel.store(false, Ordering::Release);
             if approval_done.load(Ordering::Acquire) {
+                prompt_cancel.store(true, Ordering::Release);
                 return;
             }
-            prompt_cancel.store(false, Ordering::Release);
             let prompt_tx = event_tx.clone();
             let prompt_cancel_ref = &prompt_cancel;
             let pin_ref = &client.pin;
@@ -676,6 +677,7 @@ mod tests {
         let advertised = StreamAdvertisement {
             host_id: Uuid::new_v4().to_string(),
             host: "localhost".into(),
+            hostname: None,
             peer: socket,
             endpoint_port: 47989,
             device_access: true,

@@ -244,12 +244,27 @@ pub(super) fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<Tc
     connect_resolved(&addrs, timeout)
 }
 
+fn addr_priority(addr: &SocketAddr) -> (u8, u8) {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let link_local = u8::from(v4.ip().is_link_local());
+            (link_local, 0)
+        }
+        SocketAddr::V6(v6) => {
+            let link_local = u8::from(v6.ip().is_unicast_link_local());
+            (link_local, 1)
+        }
+    }
+}
+
 pub(super) fn connect_resolved(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, String> {
+    let mut ordered = addrs.to_vec();
+    ordered.sort_by_key(addr_priority);
     let started = Instant::now();
     let mut error = "cannot resolve host".to_owned();
-    for (index, addr) in addrs.iter().enumerate() {
+    for (index, addr) in ordered.iter().enumerate() {
         let remaining = timeout.saturating_sub(started.elapsed());
-        let share = remaining / (addrs.len() - index) as u32;
+        let share = remaining / (ordered.len() - index) as u32;
         if share.is_zero() {
             return Err("Host connection timed out".into());
         }

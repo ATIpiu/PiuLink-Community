@@ -10,7 +10,10 @@ use std::{
     env,
     io,
     net::{Ipv4Addr, TcpListener, TcpStream},
-    sync::{atomic::AtomicUsize, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -30,6 +33,7 @@ pub(crate) fn next_connection<T>(
                         | io::ErrorKind::TimedOut
                 ) =>
             {
+                thread::sleep(Duration::from_millis(25));
                 continue
             }
             Err(error) => return Err(error),
@@ -76,16 +80,163 @@ fn owned_vdd_lease_active() -> bool {
     base.join("PiuLink").join("owned-vdd-lease.marker").is_file()
 }
 
+fn managed_companion_active_from(
+    exe: Option<&std::path::Path>,
+    profile_local_appdata: Option<&std::ffi::OsStr>,
+    local_appdata: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(exe) = exe {
+        if exe.with_file_name("piulink-device-access.required").is_file() {
+            return true;
+        }
+        // Installed managed suite layout: <install>\engine\piulink-stream-host.exe + <install>\PiuLink.Host.exe
+        if exe
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|p| p.join("PiuLink.Host.exe").is_file())
+        {
+            return true;
+        }
+    }
+    for root in [profile_local_appdata, local_appdata].into_iter().flatten() {
+        if !root.is_empty()
+            && std::path::PathBuf::from(root)
+                .join("PiuLink")
+                .join("RustHost")
+                .join("display-recovery.json")
+                .is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn managed_companion_active() -> bool {
+    let exe = env::current_exe().ok();
+    managed_companion_active_from(
+        exe.as_deref(),
+        env::var_os("PIULINK_PROFILE_LOCALAPPDATA").as_deref(),
+        env::var_os("LOCALAPPDATA").as_deref(),
+    )
+}
+
 pub(crate) fn release_leased_owned_vdd(owned_vdd: Option<&owned_vdd_client::Client>) {
     let Some(client) = owned_vdd else {
         return;
     };
+    if managed_companion_active() {
+        return;
+    }
     if owned_vdd_lease_active() && display::safe_owned_monitor_detach().unwrap_or(false) {
         let _ = client.request(owned_vdd_client::Action::Disable);
     }
 }
 
 const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
+const LEGACY_INSTALLED_HTTP_PORT: u16 = 47989;
+
+fn is_external_sunshine_image_path(image_path: &str) -> bool {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.contains("piulink host") && !lower.contains("piulink-stream-service")
+}
+
+fn is_external_sunshine_service_installed() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = r"SYSTEM\CurrentControlSet\Services\SunshineService"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = "ImagePath"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != 0
+        {
+            return false;
+        }
+        let mut reg_type: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if rc != 0 || size < 2 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+            RegCloseKey(hkey);
+            return false;
+        }
+        let mut buf: Vec<u16> = vec![0; (size as usize + 1) / 2];
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 {
+            return false;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let path = String::from_utf16_lossy(&buf[..end]);
+        is_external_sunshine_image_path(&path)
+    }
+}
+
+pub(crate) fn rewrite_host_conf_port_text(existing: &str, new_port: u16) -> String {
+    let mut lines: Vec<String> = existing
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                return true;
+            }
+            match trimmed.split_once('=') {
+                Some((k, _)) => !k.trim().eq_ignore_ascii_case("port"),
+                None => true,
+            }
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    lines.push(format!("port = {new_port}"));
+    format!("{}\n", lines.join("\n"))
+}
+
+fn migrate_host_conf_port(profile: &std::path::Path, new_port: u16) -> std::io::Result<()> {
+    let path = profile.join("host.conf");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let updated = rewrite_host_conf_port_text(&existing, new_port);
+    let tmp = profile.join(format!("host.conf.migrate-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, updated.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        // On Windows rename fails if destination exists; fall back to direct write + cleanup.
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&path, updated.as_bytes()).map_err(|_| err)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn is_valid_configured_port(port: u16) -> bool {
     if !(1024..=65514).contains(&port) {
@@ -125,13 +276,60 @@ pub(crate) fn parse_configured_port(config: &str) -> Option<u16> {
 }
 
 fn configured_installed_port(profile: &std::path::Path) -> u16 {
-    std::fs::read_to_string(profile.join("sunshine.conf"))
+    std::fs::read_to_string(profile.join("host.conf"))
         .ok()
         .and_then(|text| parse_configured_port(&text))
         .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
 }
 
-fn spawn_companion_host_watchdog() {
+const MAX_COMPANION_WATCHDOG_FAILURES: u32 = 10;
+
+fn companion_watchdog_backoff(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(12),
+        2 => Duration::from_secs(24),
+        3 => Duration::from_secs(60),
+        _ => Duration::from_secs(300),
+    }
+}
+
+#[derive(Default)]
+struct CompanionWatchdogState {
+    consecutive_failures: u32,
+}
+
+impl CompanionWatchdogState {
+    fn record_failure(&mut self) -> Option<(u32, Duration)> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures > MAX_COMPANION_WATCHDOG_FAILURES {
+            return None;
+        }
+        Some((
+            self.consecutive_failures,
+            companion_watchdog_backoff(self.consecutive_failures),
+        ))
+    }
+
+    fn record_alive(&mut self) {
+        self.consecutive_failures = 0;
+    }
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
+    }
+}
+
+fn spawn_companion_host_watchdog(stop: Arc<AtomicBool>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -144,24 +342,48 @@ fn spawn_companion_host_watchdog() {
     else {
         return;
     };
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("companion-host-watchdog".to_string())
         .spawn(move || {
+            // Give the service-launched user tray (--sign-in / WaitForShellAsync) time to bind 48011.
+            if sleep_interruptible(Duration::from_secs(15), &stop) {
+                return;
+            }
             let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 48011));
-            loop {
+            let mut state = CompanionWatchdogState::default();
+            while !stop.load(Ordering::Acquire) {
                 let alive = TcpStream::connect_timeout(&probe_addr, Duration::from_millis(400)).is_ok();
                 if !alive {
-                    let _ = std::process::Command::new(&host_exe)
+                    let Some((attempt, delay)) = state.record_failure() else {
+                        eprintln!(
+                            "Companion host watchdog stopped after {MAX_COMPANION_WATCHDOG_FAILURES} consecutive failures"
+                        );
+                        break;
+                    };
+                    if let Err(error) = std::process::Command::new(&host_exe)
                         .arg("--silent")
                         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-                        .spawn();
-                    std::thread::sleep(Duration::from_secs(12));
+                        .spawn()
+                    {
+                        eprintln!(
+                            "Companion host watchdog could not spawn {} (attempt {attempt}/{MAX_COMPANION_WATCHDOG_FAILURES}): {error}",
+                            host_exe.display()
+                        );
+                    }
+                    if sleep_interruptible(delay, &stop) {
+                        break;
+                    }
                 } else {
-                    std::thread::sleep(Duration::from_secs(5));
+                    state.record_alive();
+                    if sleep_interruptible(Duration::from_secs(5), &stop) {
+                        break;
+                    }
                 }
             }
         })
-        .ok();
+    {
+        eprintln!("Companion host watchdog thread could not start: {error}");
+    }
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -175,7 +397,11 @@ pub(crate) fn run() -> Result<()> {
     if args.len() == 2 && args[1] == "--recover-worker-state" {
         let graphics = nvprefs::restore_legacy_undo();
         let mouse_keys = stream_mouse_keys::recover();
-        let display_mode = display_modes::recover_pending();
+        let display_mode = if managed_companion_active() {
+            Ok(())
+        } else {
+            display_modes::recover_pending()
+        };
         let audio = audio_route::recover_on_start()
             .and(audio_route::recover_display_context());
         if let Err(ref error) = audio {
@@ -211,14 +437,42 @@ pub(crate) fn run() -> Result<()> {
         .or_else(|| env::var_os("LOCALAPPDATA"))
         .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
 
+    struct WatchdogStopGuard(Arc<AtomicBool>);
+    impl Drop for WatchdogStopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let watchdog_stop = Arc::new(AtomicBool::new(false));
+    let _watchdog_guard = WatchdogStopGuard(watchdog_stop.clone());
+
     let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = managed_profile.clone().context("missing Windows user profile")?;
         bootstrap::installed(&profile, &env::current_exe()?)?;
         if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
             bootstrap::ensure_managed_credential(&profile)?;
         }
-        spawn_companion_host_watchdog();
-        let port = configured_installed_port(&profile);
+        // Never spawn PiuLink.Host.exe --silent from a SYSTEM-owned pre-login host:
+        // it would steal the single-instance pipe and block the user-session tray after sign-in.
+        if !stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
+            spawn_companion_host_watchdog(watchdog_stop);
+        }
+        let mut port = configured_installed_port(&profile);
+        if port == LEGACY_INSTALLED_HTTP_PORT && is_external_sunshine_service_installed() {
+            match migrate_host_conf_port(&profile, DEFAULT_INSTALLED_HTTP_PORT) {
+                Ok(()) => {
+                    eprintln!(
+                        "PiuLink Rust Host: detected standalone SunshineService while host.conf used legacy port {LEGACY_INSTALLED_HTTP_PORT}; migrated to {DEFAULT_INSTALLED_HTTP_PORT}."
+                    );
+                    port = DEFAULT_INSTALLED_HTTP_PORT;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "PiuLink Rust Host: failed to migrate legacy port {LEGACY_INSTALLED_HTTP_PORT} to {DEFAULT_INSTALLED_HTTP_PORT}: {err}"
+                    );
+                }
+            }
+        }
         (
             profile,
             port,
@@ -267,8 +521,35 @@ pub(crate) fn run() -> Result<()> {
         Some(bind) => bind,
         None => catalog.configured_bind()?,
     };
-    let http = bind.tcp(port)?;
-    let https = bind.tcp(port - 5)?;
+    let mut port = port;
+    let (http, https) = match (bind.tcp(port), bind.tcp(port - 5)) {
+        (Ok(http), Ok(https)) => (http, https),
+        (http_res, https_res)
+            if installed
+                && port == LEGACY_INSTALLED_HTTP_PORT
+                && (http_res
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+                    || https_res
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)) =>
+        {
+            drop(http_res);
+            drop(https_res);
+            if let Err(err) = migrate_host_conf_port(&profile, DEFAULT_INSTALLED_HTTP_PORT) {
+                eprintln!(
+                    "PiuLink Rust Host: failed to persist port migration {LEGACY_INSTALLED_HTTP_PORT} -> {DEFAULT_INSTALLED_HTTP_PORT}: {err}"
+                );
+            } else {
+                eprintln!(
+                    "PiuLink Rust Host: legacy port {LEGACY_INSTALLED_HTTP_PORT} is already in use (likely by Sunshine); migrated host.conf to {DEFAULT_INSTALLED_HTTP_PORT}."
+                );
+            }
+            port = DEFAULT_INSTALLED_HTTP_PORT;
+            (bind.tcp(port)?, bind.tcp(port - 5)?)
+        }
+        (http_res, https_res) => (http_res?, https_res?),
+    };
     let management = gated
         .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
         .transpose()?;
@@ -284,7 +565,9 @@ pub(crate) fn run() -> Result<()> {
     if stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
         sessions.enable_teardown_watchdog()?;
     }
-    sessions.recover_display_on_start();
+    if !gated {
+        sessions.recover_display_on_start();
+    }
     if installed {
         release_leased_owned_vdd(owned_vdd.as_ref());
     }
@@ -336,7 +619,9 @@ pub(crate) fn run() -> Result<()> {
     host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
         let prelogin = env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_some();
-        let credentials = if managed && !prelogin {
+        let credentials = if prelogin {
+            admin::CredentialMode::PreloginOnly
+        } else if managed {
             admin::CredentialMode::Managed {
                 vault: windows_credentials::WindowsVault::canonical(),
                 installed,
@@ -385,4 +670,41 @@ pub(crate) fn run() -> Result<()> {
         host.shutdown(1);
     }
     host.shutdown(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        companion_watchdog_backoff, CompanionWatchdogState, MAX_COMPANION_WATCHDOG_FAILURES,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn companion_watchdog_backs_off_trips_breaker_and_resets_on_alive() {
+        assert_eq!(companion_watchdog_backoff(0), Duration::from_secs(12));
+        assert_eq!(companion_watchdog_backoff(1), Duration::from_secs(12));
+        assert_eq!(companion_watchdog_backoff(2), Duration::from_secs(24));
+        assert_eq!(companion_watchdog_backoff(3), Duration::from_secs(60));
+        assert_eq!(companion_watchdog_backoff(4), Duration::from_secs(300));
+        assert_eq!(companion_watchdog_backoff(10), Duration::from_secs(300));
+
+        let mut state = CompanionWatchdogState::default();
+        assert_eq!(state.record_failure(), Some((1, Duration::from_secs(12))));
+        assert_eq!(state.record_failure(), Some((2, Duration::from_secs(24))));
+        assert_eq!(state.record_failure(), Some((3, Duration::from_secs(60))));
+        assert_eq!(state.record_failure(), Some((4, Duration::from_secs(300))));
+
+        // Successful probe resets backoff and failure count.
+        state.record_alive();
+        assert_eq!(state.record_failure(), Some((1, Duration::from_secs(12))));
+
+        // Consecutive failures beyond MAX_COMPANION_WATCHDOG_FAILURES trip the breaker.
+        for expected in 2..=MAX_COMPANION_WATCHDOG_FAILURES {
+            let (attempt, _) = state
+                .record_failure()
+                .expect("attempt within limit should proceed");
+            assert_eq!(attempt, expected);
+        }
+        assert_eq!(state.record_failure(), None);
+    }
 }

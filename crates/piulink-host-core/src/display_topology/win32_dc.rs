@@ -352,17 +352,77 @@ pub fn capture_hardware_monitor_modes_impl(
             });
         if let Some((width, height, refresh_rate)) = resolved {
             if width > 0 && height > 0 {
+                let (position_x, position_y) = get_display_position_impl(&win_name)
+                    .map(|(x, y)| (Some(x), Some(y)))
+                    .unwrap_or((None, None));
                 modes.push(SavedMonitorMode {
                     monitor_device_path: dev_path,
                     windows_name: win_name,
                     width,
                     height,
                     refresh_rate,
+                    position_x,
+                    position_y,
                 });
             }
         }
     }
     modes
+}
+
+pub fn get_display_position_impl(win_name: &str) -> Option<(i32, i32)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    };
+    let wide = super::mode_ops::to_wide_null(win_name);
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+        return None;
+    }
+    let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+    Some((pos.x, pos.y))
+}
+
+pub fn set_display_positions_impl(positions: &[(String, i32, i32)]) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_NORESET, CDS_UPDATEREGISTRY,
+        DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_POSITION, ENUM_CURRENT_SETTINGS,
+    };
+    let mut any_changed = false;
+    let mut all_ok = true;
+    for (win_name, target_x, target_y) in positions {
+        let wide = super::mode_ops::to_wide_null(win_name);
+        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+            all_ok = false;
+            continue;
+        }
+        let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        if pos.x == *target_x && pos.y == *target_y {
+            continue;
+        }
+        dm.Anonymous1.Anonymous2.dmPosition.x = *target_x;
+        dm.Anonymous1.Anonymous2.dmPosition.y = *target_y;
+        dm.dmFields = DM_POSITION;
+        let rc = unsafe {
+            ChangeDisplaySettingsExW(
+                wide.as_ptr(),
+                &dm,
+                std::ptr::null_mut(),
+                CDS_UPDATEREGISTRY,
+                std::ptr::null(),
+            )
+        };
+        if rc == DISP_CHANGE_SUCCESSFUL {
+            any_changed = true;
+        } else {
+            all_ok = false;
+        }
+    }
+    let _ = any_changed;
+    all_ok
 }
 
 pub fn monitor_path_for_windows_name_impl(windows_name: &str) -> Option<String> {
@@ -839,8 +899,70 @@ pub(super) fn prioritize_primary_paths<T, F>(
     });
 }
 
+fn is_path_active_in(path: &PathInfo, active_paths: &[PathInfo]) -> bool {
+    (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
+        || active_paths.iter().any(|a| {
+            a.source.adapter_id == path.source.adapter_id
+                && a.source.id == path.source.id
+                && a.target.adapter_id == path.target.adapter_id
+                && a.target.id == path.target.id
+        })
+}
+
+fn select_unique_source_routes<F>(
+    mut candidates: Vec<PathInfo>,
+    active_paths: &[PathInfo],
+    preferred_primary_path: Option<&str>,
+    mut get_dev_path: F,
+) -> (Vec<PathInfo>, Vec<String>)
+where
+    F: FnMut(&PathInfo) -> String,
+{
+    // Prefer already-active (source, target) bindings before arbitrary inactive QDC_ALL_PATHS
+    // entries so inactive monitors cannot steal a source currently driving an active monitor
+    // in 3+ monitor / hybrid-GPU topologies. Within each tier, keep preferred_primary_path first.
+    prioritize_primary_paths(&mut candidates, preferred_primary_path, &mut get_dev_path);
+    candidates.sort_by_key(|p| !is_path_active_in(p, active_paths));
+
+    // Group by target device path, assigning unique sources.
+    let mut route: Vec<PathInfo> = Vec::new();
+    let mut seen_targets: Vec<String> = Vec::new();
+    let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
+    for mut p in candidates {
+        let dev_path = get_dev_path(&p);
+        if seen_targets.iter().any(|t| t.eq_ignore_ascii_case(&dev_path)) {
+            continue;
+        }
+        let src_key = (
+            p.source.adapter_id.low_part,
+            p.source.adapter_id.high_part,
+            p.source.id,
+        );
+        if used_sources.contains(&src_key) {
+            continue;
+        }
+        seen_targets.push(dev_path);
+        used_sources.push(src_key);
+        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        route.push(p);
+    }
+
+    // Place the saved primary physical monitor at route[0] even when it was previously inactive.
+    prioritize_primary_paths(&mut route, preferred_primary_path, &mut get_dev_path);
+    (route, seen_targets)
+}
+
 pub fn restore_available_physical_displays_with_primary_impl(
     preferred_primary_path: Option<&str>,
+) -> bool {
+    restore_expected_physical_displays_with_primary_impl(preferred_primary_path, &[])
+}
+
+pub fn restore_expected_physical_displays_with_primary_impl(
+    preferred_primary_path: Option<&str>,
+    expected_paths: &[&str],
 ) -> bool {
     let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
         .map(|(paths, _)| paths)
@@ -856,9 +978,31 @@ pub fn restore_available_physical_displays_with_primary_impl(
         return false;
     }
 
-    // If no virtual display is active and every available physical display is
-    // already active in QDC_ONLY_ACTIVE_PATHS, return immediately without
-    // calling SetDisplayConfig (avoiding unnecessary topology resets/flashes).
+    let mut filtered_to_expected = false;
+    if !expected_paths.is_empty() {
+        let matched_expected: Vec<PathInfo> = physical
+            .iter()
+            .filter(|p| {
+                let (_, dev_path) = get_target_names(p);
+                expected_paths
+                    .iter()
+                    .any(|expected| expected.eq_ignore_ascii_case(&dev_path))
+            })
+            .cloned()
+            .collect();
+        if !matched_expected.is_empty() {
+            physical = matched_expected;
+            filtered_to_expected = true;
+        } else if let Some(first_dev) = physical.first().map(|p| get_target_names(p).1) {
+            // Expected monitor(s) are unavailable (e.g. unplugged); light up only one physical
+            // monitor so we do not force Extend mode across unrelated panels.
+            physical.retain(|p| get_target_names(p).1.eq_ignore_ascii_case(&first_dev));
+        }
+    }
+
+    // If no virtual display is active and the target physical display set is already
+    // active in QDC_ONLY_ACTIVE_PATHS (with no unexpected extra physical displays),
+    // return immediately without calling SetDisplayConfig.
     if !active_paths.is_empty() && active_paths.iter().all(|p| !is_virtual_path(p)) {
         let active_target_paths: Vec<String> = active_paths
             .iter()
@@ -871,37 +1015,21 @@ pub fn restore_available_physical_displays_with_primary_impl(
                 .iter()
                 .any(|active| active.eq_ignore_ascii_case(&dev_path))
         });
-        if all_physical_active {
+        let no_extra_physical = !filtered_to_expected
+            || active_target_paths.iter().all(|active| {
+                expected_paths
+                    .iter()
+                    .any(|expected| expected.eq_ignore_ascii_case(active))
+            });
+        if all_physical_active && no_extra_physical {
             return true;
         }
     }
 
-    // Place the saved primary physical monitor first so route[0] is never blindly
-    // GPU source 0 (which may be a secondary monitor).
-    prioritize_primary_paths(&mut physical, preferred_primary_path, |p| {
-        get_target_names(p).1
-    });
-
-    // Group by target device path, assigning unique sources.
-    let mut route: Vec<PathInfo> = Vec::new();
-    let mut seen_targets: Vec<String> = Vec::new();
-    let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
-    for mut p in physical {
-        let (_, dev_path) = get_target_names(&p);
-        if seen_targets.iter().any(|t| t.eq_ignore_ascii_case(&dev_path)) {
-            continue;
-        }
-        let src_key = (p.source.adapter_id.low_part, p.source.adapter_id.high_part, p.source.id);
-        if used_sources.contains(&src_key) {
-            continue;
-        }
-        seen_targets.push(dev_path);
-        used_sources.push(src_key);
-        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        route.push(p);
-    }
+    let (route, seen_targets) =
+        select_unique_source_routes(physical, &active_paths, preferred_primary_path, |p| {
+            get_target_names(p).1
+        });
 
     if route.is_empty() {
         return false;
@@ -913,6 +1041,13 @@ pub fn restore_available_physical_displays_with_primary_impl(
                 !actual_paths.is_empty()
                     && actual_paths.iter().any(is_known_physical_path)
                     && actual_paths.iter().all(|p| !is_virtual_path(p))
+                    && (!filtered_to_expected
+                        || actual_paths.iter().all(|p| {
+                            let (_, dev_path) = get_target_names(p);
+                            seen_targets
+                                .iter()
+                                .any(|target_path| target_path.eq_ignore_ascii_case(&dev_path))
+                        }))
             })
             .unwrap_or(false)
     };
@@ -934,7 +1069,15 @@ pub fn restore_available_physical_displays_with_primary_impl(
         let db_is_physical_only = !db_paths.is_empty()
             && db_paths.iter().any(is_known_physical_path)
             && db_paths.iter().all(|p| !is_virtual_path(p));
+        let db_no_extra = !filtered_to_expected
+            || db_paths.iter().all(|p| {
+                let (_, dev_path) = get_target_names(p);
+                seen_targets
+                    .iter()
+                    .any(|target_path| target_path.eq_ignore_ascii_case(&dev_path))
+            });
         let db_covers_targets = db_is_physical_only
+            && db_no_extra
             && seen_targets.iter().all(|target_path| {
                 db_paths.iter().any(|p| {
                     let (_, dev_path) = get_target_names(p);
@@ -1024,21 +1167,28 @@ pub fn restore_available_physical_displays_with_primary_impl(
     false
 }
 
-/// Activates all available physical displays WHILE preserving currently active
-/// virtual display path(s), so DXGI capture on the virtual output stays alive
-/// until `live_switch_capture` switches to the physical display.
+/// Activates the MttVDD virtual display alongside available physical display(s)
+/// (keeping physical primary monitor(s) ON and at `route[0]`).
 pub fn activate_virtual_display_keeping_physical_impl() -> bool {
-    let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
-        .map(|(paths, _)| paths)
-        .unwrap_or_default();
-    if active_paths.iter().any(is_mttvdd_path) {
+    activate_virtual_display_keeping_physical_with_primary_impl(None)
+}
+
+pub fn activate_virtual_display_keeping_physical_with_primary_impl(
+    preferred_primary_path: Option<&str>,
+) -> bool {
+    let (active_paths, active_modes) = read_topology(QDC_ONLY_ACTIVE_PATHS)
+        .unwrap_or_else(|| (Vec::new(), Vec::new()));
+    let has_active_vdd = active_paths.iter().any(is_mttvdd_path);
+    let has_active_physical = active_paths.iter().any(is_known_physical_path);
+    if has_active_vdd && has_active_physical {
         return true;
     }
     let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
         return false;
     };
     let Some(vdd_path) = all_paths
-        .into_iter()
+        .iter()
+        .copied()
         .find(|p| p.target.target_available != 0 && is_mttvdd_path(p))
     else {
         return false;
@@ -1048,7 +1198,7 @@ pub fn activate_virtual_display_keeping_physical_impl() -> bool {
     let mut seen_targets: Vec<String> = Vec::new();
     let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
 
-    let mut push_path = |mut p: PathInfo| {
+    let mut push_path = |mut p: PathInfo, preserve_modes: bool| {
         let (_, dev_path) = get_target_names(&p);
         if !dev_path.is_empty()
             && seen_targets
@@ -1070,39 +1220,89 @@ pub fn activate_virtual_display_keeping_physical_impl() -> bool {
         }
         used_sources.push(src_key);
         p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        if !preserve_modes {
+            p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
         route.push(p);
     };
 
-    // 1. Keep currently active physical paths alive so DXGI capture never drops mid-switch.
-    for p in active_paths.iter().copied().filter(is_known_physical_path) {
-        push_path(p);
+    // 1. Keep physical displays FIRST and preserve their exact active modeInfo (resolution,
+    //    refresh rate, primary flag, and (x, y) left/right desktop position).
+    let mut physical_candidates: Vec<PathInfo> = if has_active_physical {
+        active_paths
+            .iter()
+            .copied()
+            .filter(is_known_physical_path)
+            .collect()
+    } else {
+        all_paths
+            .iter()
+            .copied()
+            .filter(|p| p.target.target_available != 0 && is_known_physical_path(p))
+            .collect()
+    };
+    let preserve_physical_modes = has_active_physical && !active_modes.is_empty();
+    prioritize_primary_paths(&mut physical_candidates, preferred_primary_path, |p| {
+        get_target_names(p).1
+    });
+    for p in physical_candidates {
+        push_path(p, preserve_physical_modes);
     }
-    // 2. Attach the MttVDD virtual path alongside them.
-    push_path(vdd_path);
+    // 2. Attach the MttVDD virtual path AFTER the physical display(s) with invalid mode
+    //    indices so Windows assigns a default mode for the new virtual output only.
+    push_path(vdd_path, false);
 
     if route.is_empty() {
         return false;
     }
+    let modes_ptr = if preserve_physical_modes {
+        active_modes.as_ptr()
+    } else {
+        std::ptr::null()
+    };
+    let modes_len = if preserve_physical_modes {
+        active_modes.len() as u32
+    } else {
+        0
+    };
     let val = unsafe {
         SetDisplayConfig(
             route.len() as u32,
             route.as_ptr(),
-            0,
-            std::ptr::null(),
+            modes_len,
+            modes_ptr,
             SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
         )
     };
-    if val != 0 {
-        return false;
-    }
+    let (use_len, use_ptr) = if val == 0 {
+        (modes_len, modes_ptr)
+    } else {
+        // Fallback: let Windows synthesize modes if supplied mode table was rejected.
+        for p in &mut route {
+            p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+        let val_fallback = unsafe {
+            SetDisplayConfig(
+                route.len() as u32,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+            )
+        };
+        if val_fallback != 0 {
+            return false;
+        }
+        (0, std::ptr::null())
+    };
     let app = unsafe {
         SetDisplayConfig(
             route.len() as u32,
             route.as_ptr(),
-            0,
-            std::ptr::null(),
+            use_len,
+            use_ptr,
             SDC_USE_SUPPLIED_DISPLAY_CONFIG
                 | SDC_APPLY
                 | SDC_NO_OPTIMIZATION
@@ -1117,7 +1317,9 @@ pub fn activate_virtual_display_keeping_physical_impl() -> bool {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         if read_topology(QDC_ONLY_ACTIVE_PATHS)
-            .map(|(paths, _)| paths.iter().any(is_mttvdd_path))
+            .map(|(paths, _)| {
+                paths.iter().any(is_mttvdd_path) && paths.iter().any(is_known_physical_path)
+            })
             .unwrap_or(false)
         {
             return true;
@@ -1127,6 +1329,12 @@ pub fn activate_virtual_display_keeping_physical_impl() -> bool {
 }
 
 pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
+    activate_physical_displays_keeping_virtual_with_primary_impl(None)
+}
+
+pub fn activate_physical_displays_keeping_virtual_with_primary_impl(
+    preferred_primary_path: Option<&str>,
+) -> bool {
     let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
         .map(|(paths, _)| paths)
         .unwrap_or_default();
@@ -1157,7 +1365,9 @@ pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
         return true;
     }
 
-    // Build a combined route: keep active virtual display(s) + activate all available physical displays.
+    // Build a combined route: place physical display(s) FIRST (with preferred primary at
+    // route[0]) so Windows does not promote the virtual display to primary (0,0), then keep
+    // active virtual display(s) attached so DXGI capture never drops mid-switch.
     let mut route: Vec<PathInfo> = Vec::new();
     let mut seen_targets: Vec<String> = Vec::new();
     let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
@@ -1189,16 +1399,21 @@ pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
         route.push(p);
     };
 
-    // 1. Keep currently active virtual paths alive so DXGI capture never drops mid-switch.
+    // 1. Place physical paths FIRST (active physical before inactive; preferred primary first).
+    let mut physical_ordered: Vec<PathInfo> = active_paths
+        .iter()
+        .copied()
+        .filter(is_known_physical_path)
+        .chain(physical)
+        .collect();
+    prioritize_primary_paths(&mut physical_ordered, preferred_primary_path, |p| {
+        get_target_names(p).1
+    });
+    for p in physical_ordered {
+        push_path(p);
+    }
+    // 2. Keep currently active virtual paths attached LAST so DXGI capture never drops mid-switch.
     for p in active_paths.iter().copied().filter(is_virtual_path) {
-        push_path(p);
-    }
-    // 2. Keep already-active physical paths first.
-    for p in active_paths.iter().copied().filter(is_known_physical_path) {
-        push_path(p);
-    }
-    // 3. Add all other available physical paths.
-    for p in physical {
         push_path(p);
     }
 
@@ -1234,6 +1449,14 @@ pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
                 }
                 if let Some((actual_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
                     if actual_paths.iter().any(is_known_physical_path) {
+                        if let Some(pref) = preferred_primary_path
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(win_name) = windows_name_for_monitor_path_impl(pref) {
+                                let _ = set_primary_by_windows_name_impl(&win_name);
+                            }
+                        }
                         return true;
                     }
                 }
@@ -1241,7 +1464,7 @@ pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
         }
     }
     // Fallback if combined virtual+physical topology was rejected by driver.
-    restore_available_physical_displays_impl()
+    restore_available_physical_displays_with_primary_impl(preferred_primary_path)
 }
 
 #[cfg(test)]
@@ -1261,4 +1484,75 @@ pub(super) fn make_test_mode(info_type: u32, x: i32, y: i32) -> ModeInfo {
 #[cfg(test)]
 pub(super) fn database_restore_flags() -> u32 {
     SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_path(adapter_low: u32, source_id: u32, target_id: u32, active: bool) -> PathInfo {
+        let adapter = Luid {
+            low_part: adapter_low,
+            high_part: 0,
+        };
+        PathInfo {
+            source: PathSourceInfo {
+                adapter_id: adapter,
+                id: source_id,
+                mode_info_idx: 0,
+                status_flags: 0,
+            },
+            target: PathTargetInfo {
+                adapter_id: adapter,
+                id: target_id,
+                mode_info_idx: 0,
+                output_technology: 0,
+                rotation: 0,
+                scaling: 0,
+                refresh_num: 60,
+                refresh_den: 1,
+                scan_line_ordering: 0,
+                target_available: 1,
+                status_flags: 0,
+            },
+            flags: if active { DISPLAYCONFIG_PATH_ACTIVE } else { 0 },
+        }
+    }
+
+    #[test]
+    fn select_unique_source_routes_prefers_active_bindings_and_keeps_primary_first() {
+        // Monitor B (target 2) is currently active on source 0 and has only source 0 available.
+        // Monitor A (target 1, preferred primary) is inactive and can use source 0 or source 1.
+        // Monitor C (target 3) is inactive and can use source 1 or source 2.
+        let active_paths = vec![make_path(1, 0, 2, true)];
+        let candidates = vec![
+            make_path(1, 0, 1, false),
+            make_path(1, 1, 1, false),
+            make_path(1, 0, 2, false), // active via active_paths match
+            make_path(1, 1, 3, false),
+            make_path(1, 2, 3, false),
+        ];
+
+        let (route, seen) =
+            select_unique_source_routes(candidates, &active_paths, Some("mon-a"), |p| {
+                match p.target.id {
+                    1 => "mon-a".to_string(),
+                    2 => "mon-b".to_string(),
+                    3 => "mon-c".to_string(),
+                    _ => String::new(),
+                }
+            });
+
+        assert_eq!(route.len(), 3);
+        assert_eq!(seen.len(), 3);
+        // Preferred primary monitor A must be route[0] using source 1 (not stealing source 0).
+        assert_eq!(route[0].target.id, 1);
+        assert_eq!(route[0].source.id, 1);
+        // Active monitor B retains its active source 0.
+        let mon_b = route.iter().find(|p| p.target.id == 2).unwrap();
+        assert_eq!(mon_b.source.id, 0);
+        // Monitor C gets source 2.
+        let mon_c = route.iter().find(|p| p.target.id == 3).unwrap();
+        assert_eq!(mon_c.source.id, 2);
+    }
 }

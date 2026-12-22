@@ -8,6 +8,8 @@ use crate::settings::{self};
 
 use super::actions::*;
 use super::modals_info::*;
+use super::settings_host::{spawn_host_action, spawn_refresh_host_all, spawn_restart_host_engine};
+use super::settings_host_tabs;
 use super::state::*;
 use super::types::*;
 use super::window::*;
@@ -60,12 +62,122 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let upd_status = s.update_status.clone();
     let upd_rel = s.update_release.clone();
     let prepared_update = s.prepared_update.clone();
-    let _host_port_display = if s.local_host.host_port == 0 {
+    let host_installed = s.local_host.installed;
+    let host_ready = s.local_host.ready;
+    let host_enabled = s.local_host.enabled;
+    let host_service_stopped = s.local_host.service_stopped;
+    let host_svc_running = s.local_host.stream_service_running;
+    let host_svc_state = s.local_host.stream_service_state.clone();
+    let host_port_listening = s.local_host.stream_port_listening;
+    let host_engine_issue = s.local_host.stream_engine_issue.clone();
+    let host_daemon_connected = s.local_host.host_daemon_connected;
+    let host_companion_listening = s.local_host.companion_listening;
+    let host_display_ready = s.local_host.display_ready;
+    let host_vdd_installed = s.local_host.vdd_installed;
+    let host_vdd_enabled = s.local_host.vdd_enabled;
+    let host_vdd_status = s.local_host.vdd_status.clone();
+    let host_error = s.local_host_error.clone();
+    let client_error = s.error.clone();
+    let host_port_display = if s.local_host.host_port == 0 {
         crate::devices::DEFAULT_PORT
     } else {
         s.local_host.host_port
     };
     let busy = s.busy;
+    let host_busy = s.local_host_busy;
+    let svc_not_installed = host_svc_state.as_deref() == Some("NotInstalled");
+    let svc_running_port_down = host_svc_running && !host_port_listening;
+    let vdd_disabled_installed = host_installed && host_vdd_installed && !host_vdd_enabled;
+    // Having MttVDD installed-but-disabled is normal when Super Screen is off or the
+    // user manually disabled the virtual display. Only treat it as a self-check error
+    // when display capture itself is not ready (e.g. headless host with no physical display).
+    let vdd_blocking_issue = vdd_disabled_installed && !host_display_ready;
+    let diag_has_issue = (host_installed && (!host_ready || !host_daemon_connected || vdd_blocking_issue))
+        || !client_error.is_empty()
+        || !host_error.is_empty();
+    let diag_banner_cls = if diag_has_issue { "p-banner is-warning" } else { "p-banner is-success" };
+    let diag_banner_icon = if diag_has_issue { IconKind::Shield } else { IconKind::CircleCheck };
+    let diag_banner_text = if host_installed && svc_not_installed {
+        format!("异常：未检测到 Windows 串流服务 PiuLinkRustStream（可能未注册或更新中断），请重新运行安装包修复（端口 {host_port_display}）。")
+    } else if host_installed && host_service_stopped {
+        format!("异常：Windows 串流服务 PiuLinkRustStream 当前为「已停止」状态（常见于系统重启或版本更新后未自动拉起），请点击下方「一键启动服务」。")
+    } else if host_installed && svc_running_port_down {
+        if let Some(ref issue) = host_engine_issue {
+            format!("异常：{issue}（服务 PiuLinkRustStream 运行中），请点击「重启串流服务」或在网络设置中更换端口。")
+        } else {
+            format!("异常：PiuLinkRustStream 服务虽在运行，但串流引擎未监听本机端口 {host_port_display}（可能启动异常或端口被占用），请点击「重启串流服务」或查看被控端日志。")
+        }
+    } else if vdd_blocking_issue {
+        format!(
+            "异常：未检测到可用物理显示器，且虚拟显示驱动当前未启用（状态：{host_vdd_status}），无法采集桌面画面。请点击下方「启用/重建虚拟显示」，或查看被控端日志。"
+        )
+    } else if host_installed && !host_display_ready {
+        "异常：未检测到物理显示器且未安装虚拟屏幕驱动（MttVDD），无法采集桌面画面。".to_string()
+    } else if host_installed && !host_ready {
+        format!(
+            "异常：本机被控端串流服务未就绪（SCM 状态：{}，端口 {host_port_display}），请重启服务或查看被控端日志。",
+            host_svc_state.as_deref().unwrap_or("Unknown")
+        )
+    } else if host_installed && !host_daemon_connected {
+        "提示：串流服务已运行，但宿主守护进程 PiuLink.Host 未连接（伴随通道/托盘功能受限），可点击下方「启动宿主守护」。".to_string()
+    } else if !host_error.is_empty() {
+        format!("被控端状态异常：{host_error}")
+    } else if !client_error.is_empty() {
+        format!("最近连接异常：{client_error}")
+    } else if host_ready {
+        format!("自查正常：PiuLinkRustStream 服务运行中，端口 {host_port_display} 监听正常，宿主守护已连接。")
+    } else {
+        "客户端状态正常；未检测到本机已安装被控端服务。".to_string()
+    };
+    let diag_installed_text = if host_installed { "已安装" } else { "未安装" };
+    let diag_scm_text = if !host_installed {
+        "不适用"
+    } else {
+        match host_svc_state.as_deref() {
+            Some("Running") => "运行中 (Running)",
+            Some("Stopped") => "已停止 (Stopped)",
+            Some("StartPending") => "正在启动 (StartPending)",
+            Some("StopPending") => "正在停止 (StopPending)",
+            Some("NotInstalled") => "未注册 (NotInstalled)",
+            _ if host_svc_running => "运行中",
+            _ => "未就绪 / 未知",
+        }
+    };
+    let diag_port_text = if !host_installed {
+        "不适用".to_string()
+    } else if host_port_listening {
+        format!("127.0.0.1:{host_port_display} 引擎已核验")
+    } else if let Some(ref issue) = host_engine_issue {
+        issue.clone()
+    } else {
+        format!("127.0.0.1:{host_port_display} 未监听")
+    };
+    let diag_daemon_text = if !host_installed {
+        "不适用"
+    } else if host_daemon_connected && host_companion_listening {
+        "已连接（伴随 48011 正常）"
+    } else if host_daemon_connected {
+        "已连接（伴随通道待机）"
+    } else {
+        "未运行（直连回退模式）"
+    };
+    let diag_display_text = if !host_installed {
+        "不适用"
+    } else if host_display_ready {
+        "就绪"
+    } else {
+        "无可用物理屏/虚拟屏"
+    };
+    let diag_vdd_text = if !host_installed {
+        "不适用".to_string()
+    } else if !host_vdd_installed {
+        "未安装".to_string()
+    } else if host_vdd_enabled {
+        format!("已启用（{host_vdd_status}）")
+    } else {
+        format!("已安装但未启用（按需启用 / 若超级屏异常可点击下方重建；{host_vdd_status}）")
+    };
+    let diag_enabled_text = if host_enabled { "已开启" } else { "未开启" };
     drop(s);
 
     let ver_label = settings::installed_version_label(&exe_path);
@@ -74,366 +186,497 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
 
     rsx! {
         div { class: "p-modal-body",
-                div { class: "p-tabs",
-                    button {
-                        r#type: "button",
-                        class: if tab == SettingsTab::Stream { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().set_settings_tab(SettingsTab::Stream); },
-                        "画面与连接"
-                    }
-                    button {
-                        r#type: "button",
-                        class: if tab == SettingsTab::Appearance { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().set_settings_tab(SettingsTab::Appearance); },
-                        "外观体验"
-                    }
-                    button {
-                        r#type: "button",
-                        class: if tab == SettingsTab::Diagnostics { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| {
-                            {
-                                let mut st = state.write();
-                                st.set_settings_tab(SettingsTab::Diagnostics);
-                                st.logs_loading = true;
-                            }
-                            let tx = state.read().tx.clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
-                            });
-                        },
-                        "日志与诊断"
-                    }
-                    button {
-                        r#type: "button",
-                        class: if tab == SettingsTab::Updates { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().set_settings_tab(SettingsTab::Updates); },
-                        "版本与更新"
-                    }
-                    button {
-                        r#type: "button",
-                        class: if tab == SettingsTab::Community { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().set_settings_tab(SettingsTab::Community); },
-                        "社区与反馈"
-                    }
-                }
-
                 div {
                     key: "settings-tab-{tab_gen}",
                     class: "pl-tab-panel",
                     match tab {
-                    SettingsTab::Stream => settings_client_stream::render_client_stream_tab(state),
+                    SettingsTab::Stream => rsx! { settings_client_stream::ClientStreamTab { state } },
+                    SettingsTab::Input => rsx! { settings_client_stream::ClientInputTab { state } },
                 SettingsTab::Appearance => rsx! {
-                    section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "主题" }
-                        div { class: "p-theme-grid",
-                            for (theme_opt, label, thumb_cls) in [
-                                (settings::MatteTheme::Light, "浅色", "p-theme-thumb is-light"),
-                                (settings::MatteTheme::Dark, "深色", "p-theme-thumb is-dark"),
-                                (settings::MatteTheme::System, "跟随系统", "p-theme-thumb is-system"),
-                            ] {
-                                button {
-                                    r#type: "button",
-                                    class: if current_theme == theme_opt { "p-theme-card is-active pl-interactive" } else { "p-theme-card pl-interactive" },
-                                    onclick: move |_| {
-                                        state.write().matte_theme = theme_opt;
-                                        if let Err(err) = settings::save_matte_theme(theme_opt) {
-                                            announce(state, err);
-                                        }
-                                    },
-                                    div { class: "{thumb_cls}",
-                                        div { class: "p-theme-mini-card" }
-                                        div { class: "p-theme-mini-card" }
-                                        if current_theme == theme_opt {
-                                            span { class: "p-theme-check", "✓" }
+                    div { class: "sec-list",
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "界面外观" }
+                                p { "设置客户端浅色/深色主题、毛玻璃透明质感与界面动效偏好。" }
+                            }
+                            div { class: "sec-card",
+                                div { class: "v6-card-pad",
+                                    div { class: "p-theme-grid",
+                                        for (theme_opt, label, thumb_cls) in [
+                                            (settings::MatteTheme::Light, "浅色", "p-theme-thumb is-light"),
+                                            (settings::MatteTheme::Dark, "深色", "p-theme-thumb is-dark"),
+                                            (settings::MatteTheme::System, "跟随系统", "p-theme-thumb is-system"),
+                                        ] {
+                                            button {
+                                                r#type: "button",
+                                                class: if current_theme == theme_opt { "p-theme-card is-active pl-interactive" } else { "p-theme-card pl-interactive" },
+                                                onclick: move |_| {
+                                                    state.write().matte_theme = theme_opt;
+                                                    if let Err(err) = settings::save_matte_theme(theme_opt) {
+                                                        announce(state, err);
+                                                    }
+                                                },
+                                                div { class: "{thumb_cls}",
+                                                    div { class: "p-theme-mini-card" }
+                                                    div { class: "p-theme-mini-card" }
+                                                    if current_theme == theme_opt {
+                                                        span { class: "p-theme-check", "✓" }
+                                                    }
+                                                }
+                                                span { class: "p-theme-label", "{label}" }
+                                            }
                                         }
                                     }
-                                    span { class: "p-theme-label", "{label}" }
+                                }
+                                div { class: "v6-card-rows",
+                                    label { class: "p-setting-row",
+                                        span {
+                                            "透明效果"
+                                            small { "关闭后使用更实的雾面底色" }
+                                        }
+                                        input {
+                                            class: "p-switch",
+                                            r#type: "checkbox",
+                                            checked: transparent,
+                                            onchange: move |e| {
+                                                state.write().transparent = e.checked();
+                                            },
+                                        }
+                                    }
+                                    label { class: "p-setting-row",
+                                        span {
+                                            "减少动态效果"
+                                            small { "减弱弹窗动画与过渡位移" }
+                                        }
+                                        input {
+                                            class: "p-switch",
+                                            r#type: "checkbox",
+                                            checked: reduced,
+                                            onchange: move |e| {
+                                                state.write().reduced_motion = e.checked();
+                                            },
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                    section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "界面效果" }
-                        label { class: "p-setting-row",
-                            span {
-                                "透明效果"
-                                small { "关闭后使用更实的雾面底色" }
-                            }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: transparent,
-                                onchange: move |e| { state.write().transparent = e.checked(); },
-                            }
-                        }
-                        label { class: "p-setting-row",
-                            span {
-                                "减少动态效果"
-                                small { "减弱弹窗动画与过渡位移" }
-                            }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: reduced,
-                                onchange: move |e| { state.write().reduced_motion = e.checked(); },
-                            }
-                        }
-                        p { class: "p-note", "设置自动保存" }
+                        { settings_host_tabs::render_host_files_service_sections(state) }
+                        { settings_client_stream::render_client_ports_and_rendezvous(state) }
                     }
                 },
                 SettingsTab::Diagnostics => rsx! {
-                    section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "客户端运行日志" }
-                        div { class: "p-inline-actions", style: "margin-top: 0;",
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-secondary",
-                                disabled: logs_loading,
-                                onclick: move |_| {
-                                    state.write().logs_loading = true;
-                                    let tx = state.read().tx.clone();
-                                    std::thread::spawn(move || {
-                                        let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
-                                    });
-                                },
-                                "刷新日志"
+                    div { class: "sec-list",
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "设备自查" }
+                                p { "先核对本机串流服务、端口与最近连接状态；如需深度排查再展开下方运行日志。" }
                             }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-ghost",
-                                onclick: move |_| {
-                                    let txt = state.read().logs_text.clone();
-                                    if copy_text(&txt) {
-                                        announce(state, "已复制日志");
+                            div { class: "sec-card",
+                                div { class: "v6-card-pad",
+                                    div { class: "{diag_banner_cls}",
+                                        Icon { kind: diag_banner_icon, size: 16 }
+                                        span { "{diag_banner_text}" }
                                     }
-                                },
-                                "复制日志"
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-ghost",
-                                onclick: move |_| match settings::log_directory() {
-                                    Ok(dir) => {
-                                        let _ = std::fs::create_dir_all(&dir);
-                                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                                    div { class: "p-kv-grid", style: "margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;",
+                                        div { class: "p-note", "被控端安装：{diag_installed_text}" }
+                                        div { class: "p-note", "系统服务 (PiuLinkRustStream)：{diag_scm_text}" }
+                                        div { class: "p-note", "引擎端口监听：{diag_port_text}" }
+                                        div { class: "p-note", "宿主守护 (PiuLink.Host)：{diag_daemon_text}" }
+                                        div { class: "p-note", "显示采集：{diag_display_text}" }
+                                        div { class: "p-note", "虚拟显示驱动：{diag_vdd_text}" }
+                                        div { class: "p-note", "远程邀请开关：{diag_enabled_text}" }
                                     }
-                                    Err(e) => announce(state, e),
-                                },
-                                "打开日志目录"
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-danger",
-                                onclick: move |_| match settings::clear_logs() {
-                                    Ok(()) => {
-                                        state.write().logs_text = "日志已清空。".to_string();
-                                        announce(state, "日志已清空");
-                                    }
-                                    Err(e) => announce(state, e),
-                                },
-                                "清空"
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-secondary",
-                                onclick: move |_| trigger_export_skill(state),
-                                Icon { kind: IconKind::ArrowDownToLine, size: 15 }
-                                span { "导出 AI 诊断 Skill" }
-                            }
-                        }
-                        pre { class: "p-log-box",
-                            if logs_loading {
-                                "正在读取日志…"
-                            } else if logs_txt.trim().is_empty() {
-                                "暂无运行日志，点击上方「刷新日志」加载最新记录。"
-                            } else {
-                                "{logs_txt}"
-                            }
-                        }
-                    }
-                    section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "上传脱敏诊断摘要" }
-                        label { class: "p-form-field", style: "margin-top: 4px;", "问题描述（可选，自动过滤 IP、路径与链接）" }
-                        input {
-                            class: "p-field",
-                            placeholder: "例如：切换分辨率后连接超时",
-                            value: "{diag_desc}",
-                            oninput: move |e| {
-                                let mut st = state.write();
-                                st.diag_desc = e.value();
-                                st.diag_confirm_open = false;
-                                st.diag_preview.clear();
-                            },
-                        }
-                        if !diag_confirm_open {
-                            div { class: "p-inline-actions",
-                                button {
-                                    r#type: "button",
-                                    class: "p-btn p-primary",
-                                    disabled: diag_busy,
-                                    onclick: move |_| {
-                                        let (desc, exe, tx) = {
-                                            let mut st = state.write();
-                                            if st.diag_busy {
-                                                return;
+                                    div { class: "p-inline-actions", style: "margin-top: 12px; flex-wrap: wrap;",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-primary v6-sm",
+                                            disabled: host_busy,
+                                            onclick: move |_| {
+                                                spawn_refresh_host_all(state);
+                                                state.write().logs_loading = true;
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                                });
+                                            },
+                                            "重新自查"
+                                        }
+                                        if host_installed && !host_ready && !svc_not_installed {
+                                            if svc_running_port_down {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "p-btn p-primary v6-sm",
+                                                    disabled: host_busy,
+                                                    onclick: move |_| {
+                                                        spawn_restart_host_engine(state, "已重启本机串流服务");
+                                                    },
+                                                    "重启串流服务"
+                                                }
+                                            } else {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "p-btn p-primary v6-sm",
+                                                    disabled: host_busy,
+                                                    onclick: move |_| {
+                                                        spawn_host_action(state, "start", "已启动本机串流服务");
+                                                    },
+                                                    "一键启动服务"
+                                                }
                                             }
-                                            st.diag_busy = true;
-                                            (st.diag_desc.clone(), st.exe_path.clone(), st.tx.clone())
-                                        };
-                                        std::thread::spawn(move || {
-                                            let res = settings::preview_diagnostics_json(&exe, &desc);
-                                            let _ = tx.send(UiEvent::DiagnosticsPreviewReady(desc, res));
-                                        });
-                                    },
-                                    Icon { kind: IconKind::Upload, size: 15 }
-                                    span { if diag_busy { "正在上传…" } else { "上传诊断日志" } }
+                                        }
+                                        if host_installed && !host_daemon_connected {
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-secondary v6-sm",
+                                                disabled: host_busy,
+                                                onclick: move |_| {
+                                                    spawn_host_action(state, "startHostDaemon", "已尝试启动宿主守护进程");
+                                                },
+                                                "启动宿主守护"
+                                            }
+                                        }
+                                        if vdd_disabled_installed {
+                                            button {
+                                                r#type: "button",
+                                                class: if vdd_blocking_issue { "p-btn p-primary v6-sm" } else { "p-btn p-secondary v6-sm" },
+                                                disabled: host_busy,
+                                                onclick: move |_| {
+                                                    spawn_host_action(state, "createVdd", "已尝试重建/启用虚拟显示驱动");
+                                                },
+                                                "启用/重建虚拟显示"
+                                            }
+                                        }
+                                        if host_installed {
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-secondary v6-sm",
+                                                disabled: host_busy,
+                                                onclick: move |_| {
+                                                    spawn_host_action(state, "openHostLogs", "已打开被控端日志目录");
+                                                },
+                                                "打开被控端日志"
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            onclick: move |_| {
+                                                let mut st = state.write();
+                                                st.set_settings_scope(SettingsScope::Host);
+                                                st.set_host_tab(HostSettingsTab::FilesService);
+                                            },
+                                            "前往服务管理"
+                                        }
+                                    }
                                 }
                             }
-                        } else {
-                            div { class: "p-banner", style: "margin-top: 10px;",
-                                Icon { kind: IconKind::Shield, size: 16 }
-                                span { "请核对下面的报告。报告包含应用版本、系统信息、诊断事件和你填写的描述。请确认描述中没有私人信息。" }
+                        }
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "客户端运行日志" }
+                                p { "查看或复制最近一次串流与连接诊断记录，或一键导出 AI 诊断 Skill 包。" }
                             }
-                            pre { class: "p-log-box", "{diag_preview}" }
-                            div { class: "p-inline-actions",
-                                button {
-                                    r#type: "button",
-                                    class: "p-btn p-secondary",
-                                    disabled: diag_busy,
-                                    onclick: move |_| {
-                                        let mut st = state.write();
-                                        st.diag_confirm_open = false;
-                                        st.diag_preview.clear();
-                                    },
-                                    "取消"
+                            div { class: "sec-card",
+                                div { class: "v6-card-pad",
+                                    div { class: "p-inline-actions", style: "margin-top: 0; margin-bottom: 12px; flex-wrap: wrap;",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            disabled: logs_loading,
+                                            onclick: move |_| {
+                                                state.write().logs_loading = true;
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                                });
+                                            },
+                                            "刷新日志"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-ghost v6-sm",
+                                            onclick: move |_| {
+                                                let txt = state.read().logs_text.clone();
+                                                if copy_text(&txt) {
+                                                    announce(state, "已复制日志");
+                                                }
+                                            },
+                                            "复制日志"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-ghost v6-sm",
+                                            onclick: move |_| match settings::log_directory() {
+                                                Ok(dir) => {
+                                                    let _ = std::fs::create_dir_all(&dir);
+                                                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                                                }
+                                                Err(e) => announce(state, e),
+                                            },
+                                            "打开日志目录"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-danger v6-sm",
+                                            onclick: move |_| match settings::clear_logs() {
+                                                Ok(()) => {
+                                                    state.write().logs_text = "日志已清空。".to_string();
+                                                    announce(state, "日志已清空");
+                                                }
+                                                Err(e) => announce(state, e),
+                                            },
+                                            "清空"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-tint v6-sm",
+                                            onclick: move |_| trigger_export_skill(state),
+                                            Icon { kind: IconKind::ArrowDownToLine, size: 15 }
+                                            span { "导出 AI 诊断 Skill" }
+                                        }
+                                    }
+                                    pre { class: "p-log-box",
+                                        if logs_loading {
+                                            "正在读取日志…"
+                                        } else if logs_txt.trim().is_empty() {
+                                            "暂无运行日志，点击上方「刷新日志」加载最新记录。"
+                                        } else {
+                                            "{logs_txt}"
+                                        }
+                                    }
                                 }
-                                button {
-                                    r#type: "button",
-                                    class: "p-btn p-primary",
-                                    disabled: diag_busy,
-                                    onclick: move |_| {
-                                        let (preview, tx) = {
+                            }
+                        }
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "上传脱敏诊断摘要" }
+                                p { "自动过滤 IP、路径与链接，预览核对后再决定是否上传。" }
+                            }
+                            div { class: "sec-card",
+                                div { class: "v6-card-pad",
+                                    label { class: "p-form-field", style: "margin-top: 0;", "问题描述（可选，自动过滤 IP、路径与链接）" }
+                                    input {
+                                        class: "p-field",
+                                        style: "width: 100%; margin-top: 8px;",
+                                        placeholder: "例如：切换分辨率后连接超时",
+                                        initial_value: "{diag_desc}",
+                                        oninput: move |e| {
                                             let mut st = state.write();
-                                            if !st.diag_confirm_open || st.diag_busy {
-                                                return;
-                                            }
+                                            st.diag_desc = e.value();
                                             st.diag_confirm_open = false;
-                                            st.diag_busy = true;
-                                            (std::mem::take(&mut st.diag_preview), st.tx.clone())
-                                        };
-                                        std::thread::spawn(move || {
-                                            let res = settings::upload_diagnostics(&preview);
-                                            let _ = tx.send(UiEvent::DiagnosticsUploaded(res));
-                                        });
-                                    },
-                                    Icon { kind: IconKind::Upload, size: 15 }
-                                    span { "允许并上传" }
+                                            st.diag_preview.clear();
+                                        },
+                                    }
+                                    if !diag_confirm_open {
+                                        div { class: "p-inline-actions", style: "margin-top: 12px;",
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-primary v6-sm",
+                                                disabled: diag_busy,
+                                                onclick: move |_| {
+                                                    let (desc, exe, tx) = {
+                                                        let mut st = state.write();
+                                                        if st.diag_busy {
+                                                            return;
+                                                        }
+                                                        st.diag_busy = true;
+                                                        (st.diag_desc.clone(), st.exe_path.clone(), st.tx.clone())
+                                                    };
+                                                    std::thread::spawn(move || {
+                                                        let res = settings::preview_diagnostics_json(&exe, &desc);
+                                                        let _ = tx.send(UiEvent::DiagnosticsPreviewReady(desc, res));
+                                                    });
+                                                },
+                                                Icon { kind: IconKind::Upload, size: 15 }
+                                                span { if diag_busy { "正在上传…" } else { "上传诊断日志" } }
+                                            }
+                                        }
+                                    } else {
+                                        div { class: "p-banner", style: "margin-top: 10px;",
+                                            Icon { kind: IconKind::Shield, size: 16 }
+                                            span { "请核对下面的报告。报告包含应用版本、系统信息、诊断事件和你填写的描述。请确认描述中没有私人信息。" }
+                                        }
+                                        pre { class: "p-log-box", style: "margin-top: 10px;", "{diag_preview}" }
+                                        div { class: "p-inline-actions", style: "margin-top: 12px;",
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-secondary v6-sm",
+                                                disabled: diag_busy,
+                                                onclick: move |_| {
+                                                    let mut st = state.write();
+                                                    st.diag_confirm_open = false;
+                                                    st.diag_preview.clear();
+                                                },
+                                                "取消"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-primary v6-sm",
+                                                disabled: diag_busy,
+                                                onclick: move |_| {
+                                                    let (preview, tx) = {
+                                                        let mut st = state.write();
+                                                        if !st.diag_confirm_open || st.diag_busy {
+                                                            return;
+                                                        }
+                                                        st.diag_confirm_open = false;
+                                                        st.diag_busy = true;
+                                                        (std::mem::take(&mut st.diag_preview), st.tx.clone())
+                                                    };
+                                                    std::thread::spawn(move || {
+                                                        let res = settings::upload_diagnostics(&preview);
+                                                        let _ = tx.send(UiEvent::DiagnosticsUploaded(res));
+                                                    });
+                                                },
+                                                Icon { kind: IconKind::Upload, size: 15 }
+                                                span { "允许并上传" }
+                                            }
+                                        }
+                                    }
+                                    if !diag_res.is_empty() {
+                                        p { class: "p-note", style: "margin-top: 10px;", "{diag_res}" }
+                                    }
                                 }
                             }
-                        }
-                        if !diag_res.is_empty() {
-                            p { class: "p-note", "{diag_res}" }
                         }
                     }
                 },
                 SettingsTab::Updates => rsx! {
-                    section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "整包版本信息与统一增量更新" }
-                        div { class: "p-banner",
-                            span { class: "p-dot online" }
-                            span { "当前 PiuLink 版本：{ver_label}（控制端与被控端整包统一更新）" }
-                        }
-                        p { class: "p-note", "PiuLink 采用整包统一分发，不再区分控制端与被控端安装包；自动复用本地已有组件进行增量更新下载。" }
-                        if !upd_status.is_empty() {
-                            div { class: "p-banner",
-                                Icon { kind: IconKind::CircleCheck, size: 16 }
-                                span { "{upd_status}" }
+                    div { class: "sec-list",
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "版本与增量更新" }
+                                p { "控制端与被控端整包统一分发，自动复用本地已有组件进行增量更新下载。" }
                             }
-                        }
-                        div { class: "p-inline-actions",
-                            if let Some(installer) = prepared_update.clone() {
-                                button {
-                                    r#type: "button",
-                                    class: "p-btn p-primary",
-                                    disabled: upd_busy,
-                                    onclick: move |_| {
-                                        let installer = installer.clone();
-                                        let tx = state.read().tx.clone();
-                                        state.write().update_busy = true;
-                                        state.write().update_status = "正在重新校验安装包…".into();
-                                        std::thread::spawn(move || {
-                                            let _sta = UrlShellSta(unsafe {
-                                                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
-                                            });
-                                            let _ = tx.send(UiEvent::UpdateOpened(installer.open_verified()));
-                                        });
-                                    },
-                                    "立即安装"
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                class: if prepared_update.is_some() { "p-btn p-secondary" } else { "p-btn p-primary" },
-                                disabled: upd_busy,
-                                onclick: move |_| {
-                                    state.write().update_busy = true;
-                                    let exe = exe_upd.clone();
-                                    let tx = state.read().tx.clone();
-                                    std::thread::spawn(move || {
-                                        let cancel = AtomicBool::new(false);
-                                        let res = settings::check_for_update(&exe, &cancel);
-                                        let _ = tx.send(UiEvent::UpdateChecked(res));
-                                    });
-                                },
-                                if upd_busy { "检查中…" } else { "检查更新" }
-                            }
-                            if let Some(rel) = upd_rel {
-                                if prepared_update.is_none() {
-                                    button {
-                                        r#type: "button",
-                                        class: "p-btn p-secondary",
-                                        disabled: upd_busy,
-                                        onclick: move |_| {
-                                            state.write().update_busy = true;
-                                            let exe = exe_dl.clone();
-                                            let rel_c = rel.clone();
-                                            let tx = state.read().tx.clone();
-                                            std::thread::spawn(move || {
-                                                let cancel = AtomicBool::new(false);
-                                                let res = settings::prepare_update(&exe, &rel_c, &cancel).map(|prep| {
-                                                    let msg = format!(
-                                                        "更新包已校验就绪（复用 {:.1} MB / 下载 {:.1} MB），点击「立即安装」开始升级。",
-                                                        prep.reused as f64 / 1_048_576.0,
-                                                        prep.downloaded as f64 / 1_048_576.0,
-                                                    );
-                                                    (msg, prep)
+                            div { class: "sec-card",
+                                div { class: "v6-card-pad",
+                                    div { class: "p-banner",
+                                        span { class: "p-dot online" }
+                                        span { "当前 PiuLink 版本：{ver_label}（控制端与被控端整包统一更新）" }
+                                    }
+                                    if !upd_status.is_empty() {
+                                        div { class: "p-banner is-success", style: "margin-top: 10px;",
+                                            Icon { kind: IconKind::CircleCheck, size: 16 }
+                                            span { "{upd_status}" }
+                                        }
+                                    }
+                                    div { class: "p-inline-actions", style: "margin-top: 14px; flex-wrap: wrap;",
+                                        if let Some(installer) = prepared_update.clone() {
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-primary v6-sm",
+                                                disabled: upd_busy,
+                                                onclick: move |_| {
+                                                    let installer = installer.clone();
+                                                    let tx = state.read().tx.clone();
+                                                    state.write().update_busy = true;
+                                                    state.write().update_status = "正在重新校验安装包…".into();
+                                                    std::thread::spawn(move || {
+                                                        let _sta = UrlShellSta(unsafe {
+                                                            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+                                                        });
+                                                        let _ = tx.send(UiEvent::UpdateOpened(installer.open_verified()));
+                                                    });
+                                                },
+                                                "立即安装"
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: if prepared_update.is_some() { "p-btn p-secondary v6-sm" } else { "p-btn p-primary v6-sm" },
+                                            disabled: upd_busy,
+                                            onclick: move |_| {
+                                                state.write().update_busy = true;
+                                                let exe = exe_upd.clone();
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let cancel = AtomicBool::new(false);
+                                                    let res = settings::check_for_update(&exe, &cancel);
+                                                    let _ = tx.send(UiEvent::UpdateChecked(res));
                                                 });
-                                                let _ = tx.send(UiEvent::UpdatePrepared(res));
-                                            });
-                                        },
-                                        "下载增量更新"
+                                            },
+                                            if upd_busy { "检查中…" } else { "检查更新" }
+                                        }
+                                        if let Some(rel) = upd_rel {
+                                            if prepared_update.is_none() {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "p-btn p-tint v6-sm",
+                                                    disabled: upd_busy,
+                                                    onclick: move |_| {
+                                                        state.write().update_busy = true;
+                                                        let exe = exe_dl.clone();
+                                                        let rel_c = rel.clone();
+                                                        let tx = state.read().tx.clone();
+                                                        std::thread::spawn(move || {
+                                                            let cancel = AtomicBool::new(false);
+                                                            let res = settings::prepare_update(&exe, &rel_c, &cancel).map(|prep| {
+                                                                let msg = format!(
+                                                                    "更新包已校验就绪（复用 {:.1} MB / 下载 {:.1} MB），点击「立即安装」开始升级。",
+                                                                    prep.reused as f64 / 1_048_576.0,
+                                                                    prep.downloaded as f64 / 1_048_576.0,
+                                                                );
+                                                                (msg, prep)
+                                                            });
+                                                            let _ = tx.send(UiEvent::UpdatePrepared(res));
+                                                        });
+                                                    },
+                                                    "下载增量更新"
+                                                }
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            onclick: move |_| open_external_url(URL_OFFICIAL_DOWNLOAD),
+                                            "前往官网下载"
+                                        }
                                     }
                                 }
                             }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-secondary",
-                                onclick: move |_| open_external_url(URL_OFFICIAL_DOWNLOAD),
-                                "前往官网下载"
+                        }
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "开源社区与关于" }
+                                p { "获取源码、反馈问题、加入玩家交流群或关注作者主页。" }
+                            }
+                            div { class: "sec-card",
+                                CommunitySections {}
+                                div { class: "v6-card-pad",
+                                    div { class: "p-about-hero",
+                                        span { class: "p-note", style: "margin-top: 0;", "PiuLink v{ver_label} · 开源免费远程桌面与游戏串流" }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            onclick: move |_| { state.write().navigate_to_modal(ModalKind::About); },
+                                            "关于 PiuLink"
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 },
                 SettingsTab::Community => rsx! {
-                    CommunitySections {}
-                    section { class: "p-modal-group",
-                        div { class: "p-about-hero",
-                            span { class: "p-note", style: "margin-top: 0;", "PiuLink v{ver_label} · 开源免费远程桌面与游戏串流" }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-secondary",
-                                onclick: move |_| { state.write().navigate_to_modal(ModalKind::About); },
-                                "关于 PiuLink"
+                    div { class: "sec-list",
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "开源社区与关于" }
+                                p { "获取源码、反馈问题、加入玩家交流群或关注作者主页。" }
+                            }
+                            div { class: "sec-card",
+                                CommunitySections {}
+                                div { class: "v6-card-pad",
+                                    div { class: "p-about-hero",
+                                        span { class: "p-note", style: "margin-top: 0;", "PiuLink v{ver_label} · 开源免费远程桌面与游戏串流" }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            onclick: move |_| { state.write().navigate_to_modal(ModalKind::About); },
+                                            "关于 PiuLink"
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -441,7 +684,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                 }
                 }
         }
-        if tab == SettingsTab::Stream {
+        if matches!(tab, SettingsTab::Stream | SettingsTab::Input) {
             div { class: "p-modal-foot",
                 if streaming_selected || reconfiguring {
                     button {
@@ -463,7 +706,6 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                 let st = state.read();
                                 (st.draft_settings.clone(), st.draft_display.clone())
                             };
-                            let default_res = crate::devices::save_default_stream_settings(&stgs_save);
                             if !dev_id.is_empty() {
                                 spawn_action(
                                     state,
@@ -471,7 +713,10 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                     "正在保存串流设置…",
                                 );
                             } else {
-                                match default_res {
+                                let mut defaults = stgs_save;
+                                defaults.extras.host_gamepad.clear();
+                                defaults.extras.microphone_backend.clear();
+                                match crate::devices::save_default_stream_settings(&defaults) {
                                     Ok(()) => announce(state, "默认串流设置已保存"),
                                     Err(err) => announce(state, format!("保存失败：{err}")),
                                 }

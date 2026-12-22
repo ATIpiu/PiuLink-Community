@@ -53,6 +53,7 @@ pub(crate) fn probe_port(address: &str, timeout: Duration) -> Result<Duration, S
 
 struct HostStatus {
     id: String,
+    hostname: Option<String>,
     https_port: Option<u16>,
     companion_port: u16,
     device_access: bool,
@@ -62,6 +63,7 @@ struct HostStatus {
 pub(crate) struct StreamAdvertisement {
     pub(crate) host_id: String,
     pub(crate) host: String,
+    pub(crate) hostname: Option<String>,
     pub(crate) peer: SocketAddr,
     pub(crate) endpoint_port: u16,
     pub(crate) device_access: bool,
@@ -74,10 +76,20 @@ pub(crate) fn stream_advertisement_cancellable(
     address: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<StreamAdvertisement, String> {
-    let (endpoint, peer, status) = discover_endpoint(address, cancel)?;
+    stream_advertisement_cancellable_staged(address, cancel).map_err(|(_, err)| err)
+}
+
+pub(crate) fn stream_advertisement_cancellable_staged(
+    address: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<StreamAdvertisement, (&'static str, String)> {
+    let mut stage = "endpoint_parse";
+    let (endpoint, peer, status) =
+        discover_endpoint_staged(address, cancel, &mut stage).map_err(|err| (stage, err))?;
     Ok(StreamAdvertisement {
         host_id: status.id,
         host: endpoint.host,
+        hostname: status.hostname,
         peer,
         endpoint_port: endpoint.port,
         device_access: status.device_access,
@@ -135,6 +147,7 @@ impl PairedHost {
         StreamAdvertisement {
             host_id: self.status.id.clone(),
             host: self.endpoint.host.clone(),
+            hostname: self.status.hostname.clone(),
             peer: self.peer,
             endpoint_port: self.endpoint.port,
             device_access: self.status.device_access,
@@ -188,6 +201,7 @@ impl PairedHost {
             peer: advertisement.peer,
             status: HostStatus {
                 id: advertisement.host_id.clone(),
+                hostname: advertisement.hostname.clone(),
                 https_port: advertisement.https_port,
                 companion_port: advertisement.companion_port,
                 device_access: advertisement.device_access,
@@ -470,6 +484,7 @@ fn paired_fixture_identities(peer: SocketAddr, id: &str) -> (PairedHost, Identit
             peer,
             status: HostStatus {
                 id: id.to_owned(),
+                hostname: None,
                 https_port: Some(peer.port()),
                 companion_port: peer.port(),
                 device_access: true,
@@ -583,15 +598,26 @@ fn discover_endpoint(
     address: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<(Endpoint, SocketAddr, HostStatus), String> {
+    let mut stage = "endpoint_parse";
+    discover_endpoint_staged(address, cancel, &mut stage)
+}
+
+fn discover_endpoint_staged(
+    address: &str,
+    cancel: Option<&AtomicBool>,
+    stage: &mut &'static str,
+) -> Result<(Endpoint, SocketAddr, HostStatus), String> {
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
         return Err("操作已取消。".into());
     }
+    *stage = "endpoint_parse";
     let endpoint = Endpoint::parse(address)?;
+    *stage = "tcp_connect";
     let mut stream = endpoint
         .connect(Instant::now() + PROBE_TIMEOUT)?
         .with_cancel(cancel);
     let peer = stream.peer_addr()?;
-    let response = wire::request(
+    let response = wire::request_staged(
         &mut stream,
         &endpoint.authority(endpoint.port),
         "GET",
@@ -599,15 +625,23 @@ fn discover_endpoint(
         &[],
         &[],
         XML_LIMIT,
+        Some(stage),
     )?;
+    *stage = "http_status";
     require_success(&response)?;
+    *stage = "xml_parse";
     let xml = parse_xml(&response.body)?;
     let root = success_root(&xml)?;
+    *stage = "host_status";
     let status = HostStatus {
         id: child_text(root, "uniqueid")
             .filter(|id| !id.trim().is_empty() && id.len() <= 128)
             .ok_or("Host 未公布有效的设备标识。")?
             .to_owned(),
+        hostname: child_text(root, "hostname")
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.len() <= 128)
+            .map(str::to_owned),
         https_port: child_text(root, "HttpsPort")
             .and_then(|port| port.parse().ok())
             .filter(|port| *port != 0),
@@ -796,7 +830,7 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
                 continue;
             }
             for &fps in &inventory.virtual_refresh_rates {
-                if !(10..=480).contains(&fps) {
+                if !(15..=480).contains(&fps) {
                     continue;
                 }
                 out.push(crate::commands::DisplayMode {
@@ -832,7 +866,7 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
                 .filter(|m| {
                     (100..=99999).contains(&m.width)
                         && (100..=99999).contains(&m.height)
-                        && (10..=480).contains(&m.fps)
+                        && (15..=480).contains(&m.fps)
                 })
                 .map(|m| crate::commands::DisplayMode {
                     width: m.width,

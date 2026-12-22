@@ -6,6 +6,9 @@ use std::{
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -32,7 +35,7 @@ use windows_sys::Win32::{
         },
         Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED},
         StationsAndDesktops::{
-            CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
+            CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop,
             SetThreadDesktop, DESKTOP_CREATEWINDOW, DESKTOP_HOOKCONTROL, DESKTOP_JOURNALPLAYBACK,
             DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS, HDESK, UOI_NAME,
         },
@@ -63,6 +66,12 @@ const SECURE_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS
 const FALLBACK_DESKTOP_ACCESS: u32 =
     DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_JOURNALPLAYBACK;
 
+fn desktop_label(handle: HDESK) -> String {
+    desktop_name(handle)
+        .map(|name| String::from_utf16_lossy(&name))
+        .unwrap_or_else(|| "?".into())
+}
+
 struct LocalAllocation(*mut c_void);
 
 impl Drop for LocalAllocation {
@@ -92,42 +101,138 @@ fn event() -> io::Result<OwnedHandle> {
     }
 }
 
+struct DefaultInjectTask {
+    inputs: Vec<INPUT>,
+    reply: mpsc::Sender<(u32, i32)>,
+}
+
+fn spawn_default_injector() -> Option<mpsc::Sender<DefaultInjectTask>> {
+    let (tx, rx) = mpsc::channel::<DefaultInjectTask>();
+    let (ready_tx, ready_rx) = mpsc::channel::<String>();
+    thread::Builder::new()
+        .name("piulink-default-input".into())
+        .spawn(move || {
+            let name = wide("Default");
+            let hdesk = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, SECURE_DESKTOP_ACCESS) };
+            if hdesk.is_null() {
+                let _ = ready_tx.send(format!("open error {:?}", io::Error::last_os_error()));
+                return;
+            }
+            if unsafe { SetThreadDesktop(hdesk) } == 0 {
+                let _ = ready_tx.send(format!("attach error {:?}", io::Error::last_os_error()));
+                unsafe { CloseDesktop(hdesk) };
+                return;
+            }
+            let _ = ready_tx.send("ok".to_string());
+            while let Ok(task) = rx.recv() {
+                let delivered = unsafe { SendInput(&task.inputs, size_of::<INPUT>() as i32) };
+                let error = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                let _ = task.reply.send((delivered, error));
+            }
+            unsafe { CloseDesktop(hdesk) };
+        })
+        .ok()?;
+    match ready_rx.recv_timeout(Duration::from_millis(800)) {
+        Ok(status) => {
+            if status == "ok" {
+                Some(tx)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InjectTarget {
+    Main,
+    DefaultThread,
+}
+
 struct DesktopGuard {
     attached: Option<HDESK>,
+    anchored_winlogon: bool,
+    default_injector: Option<mpsc::Sender<DefaultInjectTask>>,
 }
 
 impl DesktopGuard {
     fn new() -> Self {
-        Self { attached: None }
+        let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        let anchored_winlogon = desktop_name(current).is_some_and(|name| {
+            String::from_utf16_lossy(&name).eq_ignore_ascii_case("Winlogon")
+        });
+        let default_injector = if anchored_winlogon {
+            spawn_default_injector()
+        } else {
+            None
+        };
+        Self { attached: None, anchored_winlogon, default_injector }
     }
 
-    fn sync_to_input_desktop(&mut self, winlogon_only: bool) -> bool {
+    fn inject_target(&mut self, winlogon_only: bool) -> Option<InjectTarget> {
         let mut hdesk = unsafe { OpenInputDesktop(0, 0, SECURE_DESKTOP_ACCESS) };
         if hdesk.is_null() {
             hdesk = unsafe { OpenInputDesktop(0, 0, FALLBACK_DESKTOP_ACCESS) };
         }
         if hdesk.is_null() {
-            return false;
+            return None;
         }
-        if winlogon_only && !desktop_name(hdesk).is_some_and(|name| {
-            String::from_utf16_lossy(&name).eq_ignore_ascii_case("Winlogon")
-        }) {
+        let input_name = desktop_label(hdesk);
+        let input_is_winlogon = input_name.eq_ignore_ascii_case("Winlogon");
+        if self.anchored_winlogon {
             unsafe { CloseDesktop(hdesk) };
-            return false;
+            if input_is_winlogon {
+                return Some(InjectTarget::Main);
+            }
+            // The Windows lock screen curtain (LockApp) lives on the session's
+            // Default desktop; pressing Space there switches to the Winlogon
+            // credential desktop. Only the dedicated curtain step is allowed to
+            // target Default, never credential input.
+            if !winlogon_only
+                && input_name.eq_ignore_ascii_case("Default")
+                && self.default_injector.is_some()
+            {
+                return Some(InjectTarget::DefaultThread);
+            }
+            return None;
+        }
+        // A broker created directly on winsta0\Winlogon must keep its thread on
+        // that desktop: switching away loses the right to inject into Winlogon.
+        if winlogon_only && !input_is_winlogon {
+            unsafe { CloseDesktop(hdesk) };
+            return None;
         }
         let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
         if same_desktop_name(current, hdesk) {
             unsafe { CloseDesktop(hdesk) };
-            return true;
+            return Some(InjectTarget::Main);
         }
         if unsafe { SetThreadDesktop(hdesk) } == 0 {
             unsafe { CloseDesktop(hdesk) };
-            return false;
+            return None;
         }
         if let Some(previous) = self.attached.replace(hdesk) {
             unsafe { CloseDesktop(previous) };
         }
-        true
+        Some(InjectTarget::Main)
+    }
+
+    fn inject_on_default_thread(&mut self, inputs: Vec<INPUT>) -> io::Result<u32> {
+        let Some(tx) = self.default_injector.as_ref() else {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "default injector unavailable"));
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(DefaultInjectTask { inputs, reply: reply_tx })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "default injector stopped"))?;
+        let (delivered, error) = reply_rx
+            .recv_timeout(Duration::from_millis(900))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "default injector timeout"))?;
+        if delivered == 0 && error != 0 {
+            Err(io::Error::from_raw_os_error(error))
+        } else {
+            Ok(delivered)
+        }
     }
 }
 
@@ -372,10 +477,22 @@ impl BrokerServer {
                     };
                     inputs.push(input);
                 }
-                if !self.desktop.sync_to_input_desktop(winlogon_only) {
+                let count = inputs.len();
+                let Some(target) = self.desktop.inject_target(winlogon_only) else {
+                    return [STATUS_ERROR, 0];
+                };
+                let delivered = match target {
+                    InjectTarget::Main => {
+                        unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) }
+                    }
+                    InjectTarget::DefaultThread => match self.desktop.inject_on_default_thread(inputs) {
+                        Ok(delivered) => delivered,
+                        Err(_) => return [STATUS_ERROR, 0],
+                    },
+                };
+                if delivered != count as u32 && target == InjectTarget::DefaultThread {
                     return [STATUS_ERROR, 0];
                 }
-                let delivered = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
                 [STATUS_OK, delivered.min(u8::MAX as u32) as u8]
             }
             Request::SendSas => {
@@ -386,7 +503,9 @@ impl BrokerServer {
                 }
             }
             Request::WakeDisplay => {
-                let _ = self.desktop.sync_to_input_desktop(false);
+                if !self.desktop.anchored_winlogon {
+                    let _ = self.desktop.inject_target(false);
+                }
                 wake_display_on_desktop();
                 [STATUS_OK, 1]
             }
@@ -396,9 +515,11 @@ impl BrokerServer {
     fn run(mut self) {
         let mut buf = vec![0u8; MAX_REQUEST_BYTES];
         let mut last_reply = LastReply::default();
+        let mut err_backoff = std::time::Duration::from_millis(50);
         while self.worker_alive() {
             match self.connect() {
                 Ok(true) => {
+                    err_backoff = std::time::Duration::from_millis(50);
                     while self.worker_alive() {
                         match self.read_message(&mut buf) {
                             Ok(0) => break,
@@ -414,6 +535,7 @@ impl BrokerServer {
                     unsafe { DisconnectNamedPipe(self.pipe.as_raw_handle()) };
                 }
                 Ok(false) => {
+                    err_backoff = std::time::Duration::from_millis(50);
                     let _ = self.write_reply([STATUS_ERROR, 0]);
                     unsafe { DisconnectNamedPipe(self.pipe.as_raw_handle()) };
                 }
@@ -421,6 +543,8 @@ impl BrokerServer {
                     if !self.worker_alive() {
                         break;
                     }
+                    std::thread::sleep(err_backoff);
+                    err_backoff = (err_backoff * 2).min(std::time::Duration::from_millis(500));
                 }
             }
         }

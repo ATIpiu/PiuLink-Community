@@ -12,10 +12,13 @@ use super::{
 };
 use crate::auto_unlock::{is_screen_locked, is_valid_credential, trigger_unlock, AutoUnlockController};
 use crate::display::{
-    build_companion_inventory, validate_selection, DisplayRestoreJournal, LinuxDisplay,
+    build_companion_inventory, create_virtual_display, remove_virtual_display, validate_selection,
+    virtual_display_status, DisplayRestoreJournal, LinuxDisplay,
 };
 use crate::host_state::{HostStateData, PairedDevice, FILE_TRANSFER_PORT};
-use crate::microphone::MicrophoneManager;
+use crate::microphone::{
+    LinuxMicrophoneOutput, LinuxMicrophoneSlotGuard, MicrophoneManager, MIC_PCM_FRAME_BYTES,
+};
 use crate::ssh_approval::{compute_openssh_fingerprint, SshApprovalManager};
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -151,6 +154,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
     let path = req_parts[1];
 
     let mut content_length: Option<usize> = None;
+    let mut headers = std::collections::HashMap::<String, String>::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -166,6 +170,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
         };
         let key = k.trim();
         let val = v.trim();
+        headers.insert(key.to_ascii_lowercase(), val.to_string());
         if key.eq_ignore_ascii_case("Transfer-Encoding") {
             let resp = serde_json::json!({ "error": "transfer_encoding_not_supported" });
             return write_http_json(
@@ -230,6 +235,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
         authenticated_tls,
         method,
         path,
+        headers.get("x-piulink-local-token").map(String::as_str),
         &snapshot,
     ) {
         let resp = serde_json::json!({ "error": code });
@@ -322,6 +328,63 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             let payload = serde_json::to_vec(&inv).unwrap_or_default();
             write_http_json(stream, 200, "OK", &payload)?;
         }
+        ("GET", "/v1/displays/virtual") => {
+            let status = virtual_display_status();
+            let payload = serde_json::to_vec(&status).unwrap_or_default();
+            write_http_json(stream, 200, "OK", &payload)?;
+        }
+        ("POST", "/v1/displays/virtual/create") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            let width = parsed
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(1920);
+            let height = parsed
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(1080);
+            let fps = parsed
+                .get("fps")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(60);
+            match create_virtual_display(width, height, fps) {
+                Ok(status) => {
+                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                    let payload = serde_json::to_vec(&status).unwrap_or_default();
+                    write_http_json(stream, 200, "OK", &payload)?;
+                }
+                Err(err) => {
+                    let resp = serde_json::json!({ "error": err.to_string() });
+                    write_http_json(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::to_vec(&resp).unwrap_or_default(),
+                    )?;
+                }
+            }
+        }
+        ("POST", "/v1/displays/virtual/remove") => {
+            match remove_virtual_display() {
+                Ok(status) => {
+                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                    let payload = serde_json::to_vec(&status).unwrap_or_default();
+                    write_http_json(stream, 200, "OK", &payload)?;
+                }
+                Err(err) => {
+                    let resp = serde_json::json!({ "error": err.to_string() });
+                    write_http_json(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::to_vec(&resp).unwrap_or_default(),
+                    )?;
+                }
+            }
+        }
         ("POST", "/v1/displays/select") => {
             let parsed: Result<DisplaySelectionRequest, _> = serde_json::from_slice(&body);
             match parsed {
@@ -381,7 +444,11 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                 }
                             }
                             if conflict {
-                                let resp = serde_json::json!({ "error": "stream_active" });
+                                let resp = serde_json::json!({
+                                    "error": "stream_active",
+                                    "retrySamePermit": true,
+                                    "detail": "display lease is held by another session",
+                                });
                                 write_http_json(
                                     stream,
                                     409,
@@ -537,6 +604,69 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 }
             }
         }
+        ("POST", "/v1/diagnostics/upload") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            let correlation_id = parsed
+                .get("correlationId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let client_platform = parsed
+                .get("clientPlatform")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let client_report_id = parsed
+                .get("clientReportId")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&correlation_id)
+                .to_string();
+            let corr_bg = correlation_id.clone();
+            std::thread::Builder::new()
+                .name("piulink-host-joint-diag".into())
+                .spawn(move || {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let payload = serde_json::json!({
+                        "schema": 1,
+                        "platform": "linux-host",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "description": format!("joint-upload correlation={} client={} clientReport={}", corr_bg, client_platform, client_report_id),
+                        "events": [{
+                            "time": now_sec,
+                            "code": "diag.snapshot",
+                            "level": "info",
+                            "detail": format!("joint_upload correlation={} client={} client_report={}", corr_bg, client_platform, client_report_id),
+                        }],
+                    })
+                    .to_string();
+                    let _ = std::process::Command::new("curl")
+                        .args([
+                            "-sS",
+                            "--max-time",
+                            "10",
+                            "-X",
+                            "POST",
+                            "-H",
+                            "Content-Type: application/json",
+                            "-d",
+                            &payload,
+                            "https://47.93.41.226:8443/piulink/v1/diagnostics",
+                        ])
+                        .status();
+                })
+                .ok();
+            let resp = serde_json::json!({
+                "ok": true,
+                "accepted": true,
+                "correlationId": correlation_id,
+                "hostPlatform": "linux-host",
+            });
+            write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+        }
         ("POST", "/v1/transfer/pair") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(&body);
             match parsed {
@@ -582,6 +712,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             );
                             let resp = serde_json::json!({
                                 "status": "ready",
+                                "transport": "tls-v2",
                                 "token": token,
                                 "port": FILE_TRANSFER_PORT,
                             });
@@ -605,7 +736,179 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 }
             }
         }
-        ("POST", "/v1/displays/input-status") => {
+        ("GET", "/v1/transfer/roots") => {
+            super::files::handle_roots(stream)?;
+        }
+        ("POST", "/v1/transfer/list") => {
+            super::files::handle_list(stream, &body)?;
+        }
+        ("POST", "/v1/transfer/download") => {
+            super::files::handle_download(stream, &body)?;
+        }
+        ("GET", "/v1/displays/clipboard") => {
+            match super::clipboard::read_text() {
+                Ok((text, sequence)) => {
+                    let resp = serde_json::json!({
+                        "text": text,
+                        "sequence": sequence,
+                    });
+                    write_http_json(
+                        stream,
+                        200,
+                        "OK",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+                Err(code) => {
+                    let resp = serde_json::json!({ "error": code });
+                    write_http_json(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("POST", "/v1/displays/clipboard") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            match parsed.as_ref().ok().and_then(|v| v.get("text").and_then(|t| t.as_str())) {
+                Some(text) => match super::clipboard::write_text(text) {
+                    Ok(sequence) => {
+                        let resp = serde_json::json!({
+                            "status": "ok",
+                            "sequence": sequence,
+                        });
+                        write_http_json(
+                            stream,
+                            200,
+                            "OK",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    }
+                    Err(code) => {
+                        let status = if code == "clipboard_too_large" { 413 } else { 503 };
+                        let reason = if code == "clipboard_too_large" {
+                            "Payload Too Large"
+                        } else {
+                            "Service Unavailable"
+                        };
+                        let resp = serde_json::json!({ "error": code });
+                        write_http_json(
+                            stream,
+                            status,
+                            reason,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    }
+                },
+                None => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("GET", "/v1/displays/microphone") | ("POST", "/v1/displays/microphone") => {
+            let requested = if method == "POST" {
+                serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("backend").and_then(|b| b.as_str()).map(|s| s.trim().to_ascii_lowercase()))
+            } else {
+                None
+            };
+            if let Some(ref b) = requested {
+                if !matches!(b.as_str(), "auto" | "pipewire" | "pulse" | "pulseaudio") {
+                    let resp = serde_json::json!({
+                        "error": "unsupported_microphone_backend",
+                        "requested": b,
+                    });
+                    return write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+            }
+            let active = requested.unwrap_or_else(|| "auto".to_string());
+            let resp = serde_json::json!({
+                "available": true,
+                "backend": active,
+                "supportedBackends": ["auto", "pipewire", "pulseaudio"],
+            });
+            write_http_json(
+                stream,
+                200,
+                "OK",
+                &serde_json::to_vec(&resp).unwrap(),
+            )?;
+        }
+        ("POST", "/v1/displays/session") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            match parsed {
+                Ok(val) => {
+                    let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+                    match action {
+                        "status" | "inventory" => {
+                            let fresh = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                            let inv = build_companion_inventory(&fresh, snapshot.selected_display_id.as_deref());
+                            let resp = serde_json::json!({
+                                "status": "ok",
+                                "inventory": inv,
+                            });
+                            write_http_json(
+                                stream,
+                                200,
+                                "OK",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        }
+                        "virtualCreate" => {
+                            let width = val.get("width").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(1920);
+                            let height = val.get("height").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(1080);
+                            let fps = val.get("fps").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(60);
+                            match create_virtual_display(width, height, fps) {
+                                Ok(status) => {
+                                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                                    write_http_json(stream, 200, "OK", &serde_json::to_vec(&status).unwrap())?;
+                                }
+                                Err(err) => {
+                                    let resp = serde_json::json!({ "error": err.to_string() });
+                                    write_http_json(stream, 500, "Internal Server Error", &serde_json::to_vec(&resp).unwrap())?;
+                                }
+                            }
+                        }
+                        "virtualRemove" => match remove_virtual_display() {
+                            Ok(status) => {
+                                let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                                write_http_json(stream, 200, "OK", &serde_json::to_vec(&status).unwrap())?;
+                            }
+                            Err(err) => {
+                                let resp = serde_json::json!({ "error": err.to_string() });
+                                write_http_json(stream, 500, "Internal Server Error", &serde_json::to_vec(&resp).unwrap())?;
+                            }
+                        },
+                        other => {
+                            let resp = serde_json::json!({
+                                "error": "unsupported_session_action",
+                                "action": other,
+                            });
+                            write_http_json(stream, 400, "Bad Request", &serde_json::to_vec(&resp).unwrap())?;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(stream, 400, "Bad Request", &serde_json::to_vec(&resp).unwrap())?;
+                }
+            }
+        }
+        ("GET", "/v1/displays/input-status") | ("POST", "/v1/displays/input-status") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(&body);
             match parsed {
                 Ok(val)
@@ -638,6 +941,16 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                     });
                     write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
                 }
+                Ok(val)
+                    if val.get("action").and_then(|v| v.as_str()) == Some("textFocus") =>
+                {
+                    // When the Linux screen is locked (GDM/SDDM/LightDM/swaylock/hyprlock),
+                    // desktop accessibility probes cannot read the greeter password field;
+                    // report textFocus active so mobile/tablet clients open the soft keyboard.
+                    let active = probe_lock_state(lock_probe);
+                    let resp = serde_json::json!({ "active": active });
+                    write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                }
                 Ok(_) => {
                     let resp = serde_json::json!({ "error": "feature_unavailable" });
                     write_http_json(
@@ -655,6 +968,122 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                         "Bad Request",
                         &serde_json::to_vec(&resp).unwrap(),
                     )?;
+                }
+            }
+        }
+        ("GET", "/v1/microphone") => {
+            if !authenticated_tls && !snapshot.allow_insecure_loopback {
+                let resp = serde_json::json!({ "error": "paired_tls_required" });
+                return write_http_json(
+                    stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            }
+            let session_valid = headers
+                .get("x-piulink-session")
+                .and_then(|v| Uuid::parse_str(v).ok())
+                .is_some();
+            let upgrade_ok = headers
+                .get("upgrade")
+                .is_some_and(|v| v == "piulink-microphone-v1")
+                && headers
+                    .get("connection")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("Upgrade"))
+                && session_valid;
+            if !upgrade_ok {
+                let resp = serde_json::json!({ "error": "invalid_microphone_request" });
+                return write_http_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            }
+            if let Some(backend) = headers
+                .get("x-piulink-microphone-backend")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+            {
+                let lowered = backend.to_ascii_lowercase();
+                if !matches!(lowered.as_str(), "auto" | "pipewire" | "pulse" | "pulseaudio") {
+                    let resp = serde_json::json!({
+                        "error": "unsupported_microphone_backend",
+                        "requested": backend,
+                    });
+                    return write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+            }
+            let Some(_slot) = LinuxMicrophoneSlotGuard::try_acquire() else {
+                let resp = serde_json::json!({ "error": "microphone_busy" });
+                return write_http_json(
+                    stream,
+                    409,
+                    "Conflict",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            };
+            let mgr = snapshot
+                .microphone_state_path
+                .as_ref()
+                .and_then(|p| MicrophoneManager::open(p.clone()).ok())
+                .or_else(|| MicrophoneManager::open(PathBuf::from("microphone-state.json")).ok());
+            let Some(mgr) = mgr else {
+                let resp = serde_json::json!({ "error": "virtual_microphone_unavailable" });
+                return write_http_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            };
+            let mut output = match LinuxMicrophoneOutput::open(&mgr) {
+                Ok(out) => out,
+                Err(err) => {
+                    eprintln!("[piulink-linux-host] virtual microphone open failed: {err}");
+                    let resp = serde_json::json!({
+                        "error": "virtual_microphone_unavailable",
+                        "detail": err.to_string(),
+                    });
+                    return write_http_json(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+            };
+            let encoded_name =
+                BASE64_STANDARD.encode(output.recording_device_name().as_bytes());
+            let upgrade_resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: piulink-microphone-v1\r\n\
+                 X-PiuLink-Input: {encoded_name}\r\n\r\n"
+            );
+            if stream.write_all(upgrade_resp.as_bytes()).is_err() || stream.flush().is_err() {
+                return Ok(());
+            }
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut frame = [0u8; MIC_PCM_FRAME_BYTES];
+            let mut frames_until_ack: u8 = 1;
+            while stream.read_exact(&mut frame).is_ok() {
+                if let Err(err) = output.write_frame(&frame) {
+                    eprintln!("[piulink-linux-host] virtual microphone write failed: {err}");
+                    break;
+                }
+                frames_until_ack -= 1;
+                if frames_until_ack == 0 {
+                    if stream.write_all(&[1u8]).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    frames_until_ack = 5;
                 }
             }
         }
@@ -750,6 +1179,9 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 }
             }
         }
+        ("GET", p) | ("POST", p) | ("DELETE", p) if p.starts_with("/v1/terminal") => {
+            super::terminal::handle_terminal_http(stream, method, p, &body)?;
+        }
         _ => {
             let resp = serde_json::json!({ "error": "not_found" });
             write_http_json(
@@ -825,7 +1257,9 @@ fn pair_transfer_peer(
     };
 
     if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
-        let _ = crate::host_state::write_atomic_private(path, &bytes);
+        if let Err(err) = crate::host_state::write_atomic_private(path, &bytes) {
+            eprintln!("[piulink-linux-host] transfer pair state write failed: {err}");
+        }
     }
     token
 }

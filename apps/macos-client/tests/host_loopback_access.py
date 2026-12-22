@@ -130,6 +130,10 @@ class ProtectedAccess:
             tmp_key.unlink(missing_ok=True)
         self.unique_id = uuid.uuid4().hex[:16]
         _write_portable_qt_ini(home, self.client_cert_pem, self.client_key_pem, self.unique_id)
+        rust_identity = home / "Library/Application Support/PiuLink/client-identity"
+        rust_identity.mkdir(parents=True, exist_ok=True)
+        _write_private(rust_identity / "client.crt", self.client_cert_pem.encode("ascii"))
+        _write_private(rust_identity / "client.key", self.client_key_pem.encode("ascii"))
 
         self.host_pem_text = (home / "host/host.pem").read_text(encoding="ascii")
         self.host_der = ssl.PEM_cert_to_DER_cert(self.host_pem_text)

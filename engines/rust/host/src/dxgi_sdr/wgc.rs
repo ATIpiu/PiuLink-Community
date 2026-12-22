@@ -98,6 +98,16 @@ impl Capture {
     }
 
     pub fn open(adapter: &IDXGIAdapter1, monitor: HMONITOR, linear: bool, cursor_visible: bool) -> Result<Self> {
+        Self::open_with_interval(adapter, monitor, linear, cursor_visible, None)
+    }
+
+    pub fn open_with_interval(
+        adapter: &IDXGIAdapter1,
+        monitor: HMONITOR,
+        linear: bool,
+        cursor_visible: bool,
+        min_update_interval: Option<std::time::Duration>,
+    ) -> Result<Self> {
         ensure!(GraphicsCaptureSession::IsSupported()?, "WGC unavailable");
         let mut device = None;
         unsafe {
@@ -200,9 +210,10 @@ impl Capture {
         }))?);
         // These properties are version- and policy-dependent on Windows.
         let _ = capture.session.SetIsBorderRequired(false);
-        let _ = capture
-            .session
-            .SetMinUpdateInterval(TimeSpan { Duration: 1 });
+        let min_update = TimeSpan {
+            Duration: min_update_ticks(min_update_interval),
+        };
+        let _ = capture.session.SetMinUpdateInterval(min_update);
         if let Err(error) = capture.set_cursor_visible(cursor_visible) {
             eprintln!("WGC cursor visibility unavailable: {error}");
         }
@@ -233,6 +244,13 @@ impl Capture {
     }
 }
 
+fn min_update_ticks(interval: Option<std::time::Duration>) -> i64 {
+    match interval {
+        Some(duration) => (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64,
+        None => 1,
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         if let Some(token) = self.closed {
@@ -243,5 +261,19 @@ impl Drop for Capture {
         }
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::min_update_ticks;
+    use std::time::Duration;
+
+    #[test]
+    fn wgc_min_update_interval_maps_duration_to_100ns_ticks() {
+        assert_eq!(min_update_ticks(None), 1);
+        assert_eq!(min_update_ticks(Some(Duration::ZERO)), 1);
+        assert_eq!(min_update_ticks(Some(Duration::from_micros(4_857))), 48_570);
+        assert_eq!(min_update_ticks(Some(Duration::from_millis(14))), 140_000);
     }
 }

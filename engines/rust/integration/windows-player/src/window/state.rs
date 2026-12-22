@@ -15,18 +15,261 @@ use crate::{
     virtual_pad::VirtualPad,
 };
 use piulink_windows_player::{
-    FrameBytes, Input, Packed444Format, VideoColor, VideoSurface, VideoSurfaceHandle,
+    FrameBytes, GpuFrame, Input, Packed444Format, VideoColor, VideoSurface, VideoSurfaceHandle,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32},
+        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8},
         mpsc, Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
+use windows_sys::Win32::{
+    Foundation::ERROR_SUCCESS,
+    System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, RRF_RT_REG_DWORD,
+    },
+    UI::WindowsAndMessaging::WINDOWPLACEMENT,
+};
+
+const CLIENT_SETTINGS_KEY: *const u16 =
+    windows_sys::core::w!(r"Software\ATIPiu Labs\PiuLink Client");
+const HOST_SCREEN_OFF_VALUE: *const u16 = windows_sys::core::w!("HostScreenOff");
+const LOCK_ON_DISCONNECT_VALUE: *const u16 = windows_sys::core::w!("LockOnDisconnect");
+
+pub(super) fn load_host_screen_off() -> bool {
+    load_bool_setting_at(CLIENT_SETTINGS_KEY, HOST_SCREEN_OFF_VALUE)
+}
+
+pub(super) fn save_host_screen_off(enabled: bool) {
+    save_bool_setting_at(CLIENT_SETTINGS_KEY, HOST_SCREEN_OFF_VALUE, enabled);
+}
+
+pub(super) fn load_lock_on_disconnect() -> bool {
+    load_bool_setting_at(CLIENT_SETTINGS_KEY, LOCK_ON_DISCONNECT_VALUE)
+}
+
+pub(super) fn save_lock_on_disconnect(enabled: bool) {
+    save_bool_setting_at(CLIENT_SETTINGS_KEY, LOCK_ON_DISCONNECT_VALUE, enabled);
+}
+
+pub(super) fn save_display_mode_preference(fullscreen: bool) {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let client_dir = std::path::PathBuf::from(local_app_data)
+        .join("PiuLink")
+        .join("Client");
+    let profile_id = std::env::var("PIULINK_PROFILE_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(profile_id) = profile_id {
+        let path = client_dir.join("player-display-modes.json");
+        save_profile_display_mode_to_path(&path, &profile_id, fullscreen);
+    } else {
+        let path = client_dir.join("default-stream-settings.json");
+        save_display_mode_preference_to_path(&path, fullscreen);
+    }
+}
+
+fn save_profile_display_mode_to_path(
+    path: &std::path::Path,
+    profile_id: &str,
+    fullscreen: bool,
+) {
+    let key = profile_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            key,
+            serde_json::Value::String(
+                if fullscreen { "fullscreen" } else { "windowed" }.to_string(),
+            ),
+        );
+        let Ok(updated) = serde_json::to_string_pretty(&value) else {
+            return;
+        };
+        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp_path, &updated).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::write(path, &updated);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::write(path, &updated);
+        }
+    }
+}
+
+fn save_display_mode_preference_to_path(path: &std::path::Path, fullscreen: bool) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "displayMode".to_string(),
+            serde_json::Value::String(
+                if fullscreen { "fullscreen" } else { "windowed" }.to_string(),
+            ),
+        );
+        let Ok(updated) = serde_json::to_string_pretty(&value) else {
+            return;
+        };
+        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp_path, &updated).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::write(path, &updated);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::write(path, &updated);
+        }
+    }
+}
+
+pub(super) fn stream_trace_flag_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("ATIPiu Labs")
+            .join("PiuLink Client")
+            .join("debug-trace.flag")
+    })
+}
+
+pub(super) fn stream_trace_log_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("ATIPiu Labs")
+            .join("PiuLink Client")
+            .join("logs")
+            .join("stream-trace.jsonl")
+    })
+}
+
+pub(super) fn stream_trace_enabled() -> bool {
+    if std::env::var("PIULINK_STREAM_TRACE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+    {
+        return true;
+    }
+    stream_trace_flag_path().is_some_and(|p| p.exists())
+}
+
+pub(super) fn detailed_hud_log_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("ATIPiu Labs")
+            .join("PiuLink Client")
+            .join("logs")
+            .join("stream-hud.jsonl")
+    })
+}
+
+pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
+    if !stream_trace_enabled() {
+        return;
+    }
+    let Some(path) = stream_trace_log_path() else {
+        return;
+    };
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let line = serde_json::json!({
+        "tsMs": ts_ms,
+        "event": event,
+        "data": data,
+    })
+    .to_string();
+    let _ = piulink_client_app::append_bounded_log_line(
+        &path,
+        &line,
+        piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+    );
+}
+
+fn load_bool_setting_at(subkey: *const u16, value_name: *const u16) -> bool {
+    let mut value = 0u32;
+    let mut size = std::mem::size_of_val(&value) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            value_name,
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    result == ERROR_SUCCESS && value != 0
+}
+
+fn save_bool_setting_at(subkey: *const u16, value_name: *const u16, enabled: bool) {
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let mut key = null_mut();
+    let result = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            0,
+            null(),
+            0,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            null(),
+            &mut key,
+            null_mut(),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return;
+    }
+    let key = Key(key);
+    let value = u32::from(enabled);
+    unsafe {
+        RegSetValueExW(
+            key.0,
+            value_name,
+            0,
+            REG_DWORD,
+            (&value as *const u32).cast(),
+            std::mem::size_of_val(&value) as u32,
+        );
+    }
+}
 
 pub(super) type FrameSlot = Arc<Mutex<Option<Arc<Picture>>>>;
 pub(super) type GpuSlot = Arc<Mutex<Option<VideoSurfaceHandle>>>;
@@ -36,6 +279,7 @@ pub(super) struct Picture {
     pub(super) height: u32,
     pub(super) serial: u64,
     pub(super) bytes: Vec<u8>,
+    pub(super) gpu_frame: Option<GpuFrame>,
     pub(super) format: PictureFormat,
     pub(super) bitmap: OnceLock<Bitmap>,
 }
@@ -102,6 +346,7 @@ pub(super) struct State {
     pub(super) controls: Arc<Controls>,
     pub(super) chrome: RefCell<Option<std::rc::Rc<Chrome>>>,
     pub(super) show_toolbar: Cell<bool>,
+    pub(super) show_guide: Cell<bool>,
     pub(super) hovered: Cell<Button>,
     pub(super) pressed: Cell<Button>,
     pub(super) phase: Cell<WaitPhase>,
@@ -144,19 +389,79 @@ pub(super) struct Controls {
     pub(super) muted: AtomicBool,
     pub(super) view_only: AtomicBool,
     pub(super) stats: AtomicBool,
+    pub(super) hud_mode: AtomicU8,
+    pub(super) last_hud_log_ms: AtomicU64,
     pub(super) cursor_hidden: AtomicBool,
     pub(super) remote_cursor_shape: AtomicU32,
     pub(super) fps_milli: AtomicI32,
     pub(super) focused: AtomicBool,
     pub(super) microphone: Option<Mutex<MicrophoneStatus>>,
     pub(super) microphone_intent: AtomicI32,
+    pub(super) file_transfer_intent: AtomicBool,
     pub(super) foundation_microphone: bool,
     pub(super) microphone_port: AtomicU16,
+}
+
+impl Controls {
+    pub(super) fn hud_mode_value(&self) -> piulink_client_app::HudMode {
+        match self.hud_mode.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => piulink_client_app::HudMode::Simple,
+            2 => piulink_client_app::HudMode::Detailed,
+            _ => piulink_client_app::HudMode::Off,
+        }
+    }
+
+    pub(super) fn cycle_hud_mode(&self) -> piulink_client_app::HudMode {
+        let next = self.hud_mode_value().next();
+        let code = match next {
+            piulink_client_app::HudMode::Off => 0,
+            piulink_client_app::HudMode::Simple => 1,
+            piulink_client_app::HudMode::Detailed => 2,
+        };
+        self.set_hud_mode(code)
+    }
+
+    pub(super) fn set_hud_mode(&self, code: u8) -> piulink_client_app::HudMode {
+        let clamped = code.min(2);
+        self.hud_mode.store(clamped, std::sync::atomic::Ordering::Relaxed);
+        let next = self.hud_mode_value();
+        self.stats
+            .store(next.is_visible(), std::sync::atomic::Ordering::Relaxed);
+        next
+    }
+
+    pub(super) fn maybe_log_detailed_hud(&self, info: Performance, width: u32, height: u32) {
+        if !self.hud_mode_value().should_log_detailed() {
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = self.last_hud_log_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 1000 {
+            return;
+        }
+        self.last_hud_log_ms
+            .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        if let Some(path) = detailed_hud_log_path() {
+            let line = info.detailed_log_jsonl(width, height);
+            let _ = piulink_client_app::append_bounded_log_line(
+                &path,
+                &line,
+                piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+            );
+        }
+    }
 }
 
 impl State {
     pub(super) fn enqueue(&self, event: Input) {
         let _ = self.input.send(event);
+    }
+
+    pub(super) fn try_enqueue(&self, event: Input) -> bool {
+        self.input.send(event).is_ok()
     }
 }
 
@@ -177,8 +482,8 @@ pub(super) fn new_state(
         requested_bitrate: AtomicI32::new(0),
         applied_bitrate: AtomicI32::new(0),
         rate_supported: AtomicBool::new(false),
-        host_screen_off: AtomicBool::new(false),
-        lock_on_disconnect: AtomicBool::new(false),
+        host_screen_off: AtomicBool::new(load_host_screen_off()),
+        lock_on_disconnect: AtomicBool::new(load_lock_on_disconnect()),
         can_restore_auto: config.auto_bitrate,
         auto_active: AtomicBool::new(config.auto_bitrate),
         painting: AtomicBool::new(true),
@@ -188,6 +493,8 @@ pub(super) fn new_state(
         muted: AtomicBool::new(false),
         view_only: AtomicBool::new(false),
         stats: AtomicBool::new(config.show_performance_overlay),
+        hud_mode: AtomicU8::new(if config.show_performance_overlay { 1 } else { 0 }),
+        last_hud_log_ms: AtomicU64::new(0),
         cursor_hidden: AtomicBool::new(false),
         remote_cursor_shape: AtomicU32::new(0),
         fps_milli: AtomicI32::new(0),
@@ -197,6 +504,7 @@ pub(super) fn new_state(
                 .is_some_and(|value| value == "1" || value == "foundation"))
         .then(Mutex::default),
         microphone_intent: AtomicI32::new(0),
+        file_transfer_intent: AtomicBool::new(false),
         foundation_microphone: std::env::var_os("PIULINK_SESSION_MICROPHONE")
             .is_some_and(|value| value == "foundation"),
         microphone_port: AtomicU16::new(0),
@@ -225,6 +533,7 @@ pub(super) fn new_state(
         controls,
         chrome: RefCell::new(None),
         show_toolbar: Cell::new(false),
+        show_guide: Cell::new(false),
         hovered: Cell::new(Button::None),
         pressed: Cell::new(Button::None),
         phase: Cell::new(WaitPhase::Preparing),
@@ -253,4 +562,116 @@ pub(super) fn new_state(
             "fullscreen" | "borderless"
         )),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        load_bool_setting_at, save_bool_setting_at, save_display_mode_preference_to_path,
+        save_profile_display_mode_to_path, HOST_SCREEN_OFF_VALUE, LOCK_ON_DISCONNECT_VALUE,
+    };
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+
+    #[test]
+    fn save_display_mode_preference_creates_missing_file_and_preserves_existing_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-player-disp-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("Client").join("default-stream-settings.json");
+
+        save_display_mode_preference_to_path(&path, false);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["displayMode"], "windowed");
+
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "resolution": "2560x1440",
+                "displayMode": "windowed"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        save_display_mode_preference_to_path(&path, true);
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(updated["resolution"], "2560x1440");
+        assert_eq!(updated["displayMode"], "fullscreen");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_profile_display_mode_isolates_profiles_without_touching_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-player-prof-disp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("Client").join("player-display-modes.json");
+
+        save_profile_display_mode_to_path(&path, "11111111-1111-1111-1111-111111111111", false);
+        save_profile_display_mode_to_path(&path, "22222222-2222-2222-2222-222222222222", true);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["11111111-1111-1111-1111-111111111111"], "windowed");
+        assert_eq!(parsed["22222222-2222-2222-2222-222222222222"], "fullscreen");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_screen_off_round_trips_through_registry() {
+        let subkey = format!(
+            "Software\\ATIPiu Labs\\PiuLinkHostScreenOffTest-{}\0",
+            std::process::id()
+        );
+        let wide: Vec<u16> = subkey.encode_utf16().collect();
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide.as_ptr()) };
+
+        assert!(!load_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE));
+        save_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE, true);
+        assert!(load_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE));
+        save_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE, false);
+        assert!(!load_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE));
+
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide.as_ptr()) };
+    }
+
+    #[test]
+    fn lock_on_disconnect_round_trips_through_registry() {
+        let subkey = format!(
+            "Software\\ATIPiu Labs\\PiuLinkLockOnDisconnectTest-{}\0",
+            std::process::id()
+        );
+        let wide: Vec<u16> = subkey.encode_utf16().collect();
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide.as_ptr()) };
+
+        assert!(!load_bool_setting_at(
+            wide.as_ptr(),
+            LOCK_ON_DISCONNECT_VALUE
+        ));
+        save_bool_setting_at(wide.as_ptr(), LOCK_ON_DISCONNECT_VALUE, true);
+        assert!(load_bool_setting_at(
+            wide.as_ptr(),
+            LOCK_ON_DISCONNECT_VALUE
+        ));
+        save_bool_setting_at(wide.as_ptr(), LOCK_ON_DISCONNECT_VALUE, false);
+        assert!(!load_bool_setting_at(
+            wide.as_ptr(),
+            LOCK_ON_DISCONNECT_VALUE
+        ));
+
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide.as_ptr()) };
+    }
 }

@@ -3,7 +3,7 @@ use windows_sys::Win32::{Devices::Display::*, Foundation::ERROR_INSUFFICIENT_BUF
 
 // DWM expresses desktop white in thousandths of the 80-nit scRGB reference.
 // Look up the target belonging to this DXGI source, including after a topology change.
-pub fn white_scale(name: &[u16; 32]) -> Option<f32> {
+fn sdr_white_level(name: &[u16; 32]) -> Option<u32> {
     for _ in 0..3 {
         let (mut paths, mut modes) = (0, 0);
         if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }
@@ -56,10 +56,20 @@ pub fn white_scale(name: &[u16; 32]) -> Option<f32> {
             if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0
                 && white.SDRWhiteLevel != 0
             {
-                return Some(1000.0 / white.SDRWhiteLevel as f32);
+                return Some(white.SDRWhiteLevel);
             }
         }
         break;
     }
     None
+}
+
+pub fn white_scale(name: &[u16; 32]) -> Option<f32> {
+    sdr_white_level(name).map(|level| 1000.0 / level as f32)
+}
+
+// SDR white level as an scRGB multiplier (multiples of 80 nits) for compositing
+// SDR overlays such as the hardware cursor onto an scRGB HDR desktop surface.
+pub fn sdr_white_multiplier(name: &[u16; 32]) -> Option<f32> {
+    sdr_white_level(name).map(|level| level as f32 / 1000.0)
 }

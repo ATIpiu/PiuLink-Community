@@ -27,6 +27,8 @@ pub enum PairState {
 pub struct ComputerRecord {
     pub uuid: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remark: Option<String>,
     pub local_address: Option<String>,
     pub remote_address: Option<String>,
     pub manual_address: Option<String>,
@@ -59,6 +61,7 @@ impl ComputerRecord {
         Self {
             uuid: uuid.into(),
             name: name.into(),
+            remark: None,
             local_address: Some(address.into()),
             remote_address: None,
             manual_address: None,
@@ -183,8 +186,19 @@ impl ComputerRegistry {
         if record.name.trim().is_empty() {
             bail!("computer name must not be empty");
         }
+        // Store the trimmed uuid: lookups compare against `uuid.trim()`, so an
+        // untrimmed stored uuid would never match and upsert would push a duplicate.
+        let record = ComputerRecord {
+            uuid: record.uuid.trim().to_string(),
+            ..record
+        };
         if let Some(existing) = self.get_by_uuid_mut(&record.uuid) {
-            *existing = record;
+            let preserved_remark = existing.remark.take();
+            let mut next = record;
+            if next.remark.is_none() {
+                next.remark = preserved_remark;
+            }
+            *existing = next;
         } else {
             self.computers.push(record);
         }

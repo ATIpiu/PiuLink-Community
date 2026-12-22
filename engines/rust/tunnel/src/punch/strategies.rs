@@ -64,12 +64,18 @@ pub(super) fn is_plausible_lan_target(
     };
     let mask = u32::from(netmask.unwrap_or(std::net::Ipv4Addr::new(255, 255, 255, 0)));
     let same_egress_24 = shares_srflx_prefix24(local_srflx, all_remote_cands);
+    let missing_any_srflx = local_srflx.is_empty()
+        || !all_remote_cands
+            .iter()
+            .any(|c| matches!(c.kind, CandidateKind::SrflxV4 | CandidateKind::UpnpV4));
     for l in local_lans {
         if let IpAddr::V4(lip) = l.ip() {
             let lnet = u32::from(lip) & mask;
             if (u32::from(rip) & mask) == lnet
                 || campus_shared_private_block(lip, rip)
-                || (same_egress_24 && is_rfc1918_or_cgnat(lip) && is_rfc1918_or_cgnat(rip))
+                || ((same_egress_24 || missing_any_srflx)
+                    && is_rfc1918_or_cgnat(lip)
+                    && is_rfc1918_or_cgnat(rip))
             {
                 return true;
             }
@@ -113,19 +119,22 @@ pub(super) fn compute_start_after(local_rtt: u32, peer_rtt: u32) -> u64 {
     (half as u64 + 15).clamp(15, 160)
 }
 
-pub(super) fn birthday_params(factory: &dyn UdpSocketFactory) -> (usize, usize) {
-    if factory.is_simulated() {
+pub(super) fn birthday_params_for_os(is_simulated: bool, os: &str) -> (usize, usize) {
+    if is_simulated {
         return (96, 1536);
     }
-    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
-    {
+    match os {
         // Keep ephemeral UDP socket count safely below macOS/iOS default RLIMIT_NOFILE (256).
-        (64, 2048)
+        "ios" | "macos" => (64, 2048),
+        // Android's default RLIMIT_NOFILE is far higher than 256 (typically >= 1024),
+        // so allow 96 sockets to reduce the SymHard->Cone asymmetry vs desktop (128).
+        "android" => (96, 2048),
+        _ => (128, 2048),
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
-    {
-        (128, 2048)
-    }
+}
+
+pub(super) fn birthday_params(factory: &dyn UdpSocketFactory) -> (usize, usize) {
+    birthday_params_for_os(factory.is_simulated(), std::env::consts::OS)
 }
 
 pub(super) fn dual_predict_socket_count(factory: &dyn UdpSocketFactory) -> usize {
@@ -261,7 +270,7 @@ pub(super) fn launch_cone_predict_sweep(
     let ip = anchor.ip();
     let crypto = crypto.clone();
     let batch_size = if is_sim { 8 } else { 4 };
-    let pacing_ms = if is_sim { 2 } else { 8 };
+    let pacing_ms = if is_sim { 2 } else { 3 };
     tasks.push(tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
         for (i, chunk) in ports.chunks(batch_size).enumerate() {
@@ -380,6 +389,34 @@ pub(super) fn launch_dual_predict_side(
     }));
 }
 
+/// Determines whether the local side acts as the multi-socket ("hard") side in an
+/// asymmetric birthday punch. Shared by `loop_runner` (for StageSync timing skew)
+/// and `launch_birthday_side`.
+pub(super) fn is_hard_birthday_side(role: Role, local_kind: NatKind, remote_kind: NatKind) -> bool {
+    let local_sym = local_kind.is_symmetric();
+    let remote_sym = remote_kind.is_symmetric();
+    let local_easy = local_kind.is_easy_sym();
+    let remote_easy = remote_kind.is_easy_sym();
+    let local_multi_or_unknown = matches!(local_kind, NatKind::MultiWan | NatKind::Unknown);
+    let remote_multi_or_unknown = matches!(remote_kind, NatKind::MultiWan | NatKind::Unknown);
+
+    if local_sym && !remote_sym {
+        true
+    } else if !local_sym && remote_sym {
+        false
+    } else if !local_easy && remote_easy {
+        true
+    } else if local_easy && !remote_easy {
+        false
+    } else if local_multi_or_unknown && !remote_multi_or_unknown {
+        true
+    } else if !local_multi_or_unknown && remote_multi_or_unknown {
+        false
+    } else {
+        role == Role::Host
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_birthday_side(
     role: Role,
@@ -405,8 +442,6 @@ pub(super) fn launch_birthday_side(
     let remote_easy = remote_nat.v4_kind.is_easy_sym();
     let local_hard = probe.profile.v4_kind.is_hard_sym();
     let remote_hard = remote_nat.v4_kind.is_hard_sym();
-    let local_multi_or_unknown = matches!(probe.profile.v4_kind, NatKind::MultiWan | NatKind::Unknown);
-    let remote_multi_or_unknown = matches!(remote_nat.v4_kind, NatKind::MultiWan | NatKind::Unknown);
 
     // Bilateral SymHard <-> SymHard:
     // Both sides run a controlled, smoothly paced multi-socket interleaved spray across
@@ -416,7 +451,7 @@ pub(super) fn launch_birthday_side(
         let Some(ref iface) = probe.v4_iface else {
             return;
         };
-        let n_socks = spray_sockets.min(if is_sim { 64 } else { 48 });
+        let n_socks = spray_sockets.min(64);
         if n_socks == 0 {
             return;
         }
@@ -471,6 +506,11 @@ pub(super) fn launch_birthday_side(
                         tx += 1;
                         let _ = sock.send_to(&warm.encode(&crypto), dst).await;
                         let _ = sock.set_ttl_v4(64);
+                        sent_in_batch += 1;
+                        if sent_in_batch >= batch_size {
+                            sent_in_batch = 0;
+                            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+                        }
                     }
                     let real = PunchFrame {
                         kind: FrameKind::Ping,
@@ -528,21 +568,7 @@ pub(super) fn launch_birthday_side(
     //   targeting EasySym's predicted delta ports, while EasySym sprays from 1 socket.
     // - If one side is MultiWan/Unknown and the other is Cone/Open, MultiWan/Unknown acts as hard.
     // - If both are the same class, Host acts as hard.
-    let act_as_hard = if local_sym && !remote_sym {
-        true
-    } else if !local_sym && remote_sym {
-        false
-    } else if !local_easy && remote_easy {
-        true
-    } else if local_easy && !remote_easy {
-        false
-    } else if local_multi_or_unknown && !remote_multi_or_unknown {
-        true
-    } else if !local_multi_or_unknown && remote_multi_or_unknown {
-        false
-    } else {
-        role == Role::Host
-    };
+    let act_as_hard = is_hard_birthday_side(role, probe.profile.v4_kind, remote_nat.v4_kind);
 
     if act_as_hard {
         let Some(ref iface) = probe.v4_iface else {
@@ -580,38 +606,90 @@ pub(super) fn launch_birthday_side(
             let mut tx = 40_000u64;
             let pace_start = tokio::time::Instant::now();
             let mut paced_pkts = 0u64;
-            // Initial wave: TTL=6 warmup then 2 normal pings per (sock, dst) with smooth pacing (~2000 pps)
-            for (_, sock) in &hard_entries {
-                let _ = sock.set_ttl_v4(6);
-                let warm = PunchFrame {
-                    kind: FrameKind::Ping,
-                    stage: 2,
-                    flags: 1,
-                    tx_id: tx,
-                    cand_id: 0,
-                    send_ts_ms: started.elapsed().as_millis() as u32,
-                };
-                tx += 1;
-                let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
-                let _ = sock.set_ttl_v4(64);
+            // Initial wave: TTL=6 warmup then normal pings per (sock, dst) with smooth pacing (~2000 pps).
+            // When targeting a sequential SymEasy peer (target_addrs.len() > 1), invert the loop order
+            // so all sockets cover predicted port k=0, then k=1, k=2, ... in lock-step with SymEasy's
+            // sequential outbound port allocation instead of letting socket #0 monopolize the first 100ms.
+            if remote_easy && target_addrs.len() > 1 {
+                for (_, sock) in &hard_entries {
+                    let _ = sock.set_ttl_v4(6);
+                    let warm = PunchFrame {
+                        kind: FrameKind::Ping,
+                        stage: 2,
+                        flags: 1,
+                        tx_id: tx,
+                        cand_id: 0,
+                        send_ts_ms: started.elapsed().as_millis() as u32,
+                    };
+                    tx += 1;
+                    let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
+                    let _ = sock.set_ttl_v4(64);
+                    paced_pkts += 1;
+                    if paced_pkts % 4 == 0 {
+                        let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                        let now = tokio::time::Instant::now();
+                        if target_t > now {
+                            tokio::time::sleep_until(target_t).await;
+                        }
+                    }
+                }
                 for &dst in &target_addrs {
-                    for _ in 0..pkts_per_dst {
-                        let real = PunchFrame {
-                            kind: FrameKind::Ping,
-                            stage: 2,
-                            flags: 0,
-                            tx_id: tx,
-                            cand_id: 0,
-                            send_ts_ms: started.elapsed().as_millis() as u32,
-                        };
-                        tx += 1;
-                        let _ = sock.send_to(&real.encode(&crypto), dst).await;
-                        paced_pkts += 1;
-                        if paced_pkts % 4 == 0 {
-                            let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
-                            let now = tokio::time::Instant::now();
-                            if target_t > now {
-                                tokio::time::sleep_until(target_t).await;
+                    for (_, sock) in &hard_entries {
+                        for _ in 0..pkts_per_dst {
+                            let real = PunchFrame {
+                                kind: FrameKind::Ping,
+                                stage: 2,
+                                flags: 0,
+                                tx_id: tx,
+                                cand_id: 0,
+                                send_ts_ms: started.elapsed().as_millis() as u32,
+                            };
+                            tx += 1;
+                            let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                            paced_pkts += 1;
+                            if paced_pkts % 4 == 0 {
+                                let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                                let now = tokio::time::Instant::now();
+                                if target_t > now {
+                                    tokio::time::sleep_until(target_t).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (_, sock) in &hard_entries {
+                    let _ = sock.set_ttl_v4(6);
+                    let warm = PunchFrame {
+                        kind: FrameKind::Ping,
+                        stage: 2,
+                        flags: 1,
+                        tx_id: tx,
+                        cand_id: 0,
+                        send_ts_ms: started.elapsed().as_millis() as u32,
+                    };
+                    tx += 1;
+                    let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
+                    let _ = sock.set_ttl_v4(64);
+                    for &dst in &target_addrs {
+                        for _ in 0..pkts_per_dst {
+                            let real = PunchFrame {
+                                kind: FrameKind::Ping,
+                                stage: 2,
+                                flags: 0,
+                                tx_id: tx,
+                                cand_id: 0,
+                                send_ts_ms: started.elapsed().as_millis() as u32,
+                            };
+                            tx += 1;
+                            let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                            paced_pkts += 1;
+                            if paced_pkts % 4 == 0 {
+                                let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                                let now = tokio::time::Instant::now();
+                                if target_t > now {
+                                    tokio::time::sleep_until(target_t).await;
+                                }
                             }
                         }
                     }
@@ -682,10 +760,10 @@ pub(super) fn launch_birthday_side(
         } else {
             probe_count.saturating_mul(5).clamp(2048, 12_288)
         };
-        let per_ip_count = (total_budget / target_ips.len().max(1)).min(64_512);
+        let per_ip_budgets = allocate_ip_budgets(total_budget, target_ips.len());
         let mut per_ip_ports: Vec<(IpAddr, Vec<u16>)> = Vec::with_capacity(target_ips.len());
-        for addr in &target_ips {
-            let mut ports = build_birthday_spray_ports(addr.port(), remote_nat, per_ip_count);
+        for (addr, ip_budget) in target_ips.iter().zip(per_ip_budgets) {
+            let mut ports = build_birthday_spray_ports(addr.port(), remote_nat, ip_budget);
             if !ports.contains(&addr.port()) {
                 ports.insert(0, addr.port());
             }
@@ -702,17 +780,29 @@ pub(super) fn launch_birthday_side(
             }
         }
         let crypto = crypto.clone();
-        // Smooth pacing: 2 ports per 2ms (~1ms/port), 2 packets per port (<= 2000 pps)
-        // to survive 3%~10% campus packet loss without triggering ONT/campus PPS rate limiters.
+        // Smooth 2-pass pacing:
+        // - Normal (Cone -> SymHard): Pass 1 sends 1 pkt/port at 2 ports/ms (2000 pps) for fast discovery.
+        // - SymEasy -> SymHard (local_easy && remote_sym): each outbound probe advances our own SymEasy
+        //   NAT port by +delta, so pace 1 probe per ~(spray_sockets / 2) ms to stay in lock-step behind
+        //   SymHard's per-port socket fanout wave instead of burning past the predicted window in 100ms.
+        let sym_easy_lockstep_ms: Option<u64> = if local_easy && remote_sym {
+            Some(if is_sim {
+                2
+            } else {
+                (spray_sockets as u64 / 2).clamp(24, 60)
+            })
+        } else {
+            None
+        };
         tasks.push(tokio::spawn(async move {
             if start_after_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
             }
-            let mut pace_start = tokio::time::Instant::now();
-            let mut wave_idx = 0usize;
             let mut tx = 60_000u64;
-            for &dst in &schedule {
-                for _ in 0..2 {
+            for _pass in 0..2 {
+                let mut pace_start = tokio::time::Instant::now();
+                let mut wave_idx = 0usize;
+                for &dst in &schedule {
                     let frame = PunchFrame {
                         kind: FrameKind::Ping,
                         stage: 2,
@@ -723,22 +813,54 @@ pub(super) fn launch_birthday_side(
                     };
                     tx += 1;
                     let _ = sock.send_to(&frame.encode(&crypto), dst).await;
-                }
-                wave_idx += 1;
-                if wave_idx % 2048 == 0 {
-                    tokio::time::sleep(Duration::from_millis(if is_sim { 30 } else { 120 })).await;
-                    pace_start = tokio::time::Instant::now();
-                    wave_idx = 0;
-                } else if wave_idx % 2 == 0 {
-                    let target_t = pace_start + Duration::from_millis(wave_idx as u64);
-                    let now = tokio::time::Instant::now();
-                    if target_t > now {
-                        tokio::time::sleep_until(target_t).await;
+                    wave_idx += 1;
+                    if let Some(step_ms) = sym_easy_lockstep_ms {
+                        let target_t = pace_start + Duration::from_millis((wave_idx as u64) * step_ms);
+                        let now = tokio::time::Instant::now();
+                        if target_t > now {
+                            tokio::time::sleep_until(target_t).await;
+                        }
+                    } else if wave_idx % 2048 == 0 {
+                        tokio::time::sleep(Duration::from_millis(if is_sim { 30 } else { 100 }))
+                            .await;
+                        pace_start = tokio::time::Instant::now();
+                        wave_idx = 0;
+                    } else if wave_idx % 2 == 0 {
+                        let target_t = pace_start + Duration::from_millis((wave_idx / 2) as u64);
+                        let now = tokio::time::Instant::now();
+                        if target_t > now {
+                            tokio::time::sleep_until(target_t).await;
+                        }
                     }
                 }
             }
         }));
     }
+}
+
+/// Allocates birthday-spray port budget across unique remote egress IPs.
+/// The primary (first / highest-priority) egress IP receives at least 50% of
+/// `total_budget`, and any secondary egress IPs split the remaining 50% (floored
+/// at 512 ports per IP when `total_budget >= 512`) so MultiWan peers with 3–4
+/// egress IPs do not dilute primary spray density to 1/3–1/4.
+pub(super) fn allocate_ip_budgets(total_budget: usize, num_ips: usize) -> Vec<usize> {
+    if num_ips == 0 {
+        return Vec::new();
+    }
+    if num_ips == 1 {
+        return vec![total_budget.min(64_512)];
+    }
+    let secondary_count = num_ips - 1;
+    let floor = 512.min(total_budget);
+    let primary_budget = ((total_budget + 1) / 2).max(floor).min(total_budget);
+    let remaining = total_budget.saturating_sub(primary_budget);
+    let per_secondary = (remaining / secondary_count).max(floor);
+    let mut budgets = Vec::with_capacity(num_ips);
+    budgets.push(primary_budget.min(64_512));
+    for _ in 0..secondary_count {
+        budgets.push(per_secondary.min(64_512));
+    }
+    budgets
 }
 
 /// Build target port list for bilateral `SymHard <-> SymHard` spray.
@@ -826,6 +948,28 @@ pub(super) fn build_birthday_spray_ports(
         // into non-repeating stratified random ports.
         ports.extend_from_slice(&predict_window);
         ports.extend_from_slice(&predict_window);
+    } else if anchor_port >= 1024 {
+        // For SymHard / MultiWan / Unknown / hidden-sym Cone:
+        // 1) Immediate neighborhood around STUN anchor (±32 ports, ~65ms) catches port-drifting
+        //    MultiWan or mildly shifting NATs almost instantly.
+        let anchor = anchor_port as i32;
+        push_predict(anchor);
+        for offset in 1..=32i32 {
+            push_predict(anchor + offset);
+            push_predict(anchor - offset);
+        }
+        ports.extend_from_slice(&predict_window);
+
+        // 2) Shuffled 1024-port aligned CGNAT Port Block Allocation (PBA) block around anchor
+        //    (~1s) catches carrier/campus per-user PBA blocks before full-range birthday spray.
+        let mut rng = rand::rngs::StdRng::from_entropy();
+        let block_lo = (anchor_port & !0x03FF).max(1024);
+        let block_hi = block_lo.saturating_add(1023);
+        let mut block: Vec<u16> = (block_lo..=block_hi)
+            .filter(|p| seen.insert(*p))
+            .collect();
+        block.shuffle(&mut rng);
+        ports.extend(block);
     }
 
     for port in stratified_random_ports(remote_nat.v4_port_hint, random_count) {
@@ -878,7 +1022,7 @@ pub(super) fn build_hard_target_addrs(
     if remote_nat.v4_kind.is_easy_sym() {
         let anchor = target.port() as i32;
         let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 64);
-        let count = 192i32;
+        let count = 256i32;
         let mut addrs = Vec::with_capacity(count as usize);
         for k in 0..count {
             let p = match remote_nat.v4_kind {
@@ -900,31 +1044,87 @@ pub(super) fn build_hard_target_addrs(
     }
 }
 
+/// Port tiers partitioning the full unprivileged range `1024..=65535` (64,512 ports):
+/// - `49152..=60999` (11,848): overlap of Windows/iOS/macOS/BSD (`49152..=65535`) and Linux (`32768..=60999`)
+/// - `61000..=65535` ( 4,536): upper Windows/iOS/macOS/BSD ephemeral range
+/// - `32768..=49151` (16,384): lower Linux/Android/OpenWrt ephemeral range
+/// - `10000..=32767` (22,768): common carrier CGNAT / campus / router mid-range NAT pool
+/// - ` 1024..= 9999` ( 8,976): rare low-range pool (still sampled to avoid blind spots)
+///
+/// Weights sum to 100 and are derived from observed PiuLink audit traffic where `full`
+/// accounts for 85.8% of `sym_hard <-> cone` and 62.6% of `multi_wan` failures.
+fn port_tier_specs(hint: PortPoolHint) -> [(u16, u16, i64); 5] {
+    match hint {
+        // 80% in >=49152 (55 overlap + 25 upper), 12% in 32768..=49151, 6% mid, 2% rare low.
+        PortPoolHint::Iana49k => [
+            (49152, 60999, 55),
+            (61000, 65535, 25),
+            (32768, 49151, 12),
+            (10000, 32767, 6),
+            (1024, 9999, 2),
+        ],
+        // 80% in >=32768 (34 overlap + 14 upper + 32 linux-low), 16% mid CGNAT, 4% rare low.
+        PortPoolHint::High32k => [
+            (49152, 60999, 34),
+            (61000, 65535, 14),
+            (32768, 49151, 32),
+            (10000, 32767, 16),
+            (1024, 9999, 4),
+        ],
+        // 60% in >=32768 (26 overlap + 10 upper + 24 linux-low), 32% mid CGNAT, 8% rare low.
+        PortPoolHint::Full => [
+            (49152, 60999, 26),
+            (61000, 65535, 10),
+            (32768, 49151, 24),
+            (10000, 32767, 32),
+            (1024, 9999, 8),
+        ],
+    }
+}
+
 pub fn stratified_random_ports(hint: PortPoolHint, count: usize) -> Vec<u16> {
     let count = count.min(64_512);
+    if count == 0 {
+        return Vec::new();
+    }
     let mut rng = rand::rngs::StdRng::from_entropy();
-    let (primary_start, primary_end, primary_ratio): (u16, u16, usize) = match hint {
-        PortPoolHint::Iana49k => (49152, 65535, (count * 80) / 100),
-        PortPoolHint::High32k => (32768, 65535, (count * 80) / 100),
-        PortPoolHint::Full => (32768, 65535, (count * 60) / 100),
-    };
+    let specs = port_tier_specs(hint);
 
-    let mut primary_pool: Vec<u16> = (primary_start..=primary_end).collect();
-    primary_pool.shuffle(&mut rng);
-    let mut chosen: Vec<u16> = primary_pool.into_iter().take(primary_ratio).collect();
-    let mut seen: HashSet<u16> = chosen.iter().copied().collect();
+    let mut pools: Vec<(Vec<u16>, usize, i64, i64)> = specs
+        .iter()
+        .map(|&(start, end, weight)| {
+            let mut pool: Vec<u16> = (start..=end).collect();
+            pool.shuffle(&mut rng);
+            (pool, 0usize, weight, 0i64)
+        })
+        .collect();
 
-    if chosen.len() < count {
-        let mut rest: Vec<u16> = (1024..primary_start).collect();
-        rest.shuffle(&mut rng);
-        for p in rest {
-            if chosen.len() >= count {
-                break;
+    // Smooth weighted round-robin (deficit scheduling) across all non-exhausted tiers:
+    // preserves exact target ratios in every prefix window (first 100/500/2000 ports),
+    // never emits duplicates, and seamlessly redistributes weight once a smaller tier drains.
+    let mut chosen = Vec::with_capacity(count);
+    while chosen.len() < count {
+        let mut active_weight: i64 = 0;
+        let mut best_idx: Option<usize> = None;
+        let mut best_current: i64 = i64::MIN;
+        for (idx, (pool, cursor, weight, current)) in pools.iter_mut().enumerate() {
+            if *cursor >= pool.len() {
+                continue;
             }
-            if seen.insert(p) {
-                chosen.push(p);
+            active_weight += *weight;
+            *current += *weight;
+            if *current > best_current {
+                best_current = *current;
+                best_idx = Some(idx);
             }
         }
+        let Some(idx) = best_idx else {
+            break;
+        };
+        let (pool, cursor, _, current) = &mut pools[idx];
+        chosen.push(pool[*cursor]);
+        *cursor += 1;
+        *current -= active_weight;
     }
     chosen
 }
@@ -943,6 +1143,32 @@ mod tests {
             upnp_mapped: false,
             v4_anchor: None,
         }
+    }
+
+    #[test]
+    fn birthday_params_splits_android_from_ios_macos() {
+        assert_eq!(birthday_params_for_os(true, "android"), (96, 1536));
+        assert_eq!(birthday_params_for_os(false, "ios"), (64, 2048));
+        assert_eq!(birthday_params_for_os(false, "macos"), (64, 2048));
+        assert_eq!(birthday_params_for_os(false, "android"), (96, 2048));
+        assert_eq!(birthday_params_for_os(false, "windows"), (128, 2048));
+        assert_eq!(birthday_params_for_os(false, "linux"), (128, 2048));
+    }
+
+    #[test]
+    fn multi_wan_allocate_ip_budgets_prioritizes_primary_ip() {
+        assert!(allocate_ip_budgets(10_240, 0).is_empty());
+        assert_eq!(allocate_ip_budgets(10_240, 1), vec![10_240]);
+        assert_eq!(allocate_ip_budgets(10_240, 2), vec![5_120, 5_120]);
+        assert_eq!(allocate_ip_budgets(10_240, 3), vec![5_120, 2_560, 2_560]);
+        assert_eq!(
+            allocate_ip_budgets(10_240, 4),
+            vec![5_120, 1_706, 1_706, 1_706]
+        );
+        // Tight budget still keeps primary >= 50% and floors secondaries at 512.
+        assert_eq!(allocate_ip_budgets(2_048, 4), vec![1_024, 512, 512, 512]);
+        assert_eq!(allocate_ip_budgets(1_024, 3), vec![512, 512, 512]);
+        assert_eq!(allocate_ip_budgets(200, 3), vec![200, 200, 200]);
     }
 
     #[test]
@@ -980,5 +1206,105 @@ mod tests {
         let cone_nat = sample_nat(NatKind::Cone, 0);
         let addrs = build_hard_target_addrs(low_target, Vec::new(), &cone_nat);
         assert_eq!(addrs, vec![low_target]);
+    }
+
+    #[test]
+    fn birthday_spray_ports_prioritizes_anchor_neighborhood_and_pba_block_for_sym_hard() {
+        let mut sym_hard = sample_nat(NatKind::SymHard, 0);
+        sym_hard.v4_port_hint = PortPoolHint::Full;
+        let anchor: u16 = 41_500;
+        let ports = build_birthday_spray_ports(anchor, &sym_hard, 2048);
+
+        // First 65 ports must cover anchor and ±32 neighborhood.
+        assert_eq!(ports[0], anchor);
+        let near: HashSet<u16> = ports[..65].iter().copied().collect();
+        for offset in -32i32..=32 {
+            assert!(near.contains(&((anchor as i32 + offset) as u16)));
+        }
+
+        // First 1024 ports must completely cover the aligned 1024-port PBA block [40960..=41983].
+        let block_lo = anchor & !0x03FF;
+        let block_hi = block_lo + 1023;
+        let prefix: HashSet<u16> = ports[..1024].iter().copied().collect();
+        for p in block_lo..=block_hi {
+            assert!(prefix.contains(&p), "missing PBA port {p} in first 1024 spray ports");
+        }
+
+        // All ports must be unique.
+        let unique: HashSet<u16> = ports.iter().copied().collect();
+        assert_eq!(unique.len(), ports.len());
+    }
+
+    #[test]
+    fn stratified_random_ports_interleaves_high_and_low_pools() {
+        let ports = stratified_random_ports(PortPoolHint::Full, 2000);
+        assert_eq!(ports.len(), 2000);
+        let first_100 = &ports[..100];
+        let high_count = first_100.iter().filter(|&&p| p >= 32768).count();
+        let low_count = first_100.iter().filter(|&&p| p < 32768).count();
+        assert!(high_count >= 50 && low_count >= 30, "expected interleaved high/low in first 100: high={high_count}, low={low_count}");
+    }
+
+    #[test]
+    fn stratified_random_ports_matches_tiered_weights_and_is_unique() {
+        fn tier_counts(ports: &[u16]) -> (usize, usize, usize, usize, usize) {
+            let mut c = (0, 0, 0, 0, 0);
+            for &p in ports {
+                assert!(p >= 1024, "privileged port emitted: {p}");
+                if (49152..=60999).contains(&p) {
+                    c.0 += 1;
+                } else if p >= 61000 {
+                    c.1 += 1;
+                } else if (32768..=49151).contains(&p) {
+                    c.2 += 1;
+                } else if (10000..=32767).contains(&p) {
+                    c.3 += 1;
+                } else {
+                    c.4 += 1;
+                }
+            }
+            c
+        }
+
+        // Iana49k: 55 / 25 / 12 / 6 / 2 => 1100 / 500 / 240 / 120 / 40 in 2000
+        let iana = stratified_random_ports(PortPoolHint::Iana49k, 2000);
+        assert_eq!(iana.len(), 2000);
+        assert_eq!(iana.iter().copied().collect::<HashSet<_>>().len(), 2000);
+        assert_eq!(tier_counts(&iana), (1100, 500, 240, 120, 40));
+
+        // High32k: 34 / 14 / 32 / 16 / 4 => 680 / 280 / 640 / 320 / 80 in 2000
+        let high = stratified_random_ports(PortPoolHint::High32k, 2000);
+        assert_eq!(high.len(), 2000);
+        assert_eq!(high.iter().copied().collect::<HashSet<_>>().len(), 2000);
+        assert_eq!(tier_counts(&high), (680, 280, 640, 320, 80));
+
+        // Full: 26 / 10 / 24 / 32 / 8 => 520 / 200 / 480 / 640 / 160 in 2000
+        let full = stratified_random_ports(PortPoolHint::Full, 2000);
+        assert_eq!(full.len(), 2000);
+        assert_eq!(full.iter().copied().collect::<HashSet<_>>().len(), 2000);
+        assert_eq!(tier_counts(&full), (520, 200, 480, 640, 160));
+        // Prefix stability in first 100 ports
+        assert_eq!(tier_counts(&full[..100]), (26, 10, 24, 32, 8));
+
+        // Full range exhaustion returns all 64,512 unique unprivileged ports.
+        let all = stratified_random_ports(PortPoolHint::Full, 64_512);
+        assert_eq!(all.len(), 64_512);
+        assert_eq!(all.iter().copied().collect::<HashSet<_>>().len(), 64_512);
+        assert!(stratified_random_ports(PortPoolHint::Full, 0).is_empty());
+    }
+
+    #[test]
+    fn plausible_lan_allows_rfc1918_when_srflx_missing() {
+        let local_lan: SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        let remote_lan = SignalCandidate {
+            id: 1,
+            kind: CandidateKind::LanV4,
+            addr: "192.168.2.30:50001".parse().unwrap(),
+            pri: 1000,
+        };
+        assert!(
+            is_plausible_lan_target(&[local_lan], &[], None, &remote_lan, &[remote_lan.clone()]),
+            "different 192.168.x subnets should be tried when STUN srflx is missing"
+        );
     }
 }

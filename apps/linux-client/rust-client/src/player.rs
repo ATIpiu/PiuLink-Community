@@ -5,12 +5,19 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroize;
+
+#[cfg(unix)]
+static IPC_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +55,8 @@ impl Drop for PlayerLaunchConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ActiveStreamSession {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_uuid: Option<String>,
     pub pid: u32,
     pub endpoint: String,
     pub title: String,
@@ -56,11 +65,26 @@ pub struct ActiveStreamSession {
     pub fps: u16,
     pub codec: String,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<serde_json::Value>,
+    #[serde(default)]
+    pub should_reconnect: bool,
 }
 
 struct ManagedChild {
     meta: ActiveStreamSession,
     child: Child,
+    stderr_tail: Arc<Mutex<Vec<String>>>,
+    telemetry: Arc<Mutex<Option<serde_json::Value>>>,
+    ipc_socket_path: Option<PathBuf>,
+    #[cfg(unix)]
+    ipc_stream: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
 }
 
 #[derive(Default)]
@@ -115,6 +139,16 @@ impl PlayerManager {
 
     /// Spawns a new `piulink-linux-player --stdin-config` window and passes `config` over stdin.
     pub fn launch(&self, config: &PlayerLaunchConfig) -> Result<ActiveStreamSession> {
+        self.launch_for_host(config, None)
+    }
+
+    /// Spawns a new `piulink-linux-player --stdin-config --ipc-socket <path>` window and binds a
+    /// per-session Unix domain socket for real-time control commands.
+    pub fn launch_for_host(
+        &self,
+        config: &PlayerLaunchConfig,
+        host_uuid: Option<String>,
+    ) -> Result<ActiveStreamSession> {
         let Some(player_bin) = resolve_linux_player_binary() else {
             bail!("piulink-linux-player binary not found (install piulink-suite or set PIULINK_LINUX_PLAYER_BIN)");
         };
@@ -123,13 +157,103 @@ impl PlayerManager {
             bail!("PlayerLaunchConfig exceeds 16 KiB stdin limit");
         }
 
-        let mut child = Command::new(&player_bin)
-            .arg("--stdin-config")
+        let mut cmd = Command::new(&player_bin);
+        cmd.arg("--stdin-config");
+
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let telemetry_slot: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        #[cfg(unix)]
+        let (ipc_socket_path, ipc_stream) = {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let seq = IPC_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+            let sock_path = PathBuf::from(format!(
+                "/tmp/piulink-player-{}-{ts}-{seq}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sock_path);
+            let stream_slot: Arc<Mutex<Option<std::os::unix::net::UnixStream>>> =
+                Arc::new(Mutex::new(None));
+            match std::os::unix::net::UnixListener::bind(&sock_path) {
+                Ok(listener) => {
+                    cmd.arg("--ipc-socket").arg(&sock_path);
+                    let slot_ref = Arc::clone(&stream_slot);
+                    let tel_ref = Arc::clone(&telemetry_slot);
+                    let err_ref = Arc::clone(&stderr_tail);
+                    std::thread::spawn(move || {
+                        if let Ok((stream, _)) = listener.accept() {
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            if let Ok(reader_stream) = stream.try_clone() {
+                                std::thread::spawn(move || {
+                                    let reader = BufReader::new(reader_stream);
+                                    for line in reader.lines().map_while(Result::ok) {
+                                        let trimmed = line.trim();
+                                        if trimmed.is_empty() {
+                                            continue;
+                                        }
+                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                                            if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                                let sanitized: String = err_msg.chars().take(240).collect();
+                                                let mut buf = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                                if buf.len() >= 12 {
+                                                    buf.remove(0);
+                                                }
+                                                buf.push(sanitized);
+                                            }
+                                            if let Ok(mut guard) = tel_ref.lock() {
+                                                *guard = Some(val);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            if let Ok(mut guard) = slot_ref.lock() {
+                                *guard = Some(stream);
+                            }
+                        }
+                    });
+                    (Some(sock_path), stream_slot)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warn: failed to bind player IPC socket {}: {err}",
+                        sock_path.display()
+                    );
+                    (None, stream_slot)
+                }
+            }
+        };
+
+        #[cfg(not(unix))]
+        let ipc_socket_path: Option<PathBuf> = None;
+
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("spawn {}", player_bin.display()))?;
+
+        if let Some(stderr) = child.stderr.take() {
+            let tail_ref = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let sanitized: String = trimmed.chars().take(240).collect();
+                    let mut buf = tail_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if buf.len() >= 12 {
+                        buf.remove(0);
+                    }
+                    buf.push(sanitized);
+                }
+            });
+        }
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(&payload)?;
@@ -140,6 +264,7 @@ impl PlayerManager {
         let session_id = Uuid::new_v4().to_string();
         let meta = ActiveStreamSession {
             session_id: session_id.clone(),
+            host_uuid,
             pid: child.id(),
             endpoint: config.endpoint.clone(),
             title: config.title.clone(),
@@ -148,6 +273,13 @@ impl PlayerManager {
             fps: config.fps,
             codec: config.codec.clone(),
             running: true,
+            ipc_socket: ipc_socket_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            exit_code: None,
+            last_error: None,
+            telemetry: None,
+            should_reconnect: false,
         };
 
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -156,9 +288,72 @@ impl PlayerManager {
             ManagedChild {
                 meta: meta.clone(),
                 child,
+                stderr_tail,
+                telemetry: telemetry_slot,
+                ipc_socket_path,
+                #[cfg(unix)]
+                ipc_stream,
             },
         );
         Ok(meta)
+    }
+
+    /// Sends a JSON control command over the session's Unix domain IPC socket to `piulink-linux-player`.
+    /// When `session_id` is `None` or empty, targets the first running session.
+    pub fn send_stream_ipc_command(
+        &self,
+        session_id: Option<&str>,
+        cmd: &serde_json::Value,
+    ) -> Result<()> {
+        #[cfg(not(unix))]
+        {
+            let _ = (session_id, cmd);
+            bail!("Unix domain socket IPC is only supported on Unix platforms");
+        }
+
+        #[cfg(unix)]
+        {
+            let stream_slot = {
+                let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let target = match session_id.filter(|s| !s.trim().is_empty()) {
+                    Some(id) => guard.get_mut(id),
+                    None => guard.values_mut().find(|e| e.meta.running),
+                };
+                let Some(entry) = target else {
+                    bail!("no active stream session found");
+                };
+                if entry.meta.running {
+                    if let Ok(Some(status)) = entry.child.try_wait() {
+                        entry.meta.running = false;
+                        entry.meta.exit_code = status.code();
+                        bail!("target stream session has already exited");
+                    }
+                } else {
+                    bail!("target stream session is not running");
+                }
+                Arc::clone(&entry.ipc_stream)
+            };
+
+            let mut line = serde_json::to_vec(cmd).context("serialize stream IPC command")?;
+            line.push(b'\n');
+
+            // Wait briefly if player just started and is connecting to the Unix socket
+            for attempt in 0..10 {
+                let mut guard = stream_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut stream) = *guard {
+                    stream
+                        .write_all(&line)
+                        .context("write stream IPC command to player")?;
+                    stream.flush().ok();
+                    return Ok(());
+                }
+                drop(guard);
+                if attempt < 9 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            bail!("player IPC socket not connected yet");
+        }
     }
 
     pub fn list(&self) -> Vec<ActiveStreamSession> {
@@ -166,9 +361,26 @@ impl PlayerManager {
         let mut out = Vec::with_capacity(guard.len());
         for entry in guard.values_mut() {
             if entry.meta.running {
-                if let Ok(Some(_)) = entry.child.try_wait() {
+                if let Ok(Some(status)) = entry.child.try_wait() {
                     entry.meta.running = false;
+                    entry.meta.exit_code = status.code();
+                    entry.meta.should_reconnect = status.code() == Some(10);
+                    let tail = entry.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+                    if !tail.is_empty() {
+                        entry.meta.last_error = Some(tail.join(" | "));
+                    } else if !status.success() {
+                        entry.meta.last_error = Some(format!(
+                            "player exited with status {}",
+                            status
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "unknown".to_string())
+                        ));
+                    }
                 }
+            }
+            if let Ok(guard) = entry.telemetry.lock() {
+                entry.meta.telemetry = guard.clone();
             }
             out.push(entry.meta.clone());
         }
@@ -176,20 +388,34 @@ impl PlayerManager {
     }
 
     pub fn stop(&self, session_id: &str) -> Result<bool> {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(mut entry) = guard.remove(session_id) else {
+        let removed = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(session_id)
+        };
+        let Some(mut entry) = removed else {
             return Ok(false);
         };
+        // Reap outside the lock: wait() can block (D-state child) and would
+        // otherwise stall every other sessions-lock user.
         let _ = entry.child.kill();
         let _ = entry.child.wait();
+        if let Some(path) = entry.ipc_socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
         Ok(true)
     }
 
     pub fn stop_all(&self) {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, mut entry) in guard.drain() {
+        let drained: Vec<_> = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        for (_, mut entry) in drained {
             let _ = entry.child.kill();
             let _ = entry.child.wait();
+            if let Some(path) = entry.ipc_socket_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }

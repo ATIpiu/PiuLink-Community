@@ -1,5 +1,7 @@
 use dioxus::desktop::tao::platform::windows::WindowExtWindows;
+use dioxus::desktop::tao::window::ResizeDirection;
 use dioxus::desktop::window;
+use dioxus::html::input_data::MouseButton;
 use windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow;
 use dioxus::prelude::*;
 use std::path::PathBuf;
@@ -14,9 +16,11 @@ use crate::matte_theme::NavDirection;
 use crate::settings::{self};
 
 use super::actions::*;
+use super::ai_drawer::*;
 use super::host_overview::*;
 use super::modals_connection::*;
 use super::modals_routes_auth::*;
+use super::modals_session::*;
 use super::settings_host::*;
 use super::state::*;
 use super::types::*;
@@ -24,6 +28,17 @@ use super::window::*;
 
 use super::app_events;
 use super::home::*;
+
+fn start_window_resize(e: MouseEvent, direction: ResizeDirection) {
+    e.stop_propagation();
+    if e.trigger_button() != Some(MouseButton::Primary) {
+        return;
+    }
+    let win = window();
+    if !win.is_maximized() {
+        let _ = win.window.drag_resize_window(direction);
+    }
+}
 
 #[component]
 pub(super) fn App() -> Element {
@@ -58,6 +73,20 @@ pub(super) fn App() -> Element {
         let exe = exe_path_hook.clone();
         let tx_poll = tx_hook.clone();
         let gen_atomic = state.read().local_host_gen_atomic.clone();
+        std::thread::spawn(settings::ensure_client_autostart_on_launch);
+        {
+            let tx_notices = tx_hook.clone();
+            let exe_notices = exe_path_hook.clone();
+            std::thread::spawn(move || {
+                if let Ok(items) = piulink_tunnel::updates::fetch_announcements("zh-CN") {
+                    let _ = tx_notices.send(UiEvent::AnnouncementsLoaded(items));
+                }
+                let cancel = AtomicBool::new(false);
+                if let Ok(Some(rel)) = settings::check_for_update(&exe_notices, &cancel) {
+                    let _ = tx_notices.send(UiEvent::UpdateChecked(Ok(Some(rel))));
+                }
+            });
+        }
         if settings::local_host_installed(&exe) {
             if let Some(host_exe) = host_executable(&exe).filter(|p| p.is_file()) {
                 let mut cmd = std::process::Command::new(&host_exe);
@@ -109,7 +138,8 @@ pub(super) fn App() -> Element {
         }
     };
     let in_settings_cockpit = s.modal == ModalKind::Settings;
-    let modal_open = s.modal != ModalKind::None && !in_settings_cockpit;
+    let in_files_view = s.modal == ModalKind::Transfer;
+    let modal_open = s.modal != ModalKind::None && !in_settings_cockpit && !in_files_view;
     let heavy_modal = matches!(s.modal, ModalKind::About);
     let win_classes = format!(
         "p-windows{}{}{}",
@@ -118,11 +148,13 @@ pub(super) fn App() -> Element {
         if heavy_modal { " is-heavy-modal" } else { "" },
     );
     let menu_open = s.menu_open;
-    let settings_menu_open = s.settings_menu_open;
+    let ai_drawer_open = s.ai_drawer_open;
     let toast = s.toast.clone();
     let toast_visible = s.toast_visible;
     let toast_serial = s.toast_serial;
     let approval_pending = s.local_host.approval_id.is_some();
+    let needs_check_attention =
+        !s.error.is_empty() || (s.local_host.installed && !s.local_host.ready);
     drop(s);
 
     rsx! {
@@ -141,6 +173,10 @@ pub(super) fn App() -> Element {
             },
             onkeydown: move |e| {
                 if e.key() == Key::Escape {
+                    if state.read().ai_drawer_open {
+                        state.write().ai_drawer_open = false;
+                        return;
+                    }
                     let has_modal = state.read().modal != ModalKind::None;
                     let has_menu = state.read().menu_open || state.read().settings_menu_open;
                     let connecting = state.read().connecting;
@@ -185,6 +221,7 @@ pub(super) fn App() -> Element {
                 section { id: "p-window", class: "{win_classes}", "aria-label": "PiuLink",
                     header {
                         id: "p-titlebar",
+                        class: "v6-top",
                         onmousedown: move |_| {
                             window().drag();
                         },
@@ -192,183 +229,194 @@ pub(super) fn App() -> Element {
                             let win = window();
                             win.set_maximized(!win.is_maximized());
                         },
-                        div { class: "p-brand-wrap",
-                            button {
-                                r#type: "button",
-                                class: "p-brand-btn",
-                                "aria-label": "关于 PiuLink · 开源与交流",
-                                onmousedown: move |e| e.stop_propagation(),
-                                ondoubleclick: move |e| e.stop_propagation(),
-                                onclick: move |e| {
-                                    e.stop_propagation();
-                                    let mut st = state.write();
-                                    st.menu_open = false;
-                                    st.navigate_to_modal(ModalKind::About);
-                                },
-                                span { class: "p-brand-icon",
-                                    PiuLinkMark { size: 17 }
-                                }
-                                span { "PiuLink" }
-                                span { class: "p-brand-tag", "开源 · 关于" }
-                            }
-                            if in_settings_cockpit {
+                        div { class: "v6-topinner",
+                            div { class: "p-brand-wrap",
                                 button {
                                     r#type: "button",
-                                    class: "p-topbar-back",
-                                    "data-act": "back-home",
+                                    class: "v6-brand-btn",
+                                    "aria-label": "PiuLink 首页与关于",
                                     onmousedown: move |e| e.stop_propagation(),
                                     ondoubleclick: move |e| e.stop_propagation(),
                                     onclick: move |e| {
                                         e.stop_propagation();
+                                        let was_settings = state.read().modal == ModalKind::Settings;
+                                        let at_home = state.read().modal == ModalKind::None;
+                                        if at_home {
+                                            let mut st = state.write();
+                                            st.menu_open = false;
+                                            st.navigate_to_modal(ModalKind::About);
+                                        } else {
+                                            {
+                                                let mut st = state.write();
+                                                st.menu_open = false;
+                                                clear_host_passwords(&mut st);
+                                                st.navigate_back_home();
+                                            }
+                                            if was_settings {
+                                                persist_draft_settings(state);
+                                            }
+                                        }
+                                    },
+                                    span { class: "v6-brand-mark",
+                                        PiuLinkMark { size: 17 }
+                                    }
+                                    span { "PiuLink" }
+                                }
+                                if approval_pending {
+                                    span { class: "p-badge p-badge-warn", "有待批准的本机连接" }
+                                }
+                            }
+                            nav {
+                                class: "v6-mainnav",
+                                "aria-label": "主导航",
+                                onmousedown: move |e| e.stop_propagation(),
+                                ondoubleclick: move |e| e.stop_propagation(),
+                                button {
+                                    r#type: "button",
+                                    class: if !in_settings_cockpit && !in_files_view { "v6-navbtn is-on" } else { "v6-navbtn" },
+                                    "data-act": "nav-home",
+                                    onclick: move |_| {
+                                        let was_settings = state.read().modal == ModalKind::Settings;
                                         {
                                             let mut st = state.write();
+                                            st.menu_open = false;
+                                            st.settings_menu_open = false;
                                             clear_host_passwords(&mut st);
                                             st.navigate_back_home();
                                         }
-                                        persist_draft_settings(state);
+                                        if was_settings {
+                                            persist_draft_settings(state);
+                                        }
                                     },
-                                    "← 返回设备"
+                                    Icon { kind: IconKind::Monitor, size: 17 }
+                                    span { "我的设备" }
                                 }
-                            }
-                            if approval_pending {
-                                span { class: "p-badge p-badge-warn", "有待批准的本机连接" }
-                            }
-                        }
-                        div {
-                            class: "p-topbar-right",
-                            onmousedown: move |e| e.stop_propagation(),
-                            ondoubleclick: move |e| e.stop_propagation(),
-                            div { class: "p-topbar-actions has-window-controls",
                                 button {
                                     r#type: "button",
-                                    class: "p-btn p-ghost",
-                                    "data-act": "new",
+                                    class: if in_files_view { "v6-navbtn is-on" } else { "v6-navbtn" },
+                                    "data-act": "nav-files",
                                     onclick: move |_| {
-                                        let mut st = state.write();
-                                        st.new_addr_error.clear();
-                                        st.menu_open = false;
-                                        st.navigate_to_modal(ModalKind::NewConnection);
-                                    },
-                                    Icon { kind: IconKind::Plus, size: 15 }
-                                    span { "新连接" }
-                                }
-                                div { class: "p-settings-split",
-                                    button {
-                                        r#type: "button",
-                                        class: if in_settings_cockpit || settings_menu_open { "p-settings-trigger is-active" } else { "p-settings-trigger" },
-                                        "data-act": "settings",
-                                        "aria-label": "设置",
-                                        "aria-expanded": if settings_menu_open { "true" } else { "false" },
-                                        onclick: move |e| {
-                                            e.stop_propagation();
+                                        let was_settings = state.read().modal == ModalKind::Settings;
+                                        {
                                             let mut st = state.write();
                                             st.menu_open = false;
-                                            st.settings_menu_open = !st.settings_menu_open;
-                                        },
-                                        Icon { kind: IconKind::Settings2, size: 15 }
-                                        span { "设置" }
-                                        Icon { kind: IconKind::ChevronDown, size: 13 }
-                                    }
-                                    if settings_menu_open {
-                                        div {
-                                            class: "p-settings-popover",
-                                            style: "opacity: 1; visibility: visible; pointer-events: auto; transform: translateY(0) scale(1);",
-                                            onclick: move |e| e.stop_propagation(),
-                                            button {
-                                                r#type: "button",
-                                                class: "p-settings-pop-item",
-                                                "data-act": "settings-menu-client",
-                                                onclick: move |_| {
-                                                    {
-                                                        let mut st = state.write();
-                                                        st.menu_open = false;
-                                                        st.settings_menu_open = false;
-                                                        st.sync_draft_from_selected();
-                                                        st.set_settings_scope(SettingsScope::Client);
-                                                        st.set_settings_tab(SettingsTab::Stream);
-                                                        st.navigate_to_modal(ModalKind::Settings);
-                                                    }
-                                                    spawn_probe_host_codecs(state);
-                                                },
-                                                Icon { kind: IconKind::Monitor, size: 16 }
-                                                span {
-                                                    strong { "客户端偏好" }
-                                                    small { "画面参数、外观主题与更新" }
-                                                }
-                                            }
-                                            button {
-                                                r#type: "button",
-                                                class: "p-settings-pop-item",
-                                                "data-act": "settings-menu-host",
-                                                onclick: move |_| {
-                                                    {
-                                                        let mut st = state.write();
-                                                        st.menu_open = false;
-                                                        st.settings_menu_open = false;
-                                                        st.set_settings_scope(SettingsScope::Host);
-                                                        st.auth_devices_error.clear();
-                                                        st.host_pwd_error.clear();
-                                                        st.host_port_error.clear();
-                                                        st.navigate_to_modal(ModalKind::Settings);
-                                                    }
-                                                    spawn_load_authorized_devices(state);
-                                                    spawn_load_host_languages(state);
-                                                },
-                                                Icon { kind: IconKind::Shield, size: 16 }
-                                                span {
-                                                    strong { "本机被控中心" }
-                                                    small { "超级屏拓扑、已配对设备与驱动" }
-                                                }
+                                            st.settings_menu_open = false;
+                                            st.navigate_to_modal(ModalKind::Transfer);
+                                        }
+                                        if was_settings {
+                                            persist_draft_settings(state);
+                                        }
+                                    },
+                                    Icon { kind: IconKind::Folder, size: 17 }
+                                    span { "文件传输" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if in_settings_cockpit { "v6-navbtn is-on" } else { "v6-navbtn" },
+                                    "data-act": "settings",
+                                    "aria-label": "设置",
+                                    onclick: move |_| {
+                                        {
+                                            let mut st = state.write();
+                                            st.menu_open = false;
+                                            st.settings_menu_open = false;
+                                            st.sync_draft_from_selected();
+                                            if st.modal != ModalKind::Settings {
+                                                st.navigate_to_modal(ModalKind::Settings);
                                             }
                                         }
-                                    }
+                                        spawn_probe_host_codecs(state);
+                                        spawn_load_authorized_devices(state);
+                                        spawn_load_host_languages(state);
+                                    },
+                                    Icon { kind: IconKind::Settings2, size: 17 }
+                                    span { "设置" }
                                 }
                             }
                             div {
-                                class: "p-window-controls",
-                                onclick: move |e| e.stop_propagation(),
+                                class: "v6-topacts",
+                                onmousedown: move |e| e.stop_propagation(),
+                                ondoubleclick: move |e| e.stop_propagation(),
                                 button {
                                     r#type: "button",
-                                    class: "p-icon-button",
-                                    "aria-label": "最小化",
-                                    onclick: move |_| {
-                                        window().set_minimized(true);
-                                    },
-                                    Icon { kind: IconKind::Minus, size: 16 }
+                                    class: "v6-ai-btn",
+                                    "data-act": "nav-ai-assist",
+                                    "aria-label": "AI 排障助手",
+                                    onclick: move |_| open_ai_assist_drawer(state),
+                                    span { "AI 排障" }
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "p-icon-button",
-                                    "aria-label": "最大化或还原",
+                                    class: if needs_check_attention { "v6-check-btn needs-review" } else { "v6-check-btn" },
+                                    "data-act": "nav-check",
+                                    "aria-label": "设备自查",
                                     onclick: move |_| {
-                                        let win = window();
-                                        win.set_maximized(!win.is_maximized());
+                                        let tx = {
+                                            let mut st = state.write();
+                                            st.menu_open = false;
+                                            st.settings_menu_open = false;
+                                            st.set_settings_scope(SettingsScope::Client);
+                                            st.set_settings_tab(SettingsTab::Diagnostics);
+                                            st.logs_loading = true;
+                                            st.navigate_to_modal(ModalKind::Settings);
+                                            st.tx.clone()
+                                        };
+                                        spawn_refresh_host_all(state);
+                                        std::thread::spawn(move || {
+                                            let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                        });
                                     },
-                                    Icon { kind: IconKind::Square, size: 14 }
+                                    span { class: "v6-check-dot" }
+                                    span { "设备自查" }
                                 }
-                                button {
-                                    r#type: "button",
-                                    class: "p-icon-button",
-                                    "aria-label": "关闭",
-                                    onclick: move |_| {
-                                        let hide_to_tray = std::env::var_os("PIULINK_MATTE_SMOKE").is_none()
-                                            && !crate::tray::exit_requested();
-                                        if hide_to_tray {
-                                            unsafe {
-                                                ShowWindow(
-                                                    window().window.hwnd() as HWND,
-                                                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                                                );
-                                            }
-                                        } else {
-                                            state.write().cancel_active_work();
-                                            state.write().stop_receiver();
-                                            state.write().disconnect_ssh();
-                                            window().close();
+                            }
+                        }
+                        div {
+                            class: "v6-win-controls",
+                            onmousedown: move |e| e.stop_propagation(),
+                            ondoubleclick: move |e| e.stop_propagation(),
+                            onclick: move |e| e.stop_propagation(),
+                            button {
+                                r#type: "button",
+                                class: "p-icon-button",
+                                "aria-label": "最小化",
+                                onclick: move |_| {
+                                    window().set_minimized(true);
+                                },
+                                Icon { kind: IconKind::Minus, size: 15 }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-icon-button",
+                                "aria-label": "最大化或还原",
+                                onclick: move |_| {
+                                    let win = window();
+                                    win.set_maximized(!win.is_maximized());
+                                },
+                                Icon { kind: IconKind::Square, size: 13 }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-icon-button is-close",
+                                "aria-label": "关闭",
+                                onclick: move |_| {
+                                    let hide_to_tray = std::env::var_os("PIULINK_MATTE_SMOKE").is_none()
+                                        && !crate::tray::exit_requested();
+                                    if hide_to_tray {
+                                        unsafe {
+                                            ShowWindow(
+                                                window().window.hwnd() as HWND,
+                                                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                                            );
                                         }
-                                    },
-                                    Icon { kind: IconKind::X, size: 16 }
-                                }
+                                    } else {
+                                        state.write().cancel_active_work();
+                                        state.write().stop_receiver();
+                                        state.write().disconnect_ssh();
+                                        window().close();
+                                    }
+                                },
+                                Icon { kind: IconKind::X, size: 15 }
                             }
                         }
                     }
@@ -379,12 +427,21 @@ pub(super) fn App() -> Element {
                         "data-nav-dir": "{nav_dir_attr}",
                         if in_settings_cockpit {
                             InWindowSettingsCockpit { state }
+                        } else if in_files_view {
+                            FileTransferPage { state }
                         } else {
                             HomeContent { state }
                         }
                         HomeFooterBar { state }
                         div { class: "p-home-skill-hint",
-                            span { "遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下（上传日志前会先征求同意并供检查隐私）" }
+                            span { "遇到问题了？直接打开内置 AI 排障（优先复用本机 Codex / Claude / CC-Switch / 本地模型）或导出诊断 Skill" }
+                            button {
+                                r#type: "button",
+                                class: "p-home-skill-link",
+                                title: "打开 PiuLink 内置本机 AI 排障助手",
+                                onclick: move |_| open_ai_assist_drawer(state),
+                                "打开 AI 排障"
+                            }
                             button {
                                 r#type: "button",
                                 class: "p-home-skill-link",
@@ -407,6 +464,10 @@ pub(super) fn App() -> Element {
                         ContextMenu { state }
                     }
 
+                    if ai_drawer_open {
+                        AiAssistDrawer { state }
+                    }
+
                     div {
                         key: "toast-{toast_serial}",
                         id: "p-toast",
@@ -415,6 +476,48 @@ pub(super) fn App() -> Element {
                         "aria-live": "polite",
                         hidden: !toast_visible,
                         "{toast}"
+                    }
+
+                    // Invisible edge/corner handles so WebView2 forwards frameless window resizes to Win32.
+                    div {
+                        class: "p-resize-edge p-resize-n",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::North),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-s",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::South),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-w",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::West),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-e",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::East),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-nw",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::NorthWest),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-ne",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::NorthEast),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-sw",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::SouthWest),
+                    }
+                    div {
+                        class: "p-resize-edge p-resize-se",
+                        "aria-hidden": "true",
+                        onmousedown: move |e| start_window_resize(e, ResizeDirection::SouthEast),
                     }
                 }
             }

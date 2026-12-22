@@ -127,10 +127,18 @@ impl Decoder444 {
         }
     }
 
-    pub(crate) fn uses_d3d11(&self) -> bool {
+    pub fn uses_d3d11(&self) -> bool {
         match &self.backend {
             Decoder444Backend::MediaFoundation(decoder) => decoder.uses_d3d11(),
             Decoder444Backend::NativeD3d11vaHevc(_) => true,
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        if self.uses_d3d11() {
+            "d3d11va"
+        } else {
+            "software"
         }
     }
 

@@ -5,13 +5,25 @@ use piulink_client_engine::{
     receive::{BUFFER_TYPE_PICDATA, BUFFER_TYPE_PPS, BUFFER_TYPE_SPS, BUFFER_TYPE_VPS},
 };
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub const HEADLESS_FRAME_DECODED_MARKER: &str = "PIULINK_TEST_HEADLESS_FRAME_DECODED";
+
+pub fn should_emit_headless_first_frame_marker(
+    prev_frames: u64,
+    total_frames: u64,
+    headless: bool,
+) -> bool {
+    headless && prev_frames == 0 && total_frames > 0
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStats {
     pub codec: String,
+    pub decoder_backend: String,
     pub width: u32,
     pub height: u32,
     pub video_units_submitted: u64,
@@ -26,10 +38,11 @@ pub struct SessionStats {
 
 pub struct MacPlatformBridge {
     headless: bool,
-    window_handle: usize,
+    window_handle: AtomicUsize,
     video_format: AtomicI32,
     width: AtomicU32,
     height: AtomicU32,
+    fps: AtomicU32,
     audio_sample_rate: AtomicU32,
     audio_channels: AtomicU32,
     video_units_submitted: Arc<AtomicU64>,
@@ -46,16 +59,18 @@ pub struct MacPlatformBridge {
     last_stage_error: AtomicI32,
     has_stage_error: AtomicBool,
     codec_name: Mutex<String>,
+    decoder_backend: Mutex<String>,
 }
 
 impl MacPlatformBridge {
     pub fn new(headless: bool, window_handle: usize) -> Self {
         Self {
             headless,
-            window_handle,
+            window_handle: AtomicUsize::new(window_handle),
             video_format: AtomicI32::new(0x0001),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
+            fps: AtomicU32::new(0),
             audio_sample_rate: AtomicU32::new(48_000),
             audio_channels: AtomicU32::new(2),
             video_units_submitted: Arc::new(AtomicU64::new(0)),
@@ -72,7 +87,12 @@ impl MacPlatformBridge {
             last_stage_error: AtomicI32::new(0),
             has_stage_error: AtomicBool::new(false),
             codec_name: Mutex::new("unknown".to_string()),
+            decoder_backend: Mutex::new("unknown".to_string()),
         }
+    }
+
+    pub fn clear_window_handle(&self) {
+        self.window_handle.store(0, Ordering::Release);
     }
 
     pub fn frames_decoded(&self) -> u64 {
@@ -134,8 +154,14 @@ impl MacPlatformBridge {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "unknown".to_string());
+        let decoder_backend = self
+            .decoder_backend
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
         SessionStats {
             codec,
+            decoder_backend,
             width: self.width.load(Ordering::Relaxed),
             height: self.height.load(Ordering::Relaxed),
             video_units_submitted: self.video_units_submitted.load(Ordering::Relaxed),
@@ -153,14 +179,54 @@ impl MacPlatformBridge {
     }
 }
 
+const IDR_BACKOFF_BASE_MS: u64 = 500;
+const IDR_BACKOFF_MAX_MS: u64 = 2_000;
+
+struct IdrBackoff {
+    last_request: Option<std::time::Instant>,
+    consecutive_errors: u32,
+}
+
+impl IdrBackoff {
+    fn new() -> Self {
+        Self {
+            last_request: None,
+            consecutive_errors: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_errors = 0;
+        self.last_request = None;
+    }
+
+    fn should_request(&mut self, now: std::time::Instant) -> bool {
+        let shift = self.consecutive_errors.min(2);
+        let cooldown = std::time::Duration::from_millis(
+            (IDR_BACKOFF_BASE_MS << shift).min(IDR_BACKOFF_MAX_MS),
+        );
+        let allowed = match self.last_request {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= cooldown,
+        };
+        if allowed {
+            self.last_request = Some(now);
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        }
+        allowed
+    }
+}
+
 struct MacVideoSink {
     decoder: VtDecoder,
+    headless: bool,
     units_submitted: Arc<AtomicU64>,
     video_bytes: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
     decode_errors: Arc<AtomicU64>,
     host_latency_100us: Arc<AtomicU32>,
     decode_time_us: Arc<AtomicU32>,
+    idr_backoff: IdrBackoff,
 }
 
 impl VideoSink for MacVideoSink {
@@ -199,19 +265,33 @@ impl VideoSink for MacVideoSink {
                     Ok(total) => {
                         let elapsed_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
                         self.decode_time_us.store(elapsed_us, Ordering::Relaxed);
-                        self.frames_decoded.store(total, Ordering::Release);
+                        let prev = self.frames_decoded.swap(total, Ordering::AcqRel);
+                        let emit_marker = self.headless
+                            || std::env::var_os("PIULINK_TEST_HEADLESS_LOOPBACK").is_some();
+                        if should_emit_headless_first_frame_marker(prev, total, emit_marker) {
+                            println!("{HEADLESS_FRAME_DECODED_MARKER}");
+                            let _ = std::io::stdout().flush();
+                        }
                         0
                     }
                     Err(code) => {
                         self.decode_errors.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("PiuLinkStream: VideoToolbox decode error {code}, requesting IDR");
                         self.decoder.flush();
-                        -1
+                        if self.idr_backoff.should_request(std::time::Instant::now()) {
+                            eprintln!("PiuLinkStream: VideoToolbox decode error {code}, requesting IDR");
+                            -1
+                        } else {
+                            0
+                        }
                     }
                 }
             }
             _ => 0,
         }
+    }
+
+    fn decoded_frame_count(&self) -> Option<u64> {
+        Some(self.frames_decoded.load(Ordering::Acquire))
     }
 }
 
@@ -264,10 +344,11 @@ impl ClientPlatformBridge for MacPlatformBridge {
     fn cl_set_motion_event_state(&self, _controller: u16, _motion_type: u8, _report_rate_hz: u16) {}
     fn cl_set_controller_led(&self, _controller: u16, _r: u8, _g: u8, _b: u8) {}
 
-    fn dr_setup(&self, video_format: i32, width: i32, height: i32, _redraw_rate: i32) -> i32 {
+    fn dr_setup(&self, video_format: i32, width: i32, height: i32, redraw_rate: i32) -> i32 {
         self.video_format.store(video_format, Ordering::Release);
         self.width.store(width.max(0) as u32, Ordering::Release);
         self.height.store(height.max(0) as u32, Ordering::Release);
+        self.fps.store(redraw_rate.max(0) as u32, Ordering::Release);
         0
     }
 
@@ -279,19 +360,35 @@ impl ClientPlatformBridge for MacPlatformBridge {
         let fmt = self.video_format.load(Ordering::Acquire);
         let w = self.width.load(Ordering::Acquire) as i32;
         let h = self.height.load(Ordering::Acquire) as i32;
-        match VtDecoder::open(fmt, w, h, self.window_handle) {
+        let win = self.window_handle.load(Ordering::Acquire);
+        match VtDecoder::open(fmt, w, h, win) {
             Ok(decoder) => {
+                let codec = decoder.codec_name().to_string();
+                let backend = decoder.backend_name();
                 if let Ok(mut name) = self.codec_name.lock() {
-                    *name = decoder.codec_name().to_string();
+                    *name = codec.clone();
                 }
+                if let Ok(mut b) = self.decoder_backend.lock() {
+                    *b = backend.to_string();
+                }
+                eprintln!(
+                    "PiuLinkStream: stream.open codec={} width={} height={} fps={} decoderBackend={}",
+                    codec,
+                    w,
+                    h,
+                    self.fps.load(Ordering::Acquire),
+                    backend,
+                );
                 Some(Box::new(MacVideoSink {
                     decoder,
+                    headless: self.headless,
                     units_submitted: Arc::clone(&self.video_units_submitted),
                     video_bytes: Arc::clone(&self.video_bytes),
                     frames_decoded: Arc::clone(&self.frames_decoded),
                     decode_errors: Arc::clone(&self.decode_errors),
                     host_latency_100us: Arc::clone(&self.host_latency_100us),
                     decode_time_us: Arc::clone(&self.decode_time_us),
+                    idr_backoff: IdrBackoff::new(),
                 }))
             }
             Err(err) => {
@@ -364,5 +461,14 @@ mod tests {
             assert!(!is_retryable_error(fatal));
             assert!(!is_retryable_termination(fatal));
         }
+    }
+
+    #[test]
+    fn emits_headless_first_frame_marker_only_once_after_first_decoded_frame() {
+        assert!(!should_emit_headless_first_frame_marker(0, 0, true));
+        assert!(!should_emit_headless_first_frame_marker(0, 1, false));
+        assert!(should_emit_headless_first_frame_marker(0, 1, true));
+        assert!(!should_emit_headless_first_frame_marker(1, 2, true));
+        assert!(!should_emit_headless_first_frame_marker(2, 2, true));
     }
 }

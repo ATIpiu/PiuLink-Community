@@ -22,10 +22,6 @@ public final class NetworkPathClassifier {
         return Path.valueOf(classifyName(host));
     }
 
-    public static boolean isTailscaleManaged(String host) {
-        return "TAILSCALE_MANAGED".equals(classifyName(host));
-    }
-
     public static String classifyName(String host) {
         if (host == null) return "HOSTNAME_UNKNOWN";
         String value = host.trim();

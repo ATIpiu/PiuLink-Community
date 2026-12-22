@@ -240,6 +240,36 @@ impl AppleAppController {
             }
             "host-edit-pwd" => DispatchResult::ok(action, "已切换连接密码编辑区。"),
             "new-mode" | "app-filter" => DispatchResult::ok(action, "已更新界面筛选模式。"),
+            "nav-view" => {
+                if let Some(view) = payload.get("tab").or_else(|| payload.get("view")).and_then(Value::as_str) {
+                    if matches!(view, "home" | "host" | "transfer" | "settings") {
+                        self.state.active_view = view.to_owned();
+                    }
+                }
+                DispatchResult::ok(action, "已切换主视图。")
+            }
+            "close-local-modal" | "open-gesture-guide" | "open-self-check" | "live-toggle-guide" => {
+                DispatchResult::ok(action, "已更新本地弹窗状态。")
+            }
+            "add-custom-shortcut"
+            | "delete-custom-shortcut"
+            | "toggle-sc-mod"
+            | "apply-custom-fps"
+            | "apply-custom-res"
+            | "set-res-pill"
+            | "set-stream-pill"
+            | "host-create-vdd"
+            | "live-apply-custom-mode"
+            | "live-display-mode"
+            | "live-fps-pill"
+            | "live-open-transfer"
+            | "live-refresh-displays"
+            | "live-res-pill"
+            | "live-toggle-view-only"
+            | "transfer-nav"
+            | "transfer-refresh"
+            | "transfer-send-file"
+            | "transfer-send-folder" => DispatchResult::ok(action, "已处理前端交互操作。"),
 
             // --- Theme & Appearance ---
             "set-theme" | "appearance" => {

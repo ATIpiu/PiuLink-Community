@@ -490,6 +490,33 @@ fn lock_state_auto_unlock_transfer_pair_input_status_and_clash_filter() {
     assert!(r7.starts_with("HTTP/1.1 200 OK"), "r7={r7}");
     assert!(r7.contains("\"supported\":"), "r7={r7}");
 
+    // POST /v1/displays/input-status textFocus -> follows lock screen state
+    locked_flag.store(true, Ordering::Release);
+    let tf_body = r#"{"action":"textFocus"}"#;
+    let r_tf_locked = send_req(
+        server.local_addr(),
+        &format!(
+            "POST /v1/displays/input-status HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            tf_body.len(),
+            tf_body
+        ),
+    );
+    assert!(r_tf_locked.starts_with("HTTP/1.1 200 OK"), "r_tf_locked={r_tf_locked}");
+    assert!(r_tf_locked.contains("\"active\":true"), "r_tf_locked={r_tf_locked}");
+
+    locked_flag.store(false, Ordering::Release);
+    let r_tf_unlocked = send_req(
+        server.local_addr(),
+        &format!(
+            "POST /v1/displays/input-status HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            tf_body.len(),
+            tf_body
+        ),
+    );
+    assert!(r_tf_unlocked.starts_with("HTTP/1.1 200 OK"), "r_tf_unlocked={r_tf_unlocked}");
+    assert!(r_tf_unlocked.contains("\"active\":false"), "r_tf_unlocked={r_tf_unlocked}");
+    locked_flag.store(true, Ordering::Release);
+
     let unknown_in = r#"{"action":"other"}"#;
     let r8 = send_req(
         server.local_addr(),
@@ -546,21 +573,42 @@ fn pending_approval_queue_allows_once_denies_cancels_on_password_and_rejects_dir
     );
     assert!(queue.list().is_empty());
 
-    // HTTP /v1/approvals/decide must reject "trust" (only allowOnce / deny are permitted).
+    // HTTP /v1/approvals/decide must require X-PiuLink-Local-Token on loopback (to prevent
+    // remote P2P self-approval via piulink-direct forwarding) and reject "trust" when authorized.
+    let approval_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
     let mut server = CompanionServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         CompanionServerConfig {
             host_fingerprint: "D".repeat(64),
+            local_approval_token: Some(approval_token.clone()),
             ..Default::default()
         },
     )
     .unwrap();
 
     let bad_body = r#"{"id":"req-1","decision":"trust"}"#;
+    // Missing local token -> 403 Forbidden
+    {
+        let mut s_unauth = TcpStream::connect(server.local_addr()).unwrap();
+        s_unauth.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req_unauth = format!(
+            "POST /v1/approvals/decide HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            bad_body.len(),
+            bad_body
+        );
+        s_unauth.write_all(req_unauth.as_bytes()).unwrap();
+        let mut resp_unauth = String::new();
+        s_unauth.read_to_string(&mut resp_unauth).unwrap();
+        assert!(resp_unauth.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp_unauth}");
+        assert!(resp_unauth.contains("local_approval_token_required"), "resp={resp_unauth}");
+    }
+
+    // Valid local token -> reaches validation and rejects "trust" with 400
     let mut s = TcpStream::connect(server.local_addr()).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let req = format!(
-        "POST /v1/approvals/decide HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /v1/approvals/decide HTTP/1.1\r\nHost: localhost\r\nX-PiuLink-Local-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        approval_token,
         bad_body.len(),
         bad_body
     );

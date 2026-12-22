@@ -1,7 +1,6 @@
 //! Pure-Rust Direct Invite Host & Pre-login Invite Bridge.
 //!
-//! Replaces C# `DirectInviteHost.cs` and `PreloginInviteBridge.cs` for
-//! managing P2P rendezvous invite state and pre-login handoff persistence.
+//! Manages P2P rendezvous invite state and pre-login handoff persistence.
 
 use crate::config::atomic_write;
 use crate::shared_text::local_data_dir;

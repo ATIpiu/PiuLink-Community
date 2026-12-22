@@ -102,18 +102,22 @@ def main() -> None:
         env[f"CC_{triple_under}"] = clang_bin
         env[f"AR_{triple_under}"] = ar_bin
         env[f"CARGO_TARGET_{triple_upper}_LINKER"] = clang_bin
+        flags_key = f"CARGO_TARGET_{triple_upper}_RUSTFLAGS"
+        existing_flags = env.get(flags_key, "").strip()
+        extra_flags = ["-C link-arg=-Wl,--gc-sections"]
         if abi in ("arm64-v8a", "x86_64"):
-            flags_key = f"CARGO_TARGET_{triple_upper}_RUSTFLAGS"
-            existing_flags = env.get(flags_key, "").strip()
-            page_flag = "-C link-arg=-Wl,-z,max-page-size=16384"
-            if page_flag not in existing_flags:
-                env[flags_key] = f"{existing_flags} {page_flag}".strip()
+            extra_flags.append("-C link-arg=-Wl,-z,max-page-size=16384")
+        for flg in extra_flags:
+            if flg not in existing_flags:
+                existing_flags = f"{existing_flags} {flg}".strip()
+        env[flags_key] = existing_flags
 
         cmd = [
             str(cargo),
             "build",
             "--locked",
-            "--release",
+            "--profile",
+            "release-android",
             "--target",
             triple,
             "--manifest-path",
@@ -127,12 +131,12 @@ def main() -> None:
             if not is_win:
                 raise
             subprocess.run(cmd + ["-j", "8"], env=env, check=True)
-        built_so = target_dir / triple / "release" / "libmoonlight_core.so"
+        built_so = target_dir / triple / "release-android" / "libmoonlight_core.so"
         dest_dir = out_root / abi
         dest_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(built_so, dest_dir / "libmoonlight-core.so")
         if args.root_output_dir is not None:
-            evdev_bin = target_dir / triple / "release" / "evdev_reader"
+            evdev_bin = target_dir / triple / "release-android" / "evdev_reader"
             root_dest = args.root_output_dir.resolve() / abi
             root_dest.mkdir(parents=True, exist_ok=True)
             shutil.copy2(evdev_bin, root_dest / "libevdev_reader.so")

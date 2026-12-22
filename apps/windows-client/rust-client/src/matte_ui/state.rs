@@ -41,6 +41,7 @@ pub(super) struct MatteUiState {
     pub(super) route_add_addr: String,
     pub(super) route_add_label: String,
     pub(super) route_rename_id: Option<Uuid>,
+    pub(super) route_rename_label: String,
 
     // Connection & Stream
     pub(super) busy: bool,
@@ -89,7 +90,6 @@ pub(super) struct MatteUiState {
     pub(super) local_host_gen_atomic: Arc<AtomicU64>,
     pub(super) local_host_busy: bool,
     pub(super) local_host_error: String,
-    pub(super) host_static_low_hz: bool,
     pub(super) host_encoder_mode: String,
     pub(super) public_toggle_rev: u64,
     pub(super) host_new_pwd_input: String,
@@ -115,6 +115,12 @@ pub(super) struct MatteUiState {
     pub(super) receiver_request: Option<Arc<AtomicBool>>,
     pub(super) receiver_port: Option<u16>,
     pub(super) receiver_device: String,
+    pub(super) remote_files_target: String,
+    pub(super) remote_files_roots: Vec<crate::native_files::RemoteRootEntry>,
+    pub(super) remote_files_listing: Option<crate::native_files::RemoteDirectoryListing>,
+    pub(super) remote_files_loading: bool,
+    pub(super) remote_files_error: String,
+    pub(super) remote_files_serial: u64,
 
     // SSH
     pub(super) ssh_device: String,
@@ -170,14 +176,70 @@ pub(super) struct MatteUiState {
     pub(super) update_status: String,
     pub(super) update_release: Option<UpdateRelease>,
     pub(super) prepared_update: Option<settings::PreparedUpdate>,
+    pub(super) skipped_update_version: String,
+    pub(super) announcements: Vec<piulink_tunnel::updates::AnnouncementItem>,
+    pub(super) dismissed_announcement_ids: Vec<String>,
 
     // Toast
     pub(super) toast: String,
     pub(super) toast_visible: bool,
     pub(super) toast_serial: u64,
 
+    // Local AI Assist Drawer
+    pub(super) ai_drawer_open: bool,
+    pub(super) ai_authorized: bool,
+    pub(super) ai_probing: bool,
+    pub(super) ai_cc_switch_detected: bool,
+    pub(super) ai_backends: Vec<crate::ai_assist::AiBackendInfo>,
+    pub(super) ai_selected_backend_id: String,
+    pub(super) ai_messages: Vec<crate::ai_assist::AssistMessage>,
+    pub(super) ai_input: String,
+    pub(super) ai_busy: bool,
+    pub(super) ai_serial: u64,
+    pub(super) ai_quick_replies: Vec<String>,
+    pub(super) ai_next_msg_id: u64,
+
     // Event bus
     pub(super) tx: tokio_mpsc::UnboundedSender<UiEvent>,
+}
+
+pub(super) fn should_prompt_update(latest: &str, skipped: &str) -> bool {
+    let latest = latest.trim();
+    !latest.is_empty() && !latest.eq_ignore_ascii_case(skipped.trim())
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub(super) struct NoticesPrefs {
+    #[serde(default)]
+    pub(super) skipped_update_version: String,
+    #[serde(default)]
+    pub(super) dismissed_announcement_ids: Vec<String>,
+}
+
+fn notices_prefs_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("PiuLink").join("notices-state.json"))
+}
+
+pub(super) fn load_notices_prefs() -> NoticesPrefs {
+    let Some(path) = notices_prefs_path() else {
+        return NoticesPrefs::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_notices_prefs(prefs: &NoticesPrefs) {
+    let Some(path) = notices_prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 impl MatteUiState {
@@ -209,6 +271,7 @@ impl MatteUiState {
             route_add_addr: String::new(),
             route_add_label: String::new(),
             route_rename_id: None,
+            route_rename_label: String::new(),
             busy: false,
             connect_serial: 0,
             connecting: false,
@@ -257,7 +320,6 @@ impl MatteUiState {
             local_host_gen_atomic: Arc::new(AtomicU64::new(0)),
             local_host_busy: false,
             local_host_error: String::new(),
-            host_static_low_hz: true,
             host_encoder_mode: "auto".to_string(),
             public_toggle_rev: 0,
             host_new_pwd_input: String::new(),
@@ -281,6 +343,12 @@ impl MatteUiState {
             receiver_request: None,
             receiver_port: None,
             receiver_device: String::new(),
+            remote_files_target: String::new(),
+            remote_files_roots: Vec::new(),
+            remote_files_listing: None,
+            remote_files_loading: false,
+            remote_files_error: String::new(),
+            remote_files_serial: 0,
             ssh_device: String::new(),
             ssh_serial: 0,
             ssh_host: String::new(),
@@ -325,8 +393,8 @@ impl MatteUiState {
             rendezvous_servers_feedback: String::new(),
             rendezvous_servers_error: String::new(),
             matte_theme: settings::load_matte_theme(),
-            transparent: true,
-            reduced_motion: false,
+            transparent: settings::load_matte_transparent(),
+            reduced_motion: settings::load_matte_reduced_motion(),
             logs_text: String::new(),
             logs_loading: false,
             diag_desc: String::new(),
@@ -339,9 +407,24 @@ impl MatteUiState {
             update_status: String::new(),
             update_release: None,
             prepared_update: None,
+            skipped_update_version: load_notices_prefs().skipped_update_version,
+            announcements: Vec::new(),
+            dismissed_announcement_ids: load_notices_prefs().dismissed_announcement_ids,
             toast: String::new(),
             toast_visible: false,
             toast_serial: 0,
+            ai_drawer_open: false,
+            ai_authorized: false,
+            ai_probing: false,
+            ai_cc_switch_detected: false,
+            ai_backends: Vec::new(),
+            ai_selected_backend_id: String::new(),
+            ai_messages: Vec::new(),
+            ai_input: String::new(),
+            ai_busy: false,
+            ai_serial: 0,
+            ai_quick_replies: Vec::new(),
+            ai_next_msg_id: 1,
             tx,
         }
     }

@@ -40,9 +40,14 @@ impl Sessions {
             (registry.rtsp.take(), media, app)
         };
         drop(listener);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while media.iter().any(|s| !s.load(Ordering::Acquire))
             || application.as_ref().is_some_and(|a| !a.done.load(Ordering::Acquire))
         {
+            if Instant::now() >= deadline {
+                eprintln!("Session shutdown timed out after 12s; proceeding with cleanup");
+                break;
+            }
             thread::sleep(Duration::from_millis(20));
         }
         let retired = {
@@ -67,29 +72,36 @@ impl Sessions {
     }
 
     pub(crate) fn cancel(&self, owner: &[u8], timeout: Duration) -> CancelOutcome {
-        let (streams, application) = {
-            let registry = self.registry.lock().unwrap();
+        let (streams, application, cancelled_launch) = {
+            let mut registry = self.registry.lock().unwrap();
             let application = registry.application.as_ref()
-                .filter(|app| !app.done.load(Ordering::Acquire));
-            if application.is_some_and(|app| app.owner != owner) ||
-                (registry.active().next().is_some() && !registry.active().any(|s| s.owner == owner))
+                .filter(|app| !app.done.load(Ordering::Acquire))
+                .cloned();
+            if application.as_ref().is_some_and(|app| app.owner != owner) ||
+                (registry.active().next().is_some() && !registry.active().any(|s| s.owner == owner)) ||
+                (registry.launching && registry.launching_owner.as_deref().is_some_and(|o| o != owner))
             {
                 return CancelOutcome::NotOwner;
+            }
+            let cancelled_launch = registry.launching && registry.launching_owner.as_deref() == Some(owner);
+            if cancelled_launch {
+                registry.launching_revoked = true;
             }
             let streams = registry.active().filter(|s| s.owner == owner).map(|s| {
                 s.stop.request();
                 s.done.clone()
             }).collect::<Vec<_>>();
-            if let Some(app) = application {
+            if let Some(app) = application.as_ref() {
                 app.stop.store(true, Ordering::Release);
             }
-            (streams, application.cloned())
+            (streams, application, cancelled_launch)
         };
         // Moonlight reads currentgame immediately after a successful cancel.
         // Wait for the original workers, leaving the registry free for cleanup.
         let deadline = Instant::now() + timeout;
         while streams.iter().any(|done| !done.load(Ordering::Acquire)) ||
-            application.as_ref().is_some_and(|app| !app.done.load(Ordering::Acquire))
+            application.as_ref().is_some_and(|app| !app.done.load(Ordering::Acquire)) ||
+            (cancelled_launch && self.registry.lock().unwrap().launching)
         {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -102,8 +114,12 @@ impl Sessions {
     /// Stops all active sessions and any running application on behalf of any
     /// mTLS-authenticated paired client (required for cross-device "结束旧会话并连接" takeover).
     pub(crate) fn cancel_any(&self, timeout: Duration) -> CancelOutcome {
-        let (streams, application) = {
-            let registry = self.registry.lock().unwrap();
+        let (streams, application, cancelled_launch) = {
+            let mut registry = self.registry.lock().unwrap();
+            let cancelled_launch = registry.launching;
+            if cancelled_launch {
+                registry.launching_revoked = true;
+            }
             let application = registry
                 .application
                 .as_ref()
@@ -118,13 +134,14 @@ impl Sessions {
             if let Some(app) = application {
                 app.stop.store(true, Ordering::Release);
             }
-            (streams, application.cloned())
+            (streams, application.cloned(), cancelled_launch)
         };
         let deadline = Instant::now() + timeout;
         while streams.iter().any(|done| !done.load(Ordering::Acquire))
             || application
                 .as_ref()
                 .is_some_and(|app| !app.done.load(Ordering::Acquire))
+            || (cancelled_launch && self.registry.lock().unwrap().launching)
         {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

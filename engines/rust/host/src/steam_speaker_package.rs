@@ -131,10 +131,7 @@ impl Package {
         );
         for id in ids.split(|&ch| ch == 0).take_while(|id| !id.is_empty()) {
             let id = String::from_utf16(id)?;
-            if !id
-                .to_ascii_uppercase()
-                .starts_with("ROOT\\STEAMSTREAMINGSPEAKERS\\")
-            {
+            if !matches_speaker_instance_id(&id) {
                 continue;
             }
             let mut device = 0;
@@ -185,6 +182,12 @@ impl Package {
         }
         Ok(false)
     }
+}
+
+fn matches_speaker_instance_id(id: &str) -> bool {
+    let upper = id.to_ascii_uppercase();
+    upper.starts_with("ROOT\\STEAMSTREAMINGSPEAKERS\\")
+        || upper.starts_with("ROOT\\PIULINKVIRTUALSPEAKER\\")
 }
 
 struct CatalogContext(isize);
@@ -324,6 +327,24 @@ fn validate_model(path: &HSTRING) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_both_steam_and_piulink_virtual_speaker_instance_ids() {
+        assert!(matches_speaker_instance_id(
+            "ROOT\\SteamStreamingSpeakers\\0000"
+        ));
+        assert!(matches_speaker_instance_id(
+            "root\\steamstreamingspeakers\\0001"
+        ));
+        assert!(matches_speaker_instance_id(
+            "ROOT\\PiuLinkVirtualSpeaker\\0000"
+        ));
+        assert!(matches_speaker_instance_id(
+            "root\\piulinkvirtualspeaker\\0001"
+        ));
+        assert!(!matches_speaker_instance_id("ROOT\\PiuLinkMic\\0000"));
+        assert!(!matches_speaker_instance_id("PCI\\VEN_10DE\\0000"));
+    }
 
     #[test]
     #[ignore = "requires the unmodified local Valve package in a Windows Sandbox QA fixture"]

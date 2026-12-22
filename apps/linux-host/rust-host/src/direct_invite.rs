@@ -168,31 +168,94 @@ pub fn collect_local_candidate_ips() -> Vec<String> {
     out
 }
 
+#[cfg(any(unix, test))]
+fn is_allowed_host_iface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "lo" || lower == "lo0" || lower.starts_with("loopback") {
+        return false;
+    }
+    ![
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "cni",
+        "flannel",
+        "cali",
+        "cilium",
+        "podman",
+        "lxc",
+        "incus",
+        "tun",
+        "tap",
+        "utun",
+        "wg",
+        "wireguard",
+        "zt",
+        "zerotier",
+        "vmnet",
+        "vboxnet",
+        "dummy",
+        "ppp",
+        "ipsec",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "meta",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+#[cfg(any(unix, test))]
+fn host_iface_rank(name: &str) -> u8 {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("eth") || lower.starts_with("en") {
+        0
+    } else if lower.starts_with("wl") {
+        1
+    } else if lower.starts_with("tailscale") {
+        3
+    } else {
+        2
+    }
+}
+
 #[cfg(unix)]
 fn enumerate_interface_ips() -> Vec<IpAddr> {
-    let mut result = Vec::new();
+    let mut ranked: Vec<(u8, u8, IpAddr)> = Vec::new();
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
-            return result;
+            return Vec::new();
         }
         let mut cur = ifap;
         while !cur.is_null() {
             let ifa = &*cur;
             let is_up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
+            let is_running = (ifa.ifa_flags as i32 & libc::IFF_RUNNING) != 0;
             let is_loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
-            if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
-                let family = (*ifa.ifa_addr).sa_family as i32;
-                if family == libc::AF_INET {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    let octets = sin.sin_addr.s_addr.to_ne_bytes();
-                    result.push(IpAddr::V4(Ipv4Addr::from(octets)));
-                } else if family == libc::AF_INET6 {
-                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                    if sin6.sin6_scope_id == 0 {
-                        result.push(IpAddr::V6(std::net::Ipv6Addr::from(
-                            sin6.sin6_addr.s6_addr,
-                        )));
+            if is_up && !is_loopback && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                if let Ok(name) = std::ffi::CStr::from_ptr(ifa.ifa_name).to_str() {
+                    if is_allowed_host_iface(name) {
+                        let rank = host_iface_rank(name);
+                        let not_running = u8::from(!is_running);
+                        let family = (*ifa.ifa_addr).sa_family as i32;
+                        if family == libc::AF_INET {
+                            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                            let octets = sin.sin_addr.s_addr.to_ne_bytes();
+                            ranked.push((not_running, rank, IpAddr::V4(Ipv4Addr::from(octets))));
+                        } else if family == libc::AF_INET6 {
+                            let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                            if sin6.sin6_scope_id == 0 {
+                                ranked.push((
+                                    not_running,
+                                    rank,
+                                    IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -200,7 +263,8 @@ fn enumerate_interface_ips() -> Vec<IpAddr> {
         }
         libc::freeifaddrs(ifap);
     }
-    result
+    ranked.sort_by_key(|&(not_running, rank, _)| (not_running, rank));
+    ranked.into_iter().map(|(_, _, ip)| ip).collect()
 }
 
 #[cfg(not(unix))]
@@ -263,10 +327,17 @@ pub fn compute_invite_room(owner: &str, host_id: Uuid) -> String {
 }
 
 /// Loads an RSA-2048 identity for Direct Invite offer unwrapping:
-/// - First checks `paths.host_cert_file()` / `paths.host_key_file()` (if the host key is RSA).
+/// - First checks `paths.stream_host_cert_file()` / `paths.stream_host_key_file()` (`sunshine_dir/host.pem`).
+/// - Second checks `paths.host_cert_file()` / `paths.host_key_file()` (if the host key is RSA).
 /// - Otherwise loads or generates a dedicated `direct-rsa-cert.pem` / `direct-rsa-key.pem`
 ///   inside `paths.data_dir` with private permissions (`0600` on Unix).
 pub fn load_or_create_direct_rsa_identity(paths: &XdgPaths) -> Result<(String, RsaPrivateKey)> {
+    if let Ok(id) = try_load_rsa_pair(
+        &paths.stream_host_cert_file(),
+        &paths.stream_host_key_file(),
+    ) {
+        return Ok(id);
+    }
     if let Ok(id) = try_load_rsa_pair(&paths.host_cert_file(), &paths.host_key_file()) {
         return Ok(id);
     }
@@ -318,6 +389,53 @@ fn try_load_rsa_pair(cert_path: &Path, key_path: &Path) -> Result<(String, RsaPr
         .with_context(|| format!("parse RSA private key from {}", key_path.display()))?;
 
     Ok((cert_b64, private_key))
+}
+
+/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Fri, 18 Dec 2026 16:37:42 GMT`)
+/// into Unix epoch seconds so offer freshness checks stay accurate even if the Host's
+/// local clock has drifted.
+pub(crate) fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
 /// Validates offer ID (32 ASCII hex chars), timestamp window (`now - 65..=now + 45`),
@@ -563,7 +681,30 @@ fn load_invite_snapshot(state_path: &Path) -> Option<InviteSnapshot> {
 
 struct ServerWorkerHandle {
     stop: Arc<AtomicBool>,
-    _handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ServerWorkerHandle {
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct CachedDirectRsaIdentity {
+    stream_cert_mtime: Option<std::time::SystemTime>,
+    stream_key_mtime: Option<std::time::SystemTime>,
+    cert_b64: String,
+    private_key: RsaPrivateKey,
+}
+
+fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
 /// Supervisor loop that dynamically reconciles one concurrent worker thread per
@@ -573,7 +714,7 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
     let shared_running: Arc<Mutex<Vec<ActivePunch>>> = Arc::new(Mutex::new(Vec::new()));
     let shared_seen: Arc<Mutex<HashMap<(String, String), i64>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>> = Arc::new(Mutex::new(None));
+    let shared_identity: Arc<Mutex<Option<CachedDirectRsaIdentity>>> = Arc::new(Mutex::new(None));
     let mut workers: HashMap<String, ServerWorkerHandle> = HashMap::new();
 
     while !stop.load(Ordering::Relaxed) {
@@ -605,15 +746,22 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
 
         let desired_set: HashSet<String> = desired_urls.iter().cloned().collect();
 
-        // Stop and remove workers whose server URL is no longer configured/active.
-        workers.retain(|url, worker| {
-            if desired_set.contains(url) {
-                true
-            } else {
-                worker.stop.store(true, Ordering::SeqCst);
-                false
+        // Stop, remove, and cleanly join workers whose server URL is no longer configured/active.
+        let removed_urls: Vec<String> = workers
+            .keys()
+            .filter(|url| !desired_set.contains(*url))
+            .cloned()
+            .collect();
+        let mut stopped_workers = Vec::with_capacity(removed_urls.len());
+        for url in removed_urls {
+            if let Some(worker) = workers.remove(&url) {
+                worker.signal_stop();
+                stopped_workers.push(worker);
             }
-        });
+        }
+        for mut worker in stopped_workers {
+            worker.join();
+        }
 
         // Spawn one concurrent worker thread for each newly configured server URL.
         for service_base in desired_urls {
@@ -649,7 +797,7 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
                 service_base,
                 ServerWorkerHandle {
                     stop: worker_stop,
-                    _handle: handle,
+                    handle,
                 },
             );
         }
@@ -658,15 +806,17 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
     }
 
     for worker in workers.values() {
-        worker.stop.store(true, Ordering::SeqCst);
+        worker.signal_stop();
     }
-    workers.clear();
     if let Ok(mut running) = shared_running.lock() {
         for slot in running.iter() {
             slot.cancel_and_kill();
         }
         running.clear();
     };
+    for (_, mut worker) in workers.drain() {
+        worker.join();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,7 +828,7 @@ fn run_server_worker(
     worker_stop: Arc<AtomicBool>,
     shared_running: Arc<Mutex<Vec<ActivePunch>>>,
     shared_seen: Arc<Mutex<HashMap<(String, String), i64>>>,
-    shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>>,
+    shared_identity: Arc<Mutex<Option<CachedDirectRsaIdentity>>>,
 ) {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(35)))
@@ -689,6 +839,8 @@ fn run_server_worker(
 
     let state_file = paths.host_state_file();
     let mut last_presence_publish: Option<Instant> = None;
+    let mut next_presence_retry: Option<Instant> = None;
+    let mut presence_fail_streak: u32 = 0;
     let mut last_owner: Option<String> = None;
 
     while !global_stop.load(Ordering::Relaxed) && !worker_stop.load(Ordering::Relaxed) {
@@ -714,30 +866,60 @@ fn run_server_worker(
         if last_owner.as_deref() != Some(owner.as_str()) {
             last_owner = Some(owner.clone());
             last_presence_publish = None;
+            next_presence_retry = None;
+            presence_fail_streak = 0;
         }
 
-        // Periodic v1/publish presence heartbeat (every 30s) for this server.
-        if last_presence_publish
-            .map(|t| t.elapsed() >= PRESENCE_RENEW_INTERVAL)
-            .unwrap_or(true)
-        {
+        // Periodic v1/publish presence heartbeat (every 60s on success; exponential backoff on failure).
+        let now = Instant::now();
+        let should_publish = match next_presence_retry {
+            Some(retry_at) => now >= retry_at,
+            None => last_presence_publish
+                .map(|t| t.elapsed() >= PRESENCE_RENEW_INTERVAL)
+                .unwrap_or(true),
+        };
+        if should_publish {
             let candidates = collect_local_candidate_ips();
-            if let Err(err) = publish_presence(&agent, &service_base, &owner, host_id, &candidates)
-            {
-                eprintln!("Linux invite presence publish failed ({service_base}): {err}");
+            match publish_presence(&agent, &service_base, &owner, host_id, &candidates) {
+                Ok(()) => {
+                    last_presence_publish = Some(Instant::now());
+                    next_presence_retry = None;
+                    presence_fail_streak = 0;
+                }
+                Err(err) => {
+                    presence_fail_streak = presence_fail_streak.saturating_add(1);
+                    let shift = presence_fail_streak.saturating_sub(1).min(4);
+                    let backoff_secs = (5u64 << shift).min(60);
+                    next_presence_retry = Some(Instant::now() + Duration::from_secs(backoff_secs));
+                    eprintln!(
+                        "Linux invite presence publish failed ({service_base}, retry in {backoff_secs}s): {err}"
+                    );
+                }
             }
-            last_presence_publish = Some(Instant::now());
         }
 
+        let cur_cert_mtime = file_mtime(&paths.stream_host_cert_file());
+        let cur_key_mtime = file_mtime(&paths.stream_host_key_file());
         let identity_opt = {
             let mut guard = shared_identity.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ref c, ref k)) = *guard {
-                Some((c.clone(), k.clone()))
+            let is_fresh = guard.as_ref().is_some_and(|cached| {
+                cached.stream_cert_mtime == cur_cert_mtime
+                    && cached.stream_key_mtime == cur_key_mtime
+            });
+            if is_fresh {
+                guard
+                    .as_ref()
+                    .map(|c| (c.cert_b64.clone(), c.private_key.clone()))
             } else {
                 match load_or_create_direct_rsa_identity(&paths) {
-                    Ok(id) => {
-                        *guard = Some(id.clone());
-                        Some(id)
+                    Ok((cert_b64, private_key)) => {
+                        *guard = Some(CachedDirectRsaIdentity {
+                            stream_cert_mtime: cur_cert_mtime,
+                            stream_key_mtime: cur_key_mtime,
+                            cert_b64: cert_b64.clone(),
+                            private_key: private_key.clone(),
+                        });
+                        Some((cert_b64, private_key))
                     }
                     Err(err) => {
                         eprintln!("Linux direct invite RSA identity unavailable: {err}");
@@ -798,6 +980,12 @@ fn run_server_worker(
                         .is_some_and(|v| v.contains("wait="))
                     && poll_started.elapsed() >= Duration::from_secs(2);
 
+                let server_now = response
+                    .headers()
+                    .get("Date")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_http_date_unix);
+
                 if status == 200 && !at_capacity {
                     if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
                         if global_stop.load(Ordering::Relaxed)
@@ -805,7 +993,7 @@ fn run_server_worker(
                         {
                             break;
                         }
-                        let now = unix_now_secs();
+                        let now = server_now.unwrap_or_else(unix_now_secs);
                         let accepted = {
                             let mut seen = shared_seen.lock().unwrap_or_else(|e| e.into_inner());
                             accept_offer_metadata(&service_base, &pending.offer, now, &mut seen)
@@ -1146,5 +1334,35 @@ mod tests {
         expired.id = "fedcba9876543210fedcba9876543210".to_string();
         expired.time = now - 66;
         assert!(!accept_offer_metadata(server_a, &expired, now, &mut seen));
+    }
+
+    #[test]
+    fn host_iface_filter_excludes_containers_vpns_and_orders_eth_wifi_ahead_of_tailscale() {
+        for excluded in [
+            "lo",
+            "docker0",
+            "br-4a8c1f",
+            "veth91ab2c",
+            "virbr0",
+            "cni0",
+            "flannel.1",
+            "cali7f8a9b",
+            "podman0",
+            "tun0",
+            "tap0",
+            "wg0",
+            "zt3j2k4l",
+        ] {
+            assert!(
+                !is_allowed_host_iface(excluded),
+                "{excluded} must be excluded from host candidates"
+            );
+        }
+        for allowed in ["eth0", "enp3s0", "eno1", "wlan0", "wlp2s0", "tailscale0"] {
+            assert!(is_allowed_host_iface(allowed), "{allowed} must be allowed");
+        }
+        assert!(host_iface_rank("eth0") < host_iface_rank("wlan0"));
+        assert!(host_iface_rank("enp3s0") < host_iface_rank("wlp2s0"));
+        assert!(host_iface_rank("wlan0") < host_iface_rank("tailscale0"));
     }
 }

@@ -84,6 +84,8 @@ pub struct PlayerConfig {
     pub audio_on_host: bool,
     #[serde(default)]
     pub app_name: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 fn default_width() -> u32 {
@@ -154,6 +156,7 @@ impl Default for PlayerConfig {
             swap_gamepad_buttons: false,
             audio_on_host: false,
             app_name: None,
+            session_id: None,
         }
     }
 }

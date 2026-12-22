@@ -179,6 +179,7 @@ pub struct FfmpegDecoder {
     codec_name: String,
     csd_buf: Vec<u8>,
     packet_scratch: Vec<u8>,
+    bgrx_scratch: Vec<u8>,
 }
 
 unsafe impl Send for FfmpegDecoder {}
@@ -269,11 +270,16 @@ impl FfmpegDecoder {
             codec_name: chosen_name,
             csd_buf: Vec::with_capacity(256),
             packet_scratch: Vec::with_capacity(65_536),
+            bgrx_scratch: Vec::new(),
         })
     }
 
     pub fn codec_name(&self) -> &str {
         &self.codec_name
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        "software"
     }
 
     /// Accumulates VPS/SPS/PPS parameter sets until `BUFFER_TYPE_PICDATA` arrives.
@@ -339,7 +345,7 @@ impl FfmpegDecoder {
             if rc < 0 {
                 return Err(rc);
             }
-            let decoded = unsafe { extract_frame(self.frame, convert_to_bgrx) };
+            let decoded = unsafe { extract_frame(self.frame, convert_to_bgrx, &mut self.bgrx_scratch) };
             unsafe {
                 (self.api.av_frame_unref)(self.frame);
             }
@@ -351,7 +357,11 @@ impl FfmpegDecoder {
     }
 }
 
-unsafe fn extract_frame(frame_ptr: *const c_void, convert_to_bgrx: bool) -> Option<DecodedFrame> {
+unsafe fn extract_frame(
+    frame_ptr: *const c_void,
+    convert_to_bgrx: bool,
+    bgrx: &mut Vec<u8>,
+) -> Option<DecodedFrame> {
     let f = &*(frame_ptr as *const AvFrameHead);
     let width = usize::try_from(f.width).ok()?;
     let height = usize::try_from(f.height).ok()?;
@@ -367,7 +377,6 @@ unsafe fn extract_frame(frame_ptr: *const c_void, convert_to_bgrx: bool) -> Opti
     }
 
     let pix_fmt = PixelFormat::from_av_pix_fmt(f.format)?;
-    let mut bgrx = Vec::with_capacity(width * height * 4);
     match pix_fmt {
         PixelFormat::Yuv420p | PixelFormat::Yuvj420p => {
             if f.data[0].is_null() || f.data[1].is_null() || f.data[2].is_null() {
@@ -389,7 +398,7 @@ unsafe fn extract_frame(frame_ptr: *const c_void, convert_to_bgrx: bool) -> Opti
                 width,
                 height,
                 pix_fmt == PixelFormat::Yuvj420p,
-                &mut bgrx,
+                bgrx,
             );
         }
         PixelFormat::Nv12 => {
@@ -400,7 +409,7 @@ unsafe fn extract_frame(frame_ptr: *const c_void, convert_to_bgrx: bool) -> Opti
             let uvs = usize::try_from(f.linesize[1]).ok()?;
             let y_slice = std::slice::from_raw_parts(f.data[0], ys * height);
             let uv_slice = std::slice::from_raw_parts(f.data[1], uvs * height.div_ceil(2));
-            nv12_to_bgrx(y_slice, uv_slice, ys, uvs, width, height, &mut bgrx);
+            nv12_to_bgrx(y_slice, uv_slice, ys, uvs, width, height, bgrx);
         }
         PixelFormat::Yuv444p => {
             if f.data[0].is_null() || f.data[1].is_null() || f.data[2].is_null() {
@@ -412,7 +421,7 @@ unsafe fn extract_frame(frame_ptr: *const c_void, convert_to_bgrx: bool) -> Opti
             let y_slice = std::slice::from_raw_parts(f.data[0], ys * height);
             let u_slice = std::slice::from_raw_parts(f.data[1], us * height);
             let v_slice = std::slice::from_raw_parts(f.data[2], vs * height);
-            yuv444p_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, &mut bgrx);
+            yuv444p_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
         }
         PixelFormat::Yuv420p10le => {
             if f.data[0].is_null() || f.data[1].is_null() || f.data[2].is_null() {
@@ -424,13 +433,13 @@ unsafe fn extract_frame(frame_ptr: *const c_void, convert_to_bgrx: bool) -> Opti
             let y_slice = std::slice::from_raw_parts(f.data[0], ys * height);
             let u_slice = std::slice::from_raw_parts(f.data[1], us * height.div_ceil(2));
             let v_slice = std::slice::from_raw_parts(f.data[2], vs * height.div_ceil(2));
-            yuv420p10le_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, &mut bgrx);
+            yuv420p10le_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
         }
     }
     Some(DecodedFrame {
         width,
         height,
-        bgrx,
+        bgrx: std::mem::take(bgrx),
     })
 }
 

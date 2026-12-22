@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import platform
 import plistlib
@@ -21,7 +22,7 @@ INSTALLERS = Path(__file__).resolve().parent
 ROOT = INSTALLERS.parents[2]
 HOST = ROOT / "engines/rust/integration/macos-host"
 PLAYER = ROOT / "engines/rust/integration/macos-player"
-PROJECT = INSTALLERS.parent / "src/PiuLink.Mac/PiuLink.Mac.csproj"
+VERSION_FILE = INSTALLERS.parent / "VERSION"
 RUNTIMES = {"osx-arm64": "arm64", "osx-x64": "x86_64"}
 HOST_ID = "labs.atipiu.piulink.mac.host"
 VIRTUAL_HID = "com.apple.developer.hid.virtual.device"
@@ -41,17 +42,43 @@ MACHO_MAGIC = {
 
 
 def run(*args):
-    subprocess.run(args, check=True)
+    env = os.environ.copy()
+    # Keep Rust/C/ObjC deployment target aligned with LSMinimumSystemVersion (12.0)
+    # so x86_64 builds don't default to 10.12 (which breaks CoreMedia -> @rpath/libswiftCoreMedia.dylib)
+    # and Objective-C files don't inherit a newer host SDK minos.
+    env.setdefault("MACOSX_DEPLOYMENT_TARGET", "12.0")
+    subprocess.run(args, check=True, env=env)
+
+
+def verify_bundle_macho_deps(bundle_path):
+    """Fail if any Mach-O inside the app bundle references an unresolved @rpath or non-system dylib."""
+    for item in sorted(bundle_path.rglob("*")):
+        if not item.is_file() or item.is_symlink() or not is_macho(item):
+            continue
+        deps = subprocess.check_output(["otool", "-L", str(item)], text=True).splitlines()[1:]
+        for line in deps:
+            dep = line.strip().split(" ", 1)[0]
+            if not dep:
+                continue
+            if dep.startswith("@rpath/"):
+                rpaths = subprocess.check_output(["otool", "-l", str(item)], text=True)
+                if "LC_RPATH" not in rpaths:
+                    raise RuntimeError(f"Unresolved @rpath dependency in {item}: {dep}")
+            elif not dep.startswith(("/System/", "/usr/lib/", "@executable_path/", "@loader_path/")):
+                raise RuntimeError(f"Non-system dependency in {item}: {dep}")
+
+
+_NO_TIMESTAMP = False
 
 
 def sign(path, identity, *options, hardened_runtime=False):
     flags = ["--force"]
-    if identity == "-":
+    if identity == "-" or _NO_TIMESTAMP:
         flags.append("--timestamp=none")
     else:
         flags.append("--timestamp")
-        if hardened_runtime:
-            flags.extend(["--options", "runtime"])
+    if identity != "-" and hardened_runtime:
+        flags.extend(["--options", "runtime"])
     run("codesign", *flags, "--sign", identity, *options, path)
 
 
@@ -421,6 +448,10 @@ def main():
                         help="build a client-only sandboxed bundle for Mac App Store (omits PiuLinkHost.app and in-app updater)")
     parser.add_argument("--hardened-runtime", action="store_true",
                         help="enable Hardened Runtime (--options runtime) when signing with a non-ad-hoc identity")
+    parser.add_argument("--no-hardened-runtime", action="store_true",
+                        help="disable Hardened Runtime for local development signing (preserves TCC without notarization)")
+    parser.add_argument("--no-timestamp", action="store_true",
+                        help="pass --timestamp=none to codesign (useful for local/offline signing with dev or self-signed certs)")
     parser.add_argument("--provisioning-profile", type=Path,
                         help="Mac App Store provisioning profile to embed at Contents/embedded.provisionprofile")
     parser.add_argument("--installer-identity",
@@ -431,9 +462,11 @@ def main():
                         help="include the virtual display helper for direct-distribution builds (enabled by default)")
     parser.add_argument("--no-virtual-displays", action="store_false", dest="preview_virtual_displays",
                         help="omit the virtual display helper")
-    parser.add_argument("--pure-rust", action="store_true",
-                        help="package the zero-.NET pure-Rust piulink-mac shell instead of PiuLink.Mac")
+    parser.add_argument("--pure-rust", action="store_true", default=True,
+                        help="package the zero-.NET pure-Rust piulink-mac shell (default)")
     args = parser.parse_args()
+    global _NO_TIMESTAMP
+    _NO_TIMESTAMP = bool(args.no_timestamp)
     if platform.system() != "Darwin":
         parser.error("The native macOS Host and Client bundle must be built on macOS.")
     gamepad_profile = None
@@ -452,9 +485,9 @@ def main():
         if (output / rid / "PiuLink.app").exists():
             parser.error(f"Choose a fresh output directory: {output / rid}")
     output.mkdir(parents=True, exist_ok=True)
-    version = ET.parse(PROJECT).findtext("./PropertyGroup/Version")
+    version = VERSION_FILE.read_text(encoding="utf-8").strip()
     if not version:
-        raise RuntimeError(f"Missing app version in {PROJECT}")
+        raise RuntimeError(f"Missing app version in {VERSION_FILE}")
     opus_archive = args.opus_archive.resolve(strict=True) if args.opus_archive is not None else None
     receiver = None
     if args.receiver_bundle:
@@ -469,7 +502,7 @@ def main():
         check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
     for rid in runtimes:
         arch = RUNTIMES[rid]
-        hardened_runtime = args.hardened_runtime or (args.sign_identity != "-" and not args.app_store)
+        hardened_runtime = (args.hardened_runtime or (args.sign_identity != "-" and not args.app_store)) and not args.no_hardened_runtime
         bundle_id = args.bundle_id
         signature_label = "appstore" if args.app_store else ("unsigned" if args.sign_identity == "-" else "signed")
         archive = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.zip"
@@ -640,6 +673,7 @@ def main():
                            gamepad_profile, args.preview_virtual_displays, opus_archive, hardened_runtime=hardened_runtime)
             bundle_opts = ["--entitlements", app_entitlements] if app_entitlements is not None else []
             sign(bundle, args.sign_identity, *bundle_opts, hardened_runtime=hardened_runtime)
+            verify_bundle_macho_deps(bundle)
             run("codesign", "--verify", "--deep", "--strict", bundle)
             temporary_archive = stage / archive.name
             run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", bundle, temporary_archive)

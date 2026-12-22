@@ -1,4 +1,4 @@
-//! Pure-Rust port of `apps/windows-host/src/PiuLink.ShareTarget/SharedTextFile.cs`.
+//! Pure-Rust shared text inbox file storage with 7-day expiration.
 
 use std::fs;
 use std::io;

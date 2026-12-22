@@ -13,6 +13,7 @@ use std::sync::{mpsc, Arc, Mutex};
 #[serde(rename_all = "camelCase")]
 pub struct SessionStats {
     pub codec: String,
+    pub decoder_backend: String,
     pub width: u32,
     pub height: u32,
     pub video_units_submitted: u64,
@@ -31,11 +32,13 @@ pub struct LinuxPlatformBridge {
     video_format: AtomicI32,
     width: AtomicU32,
     height: AtomicU32,
+    fps: AtomicU32,
     audio_sample_rate: AtomicU32,
     audio_channels: AtomicU32,
     video_units_submitted: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
     audio_packets_played: Arc<AtomicU64>,
+    audio_muted: Arc<AtomicBool>,
     connection_started: AtomicBool,
     terminated: AtomicBool,
     terminated_code: AtomicI32,
@@ -43,6 +46,7 @@ pub struct LinuxPlatformBridge {
     last_stage_error: AtomicI32,
     has_stage_error: AtomicBool,
     codec_name: Mutex<String>,
+    decoder_backend: Mutex<String>,
 }
 
 impl LinuxPlatformBridge {
@@ -53,11 +57,13 @@ impl LinuxPlatformBridge {
             video_format: AtomicI32::new(0x0001),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
+            fps: AtomicU32::new(0),
             audio_sample_rate: AtomicU32::new(48_000),
             audio_channels: AtomicU32::new(2),
             video_units_submitted: Arc::new(AtomicU64::new(0)),
             frames_decoded: Arc::new(AtomicU64::new(0)),
             audio_packets_played: Arc::new(AtomicU64::new(0)),
+            audio_muted: Arc::new(AtomicBool::new(false)),
             connection_started: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
             terminated_code: AtomicI32::new(0),
@@ -65,6 +71,7 @@ impl LinuxPlatformBridge {
             last_stage_error: AtomicI32::new(0),
             has_stage_error: AtomicBool::new(false),
             codec_name: Mutex::new("unknown".to_string()),
+            decoder_backend: Mutex::new("unknown".to_string()),
         }
     }
 
@@ -74,6 +81,14 @@ impl LinuxPlatformBridge {
 
     pub fn audio_packets_played(&self) -> u64 {
         self.audio_packets_played.load(Ordering::Acquire)
+    }
+
+    pub fn toggle_mute(&self) -> bool {
+        !self.audio_muted.fetch_xor(true, Ordering::AcqRel)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.audio_muted.load(Ordering::Acquire)
     }
 
     pub fn is_terminated(&self) -> bool {
@@ -94,8 +109,14 @@ impl LinuxPlatformBridge {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "unknown".to_string());
+        let decoder_backend = self
+            .decoder_backend
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
         SessionStats {
             codec,
+            decoder_backend,
             width: self.width.load(Ordering::Relaxed),
             height: self.height.load(Ordering::Relaxed),
             video_units_submitted: self.video_units_submitted.load(Ordering::Relaxed),
@@ -113,12 +134,51 @@ impl LinuxPlatformBridge {
     }
 }
 
+const IDR_BACKOFF_BASE_MS: u64 = 500;
+const IDR_BACKOFF_MAX_MS: u64 = 2_000;
+
+struct IdrBackoff {
+    last_request: Option<std::time::Instant>,
+    consecutive_errors: u32,
+}
+
+impl IdrBackoff {
+    fn new() -> Self {
+        Self {
+            last_request: None,
+            consecutive_errors: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_errors = 0;
+        self.last_request = None;
+    }
+
+    fn should_request(&mut self, now: std::time::Instant) -> bool {
+        let shift = self.consecutive_errors.min(2);
+        let cooldown = std::time::Duration::from_millis(
+            (IDR_BACKOFF_BASE_MS << shift).min(IDR_BACKOFF_MAX_MS),
+        );
+        let allowed = match self.last_request {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= cooldown,
+        };
+        if allowed {
+            self.last_request = Some(now);
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        }
+        allowed
+    }
+}
+
 struct LinuxVideoSink {
     decoder: FfmpegDecoder,
     convert_to_bgrx: bool,
     frame_tx: Option<mpsc::SyncSender<DecodedFrame>>,
     units_submitted: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
+    idr_backoff: IdrBackoff,
 }
 
 impl VideoSink for LinuxVideoSink {
@@ -141,6 +201,9 @@ impl VideoSink for LinuxVideoSink {
             BUFFER_TYPE_PICDATA => {
                 match self.decoder.decode_picture(data, self.convert_to_bgrx) {
                     Ok(frames) => {
+                        if !frames.is_empty() {
+                            self.idr_backoff.reset();
+                        }
                         for frame in frames {
                             self.frames_decoded.fetch_add(1, Ordering::Release);
                             if let Some(tx) = &self.frame_tx {
@@ -151,9 +214,13 @@ impl VideoSink for LinuxVideoSink {
                         0
                     }
                     Err(err) => {
-                        eprintln!("piulink-linux-player: decode error {err}, requesting IDR");
                         self.decoder.flush();
-                        -1
+                        if self.idr_backoff.should_request(std::time::Instant::now()) {
+                            eprintln!("piulink-linux-player: decode error {err}, requesting IDR");
+                            -1
+                        } else {
+                            0
+                        }
                     }
                 }
             }
@@ -162,6 +229,10 @@ impl VideoSink for LinuxVideoSink {
                 0
             }
         }
+    }
+
+    fn decoded_frame_count(&self) -> Option<u64> {
+        Some(self.frames_decoded.load(Ordering::Acquire))
     }
 }
 
@@ -206,10 +277,11 @@ impl ClientPlatformBridge for LinuxPlatformBridge {
 
     fn cl_set_controller_led(&self, _controller: u16, _r: u8, _g: u8, _b: u8) {}
 
-    fn dr_setup(&self, video_format: i32, width: i32, height: i32, _redraw_rate: i32) -> i32 {
+    fn dr_setup(&self, video_format: i32, width: i32, height: i32, redraw_rate: i32) -> i32 {
         self.video_format.store(video_format, Ordering::Release);
         self.width.store(width.max(0) as u32, Ordering::Release);
         self.height.store(height.max(0) as u32, Ordering::Release);
+        self.fps.store(redraw_rate.max(0) as u32, Ordering::Release);
         0
     }
 
@@ -223,15 +295,29 @@ impl ClientPlatformBridge for LinuxPlatformBridge {
         let fmt = self.video_format.load(Ordering::Acquire);
         match FfmpegDecoder::open_for_video_format(fmt) {
             Ok(decoder) => {
+                let codec = decoder.codec_name().to_string();
+                let backend = decoder.backend_name();
                 if let Ok(mut name) = self.codec_name.lock() {
-                    *name = decoder.codec_name().to_string();
+                    *name = codec.clone();
                 }
+                if let Ok(mut b) = self.decoder_backend.lock() {
+                    *b = backend.to_string();
+                }
+                eprintln!(
+                    "piulink-linux-player: stream.open codec={} width={} height={} fps={} decoderBackend={}",
+                    codec,
+                    self.width.load(Ordering::Acquire),
+                    self.height.load(Ordering::Acquire),
+                    self.fps.load(Ordering::Acquire),
+                    backend,
+                );
                 Some(Box::new(LinuxVideoSink {
                     decoder,
                     convert_to_bgrx: !self.headless,
                     frame_tx: self.frame_tx.clone(),
                     units_submitted: Arc::clone(&self.video_units_submitted),
                     frames_decoded: Arc::clone(&self.frames_decoded),
+                    idr_backoff: IdrBackoff::new(),
                 }))
             }
             Err(err) => {
@@ -263,7 +349,12 @@ impl ClientPlatformBridge for LinuxPlatformBridge {
         }
         let rate = self.audio_sample_rate.load(Ordering::Acquire);
         let channels = self.audio_channels.load(Ordering::Acquire) as u8;
-        match PulseAudioSink::open(rate, channels, Arc::clone(&self.audio_packets_played)) {
+        match PulseAudioSink::open(
+            rate,
+            channels,
+            Arc::clone(&self.audio_packets_played),
+            Arc::clone(&self.audio_muted),
+        ) {
             Ok(sink) => Some(Box::new(sink)),
             Err(err) => {
                 eprintln!(
@@ -322,6 +413,19 @@ mod tests {
         assert_eq!(snap.height, 1080);
         assert!(snap.connection_started);
         assert_eq!(snap.rtt_ms, 12);
+        assert_eq!(snap.decoder_backend, "unknown");
         assert!(snap.terminated_code.is_none());
+    }
+
+    #[test]
+    fn idr_backoff_throttles_repeated_errors_and_resets() {
+        let mut backoff = IdrBackoff::new();
+        let t0 = std::time::Instant::now();
+        assert!(backoff.should_request(t0));
+        assert!(!backoff.should_request(t0 + std::time::Duration::from_millis(200)));
+        assert!(!backoff.should_request(t0 + std::time::Duration::from_millis(900)));
+        assert!(backoff.should_request(t0 + std::time::Duration::from_millis(1000)));
+        backoff.reset();
+        assert!(backoff.should_request(t0 + std::time::Duration::from_millis(1050)));
     }
 }

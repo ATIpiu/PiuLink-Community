@@ -94,6 +94,52 @@ impl FileTransferStore {
         Ok(item)
     }
 
+    pub fn mark_in_progress(&mut self, id: &str) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.state = TransferState::InProgress;
+            item.error = None;
+        }
+    }
+
+    pub fn mark_completed(&mut self, id: &str, transferred_bytes: u64) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.state = TransferState::Completed;
+            item.transferred_bytes = transferred_bytes;
+            item.error = None;
+        }
+    }
+
+    pub fn mark_failed(&mut self, id: &str, err: impl Into<String>) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.state = TransferState::Failed;
+            item.error = Some(err.into());
+        }
+    }
+
+    pub fn record_receive(
+        &mut self,
+        host_uuid: &str,
+        remote_name: &str,
+        local_path: &Path,
+        size_bytes: u64,
+    ) -> TransferItem {
+        let sha256 = compute_file_sha256(local_path).ok();
+        let item = TransferItem {
+            id: Uuid::new_v4().to_string(),
+            host_uuid: host_uuid.to_string(),
+            direction: TransferDirection::Receive,
+            local_path: local_path.to_string_lossy().to_string(),
+            remote_name: remote_name.to_string(),
+            size_bytes,
+            transferred_bytes: size_bytes,
+            sha256,
+            state: TransferState::Completed,
+            error: None,
+        };
+        self.items.push(item.clone());
+        item
+    }
+
     pub fn cancel(&mut self, id: &str) -> bool {
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.state = TransferState::Cancelled;

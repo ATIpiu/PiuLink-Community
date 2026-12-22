@@ -628,3 +628,83 @@ fn device_access_only_reveals_the_password_on_explicit_request() {
     let host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
     assert!(host.device_access_command("device-access-reveal-password", "").unwrap()["currentPassword"].is_null());
 }
+
+#[test]
+fn super_screen_isolate_command_persists_preference_and_updates_sessions() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("host");
+    let host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
+    assert!(!host.super_screen_isolate_enabled());
+    assert_eq!(
+        host.super_screen_isolate_command(std::iter::empty()),
+        json!({"ok": true, "enabled": false})
+    );
+    assert_eq!(
+        host.super_screen_isolate_command(["true"].into_iter()),
+        json!({"ok": true, "enabled": true})
+    );
+    assert!(host.super_screen_isolate_enabled());
+    let persisted: bool =
+        serde_json::from_slice(&fs::read(profile.join("super-screen-isolate.json")).unwrap())
+            .unwrap();
+    assert!(persisted);
+    assert_eq!(
+        host.super_screen_isolate_command(["false"].into_iter()),
+        json!({"ok": true, "enabled": false})
+    );
+    assert!(!host.super_screen_isolate_enabled());
+    let persisted_off: bool =
+        serde_json::from_slice(&fs::read(profile.join("super-screen-isolate.json")).unwrap())
+            .unwrap();
+    assert!(!persisted_off);
+    assert_eq!(
+        host.super_screen_isolate_command(["invalid"].into_iter())["ok"],
+        false
+    );
+}
+
+#[test]
+fn tunnel_display_lease_accepts_ipv4_and_ipv6_loopback_families_without_403() {
+    let v4: HostAddress = "127.0.0.1".parse().unwrap();
+    let v6: HostAddress = "::1".parse().unwrap();
+    let non_loopback: HostAddress = "10.0.0.2".parse().unwrap();
+    let owner = b"tunnel-owner";
+    let other_owner = b"other-owner";
+    let tunnel_v4 = observed_channel(owner, v4, v4, Protocol::TunnelCompanion);
+    let tunnel_v6 = observed_channel(owner, v6, v6, Protocol::TunnelCompanion);
+    assert_eq!(tunnel_v4.route, ChannelRoute::Tunnel);
+    assert_eq!(tunnel_v6.route, ChannelRoute::Tunnel);
+    assert_eq!(
+        observed_channel(owner, v4, non_loopback, Protocol::TunnelCompanion).route,
+        ChannelRoute::Unavailable
+    );
+
+    let request = Uuid::new_v4();
+    let mut access = AccessState::default();
+    access.prepare(request, tunnel_v4, 12);
+
+    // GameStream TLS arriving on ::1 loopback with the same owner & request ID must match the
+    // Tunnel lease instead of failing with 403 prepared display lease invalid.
+    let gs_v6 = Channel {
+        owner: tunnel_v4.owner,
+        local: v6,
+        remote: v6,
+        route: ChannelRoute::Lan,
+    };
+    assert!(access.is_tunnel_launch(Some(&request.to_string()), gs_v6));
+    let other_gs_v6 = Channel {
+        owner: certificate_owner(other_owner),
+        ..gs_v6
+    };
+    assert!(!access.is_tunnel_launch(Some(&request.to_string()), other_gs_v6));
+
+    let consumed = access.launch_display(
+        Some(&request.to_string()),
+        Channel {
+            route: ChannelRoute::Tunnel,
+            ..gs_v6
+        },
+        true,
+    );
+    assert!(consumed.is_some());
+}

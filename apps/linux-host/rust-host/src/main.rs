@@ -10,12 +10,13 @@ use piulink_linux_host::auto_unlock::{
 use piulink_linux_host::companion::{CompanionServer, CompanionServerConfig};
 use piulink_linux_host::direct_invite::{resolve_direct_binary, DirectInviteRunner};
 use piulink_linux_host::display::{
-    build_companion_inventory, detect_displays_or_fallback, DisplayRestoreJournal,
+    build_companion_inventory, create_virtual_display, detect_displays_or_fallback,
+    remove_virtual_display, virtual_display_status, DisplayRestoreJournal,
 };
 use piulink_linux_host::host_state::{
     append_host_log, is_valid_custom_port, load_paired_fingerprints_from_file,
-    open_host_log_append, write_atomic_private, HostStateStore, XdgPaths, COMPANION_PORT,
-    DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
+    open_host_log_append, try_load_host_tls_identity, write_atomic_private, HostStateStore,
+    XdgPaths, COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
 };
 use piulink_linux_host::internal_media;
 use piulink_linux_host::invite::{
@@ -23,11 +24,11 @@ use piulink_linux_host::invite::{
 };
 use piulink_linux_host::microphone::MicrophoneManager;
 use piulink_linux_host::ssh_approval::SshApprovalManager;
-use piulink_linux_host::sunshine_control::{
+use piulink_linux_host::host_control::{
     ensure_default_apps_file, find_binary_in_path, load_or_default_apps, read_session_mode,
     render_systemd_user_unit, resolve_stream_host_binary, validate_gamepad_mode,
     validate_headless_size, validate_on_off, write_session_mode, LifecycleAction,
-    SunshineController, SYSTEMD_USER_UNIT,
+    HostController, SYSTEMD_USER_UNIT,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn generate_local_approval_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn read_local_approval_token(paths: &XdgPaths) -> Result<String> {
+    let path = paths.state_dir.join("approval-token");
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("read local approval token {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("local approval token file {} is empty", path.display());
+    }
+    Ok(trimmed)
+}
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -241,6 +265,7 @@ fn detect_environment_probes(session_mode: &str) -> serde_json::Value {
     let stream_host_bin = resolve_stream_host_binary();
     let ffmpeg_available = find_binary_in_path("ffmpeg").is_some();
     let gstreamer_available = find_binary_in_path("gst-launch-1.0").is_some();
+    let vdd = virtual_display_status();
 
     serde_json::json!({
         "sessionMode": session_mode,
@@ -255,6 +280,9 @@ fn detect_environment_probes(session_mode: &str) -> serde_json::Value {
         "gstreamerAvailable": gstreamer_available,
         "streamHostAvailable": stream_host_bin.is_some(),
         "streamHostBinary": stream_host_bin,
+        "vkmsAvailable": vdd.available,
+        "vkmsActive": vdd.active,
+        "virtualDisplay": vdd,
     })
 }
 
@@ -330,6 +358,10 @@ fn serve_loop(
         .authorized_keys
         .clone()
         .or_else(|| SshApprovalManager::default_authorized_keys_path().ok());
+    let local_approval_token = generate_local_approval_token();
+    let approval_token_path = paths.state_dir.join("approval-token");
+    write_atomic_private(&approval_token_path, local_approval_token.as_bytes())
+        .with_context(|| format!("write local approval token {}", approval_token_path.display()))?;
     let mut server = match run_startup_retry_loop(
         &SHUTDOWN_REQUESTED,
         5,
@@ -353,6 +385,7 @@ fn serve_loop(
                     microphone_state_path: Some(paths.microphone_state_file()),
                     host_state_path: Some(paths.host_state_file()),
                     sunshine_state_path: Some(paths.sunshine_dir.join("state.json")),
+                    local_approval_token: Some(local_approval_token.clone()),
                 },
             )
         },
@@ -396,9 +429,18 @@ fn serve_loop(
         );
     }
     let state_file = paths.host_state_file();
+    let stream_cert_file = paths.stream_host_cert_file();
+    let stream_key_file = paths.stream_host_key_file();
     let mut last_state_mtime = std::fs::metadata(&state_file)
         .ok()
         .and_then(|m| m.modified().ok());
+    let mut last_stream_cert_mtime = std::fs::metadata(&stream_cert_file)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut last_stream_key_mtime = std::fs::metadata(&stream_key_file)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut current_fingerprint = store.host_fingerprint().to_string();
     let mut last_reload_check = Instant::now();
     let deadline = opts
         .serve_duration_ms
@@ -441,6 +483,39 @@ fn serve_loop(
                 if let Ok(fps) = load_paired_fingerprints_from_file(&state_file) {
                     server.set_paired_fingerprints(fps);
                     last_state_mtime = current_mtime;
+                }
+            }
+            let cur_cert_mtime = std::fs::metadata(&stream_cert_file)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            let cur_key_mtime = std::fs::metadata(&stream_key_file)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            if cur_cert_mtime != last_stream_cert_mtime || cur_key_mtime != last_stream_key_mtime {
+                if let Ok(new_identity) =
+                    try_load_host_tls_identity(&stream_cert_file, &stream_key_file)
+                {
+                    if new_identity.fingerprint != current_fingerprint {
+                        if let Err(err) = server.set_tls_identity(&new_identity) {
+                            append_host_log(&format!(
+                                "failed to hot-reload Companion TLS identity from {}: {err}",
+                                stream_cert_file.display()
+                            ));
+                        } else {
+                            append_host_log(&format!(
+                                "hot-reloaded Companion TLS identity from {} (fp={})",
+                                stream_cert_file.display(),
+                                new_identity.fingerprint
+                            ));
+                            current_fingerprint = new_identity.fingerprint.clone();
+                            let _ = HostStateStore::open(paths.clone());
+                            last_state_mtime = std::fs::metadata(&state_file)
+                                .ok()
+                                .and_then(|m| m.modified().ok());
+                        }
+                    }
+                    last_stream_cert_mtime = cur_cert_mtime;
+                    last_stream_key_mtime = cur_key_mtime;
                 }
             }
         }
@@ -504,14 +579,33 @@ fn handle_install_user(bin_dir: Option<&Path>, as_json: bool) -> Result<()> {
         .status()
         .is_ok_and(|s| s.success());
 
+    let enabled = if reloaded {
+        Command::new("systemctl")
+            .args(["--user", "enable", "--now", SYSTEMD_USER_UNIT])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        false
+    };
+
     let report = serde_json::json!({
         "unitPath": unit_path,
         "execBin": exec_bin,
         "installedBinaries": installed_bins,
         "systemdReloaded": reloaded,
+        "systemdEnabled": enabled,
     });
     if as_json {
         print_value(&report)?;
+    } else if enabled {
+        println!(
+            "Installed and enabled {} (ExecStart={} run).",
+            unit_path.display(),
+            exec_bin.display()
+        );
     } else {
         println!(
             "Installed {} (ExecStart={} run). Run 'piulink-linux-host setup desktop|headless' and 'systemctl --user enable --now {}'.",
@@ -546,7 +640,7 @@ fn run() -> Result<()> {
     };
     let mut store = HostStateStore::open(paths.clone())?;
     let companion_port = opts.companion_port.unwrap_or(store.data().companion_port);
-    let sunshine = SunshineController::new(
+    let sunshine = HostController::new(
         paths.sunshine_conf_file(),
         paths.data_dir.join("engine-auth"),
     );
@@ -690,7 +784,7 @@ fn run() -> Result<()> {
                 },
                 "allowPublicDirect": store.data().allow_public_direct,
                 "inviteEnabled": InviteManager::status(&store).enabled,
-                "systemdRestartPlan": SunshineController::plan_systemd_action(LifecycleAction::Restart),
+                "systemdRestartPlan": HostController::plan_systemd_action(LifecycleAction::Restart),
                 "dataDirectory": paths.data_dir,
             });
             print_value(&report)?;
@@ -788,14 +882,17 @@ fn run() -> Result<()> {
             }
         }
         ["approval", "pending"] => {
+            let token = read_local_approval_token(&paths)?;
             let url = format!("http://127.0.0.1:{companion_port}/v1/approvals/pending");
             let mut resp = ureq::get(&url)
+                .header("X-PiuLink-Local-Token", &token)
                 .call()
                 .with_context(|| format!("query pending approvals at {url}"))?;
             let val: serde_json::Value = resp.body_mut().read_json()?;
             print_value(&val)?;
         }
         ["approval", decision @ ("allow" | "allowOnce" | "deny"), id] => {
+            let token = read_local_approval_token(&paths)?;
             let wire_dec = if *decision == "deny" {
                 "deny"
             } else {
@@ -803,6 +900,7 @@ fn run() -> Result<()> {
             };
             let url = format!("http://127.0.0.1:{companion_port}/v1/approvals/decide");
             let mut resp = ureq::post(&url)
+                .header("X-PiuLink-Local-Token", &token)
                 .send_json(serde_json::json!({ "id": id, "decision": wire_dec }))
                 .with_context(|| format!("send approval decision to {url}"))?;
             let val: serde_json::Value = resp.body_mut().read_json()?;
@@ -1132,6 +1230,53 @@ fn run() -> Result<()> {
         }
         ["install-user"] => {
             handle_install_user(opts.bin_dir.as_deref(), opts.json)?;
+        }
+        ["virtual-display"] | ["virtual-display", "status"] => {
+            let status = virtual_display_status();
+            if opts.json {
+                print_value(&status)?;
+            } else {
+                println!("{}", status.message);
+            }
+        }
+        ["virtual-display", "create"] => {
+            let status = create_virtual_display(1920, 1080, 60)?;
+            if opts.json {
+                print_value(&status)?;
+            } else {
+                println!("{}", status.message);
+            }
+        }
+        ["virtual-display", "create", spec] => {
+            let (res_part, fps_part) = spec
+                .split_once('@')
+                .map(|(r, f)| (r, Some(f)))
+                .unwrap_or((spec, None));
+            let (w_s, h_s) = res_part
+                .split_once('x')
+                .or_else(|| res_part.split_once('X'))
+                .ok_or_else(|| anyhow::anyhow!("无效的分辨率格式 '{spec}'，示例：1920x1080@60"))?;
+            let width: u32 = w_s.trim().parse().context("解析宽度失败")?;
+            let height: u32 = h_s.trim().parse().context("解析高度失败")?;
+            let fps: u32 = fps_part
+                .map(|f| f.trim().parse::<u32>())
+                .transpose()
+                .context("解析刷新率失败")?
+                .unwrap_or(60);
+            let status = create_virtual_display(width, height, fps)?;
+            if opts.json {
+                print_value(&status)?;
+            } else {
+                println!("{}", status.message);
+            }
+        }
+        ["virtual-display", "remove"] => {
+            let status = remove_virtual_display()?;
+            if opts.json {
+                print_value(&status)?;
+            } else {
+                println!("{}", status.message);
+            }
         }
         _ => {
             bail!("Unknown command: {}. Run with --help.", cmd.join(" "));

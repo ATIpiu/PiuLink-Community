@@ -12,7 +12,8 @@ public final class StreamViewport {
     private static final int POSITION = 3;
     private static final int MOVE_POINTER = 4;
     private static final int CAPTURE_CHANGED = 5;
-    private static final int SET_KEEP_KEYBOARD_ZOOM = 6;
+    private static final int PAN = 6;
+    private static final int SET_KEEP_KEYBOARD_ZOOM = 7;
 
     private static final int NATIVE_SIZE = probeNativeSize();
 
@@ -108,6 +109,17 @@ public final class StreamViewport {
         manualY = anchorY - (anchorY - y) * next / scale;
         zoom = next;
         if (zoom == 1f) { manualX = manualY = 0; pointerX = Float.NaN; }
+        updateFallback();
+    }
+
+    public void pan(float dx, float dy) {
+        if (state != null) {
+            step(PAN, dx, dy, 0, 0, 0, 0, false);
+            return;
+        }
+        if (width <= 0 || zoom <= 1f || !Float.isFinite(dx) || !Float.isFinite(dy)) return;
+        manualX += dx;
+        manualY += dy;
         updateFallback();
     }
 

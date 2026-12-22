@@ -454,16 +454,30 @@ pub extern "C" fn pl_client_auto_bitrate_startup(
                 10_000
             }
         }
-        (2, 1) => 8_000,
-        (2, 2) => 20_000,
+        (2, 1) => 12_000,
+        (2, 2) => 30_000,
         // Unknown / public / P2P routes.
-        (0, 1) => 8_000,
-        (0, 2) => 18_000,
-        (0, _) => {
-            if pixels_per_second >= p1080 {
-                12_000
+        (0, 1) => 12_000,
+        (0, 2) => {
+            if pixels_per_second >= p4k {
+                60_000
+            } else if pixels_per_second >= p1440 {
+                40_000
+            } else if pixels_per_second >= p1080 {
+                28_000
             } else {
-                10_000
+                18_000
+            }
+        }
+        (0, _) => {
+            if pixels_per_second >= p4k {
+                45_000
+            } else if pixels_per_second >= p1440 {
+                30_000
+            } else if pixels_per_second >= p1080 {
+                22_000
+            } else {
+                14_000
             }
         }
         _ => 10_000,
@@ -581,11 +595,15 @@ mod tests {
         );
         assert_eq!(
             pl_client_auto_bitrate_startup(2560, 1440, 60, 0, 2, 45000),
-            18000
+            40000
+        );
+        assert_eq!(
+            pl_client_auto_bitrate_startup(2560, 1440, 60, 0, 0, 45000),
+            30000
         );
         assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 0, 45000), 15000);
-        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 1, 45000), 8000);
-        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 2, 45000), 20000);
+        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 1, 45000), 12000);
+        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 2, 45000), 30000);
         // Both the configured ceiling and protocol minimum still bound the result.
         assert_eq!(pl_client_auto_bitrate_startup(1280, 720, 30, 2, 2, 9000), 9000);
         assert_eq!(pl_client_auto_bitrate_startup(1280, 720, 30, 2, 1, 5000), 5000);

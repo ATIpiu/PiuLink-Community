@@ -424,10 +424,6 @@ fn send_with(event: INPUT, inject_fn: fn(&[INPUT]) -> Result<usize>) -> Result<(
     }
 }
 
-fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
-    send_keyboard_with(stroke, inject)
-}
-
 fn send_keyboard_with(
     stroke: key_state::Stroke,
     inject_fn: fn(&[INPUT]) -> Result<usize>,
@@ -615,6 +611,7 @@ struct UnicodePacer {
 struct UnicodeWorker {
     shared: std::sync::Arc<(std::sync::Mutex<UnicodeQueueState>, std::sync::Condvar)>,
     pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    injection_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -629,8 +626,10 @@ impl UnicodeWorker {
             std::sync::Condvar::new(),
         ));
         let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let injection_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_shared = std::sync::Arc::clone(&shared);
         let worker_pending = std::sync::Arc::clone(&pending);
+        let worker_failed = std::sync::Arc::clone(&injection_failed);
         let handle = std::thread::Builder::new()
             .name("unicode-input".into())
             .spawn(move || {
@@ -674,6 +673,7 @@ impl UnicodeWorker {
                                     send_unicode_single(ch, prefer_scancode, inject)
                                 });
                                 if res.is_err() {
+                                    worker_failed.store(true, std::sync::atomic::Ordering::Release);
                                     break;
                                 }
                                 if chars.peek().is_some() {
@@ -705,26 +705,38 @@ impl UnicodeWorker {
                             }
                         }
                         WorkerTaskKind::Keyboard(stroke) => {
-                            let _ = with_broker_preference(task.prefer_broker, || {
+                            if with_broker_preference(task.prefer_broker, || {
                                 send_keyboard_with(stroke, inject)
-                            });
+                            })
+                            .is_err()
+                            {
+                                worker_failed.store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                         WorkerTaskKind::MouseButton { code, released } => {
-                            let _ = with_broker_preference(task.prefer_broker, || {
+                            if with_broker_preference(task.prefer_broker, || {
                                 send_button_with(code, released, inject)
-                            });
+                            })
+                            .is_err()
+                            {
+                                worker_failed.store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                         WorkerTaskKind::MouseEvent {
                             event,
                             per_monitor_dpi,
                         } => {
-                            let _ = with_broker_preference(task.prefer_broker, || {
+                            if with_broker_preference(task.prefer_broker, || {
                                 if per_monitor_dpi {
                                     with_per_monitor_dpi(|| send_with(event, inject))
                                 } else {
                                     send_with(event, inject)
                                 }
-                            });
+                            })
+                            .is_err()
+                            {
+                                worker_failed.store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                     }
                     worker_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -734,6 +746,7 @@ impl UnicodeWorker {
         Some(Self {
             shared,
             pending,
+            injection_failed,
             handle: Some(handle),
         })
     }
@@ -789,6 +802,14 @@ impl UnicodePacer {
         }
     }
 
+    fn take_injection_failed(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            worker
+                .injection_failed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        })
+    }
+
     fn enqueue_task(
         &mut self,
         task: WorkerTask,
@@ -831,6 +852,9 @@ impl UnicodePacer {
         ) {
             return Ok(());
         }
+        if self.worker.is_some() {
+            return Err(InputRejected.into());
+        }
         send_keyboard_with(stroke, inject)
     }
 
@@ -850,6 +874,9 @@ impl UnicodePacer {
             inject,
         ) {
             return Ok(());
+        }
+        if self.worker.is_some() {
+            return Err(InputRejected.into());
         }
         send_button_with(code, released, inject)
     }
@@ -873,6 +900,9 @@ impl UnicodePacer {
             inject,
         ) {
             return Ok(());
+        }
+        if self.worker.is_some() {
+            return Err(InputRejected.into());
         }
         if per_monitor_dpi {
             with_per_monitor_dpi(|| send_with(event, inject))
@@ -940,7 +970,7 @@ pub(crate) fn send_secure_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
+fn secure_vk_events(vk: u8) -> [INPUT; 2] {
         let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
         let mut flags = KEYBD_EVENT_FLAGS::default();
         if key_scan::extended(vk) {
@@ -956,10 +986,24 @@ pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
         } else {
             keyboard_input(u16::from(vk), 0, flags | KEYEVENTF_KEYUP)
         };
-        if crate::secure_input_client::inject_winlogon(&[down, up])? == 2 {
+        [down, up]
+}
+
+pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
+        if crate::secure_input_client::inject_winlogon(&secure_vk_events(vk))? == 2 {
             Ok(())
         } else {
             Err(InputRejected.into())
+        }
+}
+
+/// Press a key on whichever input desktop is currently active (the lock-screen
+/// curtain lives on the Default desktop, the credential prompt on Winlogon).
+/// Used only for the initial curtain-dismiss key, never for credential input.
+pub(crate) fn send_desktop_vk(vk: u8) -> Result<()> {
+        match crate::secure_input_client::inject_events(&secure_vk_events(vk))? {
+            Some(2) => Ok(()),
+            _ => Err(InputRejected.into()),
         }
 }
 
@@ -1005,27 +1049,16 @@ impl SessionInput {
         std::mem::take(&mut self.cursor_toggled)
     }
 
-    #[allow(dead_code)]
-    pub fn uipi_blocked(&self) -> bool {
-        self.uipi_diagnostics.is_blocked()
-    }
-
-    #[allow(dead_code)]
-    pub fn uipi_blocked_count(&self) -> u64 {
-        self.uipi_diagnostics.blocked_count()
-    }
-
-    #[allow(dead_code)]
-    pub fn uipi_status(&self) -> input_uipi::UipiDiagnosticStatus {
-        self.uipi_diagnostics.status()
-    }
-
     fn probe_uipi_on_non_secure(&mut self, now: Instant) -> bool {
         if self.desktop.is_secure() {
             return false;
         }
+        let broker_configured = crate::secure_input_client::configured();
         if let Some(block) = self.uipi_probe.check_cursor_point() {
-            if let Some(message) = self.uipi_diagnostics.record_blocked(now, block) {
+            if let Some(message) =
+                self.uipi_diagnostics
+                    .record_blocked_with_broker(now, block, broker_configured)
+            {
                 eprintln!("{message}");
             }
             true
@@ -1033,6 +1066,25 @@ impl SessionInput {
             self.uipi_diagnostics.record_allowed();
             false
         }
+    }
+
+    fn prefer_broker_for_uipi(
+        secure_desktop: bool,
+        broker_configured: bool,
+        uipi_blocked: bool,
+    ) -> bool {
+        secure_desktop || (broker_configured && uipi_blocked)
+    }
+
+    fn should_prefer_broker(&mut self, now: Instant) -> bool {
+        if self.desktop.is_secure() {
+            return true;
+        }
+        if !crate::secure_input_client::configured() {
+            return false;
+        }
+        let uipi_blocked = self.probe_uipi_on_non_secure(now);
+        Self::prefer_broker_for_uipi(false, true, uipi_blocked)
     }
 
     pub fn new(settings: Settings) -> Self {
@@ -1060,7 +1112,8 @@ impl SessionInput {
         }
     }
     pub fn poll_keyboard(&mut self) -> Result<()> {
-        let prefer_broker = self.desktop.is_secure();
+        self.sync_worker_failures();
+        let prefer_broker = self.should_prefer_broker(Instant::now());
         let inject_fn = self.injector();
         let result = with_broker_preference(prefer_broker, || {
             if self.unicode_pacer.has_pending() {
@@ -1076,7 +1129,8 @@ impl SessionInput {
         self.input_result(result).map(|_| ())
     }
     pub fn poll_mouse(&mut self) -> Result<bool> {
-        let prefer_broker = self.desktop.is_secure();
+        self.sync_worker_failures();
+        let prefer_broker = self.should_prefer_broker(Instant::now());
         let inject_fn = self.injector();
         let result = with_broker_preference(prefer_broker, || {
             if self.unicode_pacer.has_pending() {
@@ -1182,9 +1236,10 @@ impl SessionInput {
 
     fn deliver_input(&mut self, body: &[u8]) -> Result<bool> {
         self.desktop.probe_if_due();
+        self.sync_worker_failures();
         if self.needs_recovery {
             self.desktop.follow_input();
-            let prefer_broker = self.desktop.is_secure();
+            let prefer_broker = self.should_prefer_broker(Instant::now());
             let releases = with_broker_preference(prefer_broker, || self.release_held_input());
             if !self.input_result(releases)? {
                 return Ok(false);
@@ -1194,7 +1249,7 @@ impl SessionInput {
         if !self.poll_mouse()? {
             return Ok(false);
         }
-        let prefer_broker = self.desktop.is_secure();
+        let prefer_broker = self.should_prefer_broker(Instant::now());
         let mut result = with_broker_preference(prefer_broker, || self.input(body));
         if matches!(&result, Err(error) if error.is::<InputRejected>()) {
             let status = self.desktop.sync_now();
@@ -1202,43 +1257,69 @@ impl SessionInput {
                 status,
                 thread_desktop::SyncStatus::Switched | thread_desktop::SyncStatus::AccessDenied
             ) {
-                let retry_broker = self.desktop.is_secure();
+                let retry_broker = self.should_prefer_broker(Instant::now());
                 result = with_broker_preference(retry_broker, || self.input(body));
             }
         }
-        if result.is_ok() {
+        if result.is_ok() && !crate::secure_input_client::configured() {
             let _ = self.probe_uipi_on_non_secure(Instant::now());
         }
         self.input_result(result)
     }
 
+    fn enter_recovery(&mut self) {
+        if !self.needs_recovery {
+            self.unicode_pacer.cancel_pending();
+            self.keys.cancel_repeat();
+            self.buttons.cancel_pending();
+            if !self.absolute_position_pending {
+                self.absolute = None;
+            }
+            self.policy.clear_wheel_remainders();
+            if let Some(pointers) = &mut self.pointers {
+                pointers.cancel();
+            }
+            self.needs_recovery = true;
+        }
+    }
+
+    fn sync_worker_failures(&mut self) {
+        if self.unicode_pacer.take_injection_failed() {
+            self.enter_recovery();
+        }
+    }
+
     fn release_held_input(&mut self) -> Result<()> {
         self.unicode_pacer.cancel_pending();
-        self.release_secure_touch()?;
+        let _ = self.unicode_pacer.take_injection_failed();
+        let mut first_err: Option<anyhow::Error> = None;
+        if let Err(err) = self.release_secure_touch() {
+            first_err.get_or_insert(err);
+        }
         let inject_fn = self.injector();
-        self.keys
-            .release_held(|stroke| send_keyboard_with(stroke, inject_fn))?;
-        self.buttons
+        if let Err(err) = self
+            .keys
+            .release_held(|stroke| send_keyboard_with(stroke, inject_fn))
+        {
+            first_err.get_or_insert(err);
+        }
+        if let Err(err) = self
+            .buttons
             .release_all(|code, released| send_button_with(code, released, inject_fn))
+        {
+            first_err.get_or_insert(err);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn input_result(&mut self, result: Result<()>) -> Result<bool> {
         match result {
             Ok(()) => Ok(true),
             Err(error) if error.is::<InputRejected>() => {
-                if !self.needs_recovery {
-                    self.unicode_pacer.cancel_pending();
-                    self.keys.cancel_repeat();
-                    self.buttons.cancel_pending();
-                    if !self.absolute_position_pending {
-                        self.absolute = None;
-                    }
-                    self.policy.clear_wheel_remainders();
-                    if let Some(pointers) = &mut self.pointers {
-                        pointers.cancel();
-                    }
-                    self.needs_recovery = true;
-                }
+                self.enter_recovery();
                 let now = Instant::now();
                 let uipi_blocked = self.probe_uipi_on_non_secure(now);
                 if !uipi_blocked
@@ -1264,7 +1345,7 @@ impl SessionInput {
             return Ok(());
         }
         let short = |i| i32::from(i16::from_be_bytes([body[i], body[i + 1]]));
-        let prefer_broker = self.desktop.is_secure();
+        let prefer_broker = PREFER_SECURE_BROKER.get();
         let inject_fn = self.injector();
         match magic {
             3 | 4 => {
@@ -1300,7 +1381,17 @@ impl SessionInput {
                 }
             }
             7 => {
-                send_with(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0), inject_fn)?;
+                let event = mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0);
+                if self.unicode_pacer.has_pending() {
+                    self.unicode_pacer.enqueue_mouse_event(
+                        event,
+                        false,
+                        prefer_broker,
+                        inject_fn,
+                    )?;
+                } else {
+                    send_with(event, inject_fn)?;
+                }
                 self.absolute = None;
                 self.absolute_position_pending = false;
                 self.relative_pointer = true;
@@ -1382,7 +1473,7 @@ impl SessionInput {
                 }
             }
             0x17 => {
-                let prefer_scancode = prefer_broker || is_password_focus();
+                let prefer_scancode = self.desktop.is_secure() || is_password_focus();
                 self.unicode_pacer
                     .dispatch(&body[8..], prefer_scancode, prefer_broker, inject_fn)?;
             }
@@ -1460,16 +1551,23 @@ impl Drop for SessionInput {
     fn drop(&mut self) {
         self.unicode_pacer.cancel_pending();
         self.unicode_pacer.worker.take();
+        let prefer_broker = Self::prefer_broker_for_uipi(
+            self.desktop.is_secure(),
+            crate::secure_input_client::configured(),
+            self.uipi_diagnostics.is_blocked(),
+        );
         let inject_fn = self.injector();
-        if self.secure_touch_id.take().is_some() {
-            let _ = send_button_with(1, true, inject_fn);
-        }
-        for stroke in self.keys.releases() {
-            let _ = send_keyboard_with(stroke, inject_fn);
-        }
-        for b in self.buttons.held() {
-            let _ = send_button_with(b, true, inject_fn);
-        }
+        with_broker_preference(prefer_broker, || {
+            if self.secure_touch_id.take().is_some() {
+                let _ = send_button_with(1, true, inject_fn);
+            }
+            for stroke in self.keys.releases() {
+                let _ = send_keyboard_with(stroke, inject_fn);
+            }
+            for b in self.buttons.held() {
+                let _ = send_button_with(b, true, inject_fn);
+            }
+        });
     }
 }
 #[cfg(test)]
@@ -1774,13 +1872,20 @@ mod tests {
     #[test]
     fn secure_desktop_skips_uipi_probe_and_keeps_counter_zero() {
         let mut input = SessionInput::default();
-        assert!(!input.uipi_blocked());
-        assert_eq!(input.uipi_blocked_count(), 0);
         input.desktop.secure_desktop = true;
         assert!(!input.probe_uipi_on_non_secure(Instant::now()));
-        assert!(!input.uipi_blocked());
-        assert_eq!(input.uipi_blocked_count(), 0);
-        assert_eq!(input.uipi_status(), input_uipi::UipiDiagnosticStatus::default());
+    }
+
+    #[test]
+    fn uipi_broker_preference_routes_elevated_windows_when_configured() {
+        // Secure desktop always prefers the SYSTEM broker.
+        assert!(SessionInput::prefer_broker_for_uipi(true, false, false));
+        assert!(SessionInput::prefer_broker_for_uipi(true, true, false));
+        // Non-secure desktop routes via broker only when UIPI is detected and broker is configured.
+        assert!(!SessionInput::prefer_broker_for_uipi(false, false, false));
+        assert!(!SessionInput::prefer_broker_for_uipi(false, false, true));
+        assert!(!SessionInput::prefer_broker_for_uipi(false, true, false));
+        assert!(SessionInput::prefer_broker_for_uipi(false, true, true));
     }
 
     #[test]
@@ -2028,5 +2133,138 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!input.unicode_pacer.has_pending());
+    }
+
+    #[test]
+    fn unicode_worker_injection_error_marks_session_for_recovery() {
+        fn failing_inject(_events: &[INPUT]) -> Result<usize> {
+            Ok(0)
+        }
+
+        let mut input = SessionInput::default();
+        input.policy = policy::Policy::new(policy::Settings {
+            keyboard: true,
+            mouse: true,
+            high_resolution_scrolling: true,
+        });
+        input.test_inject = Some(failing_inject);
+
+        input.input(&unicode_packet("ab")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while input.unicode_pacer.has_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!input.unicode_pacer.has_pending());
+        input.sync_worker_failures();
+        assert!(input.needs_recovery);
+    }
+
+    #[test]
+    fn unicode_pacer_queue_full_rejects_without_reordering() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SYNC_FALLBACK_HIT: AtomicBool = AtomicBool::new(false);
+        fn stub_inject(events: &[INPUT]) -> Result<usize> {
+            // Only keyboard non-unicode strokes would indicate a synchronous out-of-order fallback.
+            for ev in events {
+                unsafe {
+                    if ev.r#type == INPUT_KEYBOARD
+                        && (ev.Anonymous.ki.dwFlags & KEYEVENTF_UNICODE) == KEYBD_EVENT_FLAGS(0)
+                    {
+                        SYNC_FALLBACK_HIT.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            Ok(events.len())
+        }
+
+        SYNC_FALLBACK_HIT.store(false, Ordering::SeqCst);
+        let mut pacer = UnicodePacer::default();
+        pacer
+            .dispatch("abcdefghijklmnopqrstuvwxyz".as_bytes(), false, false, stub_inject)
+            .unwrap();
+        // Fill the follow-up queue up to MAX_QUEUED_FOLLOWUP_EVENTS.
+        let stroke = key_state::Stroke {
+            code: 0x0D,
+            release: false,
+            synthetic: 0,
+            packet_flags: 0,
+            always_send_scancodes: true,
+        };
+        let mut rejected = false;
+        for _ in 0..=(UnicodePacer::MAX_QUEUED_FOLLOWUP_EVENTS + 4) {
+            if let Err(err) = pacer.enqueue_keyboard(stroke, false, stub_inject) {
+                assert!(err.is::<InputRejected>());
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "expected InputRejected when worker queue is full");
+        assert!(
+            !SYNC_FALLBACK_HIT.load(Ordering::SeqCst),
+            "queue overflow must not inject synchronously ahead of queued tasks"
+        );
+        pacer.cancel_pending();
+    }
+
+    #[test]
+    fn relative_mouse_move_preserves_order_behind_pending_unicode() {
+        use std::sync::Mutex;
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Unicode(u16),
+            RelMove(i32, i32),
+        }
+        static CAPTURED: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
+        fn stub_inject(events: &[INPUT]) -> Result<usize> {
+            let mut guard = CAPTURED.lock().unwrap();
+            for ev in events {
+                unsafe {
+                    if ev.r#type == INPUT_KEYBOARD {
+                        let ki = ev.Anonymous.ki;
+                        let release = (ki.dwFlags & KEYEVENTF_KEYUP) != KEYBD_EVENT_FLAGS(0);
+                        if (ki.dwFlags & KEYEVENTF_UNICODE) != KEYBD_EVENT_FLAGS(0) && !release {
+                            guard.push(Ev::Unicode(ki.wScan));
+                        }
+                    } else if ev.r#type == INPUT_MOUSE {
+                        let mi = ev.Anonymous.mi;
+                        guard.push(Ev::RelMove(mi.dx, mi.dy));
+                    }
+                }
+            }
+            Ok(events.len())
+        }
+
+        CAPTURED.lock().unwrap().clear();
+        let mut input = SessionInput::default();
+        input.policy = policy::Policy::new(policy::Settings {
+            keyboard: true,
+            mouse: true,
+            high_resolution_scrolling: true,
+        });
+        input.test_inject = Some(stub_inject);
+
+        input.input(&unicode_packet("abc")).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let mut relative = [0u8; 12];
+        relative[..4].copy_from_slice(&8u32.to_be_bytes());
+        relative[4..8].copy_from_slice(&7u32.to_le_bytes());
+        relative[8..10].copy_from_slice(&12i16.to_be_bytes());
+        relative[10..12].copy_from_slice(&(-7i16).to_be_bytes());
+        input.input(&relative).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while input.unicode_pacer.has_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!input.unicode_pacer.has_pending());
+        assert_eq!(
+            *CAPTURED.lock().unwrap(),
+            vec![
+                Ev::Unicode('a' as u16),
+                Ev::Unicode('b' as u16),
+                Ev::Unicode('c' as u16),
+                Ev::RelMove(12, -7),
+            ]
+        );
     }
 }

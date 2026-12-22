@@ -73,8 +73,23 @@ impl RateControl {
         endpoint: &Endpoint,
         key: &[u8; 16],
     ) -> Result<()> {
+        self.poll_with_reply(live, native, |this, op, value| {
+            this.reply(op, value, endpoint, key)
+        })
+    }
+
+    fn poll_with_reply(
+        &mut self,
+        live: &Arc<LiveCapture>,
+        native: bool,
+        mut reply_fn: impl FnMut(&mut Self, u32, u32) -> Result<()>,
+    ) -> Result<()> {
         if self.capabilities_requested {
-            self.reply(0, if native { 5 } else { 1 }, endpoint, key)?;
+            // Only native NVENC/AMF encoders support glitch-free live bitrate changes (bit 0 = 1),
+            // while remote cursor hiding (bit 2 = 4) remains supported across all capture backends.
+            // Advertising live bitrate for FFmpeg-backed encoders (QSV/Software) causes
+            // auto-bitrate to repeatedly respawn capture+encoder processes and stall FPS.
+            reply_fn(self, 0, if native { 5 } else { 4 })?;
             self.capabilities_requested = false;
         }
         if let Some((operation, result)) = &self.applying {
@@ -85,17 +100,26 @@ impl RateControl {
             };
             let op = *operation;
             self.applying = None;
-            self.reply(op, confirmed, endpoint, key)?;
+            reply_fn(self, op, confirmed)?;
         }
         if self.bitrate_requested {
-            if let Some(bitrate) = live.bitrate() {
-                self.reply(2, bitrate, endpoint, key)?;
+            if !native {
+                reply_fn(self, 2, 0)?;
+                self.bitrate_requested = false;
+            } else if let Some(bitrate) = live.bitrate() {
+                reply_fn(self, 2, bitrate)?;
                 eprintln!("Live encoder bitrate readback {bitrate} kbps");
                 self.bitrate_requested = false;
             }
         }
         if let Some(request) = self.pending.pop_front() {
             let op = request.operation();
+            if !native {
+                // Non-native FFmpeg encoders (QSV/Software) cannot change bitrate without
+                // respawning capture + encoder processes, which causes severe frame drops.
+                reply_fn(self, op, 0)?;
+                return Ok(());
+            }
             // The encoder replacement waits for this media thread to send its
             // first keyframe. Keep ENet, audio and the current picture moving.
             let live = live.clone();
@@ -115,7 +139,7 @@ impl RateControl {
             if started.is_ok() {
                 self.applying = Some((op, result));
             } else {
-                self.reply(op, 0, endpoint, key)?;
+                reply_fn(self, op, 0)?;
             }
         }
         Ok(())
@@ -196,3 +220,57 @@ fn lock_workstation_on_disconnect() {
 
 #[cfg(not(windows))]
 fn lock_workstation_on_disconnect() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::{Mode, TEST_STEREO_SDP};
+
+    #[test]
+    fn non_native_rate_control_preserves_cursor_capability_and_returns_zero_bitrate() {
+        let (live, _rx) = LiveCapture::channel();
+        let mode = Mode::from_sdp(TEST_STEREO_SDP, None, None).unwrap();
+        live.initialized(Some("DISPLAY-1"), mode, None, None, None);
+        assert!(live.bitrate().unwrap() > 0);
+
+        let mut rc = RateControl::default();
+        rc.capabilities_requested = true;
+        rc.bitrate_requested = true;
+        rc.pending = VecDeque::from([RateRequest::Manual(12_000), RateRequest::Adaptive(true)]);
+        let mut replies = Vec::new();
+        rc.poll_with_reply(&live, false, |_, op, val| {
+            replies.push((op, val));
+            Ok(())
+        })
+        .unwrap();
+        rc.poll_with_reply(&live, false, |_, op, val| {
+            replies.push((op, val));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(replies, vec![(0, 4), (2, 0), (1, 0), (3, 0)]);
+        assert!(!rc.capabilities_requested);
+        assert!(!rc.bitrate_requested);
+    }
+
+    #[test]
+    fn native_rate_control_advertises_bitrate_and_cursor_capabilities() {
+        let (live, _rx) = LiveCapture::channel();
+        let mode = Mode::from_sdp(TEST_STEREO_SDP, None, None).unwrap();
+        let expected_kbps = mode.bitrate_kbps;
+        live.initialized(Some("DISPLAY-1"), mode, None, None, None);
+
+        let mut rc = RateControl::default();
+        rc.capabilities_requested = true;
+        rc.bitrate_requested = true;
+        let mut replies = Vec::new();
+        rc.poll_with_reply(&live, true, |_, op, val| {
+            replies.push((op, val));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(replies, vec![(0, 5), (2, expected_kbps)]);
+    }
+}

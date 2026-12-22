@@ -1,3 +1,4 @@
+pub mod assist_p2p;
 pub mod c_abi;
 pub mod forward;
 pub mod ice;
@@ -7,6 +8,7 @@ pub mod net_iface;
 pub mod punch;
 pub mod quic;
 pub mod raw;
+pub mod direct_punch;
 pub mod signal_v3;
 pub mod stun;
 pub mod transport;
@@ -22,7 +24,7 @@ pub mod sim_nat;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     sync::{
@@ -175,6 +177,8 @@ pub struct InputConfig {
     pub udp_ports: Vec<u16>,
     #[serde(default)]
     pub reverse_file_transfer: bool,
+    #[serde(default)]
+    pub default_gateway_v4: Option<String>,
 }
 
 #[derive(Clone)]
@@ -191,13 +195,20 @@ pub struct Config {
     pub reverse_file_target_port: u16,
     pub tcp_ports: Vec<u16>,
     pub udp_ports: Vec<u16>,
+    pub default_gateway_v4: Option<std::net::Ipv4Addr>,
     pub startup_timeout: Duration,
     pub idle_timeout: Duration,
+    pub allow_ephemeral_port_fallback: bool,
     pub allow_loopback_test: bool,
 }
 
 impl Config {
     pub fn from_input(input: InputConfig, ephemeral_file_port: bool, reverse_target: u16) -> Self {
+        let default_gateway_v4 = input
+            .default_gateway_v4
+            .as_deref()
+            .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
         Self {
             lease: input.lease,
             client_id: input.client_id,
@@ -215,8 +226,10 @@ impl Config {
             },
             tcp_ports: input.tcp_ports,
             udp_ports: input.udp_ports,
+            default_gateway_v4,
             startup_timeout: Duration::ZERO,
             idle_timeout: Duration::ZERO,
+            allow_ephemeral_port_fallback: false,
             allow_loopback_test: false,
         }
     }
@@ -263,8 +276,11 @@ impl Config {
         {
             return Err("lease ID, ticket, and client ID are required".into());
         }
+        // Allow up to 24h local clock-skew tolerance so a misconfigured client/host
+        // timezone or drifted RTC does not abort startup before the rendezvous server
+        // validates ticket expiry authoritatively.
         if let Some(exp) = self.lease.expires_at {
-            if exp <= OffsetDateTime::now_utc() {
+            if exp + time::Duration::hours(24) <= OffsetDateTime::now_utc() {
                 return Err("connection lease has expired".into());
             }
         }
@@ -396,6 +412,8 @@ fn validate_ports(ports: &[u16]) -> Result<(), String> {
 pub struct TunnelSession {
     peer: String,
     file_transfer_port: u16,
+    tcp_port_map: HashMap<u16, u16>,
+    udp_port_map: HashMap<u16, u16>,
     reverse_file_transfer: bool,
     counters: Arc<raw::Counters>,
     tcp_streams: Arc<AtomicU64>,
@@ -409,6 +427,8 @@ pub struct TunnelSession {
 struct ReadyInfo {
     peer: String,
     file_transfer_port: u16,
+    tcp_port_map: HashMap<u16, u16>,
+    udp_port_map: HashMap<u16, u16>,
     reverse_file_transfer: bool,
     counters: Arc<raw::Counters>,
     tcp_streams: Arc<AtomicU64>,
@@ -491,6 +511,8 @@ impl TunnelSession {
         Ok(Self {
             peer: info.peer,
             file_transfer_port: info.file_transfer_port,
+            tcp_port_map: info.tcp_port_map,
+            udp_port_map: info.udp_port_map,
             reverse_file_transfer: info.reverse_file_transfer,
             counters: info.counters,
             tcp_streams: info.tcp_streams,
@@ -512,6 +534,20 @@ impl TunnelSession {
         } else {
             0
         }
+    }
+
+    pub fn local_tcp_port(&self, virtual_port: u16) -> u16 {
+        self.tcp_port_map
+            .get(&virtual_port)
+            .copied()
+            .unwrap_or(virtual_port)
+    }
+
+    pub fn local_udp_port(&self, virtual_port: u16) -> u16 {
+        self.udp_port_map
+            .get(&virtual_port)
+            .copied()
+            .unwrap_or(virtual_port)
     }
 
     pub fn supports_reverse_file_transfer(&self) -> bool {
@@ -695,7 +731,7 @@ async fn establish_path(
     stopping: Arc<AtomicBool>,
 ) -> Result<TransportPath, String> {
     if !cfg.allow_loopback_test {
-        match punch::rendezvous_v3(
+        match punch::rendezvous_v3_with_gateway(
             base,
             &cfg.lease.lease_id,
             &cfg.lease.ticket,
@@ -703,6 +739,7 @@ async fn establish_path(
             cfg.role,
             host_fp_ref,
             bound.map(|(iface, binder)| (iface.as_str(), binder)),
+            cfg.default_gateway_v4,
             stopping.clone(),
         )
         .await
@@ -751,18 +788,32 @@ async fn establish(
     let (video_send, video_out) = asynchronous::channel(VIDEO_OUT_QUEUE);
     let ice_overflow = Arc::new(AtomicU64::new(0));
 
-    let from_ice = tokio::spawn(read_ice(
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<Option<String>>>);
+    impl AbortOnDrop {
+        fn disarm(mut self) -> tokio::task::JoinHandle<Option<String>> {
+            self.0.take().expect("task handle already taken")
+        }
+    }
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    let from_ice = AbortOnDrop(Some(tokio::spawn(read_ice(
         path.connection().clone(),
         quic_in,
         raw_in,
         ice_overflow.clone(),
-    ));
-    let to_ice = tokio::spawn(write_ice(
+    ))));
+    let to_ice = AbortOnDrop(Some(tokio::spawn(write_ice(
         path.connection().clone(),
         quic_out,
         priority_out,
         video_out,
-    ));
+    ))));
     let socket = quic::Socket::new(path.local(), path.peer(), quic_send, quic_recv);
 
     let setup = async {
@@ -775,22 +826,29 @@ async fn establish(
         .await
         .map_err(|_| "QUIC handshake timed out".to_string())??;
 
-        let reverse = match quic::authenticate(
-            &connection,
-            cfg.role,
-            &cfg.lease.lease_id,
-            &cfg.client_id,
-            cfg.peer_client_id(),
-            path.fingerprint(),
-            secret,
-            cfg.reverse_file_transfer,
+        let reverse = match tokio::time::timeout(
+            Duration::from_secs(8),
+            quic::authenticate(
+                &connection,
+                cfg.role,
+                &cfg.lease.lease_id,
+                &cfg.client_id,
+                cfg.peer_client_id(),
+                path.fingerprint(),
+                secret,
+                cfg.reverse_file_transfer,
+            ),
         )
         .await
         {
-            Ok(rev) => rev,
-            Err(err) => {
+            Ok(Ok(rev)) => rev,
+            Ok(Err(err)) => {
                 connection.close(quic::APPLICATION_ERROR.into(), b"authentication failed");
                 return Err(err);
+            }
+            Err(_) => {
+                connection.close(quic::APPLICATION_ERROR.into(), b"authentication timed out");
+                return Err("QUIC authentication timed out".to_string());
             }
         };
 
@@ -822,8 +880,8 @@ async fn establish(
     let (endpoint, connection, reverse, counters, fwd) = match setup {
         Ok(v) => v,
         Err(err) => {
-            from_ice.abort();
-            to_ice.abort();
+            drop(from_ice);
+            drop(to_ice);
             path.close().await;
             return Err(err);
         }
@@ -835,12 +893,14 @@ async fn establish(
             path,
             _endpoint: endpoint,
             connection,
-            from_ice,
-            to_ice,
+            from_ice: from_ice.disarm(),
+            to_ice: to_ice.disarm(),
         },
         ReadyInfo {
             peer: peer_str,
             file_transfer_port: fwd.file_transfer_port,
+            tcp_port_map: fwd.tcp_port_map,
+            udp_port_map: fwd.udp_port_map,
             reverse_file_transfer: reverse,
             counters,
             tcp_streams: fwd.tcp_streams,
@@ -872,8 +932,8 @@ async fn read_ice(
             if raw_in.try_send(payload).is_err() {
                 overflow.fetch_add(1, Ordering::Relaxed);
             }
-        } else {
-            let _ = quic_in.try_send(payload);
+        } else if quic_in.try_send(payload).is_err() {
+            overflow.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -889,27 +949,116 @@ async fn write_ice(
     let mut unreachable_since: Option<Instant> = None;
     let mut priority_open = true;
     let mut video_open = true;
+    let mut consecutive_quic = 0u8;
+    const MAX_CONSECUTIVE_QUIC_BURST: u8 = 8;
     loop {
-        let packet = tokio::select! {
-            biased;
-            packet = quic_out.recv() => match packet {
-                Some(p) => p,
-                None => return None,
-            },
-            packet = priority_out.recv(), if priority_open => match packet {
-                Some(p) => p,
-                None => {
-                    priority_open = false;
-                    continue;
+        let packet = if consecutive_quic >= MAX_CONSECUTIVE_QUIC_BURST
+            && (priority_open || video_open)
+        {
+            consecutive_quic = 0;
+            if priority_open {
+                if let Ok(p) = priority_out.try_recv() {
+                    p
+                } else if video_open {
+                    if let Ok(p) = video_out.try_recv() {
+                        p
+                    } else {
+                        tokio::select! {
+                            biased;
+                            packet = quic_out.recv() => match packet {
+                                Some(p) => {
+                                    consecutive_quic = consecutive_quic.saturating_add(1);
+                                    p
+                                }
+                                None => return None,
+                            },
+                            packet = priority_out.recv(), if priority_open => match packet {
+                                Some(p) => p,
+                                None => {
+                                    priority_open = false;
+                                    continue;
+                                }
+                            },
+                            packet = video_out.recv(), if video_open => match packet {
+                                Some(p) => p,
+                                None => {
+                                    video_open = false;
+                                    continue;
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        packet = quic_out.recv() => match packet {
+                            Some(p) => {
+                                consecutive_quic = consecutive_quic.saturating_add(1);
+                                p
+                            }
+                            None => return None,
+                        },
+                        packet = priority_out.recv(), if priority_open => match packet {
+                            Some(p) => p,
+                            None => {
+                                priority_open = false;
+                                continue;
+                            }
+                        },
+                    }
                 }
-            },
-            packet = video_out.recv(), if video_open => match packet {
-                Some(p) => p,
-                None => {
-                    video_open = false;
-                    continue;
+            } else if let Ok(p) = video_out.try_recv() {
+                p
+            } else {
+                tokio::select! {
+                    biased;
+                    packet = quic_out.recv() => match packet {
+                        Some(p) => {
+                            consecutive_quic = consecutive_quic.saturating_add(1);
+                            p
+                        }
+                        None => return None,
+                    },
+                    packet = video_out.recv(), if video_open => match packet {
+                        Some(p) => p,
+                        None => {
+                            video_open = false;
+                            continue;
+                        }
+                    },
                 }
-            },
+            }
+        } else {
+            tokio::select! {
+                biased;
+                packet = quic_out.recv() => match packet {
+                    Some(p) => {
+                        consecutive_quic = consecutive_quic.saturating_add(1);
+                        p
+                    }
+                    None => return None,
+                },
+                packet = priority_out.recv(), if priority_open => match packet {
+                    Some(p) => {
+                        consecutive_quic = 0;
+                        p
+                    }
+                    None => {
+                        priority_open = false;
+                        continue;
+                    }
+                },
+                packet = video_out.recv(), if video_open => match packet {
+                    Some(p) => {
+                        consecutive_quic = 0;
+                        p
+                    }
+                    None => {
+                        video_open = false;
+                        continue;
+                    }
+                },
+            }
         };
         match connection.send(&packet).await {
             Ok(_) => {
@@ -920,6 +1069,7 @@ async fn write_ice(
                 if since.elapsed() >= MAX_NETWORK_UNREACHABLE_DURATION {
                     return Some(format!("tunnel network unreachable: {err}"));
                 }
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
             Err(err) if is_transient_udp_send_error(&err) => {
@@ -937,16 +1087,33 @@ fn is_network_unreachable_error(err: &webrtc_util::Error) -> bool {
         return false;
     };
     let io_err = &io_err.0;
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::NetworkDown
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
     #[cfg(windows)]
-    if matches!(io_err.raw_os_error(), Some(10051 | 10065)) {
+    if matches!(
+        io_err.raw_os_error(),
+        Some(10049 | 10050 | 10051 | 10052 | 10065)
+    ) {
         return true;
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    if matches!(io_err.raw_os_error(), Some(51 | 65)) {
-        return true;
-    }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
-    if matches!(io_err.raw_os_error(), Some(101 | 113)) {
+    #[cfg(unix)]
+    if matches!(
+        io_err.raw_os_error(),
+        Some(
+            libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::EADDRNOTAVAIL
+        )
+    ) {
         return true;
     }
     false
@@ -1126,6 +1293,7 @@ mod tests {
                 tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
                 reverse_file_transfer: false,
+                default_gateway_v4: None,
             },
             false,
             0,
@@ -1146,6 +1314,7 @@ mod tests {
                 tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
                 reverse_file_transfer: false,
+                default_gateway_v4: None,
             },
             false,
             0,
@@ -1260,13 +1429,159 @@ mod tests {
     #[test]
     fn network_unreachable_budget_and_transient_send_errors() {
         assert_eq!(MAX_NETWORK_UNREACHABLE_DURATION, Duration::from_secs(15));
-        #[cfg(windows)]
-        for code in [10035, 10040, 10049, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
-            let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+        for kind in [
+            std::io::ErrorKind::NetworkDown,
+            std::io::ErrorKind::NetworkUnreachable,
+            std::io::ErrorKind::HostUnreachable,
+            std::io::ErrorKind::AddrNotAvailable,
+        ] {
+            let err: webrtc_util::Error = std::io::Error::from(kind).into();
             assert!(
-                is_transient_udp_send_error(&err),
-                "WSA error {code} should be transient"
+                is_network_unreachable_error(&err),
+                "{kind:?} should trigger network unreachable circuit breaker"
             );
         }
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            let err: webrtc_util::Error = std::io::Error::from(kind).into();
+            assert!(
+                !is_network_unreachable_error(&err),
+                "{kind:?} should not be classified as network unreachable"
+            );
+        }
+        #[cfg(windows)]
+        {
+            for code in [10049, 10050, 10051, 10052, 10065] {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    is_network_unreachable_error(&err),
+                    "WSA error {code} should trigger network unreachable circuit breaker"
+                );
+            }
+            for code in [10035, 10040, 10053, 10054, 10055, 10061] {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    !is_network_unreachable_error(&err),
+                    "WSA error {code} should remain single-packet transient"
+                );
+            }
+            for code in [10035, 10040, 10049, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065]
+            {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    is_transient_udp_send_error(&err),
+                    "WSA error {code} should be transient"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            for code in [
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+                libc::EHOSTDOWN,
+                libc::EHOSTUNREACH,
+                libc::EADDRNOTAVAIL,
+            ] {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    is_network_unreachable_error(&err),
+                    "errno {code} should trigger network unreachable circuit breaker"
+                );
+            }
+            for code in [libc::ENOBUFS, libc::EMSGSIZE] {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    !is_network_unreachable_error(&err),
+                    "errno {code} should remain single-packet transient"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_tolerates_clock_skew_within_24h_and_rejects_stale_leases() {
+        let make_cfg = |expires_at: Option<OffsetDateTime>| {
+            Config::from_input(
+                InputConfig {
+                    lease: Lease {
+                        service_base: "https://47.93.41.226:8443/piulink/".into(),
+                        lease_id: "0123456789abcdef0123456789abcdef".into(),
+                        ticket: "a".repeat(64),
+                        transport_key: URL_SAFE_NO_PAD.encode([7u8; 32]),
+                        source_client_id: "source".into(),
+                        host_client_id: "host".into(),
+                        expires_at,
+                    },
+                    client_id: "source".into(),
+                    role: Role::Source,
+                    listen_host: "127.0.0.1".into(),
+                    forward_host: "127.0.0.1".into(),
+                    private_companion: false,
+                    private_file_transfer_port: 0,
+                    ephemeral_file_port: false,
+                    reverse_file_target_port: 0,
+                    tcp_ports: Vec::new(),
+                    udp_ports: Vec::new(),
+                    reverse_file_transfer: false,
+                    default_gateway_v4: None,
+                },
+                true,
+                0,
+            )
+        };
+        let valid = make_cfg(Some(OffsetDateTime::now_utc()));
+        assert!(valid.default_gateway_v4.is_none());
+        let json = serde_json::json!({
+            "role": "source",
+            "clientId": "source",
+            "defaultGatewayV4": "192.168.1.1",
+            "lease": {
+                "serviceBase": "https://47.93.41.226:8443/piulink/",
+                "leaseId": "0123456789abcdef0123456789abcdef",
+                "ticket": "a".repeat(64),
+                "transportKey": URL_SAFE_NO_PAD.encode([7u8; 32]),
+                "sourceClientId": "source",
+                "hostClientId": "host"
+            }
+        });
+        let parsed: InputConfig = serde_json::from_value(json).expect("InputConfig with gateway");
+        let cfg = Config::from_input(parsed, true, 0);
+        assert_eq!(
+            cfg.default_gateway_v4,
+            Some(std::net::Ipv4Addr::new(192, 168, 1, 1))
+        );
+        let bad_json = serde_json::json!({
+            "role": "source",
+            "clientId": "source",
+            "defaultGatewayV4": "0.0.0.0",
+            "lease": {
+                "serviceBase": "https://47.93.41.226:8443/piulink/",
+                "leaseId": "0123456789abcdef0123456789abcdef",
+                "ticket": "a".repeat(64),
+                "transportKey": URL_SAFE_NO_PAD.encode([7u8; 32]),
+                "sourceClientId": "source",
+                "hostClientId": "host"
+            }
+        });
+        let bad_parsed: InputConfig =
+            serde_json::from_value(bad_json).expect("InputConfig with unspecified gateway");
+        assert!(Config::from_input(bad_parsed, true, 0)
+            .default_gateway_v4
+            .is_none());
+
+        // Skewed local clock 8 hours ahead of server expires_at must still be accepted locally.
+        let mut skewed = make_cfg(Some(OffsetDateTime::now_utc() - time::Duration::hours(8)));
+        assert!(skewed.normalize(false).is_ok());
+
+        // Clearly expired historical lease (>24h old) must still be rejected.
+        let mut stale = make_cfg(Some(OffsetDateTime::now_utc() - time::Duration::hours(48)));
+        assert_eq!(
+            stale.normalize(false).unwrap_err(),
+            "connection lease has expired"
+        );
     }
 }

@@ -627,6 +627,8 @@ pub unsafe extern "C" fn pl_mobile_windows_session_display(
                 key: cstr_to_str(output)?,
                 fps,
             }),
+            4 => Some(mobile_compat::WindowsDisplayChange::VirtualExtension(true)),
+            5 => Some(mobile_compat::WindowsDisplayChange::VirtualExtension(false)),
             _ => return Err("invalid Windows session display action".to_string()),
         };
         let state = mobile_compat::windows_super_screen(
@@ -904,4 +906,108 @@ pub unsafe extern "C" fn pl_mobile_send_file(
             -2
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_transfer_roots(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        let roots = mobile_compat::list_remote_roots(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
+        )?;
+        serde_json::to_string(&roots).map_err(|err| err.to_string())
+    })();
+    match result {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(err) => {
+            write_out_cstr(error_out, &err);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_transfer_list(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    remote_path: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        let listing = mobile_compat::list_remote_dir(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
+            cstr_to_str(remote_path)?,
+        )?;
+        serde_json::to_string(&listing).map_err(|err| err.to_string())
+    })();
+    match result {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(err) => {
+            write_out_cstr(error_out, &err);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_transfer_download(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    remote_path: *const c_char,
+    dest_path: *const c_char,
+    active: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    progress: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
+    context: *mut c_void,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| -> Result<(), String> {
+        let dest = cstr_to_str(dest_path)?;
+        mobile_compat::download_remote_file(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
+            cstr_to_str(remote_path)?,
+            Path::new(dest),
+            || active.is_none_or(|callback| callback(context) != 0),
+            |received, total| {
+                if let Some(callback) = progress {
+                    callback(context, received, total);
+                }
+            },
+        )?;
+        Ok(())
+    })();
+    mobile_result(result, error_out)
 }

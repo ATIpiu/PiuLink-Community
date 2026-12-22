@@ -100,6 +100,9 @@ static char PLReleaseUpdateAssociationKey;
         id parsed = json && ![[json stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:@"null"]
             ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
         NSDictionary *release = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
+        if (parsed && !release && !error) {
+            error = [NSError errorWithDomain:@"PLUpdate" code:1 userInfo:@{NSLocalizedDescriptionKey: @"更新清单格式无效。"}];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!release) { self.inFlight = NO; [self message:error.localizedDescription ?: @"当前已是最新版本。"]; return; }
             self.confirmedVersion = release[@"version"];

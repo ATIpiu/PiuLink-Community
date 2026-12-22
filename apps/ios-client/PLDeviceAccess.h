@@ -9,6 +9,12 @@ typedef void (^PLDeviceAccessChallenge)(NSString *detail, PLDeviceAccessAnswer a
 + (NSString *)marker:(TemporaryHost *)host;
 + (BOOL)requiredForHost:(TemporaryHost *)host;
 + (BOOL)hasConfirmedProtectedIdentityForHost:(TemporaryHost *)host;
++ (BOOL)isReauthRequiredStatus:(NSString *)status;
++ (void)clearPermitForHostID:(NSString *)hostID;
++ (NSString *)clearWarmAuthRejectionForHostID:(NSString *)hostID;
++ (void)warmPermitForHost:(TemporaryHost *)host;
++ (MobileAccessGrant *)takeWarmedPermitForHostID:(NSString *)hostID address:(NSString *)address timeoutMs:(int64_t)timeoutMs;
++ (NSString *)awaitWarmAuthRejectionForHostID:(NSString *)hostID address:(NSString *)address timeoutMs:(int64_t)timeoutMs;
 + (void)authorizeHost:(TemporaryHost *)host from:(UIViewController *)presenter
            completion:(void (^)(MobileAccessGrant *grant))completion;
 + (void)authorizeHost:(TemporaryHost *)host from:(UIViewController *)presenter

@@ -1,0 +1,16 @@
+[Unit]
+Description=PiuLink Assist read-only relay
+After=network.target
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/piulink-assist.env
+ExecStart=/usr/local/bin/piulink-assist-relay
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=64M
+TasksMax=32
+[Install]
+WantedBy=multi-user.target

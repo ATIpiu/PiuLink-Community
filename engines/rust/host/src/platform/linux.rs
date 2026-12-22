@@ -237,6 +237,8 @@ struct LinuxXdotoolInput {
     desktop: Option<[u32; 2]>,
     worker: Option<Child>,
     stdin: Option<ChildStdin>,
+    retry_at: Option<std::time::Instant>,
+    spawn_failures: u32,
 }
 
 impl LinuxXdotoolInput {
@@ -247,9 +249,20 @@ impl LinuxXdotoolInput {
             video,
             worker: None,
             stdin: None,
+            retry_at: None,
+            spawn_failures: 0,
         };
         this.ensure_worker();
         this
+    }
+
+    fn respawn_backoff(&self) -> std::time::Duration {
+        match self.spawn_failures {
+            0 | 1 => std::time::Duration::from_millis(500),
+            2 => std::time::Duration::from_secs(1),
+            3 => std::time::Duration::from_secs(2),
+            _ => std::time::Duration::from_secs(5),
+        }
     }
 
     fn desktop_size(&mut self) -> Option<[u32; 2]> {
@@ -273,7 +286,13 @@ impl LinuxXdotoolInput {
         if self.stdin.is_some() {
             return;
         }
-        if let Ok(mut child) = Command::new("xdotool")
+        if self
+            .retry_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            return;
+        }
+        match Command::new("xdotool")
             .env("DISPLAY", &self.display)
             .arg("-")
             .stdin(Stdio::piped())
@@ -281,13 +300,21 @@ impl LinuxXdotoolInput {
             .stderr(Stdio::null())
             .spawn()
         {
-            self.stdin = child.stdin.take();
-            self.worker = Some(child);
+            Ok(mut child) => {
+                self.stdin = child.stdin.take();
+                self.worker = Some(child);
+                self.retry_at = None;
+            }
+            Err(_) => {
+                self.spawn_failures = self.spawn_failures.saturating_add(1);
+                self.retry_at = Some(std::time::Instant::now() + self.respawn_backoff());
+            }
         }
     }
 
     fn send_cmd(&mut self, line: &str, fallback_args: &[&str]) {
         self.ensure_worker();
+        let had_stdin = self.stdin.is_some();
         if let Some(stdin) = &mut self.stdin {
             if stdin
                 .write_all(line.as_bytes())
@@ -295,20 +322,26 @@ impl LinuxXdotoolInput {
                 .and_then(|()| stdin.flush())
                 .is_ok()
             {
+                self.spawn_failures = 0;
+                self.retry_at = None;
                 return;
             }
         }
-        self.stdin = None;
-        if let Some(mut old) = self.worker.take() {
-            let _ = old.kill();
-            let _ = old.wait();
+        if had_stdin {
+            self.stdin = None;
+            if let Some(mut old) = self.worker.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            self.spawn_failures = self.spawn_failures.saturating_add(1);
+            self.retry_at = Some(std::time::Instant::now() + self.respawn_backoff());
+            let _ = Command::new("xdotool")
+                .env("DISPLAY", &self.display)
+                .args(fallback_args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
-        let _ = Command::new("xdotool")
-            .env("DISPLAY", &self.display)
-            .args(fallback_args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
@@ -483,6 +516,46 @@ fn can_open_x11_display(display_name: &str) -> bool {
     true
 }
 
+fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
+    use std::sync::OnceLock;
+    static DETECTED: OnceLock<(String, String)> = OnceLock::new();
+    let (h264, hevc) = DETECTED.get_or_init(|| {
+        let mut h264 = "libx264".to_string();
+        let mut hevc = "libx265".to_string();
+        let output = match Command::new(ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+            _ => return (h264, hevc),
+        };
+        let has_nvidia = Path::new("/dev/nvidia0").exists();
+        let has_vaapi = Path::new("/dev/dri/renderD128").exists();
+        if has_nvidia && output.contains(" h264_nvenc ") {
+            h264 = "h264_nvenc".into();
+        } else if has_vaapi && output.contains(" h264_vaapi ") {
+            h264 = "h264_vaapi".into();
+        } else if has_vaapi && output.contains(" h264_qsv ") {
+            h264 = "h264_qsv".into();
+        }
+        if has_nvidia && output.contains(" hevc_nvenc ") {
+            hevc = "hevc_nvenc".into();
+        } else if has_vaapi && output.contains(" hevc_vaapi ") {
+            hevc = "hevc_vaapi".into();
+        } else if has_vaapi && output.contains(" hevc_qsv ") {
+            hevc = "hevc_qsv".into();
+        }
+        eprintln!("[piulink-linux] auto-selected ffmpeg encoders: h264={h264}, hevc={hevc}");
+        (h264, hevc)
+    });
+    match codec {
+        VideoCodec::H264 => h264.clone(),
+        VideoCodec::Hevc => hevc.clone(),
+    }
+}
+
 fn build_gstreamer_args(
     req: &VideoCaptureRequest,
     use_testsrc: bool,
@@ -490,6 +563,7 @@ fn build_gstreamer_args(
     preferred_enc: &str,
 ) -> Vec<String> {
     let fps = req.fps.max(1);
+    let gop = (fps / 2).max(15);
     let bitrate = req.bitrate_kbps.max(500);
     let mut args = vec!["-q".to_string()];
 
@@ -499,10 +573,16 @@ fn build_gstreamer_args(
             "is-live=true".into(),
             "pattern=smpte".into(),
         ]);
+    } else if env::var("PIULINK_CAPTURE_SOURCE")
+        .map(|v| v.eq_ignore_ascii_case("pipewire"))
+        .unwrap_or(false)
+    {
+        args.extend(["pipewiresrc".into(), "do-timestamp=true".into()]);
     } else {
+        let use_damage = matches!(env::var("PIULINK_XIMAGESRC_DAMAGE").as_deref(), Ok("1"));
         args.extend([
             "ximagesrc".into(),
-            "use-damage=false".into(),
+            format!("use-damage={}", if use_damage { "true" } else { "false" }),
             format!("show-pointer={}", if draw_mouse { "true" } else { "false" }),
         ]);
     }
@@ -524,11 +604,20 @@ fn build_gstreamer_args(
 
     match req.codec {
         VideoCodec::Hevc => {
-            if preferred_enc.contains("vaapi") || preferred_enc == "vah265enc" {
+            if preferred_enc.contains("nvenc") || preferred_enc == "nvh265enc" {
+                args.extend([
+                    "nvh265enc".into(),
+                    "preset=low-latency-hq".into(),
+                    "zerolatency=true".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("gop-size={gop}"),
+                ]);
+            } else if preferred_enc.contains("vaapi") || preferred_enc == "vah265enc" {
                 args.extend([
                     "vah265enc".into(),
                     format!("bitrate={bitrate}"),
                     "rate-control=cbr".into(),
+                    format!("key-int-max={gop}"),
                 ]);
             } else {
                 args.extend([
@@ -536,7 +625,7 @@ fn build_gstreamer_args(
                     "tune=zerolatency".into(),
                     "speed-preset=ultrafast".into(),
                     format!("bitrate={bitrate}"),
-                    format!("key-int-max={}", fps.max(30) * 2),
+                    format!("key-int-max={gop}"),
                 ]);
             }
             args.extend([
@@ -548,11 +637,20 @@ fn build_gstreamer_args(
             ]);
         }
         VideoCodec::H264 => {
-            if preferred_enc.contains("vaapi") || preferred_enc == "vah264enc" {
+            if preferred_enc.contains("nvenc") || preferred_enc == "nvh264enc" {
+                args.extend([
+                    "nvh264enc".into(),
+                    "preset=low-latency-hq".into(),
+                    "zerolatency=true".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("gop-size={gop}"),
+                ]);
+            } else if preferred_enc.contains("vaapi") || preferred_enc == "vah264enc" {
                 args.extend([
                     "vah264enc".into(),
                     format!("bitrate={bitrate}"),
                     "rate-control=cbr".into(),
+                    format!("key-int-max={gop}"),
                 ]);
             } else {
                 args.extend([
@@ -560,7 +658,7 @@ fn build_gstreamer_args(
                     "tune=zerolatency".into(),
                     "speed-preset=ultrafast".into(),
                     format!("bitrate={bitrate}"),
-                    format!("key-int-max={}", fps.max(30) * 2),
+                    format!("key-int-max={gop}"),
                     "bframes=0".into(),
                     "aud=true".into(),
                     "byte-stream=true".into(),
@@ -673,19 +771,19 @@ impl HostPlatformBackend for LinuxHostBackend {
         let (encoder, muxer) = match req.codec {
             VideoCodec::Hevc => {
                 let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
-                    preferred_enc.as_str()
+                    preferred_enc.clone()
                 } else {
-                    "libx265"
+                    detect_ffmpeg_hw_encoder(Path::new(&ffmpeg), VideoCodec::Hevc)
                 };
-                (enc.to_owned(), "hevc")
+                (enc, "hevc")
             }
             VideoCodec::H264 => {
                 let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
-                    preferred_enc.as_str()
+                    preferred_enc.clone()
                 } else {
-                    "libx264"
+                    detect_ffmpeg_hw_encoder(Path::new(&ffmpeg), VideoCodec::H264)
                 };
-                (enc.to_owned(), "h264")
+                (enc, "h264")
             }
         };
 
@@ -739,6 +837,7 @@ impl HostPlatformBackend for LinuxHostBackend {
             cmd.args(["-vf", &scale_vf, "-pix_fmt", "yuv420p"]);
         }
 
+        let gop = (fps / 2).max(15);
         cmd.args([
             "-c:v",
             &encoder,
@@ -749,7 +848,7 @@ impl HostPlatformBackend for LinuxHostBackend {
             "-bufsize",
             &format!("{}k", (req.bitrate_kbps / 2).max(250)),
             "-g",
-            &(req.fps.max(30) * 2).to_string(),
+            &gop.to_string(),
         ]);
         if encoder.ends_with("_nvenc") {
             cmd.args([
@@ -885,5 +984,37 @@ mod tests {
         assert_eq!(map_abs_axis(960, 1920, 1920, 1920, 1.0), 960);
         assert_eq!(map_abs_axis(0, 1920, 1920, 1920, 1.0), 0);
         assert_eq!(map_abs_axis(1920, 1920, 1920, 1920, 1.0), 1919);
+    }
+
+    #[test]
+    fn gstreamer_args_use_half_second_gop_on_software_and_vaapi_encoders() {
+        for (fps, expected_gop) in [(24, 15), (30, 15), (60, 30), (120, 60)] {
+            for (codec, enc, expected_elem) in [
+                (VideoCodec::H264, "", "x264enc"),
+                (VideoCodec::H264, "h264_vaapi", "vah264enc"),
+                (VideoCodec::Hevc, "", "x265enc"),
+                (VideoCodec::Hevc, "hevc_vaapi", "vah265enc"),
+            ] {
+                let args = build_gstreamer_args(
+                    &VideoCaptureRequest {
+                        width: 1920,
+                        height: 1080,
+                        fps,
+                        bitrate_kbps: 10_000,
+                        codec,
+                        display_id: None,
+                    },
+                    true,
+                    false,
+                    enc,
+                );
+                assert!(args.iter().any(|a| a == expected_elem), "args={args:?}");
+                let expected_key_int = format!("key-int-max={expected_gop}");
+                assert!(
+                    args.iter().any(|a| a == &expected_key_int),
+                    "missing {expected_key_int} in {args:?}"
+                );
+            }
+        }
     }
 }

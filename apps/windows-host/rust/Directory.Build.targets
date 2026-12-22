@@ -1,7 +1,0 @@
-<Project>
-  <ItemGroup Condition="'$(AssemblyName)' == 'RustAnythingDriver'">
-    <Compile Include="$(MSBuildThisFileDirectory)..\..\..\packages\rendezvous\DeviceProof.cs" />
-    <Compile Include="$(MSBuildThisFileDirectory)..\..\..\packages\rendezvous\DeviceAccessProtocol.cs" />
-    <Compile Remove="$(MSBuildThisFileDirectory)..\src\PiuLink.Host.Core\Activation\ActivationReceiptVerifier.cs" />
-  </ItemGroup>
-</Project>

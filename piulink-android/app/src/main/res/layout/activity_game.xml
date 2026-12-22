@@ -4,95 +4,134 @@
     android:layout_height="match_parent"
     tools:context=".Game" >
 
-    <View
-        android:id="@+id/backgroundTouchView"
+    <LinearLayout
+        android:id="@+id/streamRootColumn"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:layout_gravity="center" />
+        android:orientation="vertical">
 
-    <com.limelight.ui.StreamView
-        android:id="@+id/surfaceView"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:layout_gravity="center"
-        android:focusable="true"
-        android:focusableInTouchMode="true"
-        android:focusedByDefault="true"
-        android:nextFocusLeft="@id/streamMenuHandle"
-        android:nextFocusRight="@id/shortcutRailHandle"
-        android:defaultFocusHighlightEnabled="false">
-        <requestFocus />
-    </com.limelight.ui.StreamView>
+        <FrameLayout
+            android:id="@+id/streamVideoStage"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
 
-    <ImageView
-        android:id="@+id/touchpadLocalCursor"
-        android:layout_width="18dp"
-        android:layout_height="24dp"
-        android:layout_gravity="top|left"
-        android:importantForAccessibility="no"
-        android:visibility="gone"
-        android:src="@drawable/ic_touchpad_pointer" />
+            <View
+                android:id="@+id/backgroundTouchView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center" />
 
-    <com.limelight.piulink.virtualkeys.VirtualKeysLayer
-        android:id="@+id/virtualKeysLayer"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:visibility="gone" />
+            <com.limelight.ui.StreamView
+                android:id="@+id/surfaceView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
+                android:focusedByDefault="true"
+                android:nextFocusLeft="@id/streamMenuHandle"
+                android:nextFocusRight="@id/shortcutRailHandle"
+                android:defaultFocusHighlightEnabled="false">
+                <requestFocus />
+            </com.limelight.ui.StreamView>
 
-    <TextView
-        android:id="@+id/performanceOverlay"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|left"
-        android:textColor="#FF00FF66"
-        android:textSize="11sp"
-        android:autoSizeTextType="uniform"
-        android:autoSizeMinTextSize="7sp"
-        android:autoSizeMaxTextSize="11sp"
-        android:autoSizeStepGranularity="1sp"
-        android:gravity="top|left"
-        android:includeFontPadding="false"
-        android:padding="0dp"
-        android:background="@android:color/transparent"
-        android:shadowColor="#FF000000"
-        android:shadowDx="0"
-        android:shadowDy="0"
-        android:shadowRadius="1"
-        android:clickable="false"
-        android:focusable="false"
-        android:preferKeepClear="true"
-        android:visibility="gone" />
+            <ImageView
+                android:id="@+id/touchpadLocalCursor"
+                android:layout_width="18dp"
+                android:layout_height="24dp"
+                android:layout_gravity="top|left"
+                android:importantForAccessibility="no"
+                android:visibility="gone"
+                android:src="@drawable/ic_touchpad_pointer" />
 
-    <TextView
-        android:id="@+id/notificationOverlay"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginRight="10dp"
-        android:layout_marginEnd="10dp"
-        android:layout_marginTop="10dp"
-        android:layout_gravity="right"
-        android:textAppearance="?android:attr/textAppearanceLarge"
-        android:gravity="right"
-        android:background="#80000000"
-        android:preferKeepClear="true"
-        android:visibility="gone" />
+            <com.limelight.piulink.virtualkeys.VirtualKeysLayer
+                android:id="@+id/virtualKeysLayer"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
 
-    <TextView
-        android:id="@+id/remoteMicBadge"
-        android:layout_width="wrap_content"
-        android:layout_height="48dp"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="4dp"
-        android:background="@drawable/bg_remote_mic_badge"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center"
-        android:paddingStart="14dp"
-        android:paddingEnd="14dp"
-        android:textColor="#FFFFFFFF"
-        android:textSize="14sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
+            <com.limelight.ui.PerformanceOverlayView
+                android:id="@+id/performanceOverlay"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|left"
+                android:background="@drawable/bg_performance_overlay"
+                android:elevation="10dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="8dp"
+                android:clickable="false"
+                android:focusable="false"
+                android:preferKeepClear="true"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/notificationOverlay"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginRight="10dp"
+                android:layout_marginEnd="10dp"
+                android:layout_marginTop="10dp"
+                android:layout_gravity="right"
+                android:textAppearance="?android:attr/textAppearanceLarge"
+                android:gravity="right"
+                android:background="#80000000"
+                android:preferKeepClear="true"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/remoteMicBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_gravity="top|center_horizontal"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/bg_remote_mic_badge"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:textColor="#FFFFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/streamGestureHint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|left"
+                android:background="@drawable/bg_stream_gesture_hint"
+                android:clickable="false"
+                android:focusable="false"
+                android:fontFamily="sans-serif-medium"
+                android:importantForAccessibility="no"
+                android:includeFontPadding="false"
+                android:paddingStart="9dp"
+                android:paddingEnd="9dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:textColor="#FFFFFFFF"
+                android:textSize="14sp"
+                android:elevation="14dp"
+                android:visibility="gone" />
+        </FrameLayout>
+
+        <LinearLayout
+            android:id="@+id/bottomShortcutBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:gravity="center_horizontal"
+            android:background="@drawable/bg_bottom_shortcut_bar"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:visibility="gone" />
+    </LinearLayout>
 
     <ViewStub
         android:id="@+id/pcKeyboardStub"
@@ -100,19 +139,6 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom" />
-
-    <LinearLayout
-        android:id="@+id/bottomShortcutBar"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginHorizontal="4dp"
-        android:layout_marginBottom="2dp"
-        android:orientation="vertical"
-        android:gravity="center_horizontal"
-        android:background="@drawable/bg_bottom_shortcut_bar"
-        android:padding="1dp"
-        android:visibility="gone" />
 
     <TextView
         android:id="@+id/streamToastPill"
@@ -152,10 +178,10 @@
         android:layout_width="@dimen/stream_menu_fallback_width"
         android:layout_height="match_parent"
         android:layout_gravity="left|center_vertical"
-        android:layout_marginTop="14dp"
-        android:layout_marginBottom="14dp"
-        android:layout_marginLeft="14dp"
-        android:layout_marginStart="14dp"
+        android:layout_marginTop="16dp"
+        android:layout_marginBottom="16dp"
+        android:layout_marginLeft="16dp"
+        android:layout_marginStart="16dp"
         android:layout_marginRight="0dp"
         android:layout_marginEnd="0dp"
         android:background="@drawable/bg_stream_menu_panel"
@@ -164,48 +190,65 @@
         android:clipToPadding="false"
         android:elevation="16dp"
         android:orientation="vertical"
-        android:paddingStart="18dp"
-        android:paddingTop="18dp"
-        android:paddingEnd="18dp"
-        android:paddingBottom="16dp"
+        android:paddingStart="16dp"
+        android:paddingTop="16dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="14dp"
         android:visibility="gone">
 
         <LinearLayout
             android:id="@+id/streamMenuHeaderRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="10dp"
+            android:layout_marginBottom="12dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:layout_marginEnd="10dp"
                 android:orientation="vertical">
                 <TextView
                     android:id="@+id/streamMenuTitle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:singleLine="true"
+                    android:ellipsize="end"
                     android:text="@string/stream_menu_title"
                     android:textColor="@color/plan_b_stream_text_primary"
                     android:fontFamily="sans-serif-medium"
-                    android:textSize="19sp" />
-                <TextView
-                    android:id="@+id/streamMenuHotBadge"
+                    android:textStyle="bold"
+                    android:textSize="17sp" />
+                <LinearLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="3dp"
-                    android:text="@string/stream_hot_apply_badge"
-                    android:textColor="@color/plan_b_stream_ok"
-                    android:fontFamily="sans-serif-medium"
-                    android:textSize="11.5sp" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+                    <View
+                        android:id="@+id/streamMenuStatusDot"
+                        android:layout_width="7dp"
+                        android:layout_height="7dp"
+                        android:layout_marginEnd="6dp" />
+                    <TextView
+                        android:id="@+id/streamMenuHotBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:singleLine="true"
+                        android:ellipsize="end"
+                        android:text="@string/stream_hot_apply_badge"
+                        android:textColor="@color/plan_b_stream_text_secondary"
+                        android:fontFamily="sans-serif-medium"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
             </LinearLayout>
             <Button
                 android:id="@+id/streamMenuClose"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:minWidth="36dp"
-                android:minHeight="36dp"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:minWidth="34dp"
+                android:minHeight="34dp"
                 android:padding="0dp"
                 android:background="@drawable/bg_stream_action"
                 android:contentDescription="@string/screen_close_panel"
@@ -215,28 +258,26 @@
         </LinearLayout>
 
         <LinearLayout
+            android:id="@+id/streamMenuQuickGrid"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="10dp"
+            android:orientation="vertical" />
+
+        <LinearLayout
             android:id="@+id/streamMenuTabsRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="8dp"
+            android:layout_marginBottom="10dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <HorizontalScrollView
-                android:id="@+id/streamMenuTabsScroll"
+            <LinearLayout
+                android:id="@+id/streamMenuTabs"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:fillViewport="true"
-                android:focusable="false"
-                android:scrollbars="none">
-
-                <LinearLayout
-                    android:id="@+id/streamMenuTabs"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:orientation="horizontal" />
-            </HorizontalScrollView>
+                android:orientation="horizontal" />
 
             <Button
                 android:id="@+id/streamMenuCompactExit"
@@ -253,7 +294,7 @@
                 android:contentDescription="@string/stream_tab_exit"
                 android:text="@string/stream_tab_exit"
                 android:textAllCaps="false"
-                android:textColor="#FF6B6B"
+                android:textColor="#FCA5A5"
                 android:textSize="12sp"
                 android:visibility="gone" />
 
@@ -285,13 +326,6 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
-
-                <LinearLayout
-                    android:id="@+id/streamMenuQuickGrid"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="10dp"
-                    android:orientation="vertical" />
 
                 <LinearLayout
                     android:id="@+id/streamMenuScreenPage"
@@ -344,7 +378,7 @@
             android:id="@+id/streamMenuFooter"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="8dp"
             android:orientation="vertical" />
     </LinearLayout>
 

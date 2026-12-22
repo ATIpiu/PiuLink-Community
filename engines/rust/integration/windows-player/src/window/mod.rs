@@ -62,6 +62,8 @@ const SESSION_ENDED: u32 = WM_APP + 2;
 const STARTUP_PHASE: u32 = WM_APP + 3;
 const SPINNER: usize = 1;
 const FINISH_FOR_RECONNECT: usize = 2;
+const GUIDE_HIDE: usize = 3;
+const GUIDE_DURATION_MS: u32 = 6000;
 const MOUSE_LEAVE: u32 = 0x02a3;
 
 #[link(name = "imm32")]
@@ -87,7 +89,11 @@ fn show_picture(
     if let Some(handle) = gpu_ready {
         let source = (picture.width, picture.height);
         let serial = picture.serial;
-        handle.submit_frame(picture, source, serial);
+        if let Some(gpu) = picture.gpu_frame.clone() {
+            handle.submit_gpu_frame(gpu, picture, source, serial);
+        } else {
+            handle.submit_frame(picture, source, serial);
+        }
         if !controls.first_presented.load(Ordering::Acquire) {
             unsafe {
                 PostMessageW(window as HWND, NEW_FRAME, 0, 0);
@@ -226,6 +232,7 @@ pub fn run() -> io::Result<()> {
             input: inbox,
             telemetry: None,
             telemetry_name: name,
+            telemetry_reconnect: Default::default(),
             first_reported: false,
             last_startup_notice: Instant::now(),
             measured: Instant::now(),
@@ -255,6 +262,18 @@ pub fn run() -> io::Result<()> {
             operation: 0,
             value: 0,
         });
+        if state.controls.host_screen_off.load(Ordering::Acquire) {
+            let _ = state.input.send(Input::Extension {
+                operation: 6,
+                value: 1,
+            });
+        }
+        if state.controls.lock_on_disconnect.load(Ordering::Acquire) {
+            let _ = state.input.send(Input::Extension {
+                operation: 7,
+                value: 1,
+            });
+        }
         state.sync_remote_cursor();
         let worker = thread::spawn(move || {
             let result = config

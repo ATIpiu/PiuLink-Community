@@ -111,6 +111,10 @@ impl Bridge {
         self.send(serde_json::json!({ "protocolVersion": 1, "microphoneRequested": enabled, "microphonePort": port }))
     }
 
+    pub fn request_open_file_transfer(&mut self) -> io::Result<()> {
+        self.send(serde_json::json!({ "protocolVersion": 1, "openFileTransfer": true }))
+    }
+
     pub fn poll(
         &mut self,
         fps: f64,
@@ -202,7 +206,7 @@ impl Bridge {
                 }),
                 3 => {
                     stream_bar::pl_client_stream_display_finish(value != 0);
-                    if (15..=240).contains(&value) {
+                    if (15..=480).contains(&value) {
                         on_display_fps(value as u16);
                     }
                     None

@@ -1,35 +1,23 @@
 package com.limelight.binding.input;
 
-/** Preserves subpixel movement when Android deltas are encoded as protocol shorts. */
+import com.limelight.piulink.PiuLinkRustBridge;
+
+/** Delegates subpixel relative mouse motion accumulation to pure Rust (`android_app/input.rs`). */
 public final class RelativeMouseMotion {
-    private int deviceId = Integer.MIN_VALUE;
-    private double remainderX;
-    private double remainderY;
     private short x;
     private short y;
 
     public void update(int sourceDeviceId, float dx, float dy) {
-        if (sourceDeviceId != deviceId) {
-            reset();
-            deviceId = sourceDeviceId;
-        }
-        double totalX = remainderX + (Float.isNaN(dx) || Float.isInfinite(dx) ? 0 : dx);
-        double totalY = remainderY + (Float.isNaN(dy) || Float.isInfinite(dy) ? 0 : dy);
-        // Keep only the fractional part, never queue oversized movement into later events.
-        totalX = Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, totalX));
-        totalY = Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, totalY));
-        x = (short) totalX;
-        y = (short) totalY;
-        remainderX = totalX - x;
-        remainderY = totalY - y;
+        int packed = PiuLinkRustBridge.nativeRelativeMouseUpdate(sourceDeviceId, dx, dy);
+        x = (short) (packed >>> 16);
+        y = (short) (packed & 0xffff);
     }
 
     public short getX() { return x; }
     public short getY() { return y; }
 
     public void reset() {
-        deviceId = Integer.MIN_VALUE;
-        remainderX = remainderY = 0;
+        PiuLinkRustBridge.nativeRelativeMouseReset();
         x = y = 0;
     }
 }

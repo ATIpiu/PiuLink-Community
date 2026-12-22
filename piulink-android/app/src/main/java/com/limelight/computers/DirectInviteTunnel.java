@@ -26,12 +26,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
-import okhttp3.Call;
-import okhttp3.MediaType;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -49,9 +43,11 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.spec.MGF1ParameterSpec;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import javax.crypto.Cipher;
@@ -284,10 +280,6 @@ public final class DirectInviteTunnel {
         return null;
     }
     private static final SecureRandom random = new SecureRandom();
-    private static final OkHttpClient signaling = new OkHttpClient.Builder()
-            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-            .connectTimeout(4, TimeUnit.SECONDS).readTimeout(7, TimeUnit.SECONDS)
-            .callTimeout(9, TimeUnit.SECONDS).build();
 
     private static final class SignalingResult {
         final String serviceBase;
@@ -298,12 +290,36 @@ public final class DirectInviteTunnel {
         }
     }
 
+    private static final class ServerClockAnchor {
+        final long serverUnixSec;
+        final long capturedElapsedMs;
+        ServerClockAnchor(long serverUnixSec, long capturedElapsedMs) {
+            this.serverUnixSec = serverUnixSec;
+            this.capturedElapsedMs = capturedElapsedMs;
+        }
+        long currentUnixSec() {
+            long elapsedSec = Math.max(0L, (SystemClock.elapsedRealtime() - capturedElapsedMs) / 1000L);
+            return serverUnixSec + elapsedSec;
+        }
+    }
+
+    private static final class OfferClockSkew extends IOException {
+        OfferClockSkew() { super("P2P open HTTP 400 (clock skew)"); }
+    }
+
+    private static final AtomicReference<ServerClockAnchor> lastServerClock = new AtomicReference<>();
+
+    private static long anchoredOfferTimeSec() {
+        ServerClockAnchor anchor = lastServerClock.get();
+        return anchor != null ? anchor.currentUnixSec() : (System.currentTimeMillis() / 1000L);
+    }
+
     private static SignalingResult postConcurrent(Context ctx, String route, HostInvite invite, JSONObject body)
             throws IOException, JSONException, InterruptedException {
         List<String> servers = invite.candidateServers(HostInvite.getConfiguredServers(ctx));
         if (servers.size() == 1) {
             String server = servers.get(0);
-            return new SignalingResult(server, postSingleServer(server, route, invite, body, null));
+            return new SignalingResult(server, postSingleServer(server, route, invite, body));
         }
         ExecutorService pool = Executors.newFixedThreadPool(servers.size(), runnable -> {
             Thread thread = new Thread(runnable, "PiuLink-P2pRace-" + route);
@@ -311,11 +327,10 @@ public final class DirectInviteTunnel {
             return thread;
         });
         ExecutorCompletionService<SignalingResult> ecs = new ExecutorCompletionService<>(pool);
-        Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
         List<Future<SignalingResult>> futures = new ArrayList<>(servers.size());
         for (String server : servers) {
             futures.add(ecs.submit(() -> {
-                JSONObject reply = postSingleServer(server, route, invite, body, activeCalls);
+                JSONObject reply = postSingleServer(server, route, invite, body);
                 return new SignalingResult(server, reply);
             }));
         }
@@ -358,9 +373,6 @@ public final class DirectInviteTunnel {
             if (firstFailure instanceof InterruptedException) throw (InterruptedException) firstFailure;
             throw new IOException("P2P " + route + " unavailable across all rendezvous servers", firstFailure);
         } finally {
-            for (Call call : activeCalls) {
-                call.cancel();
-            }
             for (Future<SignalingResult> future : futures) {
                 future.cancel(true);
             }
@@ -374,7 +386,7 @@ public final class DirectInviteTunnel {
         List<String> servers = invite.candidateServers(HostInvite.getConfiguredServers(ctx));
         if (servers.size() == 1) {
             String server = servers.get(0);
-            return new SignalingResult(server, postSingleServer(server, "open", invite, offer, null));
+            return new SignalingResult(server, postSingleServer(server, "open", invite, offer));
         }
         String winner = preferredServer;
         if (winner == null || !servers.contains(winner)) {
@@ -400,9 +412,11 @@ public final class DirectInviteTunnel {
         for (String server : ordered) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             try {
-                JSONObject reply = postSingleServer(server, "open", invite, offer, null);
+                JSONObject reply = postSingleServer(server, "open", invite, offer);
                 LimeLog.info("PiuLink P2P v2/open succeeded on " + server);
                 return new SignalingResult(server, reply);
+            } catch (OfferClockSkew skew) {
+                throw skew;
             } catch (PublicDirectDisabled disabled) {
                 if (firstFailure == null) firstFailure = disabled;
                 disabledFailure = disabled;
@@ -432,13 +446,24 @@ public final class DirectInviteTunnel {
         throw new IOException("P2P open unavailable across all rendezvous servers", firstFailure);
     }
 
-    private static JSONObject postSingleServer(String serverBase, String route, HostInvite invite, JSONObject body,
-                                               Set<Call> activeCalls) throws IOException, JSONException, InterruptedException {
+    private static final class SignalingReq {
+        final String url;
+        final String auth;
+        final String body;
+        SignalingReq(String url, String auth, String body) {
+            this.url = url;
+            this.auth = auth;
+            this.body = body;
+        }
+    }
+
+    private static JSONObject postSingleServer(String serverBase, String route, HostInvite invite, JSONObject body)
+            throws IOException, JSONException, InterruptedException {
         for (int attempt = 1; ; attempt++) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            Request request = signalingRequest(serverBase, route, invite, body);
+            SignalingReq request = signalingRequest(serverBase, route, invite, body);
             try {
-                JSONObject reply = postOnce(route, request, signaling, activeCalls);
+                JSONObject reply = postOnce(route, request, 7000);
                 if ("open".equals(route) && reply.optString("ticket").isEmpty()) {
                     throw new IOException("P2P open reply missing ticket");
                 }
@@ -452,6 +477,8 @@ public final class DirectInviteTunnel {
                 if (attempt == 3 || invite.hostKey == null) throw offline;
                 invite.resolveFromServer(serverBase, NvHTTP.DEFAULT_HTTP_PORT);
                 Thread.sleep(750L * attempt);
+            } catch (OfferClockSkew skew) {
+                throw skew;
             } catch (IOException failure) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
                 if (!HostInvite.isTransient(failure)) throw failure;
@@ -462,35 +489,77 @@ public final class DirectInviteTunnel {
         }
     }
 
-    private static Request signalingRequest(String serviceBase, String route, HostInvite invite, JSONObject body) {
-        byte[] data = body == null ? new byte[0] : body.toString().getBytes(StandardCharsets.UTF_8);
-        return new Request.Builder().url(serviceBase + "v2/" + route)
-                .header("Authorization", "Bearer " + invite.room)
-                .post(RequestBody.create(data, MediaType.get("application/json"))).build();
+    private static SignalingReq signalingRequest(String serviceBase, String route, HostInvite invite, JSONObject body) {
+        return new SignalingReq(
+                serviceBase + "v2/" + route,
+                "Bearer " + invite.room,
+                body == null ? "" : body.toString());
     }
 
-    private static JSONObject postOnce(String route, Request request, OkHttpClient client, Set<Call> activeCalls) throws IOException, JSONException {
-        Call call = client.newCall(request);
-        if (activeCalls != null) activeCalls.add(call);
-        try (Response result = call.execute()) {
-            int status = result.code();
+    private static ServerClockAnchor recordServerDateHeader(String rawDate) {
+        if (rawDate == null || rawDate.trim().isEmpty()) return null;
+        try {
+            java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
+                    "EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US);
+            Date serverDate = fmt.parse(rawDate.trim());
+            if (serverDate == null) return null;
+            long unixSec = serverDate.getTime() / 1000L;
+            if (unixSec <= 0L) return null;
+            ServerClockAnchor anchor = new ServerClockAnchor(unixSec, SystemClock.elapsedRealtime());
+            lastServerClock.set(anchor);
+            return anchor;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static JSONObject postOnce(String route, SignalingReq request, int timeoutMs) throws IOException, JSONException {
+        try {
+            JSONObject rpc = new JSONObject();
+            rpc.put("url", request.url);
+            rpc.put("method", "POST");
+            rpc.put("contentType", "application/json");
+            if (request.auth != null && !request.auth.isEmpty()) {
+                rpc.put("authorization", request.auth);
+            }
+            rpc.put("body", request.body);
+            rpc.put("timeoutMs", timeoutMs);
+            rpc.put("followRedirects", false);
+            String raw = com.limelight.piulink.PiuLinkRustBridge.invoke("publicHttpsRequest", rpc.toString());
+            JSONObject resp = new JSONObject(raw);
+            if (!resp.optBoolean("ok", false)) {
+                throw new IOException(resp.optString("error", "P2P Rust signaling failed"));
+            }
+            JSONObject data = resp.optJSONObject("data");
+            ServerClockAnchor anchor = recordServerDateHeader(data != null ? data.optString("dateHeader", "") : "");
+            int status = data != null ? data.optInt("status", 0) : 0;
+            String bodyStr = data != null ? data.optString("body", "") : "";
             if (status == 404) throw new FileNotFoundException("P2P host offline");
             if (status == 403 && "open".equals(route)) throw new PublicDirectDisabled();
+            if (status == 400 && "open".equals(route)) {
+                String detail = bodyStr.trim();
+                if (detail.length() > 512) detail = detail.substring(0, 512);
+                String lowerDetail = detail.toLowerCase(java.util.Locale.ROOT);
+                boolean bodyIndicatesSkew = lowerDetail.contains("clock")
+                        || lowerDetail.contains("skew")
+                        || lowerDetail.contains("timestamp")
+                        || lowerDetail.contains("time")
+                        || lowerDetail.contains("expired");
+                boolean localClockDrifted = detail.isEmpty() && anchor != null
+                        && Math.abs((System.currentTimeMillis() / 1000L) - anchor.serverUnixSec) > 30L;
+                if (anchor != null && (bodyIndicatesSkew || localClockDrifted)) {
+                    throw new OfferClockSkew();
+                }
+                throw new IOException(detail.isEmpty()
+                        ? "P2P " + route + " HTTP 400"
+                        : "P2P " + route + " HTTP 400: " + detail);
+            }
             if (status >= 502 && status <= 504) throw new HostInvite.ServiceUnavailable(status);
             if (status != 200) throw new IOException("P2P " + route + " HTTP " + status);
-            if (result.body() == null) throw new IOException("P2P " + route + " returned an empty reply");
-            try (InputStream in = result.body().byteStream()) {
-                ByteArrayOutputStream response = new ByteArrayOutputStream();
-                byte[] chunk = new byte[1024];
-                int count;
-                while ((count = in.read(chunk)) != -1) {
-                    if (response.size() + count > 8192) throw new IOException("P2P reply too large");
-                    response.write(chunk, 0, count);
-                }
-                return new JSONObject(response.toString("UTF-8"));
-            }
-        } finally {
-            if (activeCalls != null) activeCalls.remove(call);
+            if (bodyStr.isEmpty()) throw new IOException("P2P " + route + " returned an empty reply");
+            return new JSONObject(bodyStr);
+        } catch (IOException | JSONException ex) {
+            throw ex;
         }
     }
 
@@ -572,7 +641,7 @@ public final class DirectInviteTunnel {
             Network network = NetHelper.allowedInviteNetwork(ctx);
             LinkProperties link = cm == null || network == null ? null : cm.getLinkProperties(network);
             if (progress != null) progress.accept(com.limelight.R.string.connection_register_punch);
-            String config = openConfiguration(ctx, invite, cert, key, listener, preferredServer);
+            String config = openConfiguration(ctx, invite, cert, key, listener, preferredServer, link);
             if (progress != null) progress.accept(com.limelight.R.string.connection_probe_punch);
             Route route = preferPhysical && NetHelper.isActiveNetworkVpn(ctx) ? Route.NO_NETWORK : Route.SYSTEM;
             Session session;
@@ -591,7 +660,8 @@ public final class DirectInviteTunnel {
                     }
                     LimeLog.info("PiuLink direct bearer unavailable (" + unavailable.getMessage() + "); retrying the system route");
                     network = null;
-                    session = startTransport(ctx, openConfiguration(ctx, invite, cert, key, listener, null), invite, cert, publicDirect);
+                    LinkProperties defaultLink = cm == null || defaultNetwork == null ? null : cm.getLinkProperties(defaultNetwork);
+                    session = startTransport(ctx, openConfiguration(ctx, invite, cert, key, listener, null, defaultLink), invite, cert, publicDirect);
                     route = NetHelper.isActiveNetworkVpn(ctx) ? Route.DIRECT_FAILED : Route.SYSTEM;
                 }
             } else {
@@ -632,10 +702,9 @@ public final class DirectInviteTunnel {
 
     private static String confirmPublicDirectStatus(Context ctx, HostInvite invite, X509Certificate cert, String current) {
         if (invite.hostKey == null) return current;
-        OkHttpClient diagnostic = signaling.newBuilder().callTimeout(2, TimeUnit.SECONDS).build();
         for (String serverBase : invite.candidateServers(HostInvite.getConfiguredServers(ctx))) {
             try {
-                JSONObject reply = postOnce("identity", signalingRequest(serverBase, "identity", invite, null), diagnostic, null);
+                JSONObject reply = postOnce("identity", signalingRequest(serverBase, "identity", invite, null), 2000);
                 if (MessageDigest.isEqual(cert.getEncoded(), Base64.decode(reply.getString("cert"), Base64.DEFAULT))) {
                     return reply.optString("publicDirect");
                 }
@@ -660,32 +729,63 @@ public final class DirectInviteTunnel {
         }
     }
 
+    private static String extractDefaultGatewayV4(LinkProperties link) {
+        if (link == null) return null;
+        try {
+            for (android.net.RouteInfo route : link.getRoutes()) {
+                if (route == null || !route.isDefaultRoute()) continue;
+                java.net.InetAddress gw = route.getGateway();
+                if (gw instanceof java.net.Inet4Address && !gw.isAnyLocalAddress() && !gw.isLoopbackAddress()) {
+                    return gw.getHostAddress();
+                }
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+        return null;
+    }
+
     private static String openConfiguration(Context ctx, HostInvite invite, X509Certificate cert, byte[] key,
-                                            String listener, String preferredServer) throws Exception {
+                                            String listener, String preferredServer, LinkProperties link) throws Exception {
         random.nextBytes(key);
         Cipher cipher = Cipher.getInstance("RSA/ECB/OAEPPadding");
         cipher.init(Cipher.ENCRYPT_MODE, cert.getPublicKey(),
                 new OAEPParameterSpec("SHA-256","MGF1",MGF1ParameterSpec.SHA256,PSource.PSpecified.DEFAULT));
         String wrapped = encode(cipher.doFinal(key));
-        String id = UUID.randomUUID().toString().replace("-", "");
-        long time = System.currentTimeMillis() / 1000;
         LimelightCryptoProvider local = PlatformBinding.getCryptoProvider(ctx);
-        Signature signature = Signature.getInstance("SHA256withRSA");
-        signature.initSign(local.getClientPrivateKey());
-        signature.update(("piulink-punch-v2\n" + invite.room + "\n" + id + "\n" + time + "\n" + wrapped)
-                .getBytes(StandardCharsets.US_ASCII));
-        JSONObject offer = new JSONObject().put("id", id).put("time", time)
-                .put("cert", encode(local.getClientCertificate().getEncoded()))
-                .put("wrapped", wrapped).put("signature", encode(signature.sign()));
-        SignalingResult openReply = postOpenSequential(ctx, invite, offer, preferredServer);
+        String id = null;
+        SignalingResult openReply = null;
+        for (int clockAttempt = 0; clockAttempt < 2; clockAttempt++) {
+            id = UUID.randomUUID().toString().replace("-", "");
+            long time = anchoredOfferTimeSec();
+            Signature signature = Signature.getInstance("SHA256withRSA");
+            signature.initSign(local.getClientPrivateKey());
+            signature.update(("piulink-punch-v2\n" + invite.room + "\n" + id + "\n" + time + "\n" + wrapped)
+                    .getBytes(StandardCharsets.US_ASCII));
+            JSONObject offer = new JSONObject().put("id", id).put("time", time)
+                    .put("cert", encode(local.getClientCertificate().getEncoded()))
+                    .put("wrapped", wrapped).put("signature", encode(signature.sign()));
+            try {
+                openReply = postOpenSequential(ctx, invite, offer, preferredServer);
+                break;
+            } catch (OfferClockSkew skew) {
+                if (clockAttempt > 0) throw new IOException("P2P open HTTP 400", skew);
+                LimeLog.info("PiuLink P2P open rejected with HTTP 400; retrying once with server Date clock anchor");
+            }
+        }
         String ticket = openReply.body.getString("ticket");
         JSONObject lease = new JSONObject().put("serviceBase", openReply.serviceBase).put("leaseId", id).put("ticket", ticket)
                 .put("transportKey", Base64.encodeToString(key, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP))
                 .put("sourceClientId", "source").put("hostClientId", "host");
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-        return new JSONObject().put("role", "source").put("clientId", "source")
+        JSONObject cfg = new JSONObject().put("role", "source").put("clientId", "source")
                 .put("reverseFileTransfer", true)
-                .put("listenHost", listener).put("lease", lease).toString();
+                .put("listenHost", listener).put("lease", lease);
+        String gatewayV4 = extractDefaultGatewayV4(link);
+        if (gatewayV4 != null) {
+            cfg.put("defaultGatewayV4", gatewayV4);
+        }
+        return cfg.toString();
     }
 
     static void retainVerified(Context context, String hostId, AddressTuple address, String clientId) {

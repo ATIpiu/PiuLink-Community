@@ -17,10 +17,15 @@ use piulink_host_core::file_transfer::{
 };
 use piulink_host_core::invite_bridge::PreloginInviteBridge;
 use piulink_host_core::local_access::{
-    HostRuntimeState, LocalAccessClient, LocalAccessServer, WireRequest, DEFAULT_PIPE_NAME,
+    autostart_command_line, clear_legacy_windows_autostart, query_windows_autostart_raw,
+    set_windows_autostart, HostRuntimeState, LocalAccessClient, LocalAccessServer, WireRequest,
+    AUTOSTART_VALUE_NAME, DEFAULT_PIPE_NAME,
 };
 use piulink_host_core::recovery::DisplayRecoveryJournal;
-use piulink_host_core::service_control::{guardian_check, start_service, stop_service, RUST_STREAM_SERVICE_NAME};
+use piulink_host_core::service_control::{
+    ensure_failure_recovery, guardian_check, set_service_start_type, start_service, stop_service,
+    RUST_STREAM_SERVICE_NAME,
+};
 use piulink_host_core::shared_text;
 use piulink_host_core::ssh::{default_authorized_keys_path, default_sshd_config_path, SshManager};
 use piulink_host_core::tls_identity::HostTlsIdentity;
@@ -39,6 +44,7 @@ struct HostArgs {
     companion_port: Option<u16>,
     loopback: bool,
     silent: bool,
+    prelogin_bridge: bool,
     exit: bool,
     status: bool,
     repair_desktop: bool,
@@ -57,7 +63,11 @@ fn parse_args(args: &[String]) -> Result<HostArgs> {
         match args[i].as_str() {
             "-h" | "--help" => parsed.help = true,
             "--loopback" => parsed.loopback = true,
-            "--silent" => parsed.silent = true,
+            "--silent" | "--sign-in" => parsed.silent = true,
+            "--prelogin-bridge" => {
+                parsed.prelogin_bridge = true;
+                parsed.silent = true;
+            }
             "--exit" => parsed.exit = true,
             "--status" => parsed.status = true,
             "--repair-desktop" => parsed.repair_desktop = true,
@@ -145,6 +155,19 @@ fn print_help() {
     );
 }
 
+const EXIT_ALREADY_RUNNING: u8 = 2;
+
+#[derive(Debug)]
+struct AlreadyRunningError(String);
+
+impl std::fmt::Display for AlreadyRunningError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AlreadyRunningError {}
+
 #[cfg(windows)]
 struct SingleInstanceGuard {
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -164,11 +187,15 @@ impl SingleInstanceGuard {
         let wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
         let handle = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
         if handle.is_null() {
-            bail!("Failed to create single-instance mutex.");
+            bail!("Failed to create single-instance mutex '{mutex_name}'.");
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe { CloseHandle(handle) };
-            bail!("Another PiuLink.Host instance is already running for pipe '{pipe_name}'.");
+            let msg = format!(
+                "Another PiuLink.Host instance is already running for pipe '{pipe_name}' (mutex='{mutex_name}', current_pid={}). If this happened after an upgrade, check for a leftover PiuLink.Host.exe process holding the lock or run 'PiuLink.Host.exe --exit'.",
+                std::process::id()
+            );
+            return Err(anyhow::Error::new(AlreadyRunningError(msg)));
         }
         Ok(Self { handle })
     }
@@ -262,6 +289,9 @@ fn run() -> Result<()> {
         let journal = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"));
         let report = journal.repair_desktop()?;
         println!("{}", report.message);
+        if !report.succeeded {
+            bail!("{}", report.message);
+        }
         return Ok(());
     }
 
@@ -391,6 +421,10 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    if args.prelogin_bridge {
+        return run_prelogin_bridge(&config, &args);
+    }
+
     #[cfg(windows)]
     let _instance_guard = SingleInstanceGuard::acquire(pipe_name)?;
 
@@ -438,6 +472,7 @@ fn run() -> Result<()> {
         terminal::RemoteTerminalManager::new(terminal_history_dir, real_host_mode);
 
     let mut companion_ctx = CompanionContext::new(host_fingerprint.clone())
+        .with_identity_dir(config.root_dir.clone())
         .with_authority(shared_authority.clone())
         .with_approval_wait_timeout(std::time::Duration::from_secs(120))
         .with_paired_state_path(config.root_dir.join("state.json"))
@@ -452,16 +487,43 @@ fn run() -> Result<()> {
     if let Some(id) = &tls_identity {
         companion_ctx = companion_ctx.with_tls_identity(id);
     }
-    let companion = DisplayCompanionServer::start_with_context(bind_addr, companion_ctx).ok();
+    let companion_ctx_watch = companion_ctx.clone();
+    let companion_ctx_exit = companion_ctx.clone();
+    let companion = {
+        let mut bound = None;
+        for attempt in 0..6 {
+            match DisplayCompanionServer::start_with_context(bind_addr, companion_ctx.clone()) {
+                Ok(server) => {
+                    bound = Some(server);
+                    break;
+                }
+                Err(err) if attempt < 5 => {
+                    eprintln!(
+                        "[piulink-host] companion bind on {bind_addr} failed (attempt {}/6): {err}; retrying...",
+                        attempt + 1
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-host] WARN: companion bind on {bind_addr} failed after 6 attempts: {err}; companion server disabled"
+                    );
+                }
+            }
+        }
+        bound
+    };
 
     let invite_bridge = PreloginInviteBridge::new(config.root_dir.join("prelogin-invite.json"));
     {
         let auth = shared_authority.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = invite_bridge.publish(
+        if let Err(err) = invite_bridge.publish(
             &auth.host_id().to_string(),
             &host_fingerprint,
             auth.invite_link(),
-        );
+        ) {
+            eprintln!("Failed to publish prelogin invite bridge: {err}");
+        }
     }
 
     let ft_port = if args.pipe_name.is_some() {
@@ -469,15 +531,26 @@ fn run() -> Result<()> {
     } else {
         FILE_TRANSFER_PORT
     };
-    let ft_server = tls_identity.as_ref().and_then(|id| {
-        FileTransferTlsServer::start(
-            (bind_ip, ft_port).into(),
-            ft_mgr,
-            shared_authority.clone(),
-            id,
-        )
-        .ok()
-    });
+    let ft_server = match tls_identity.as_ref() {
+        Some(id) => {
+            let ft_addr: std::net::SocketAddr = (bind_ip, ft_port).into();
+            match FileTransferTlsServer::start(ft_addr, ft_mgr, shared_authority.clone(), id) {
+                Ok(server) => Some(server),
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-host] WARN: file transfer TLS server bind on {ft_addr} failed: {err}; file transfer disabled"
+                    );
+                    None
+                }
+            }
+        }
+        None => {
+            eprintln!(
+                "[piulink-host] WARN: TLS identity unavailable; file transfer TLS server disabled"
+            );
+            None
+        }
+    };
 
     let direct_invite_runner = if real_host_mode {
         let direct_exe = std::env::current_exe()
@@ -510,6 +583,27 @@ fn run() -> Result<()> {
     // Enable real shell launches and HKCU\...\Run startup registration only for non-isolated runs.
     runtime.allow_shell_launch = real_host_mode;
     runtime.allow_registry_autostart = real_host_mode;
+    if real_host_mode && runtime.preferences.auto_start {
+        let startup_cmd = autostart_command_line();
+        // Only register or repair the HKCU Run entry when absent or pointing elsewhere,
+        // so we don't silently override an explicit Task Manager StartupApproved disable
+        // on every background launch (explicitly toggling autoStart in UI clears it).
+        let needs_register = match query_windows_autostart_raw(AUTOSTART_VALUE_NAME) {
+            Ok(Some(existing)) => !existing.eq_ignore_ascii_case(&startup_cmd),
+            _ => true,
+        };
+        if needs_register {
+            if let Err(err) = set_windows_autostart(AUTOSTART_VALUE_NAME, true, &startup_cmd) {
+                eprintln!("PiuLink Host: failed to ensure Windows startup entry: {err}");
+            }
+        }
+        clear_legacy_windows_autostart();
+        let _ = set_service_start_type(RUST_STREAM_SERVICE_NAME, true);
+        let _ = ensure_failure_recovery(RUST_STREAM_SERVICE_NAME);
+        if let Err(err) = start_service(RUST_STREAM_SERVICE_NAME) {
+            eprintln!("PiuLink Host: failed to auto-start streaming service: {err}");
+        }
+    }
     let admin_port_for_bg = runtime.config.derived_ports().admin;
     let host_fp_for_bg = shared_authority
         .lock()
@@ -553,8 +647,8 @@ fn run() -> Result<()> {
             while !stop_approve.load(std::sync::atomic::Ordering::Relaxed) {
                 let pending = auth_approve
                     .lock()
-                    .ok()
-                    .and_then(|a| a.pending_approval());
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_approval();
                 if let Some(req) = pending {
                     if last_prompted != Some(req.id) {
                         last_prompted = Some(req.id);
@@ -577,21 +671,20 @@ fn run() -> Result<()> {
                                 }
                                 auth_check
                                     .lock()
-                                    .ok()
-                                    .and_then(|a| a.pending_approval())
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pending_approval()
                                     .map(|p| p.id)
                                     != Some(req_id)
                             },
                         ) {
-                            if let Ok(mut auth) = auth_approve.lock() {
-                                match decision {
-                                    piulink_host_core::companion::ApprovalDecision::Deny => {
-                                        let _ = auth.reject_approval(req_id);
-                                    }
-                                    piulink_host_core::companion::ApprovalDecision::AllowOnce
-                                    | piulink_host_core::companion::ApprovalDecision::Trust => {
-                                        let _ = auth.approve(req_id);
-                                    }
+                            let mut auth = auth_approve.lock().unwrap_or_else(|e| e.into_inner());
+                            match decision {
+                                piulink_host_core::companion::ApprovalDecision::Deny => {
+                                    let _ = auth.reject_approval(req_id);
+                                }
+                                piulink_host_core::companion::ApprovalDecision::AllowOnce
+                                | piulink_host_core::companion::ApprovalDecision::Trust => {
+                                    let _ = auth.approve(req_id);
                                 }
                             }
                         }
@@ -607,11 +700,9 @@ fn run() -> Result<()> {
         let stop_watch = stop.clone();
         let recovery_watch = recovery;
         let state_watch = state.clone();
-        let host_fp_watch = host_fp_for_bg;
+        let host_fp_watch = host_fp_for_bg.clone();
         std::thread::spawn(move || {
-            const ORPHAN_IDLE_POLLS: u32 = 10; // ~15s idle grace for launch-gate pre-stream prepare
-            let mut saw_active = false;
-            let mut idle_pending_polls: u32 = 0;
+            let mut watcher = RecoveryWatcherState::default();
 
             let poll_streams = || {
                 piulink_host_core::stream_admin::get_stream_state_on_port(
@@ -620,58 +711,74 @@ fn run() -> Result<()> {
                 )
             };
 
-            // Recover any orphaned display-recovery.json left over from a prior crash/restart
-            // when no streaming session is currently active.
+            // Do not repair orphaned journals immediately on startup with zero grace polls;
+            // seed runtime state and let the watcher loop enforce ORPHAN_IDLE_POLLS grace.
             if recovery_watch.load_pending().is_some() {
                 if let Ok(st) = poll_streams() {
                     if let Ok(mut rt) = state_watch.lock() {
                         rt.active_stream_count = st.active_streams;
                     }
-                    if st.active_streams == 0 {
-                        let _ = recovery_watch.repair_desktop();
-                    } else {
-                        saw_active = true;
+                    if st.active_streams > 0 {
+                        watcher.saw_active = true;
                     }
                 }
             }
 
             while !stop_watch.load(std::sync::atomic::Ordering::Relaxed) {
-                match poll_streams() {
-                    Ok(st) => {
-                        if let Ok(mut rt) = state_watch.lock() {
-                            rt.active_stream_count = st.active_streams;
-                        }
-                        if st.active_streams > 0 {
-                            saw_active = true;
-                            idle_pending_polls = 0;
-                        } else if saw_active {
-                            saw_active = false;
-                            idle_pending_polls = 0;
-                            std::thread::sleep(std::time::Duration::from_millis(350));
-                            let still_idle = poll_streams()
-                                .map(|s| s.active_streams == 0)
-                                .unwrap_or(true);
-                            if still_idle && recovery_watch.load_pending().is_some() {
-                                let _ = recovery_watch.repair_desktop();
-                            }
-                        } else if recovery_watch.load_pending().is_some() {
-                            idle_pending_polls = idle_pending_polls.saturating_add(1);
-                            if idle_pending_polls >= ORPHAN_IDLE_POLLS {
-                                idle_pending_polls = 0;
-                                let still_idle = poll_streams()
-                                    .map(|s| s.active_streams == 0)
-                                    .unwrap_or(true);
-                                if still_idle && recovery_watch.load_pending().is_some() {
-                                    let _ = recovery_watch.repair_desktop();
+                let poll = poll_streams();
+                if let Ok(ref st) = poll {
+                    if let Ok(mut rt) = state_watch.lock() {
+                        rt.active_stream_count = st.active_streams;
+                    }
+                }
+                let has_pending = recovery_watch.load_pending().is_some();
+                let has_lease = companion_ctx_watch.has_active_lease();
+                if watcher.step(poll.as_ref().ok(), has_lease, has_pending) {
+                    let now = std::time::Instant::now();
+                    if !watcher.in_backoff(now) {
+                        if let Some(_display_guard) =
+                            companion_ctx_watch.try_lock_session_displays()
+                        {
+                            // Final confirmation poll before repairing; defer on any poll error or activity.
+                            // Do NOT block on exclusive_display / virtual_extension_active here because
+                            // an abrupt client disconnect without lease release can leave those flags stale;
+                            // session_displays_lock + has_active_lease + poll_streams() guard active work.
+                            let confirmed_idle = !companion_ctx_watch.has_active_lease()
+                                && matches!(poll_streams(), Ok(s) if !s.is_busy());
+                            if confirmed_idle && recovery_watch.load_pending().is_some() {
+                                match recovery_watch.repair_desktop() {
+                                    Ok(report) if report.succeeded => {
+                                        companion_ctx_watch.clear_stale_display_mode_flags();
+                                        watcher.record_repair_success();
+                                    }
+                                    Ok(report) => {
+                                        let delay = watcher
+                                            .record_repair_failure(std::time::Instant::now());
+                                        recovery_watch.append_diag_line(&format!(
+                                            "REPAIR_FAILED backoff_secs={} message={}",
+                                            delay.as_secs(),
+                                            report.message
+                                        ));
+                                        eprintln!(
+                                            "[piulink-host] watcher display repair failed (retry in {}s): {}",
+                                            delay.as_secs(),
+                                            report.message
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let delay = watcher
+                                            .record_repair_failure(std::time::Instant::now());
+                                        recovery_watch.append_diag_line(&format!(
+                                            "WATCHER_REPAIR_ERROR backoff_secs={} error={err}",
+                                            delay.as_secs()
+                                        ));
+                                        eprintln!(
+                                            "[piulink-host] watcher display repair failed (retry in {}s): {err}",
+                                            delay.as_secs()
+                                        );
+                                    }
                                 }
                             }
-                        } else {
-                            idle_pending_polls = 0;
-                        }
-                    }
-                    Err(_) => {
-                        if let Ok(mut rt) = state_watch.lock() {
-                            rt.active_stream_count = 0;
                         }
                     }
                 }
@@ -698,15 +805,252 @@ fn run() -> Result<()> {
     drop(companion);
     terminal_mgr.shutdown();
     if real_host_mode && recovery_exit.load_pending().is_some() {
-        let idle = piulink_host_core::stream_admin::get_stream_state(None)
-            .map(|s| s.active_streams == 0)
-            .unwrap_or(true);
-        if idle {
-            let _ = recovery_exit.repair_desktop();
+        let confirmed_idle = !companion_ctx_exit.has_active_lease()
+            && matches!(
+                piulink_host_core::stream_admin::get_stream_state_on_port(
+                    admin_port_for_bg,
+                    host_fp_for_bg.as_deref(),
+                ),
+                Ok(s) if !s.is_busy()
+            );
+        if confirmed_idle {
+            if let Err(err) = recovery_exit.repair_desktop() {
+                recovery_exit.append_diag_line(&format!("EXIT_REPAIR_ERROR error={err}"));
+                eprintln!("[piulink-host] exit display repair failed: {err}");
+            }
         }
     }
     Ok(())
 }
+
+const POST_STREAM_GRACE_POLLS: u32 = 3; // >= 4.5s across 1500ms polls after active_streams drops to 0
+const ORPHAN_IDLE_POLLS: u32 = 10; // ~15s idle grace for pre-stream prepare
+const REPAIR_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300];
+
+#[derive(Debug, Default)]
+struct RecoveryWatcherState {
+    saw_active: bool,
+    post_stream_idle_polls: u32,
+    orphan_idle_polls: u32,
+    consecutive_repair_failures: u32,
+    next_repair_after: Option<std::time::Instant>,
+}
+
+impl RecoveryWatcherState {
+    fn in_backoff(&self, now: std::time::Instant) -> bool {
+        self.next_repair_after.is_some_and(|deadline| now < deadline)
+    }
+
+    fn record_repair_success(&mut self) {
+        self.consecutive_repair_failures = 0;
+        self.next_repair_after = None;
+    }
+
+    fn record_repair_failure(&mut self, now: std::time::Instant) -> std::time::Duration {
+        let idx = (self.consecutive_repair_failures as usize).min(REPAIR_BACKOFF_SECS.len() - 1);
+        let delay = std::time::Duration::from_secs(REPAIR_BACKOFF_SECS[idx]);
+        self.consecutive_repair_failures = self.consecutive_repair_failures.saturating_add(1);
+        self.next_repair_after = Some(now + delay);
+        delay
+    }
+
+    /// Advances one 1.5s poll tick and returns `true` when desktop recovery should be attempted.
+    /// Admin poll errors (`state.is_none()`), active/pending stream state (`state.is_busy()`),
+    /// and unexpired companion display leases all defer recovery.
+    fn step(
+        &mut self,
+        state: Option<&piulink_host_core::stream_admin::StreamHostState>,
+        has_active_lease: bool,
+        has_pending_journal: bool,
+    ) -> bool {
+        let Some(st) = state else {
+            // Admin poll error -> unknown state; defer recovery and do not advance idle counters.
+            return false;
+        };
+        if st.active_streams > 0 {
+            self.saw_active = true;
+            self.post_stream_idle_polls = 0;
+            self.orphan_idle_polls = 0;
+            self.consecutive_repair_failures = 0;
+            self.next_repair_after = None;
+            return false;
+        }
+        if st.is_busy() || has_active_lease {
+            self.post_stream_idle_polls = 0;
+            self.orphan_idle_polls = 0;
+            return false;
+        }
+        if self.saw_active {
+            self.post_stream_idle_polls = self.post_stream_idle_polls.saturating_add(1);
+            if self.post_stream_idle_polls >= POST_STREAM_GRACE_POLLS {
+                self.saw_active = false;
+                self.post_stream_idle_polls = 0;
+                self.orphan_idle_polls = 0;
+                return has_pending_journal;
+            }
+            return false;
+        }
+        if has_pending_journal {
+            self.orphan_idle_polls = self.orphan_idle_polls.saturating_add(1);
+            if self.orphan_idle_polls >= ORPHAN_IDLE_POLLS {
+                self.orphan_idle_polls = 0;
+                return true;
+            }
+        } else {
+            self.orphan_idle_polls = 0;
+        }
+        false
+    }
+}
+
+/// Runs headless pre-login companion + direct invite bridge spawned by `piulink-stream-service`
+/// (`--prelogin-bridge`) until `PIULINK_PRELOGIN_HANDOFF_EVENT` is signaled on user sign-in.
+fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
+    let authority_path = config.root_dir.join("device-access.json");
+    let mut authority = DeviceAccessAuthority::open(authority_path)?;
+    let tls_identity = HostTlsIdentity::load_or_create(&config.root_dir).ok();
+    if let Some(id) = &tls_identity {
+        let _ = authority.set_host_fingerprint(&id.spki_fingerprint_sha256_upper);
+    }
+    let host_fingerprint = tls_identity
+        .as_ref()
+        .map(|id| id.spki_fingerprint_sha256_upper.clone())
+        .unwrap_or_else(|| authority.host_fingerprint().to_string());
+    let shared_authority = Arc::new(Mutex::new(authority));
+    let recovery = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"));
+
+    let companion_port = args.companion_port.unwrap_or(COMPANION_PORT);
+    let bind_ip: [u8; 4] = if args.loopback {
+        [127, 0, 0, 1]
+    } else {
+        [0, 0, 0, 0]
+    };
+    let bind_addr: SocketAddr = (bind_ip, companion_port).into();
+    let mut companion_ctx = CompanionContext::new(host_fingerprint)
+        .with_identity_dir(config.root_dir.clone())
+        .with_authority(shared_authority.clone())
+        .with_paired_state_path(config.root_dir.join("state.json"))
+        .with_recovery(recovery)
+        .with_os_clipboard(false);
+    if let Some(id) = &tls_identity {
+        companion_ctx = companion_ctx.with_tls_identity(id);
+    }
+    let (companion, saw_addr_in_use) = {
+        let mut bound = None;
+        let mut addr_in_use = false;
+        for attempt in 0..6 {
+            match DisplayCompanionServer::start_with_context(bind_addr, companion_ctx.clone()) {
+                Ok(server) => {
+                    bound = Some(server);
+                    break;
+                }
+                Err(err) => {
+                    if err.chain().any(|cause| {
+                        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+                            io_err.kind() == std::io::ErrorKind::AddrInUse
+                                || io_err.raw_os_error() == Some(10048)
+                        })
+                    }) {
+                        addr_in_use = true;
+                    }
+                    if attempt < 5 {
+                        eprintln!(
+                            "[piulink-host] companion bind on {bind_addr} failed (attempt {}/6): {err}; retrying...",
+                            attempt + 1
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    } else {
+                        eprintln!(
+                            "[piulink-host] WARN: companion bind on {bind_addr} failed after 6 attempts: {err}; companion server disabled"
+                        );
+                    }
+                }
+            }
+        }
+        (bound, addr_in_use)
+    };
+    let companion = match companion {
+        Some(server) => server,
+        None if saw_addr_in_use => {
+            return Err(anyhow::Error::new(AlreadyRunningError(format!(
+                "prelogin companion listener port {bind_addr} is already in use by another PiuLink.Host instance"
+            ))));
+        }
+        None => {
+            return Err(anyhow::anyhow!(
+                "prelogin companion listener failed to bind {bind_addr}"
+            ));
+        }
+    };
+
+    let direct_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("piulink-direct.exe")))
+        .unwrap_or_else(|| PathBuf::from("piulink-direct.exe"));
+    let direct_invite_runner = DirectInviteRunner::spawn(
+        shared_authority,
+        config.root_dir.clone(),
+        direct_exe,
+    );
+
+    wait_for_prelogin_handoff_event();
+
+    // Release TCP 48011 immediately on handoff so the signed-in user's PiuLink.Host can bind it.
+    drop(companion);
+    drop(direct_invite_runner);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn wait_for_prelogin_handoff_event() {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenEventW, WaitForSingleObject, INFINITE};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+    let Ok(event_name) = std::env::var("PIULINK_PRELOGIN_HANDOFF_EVENT") else {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    };
+    let trimmed = event_name.trim();
+    if trimmed.is_empty() {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    // OpenEventW can fail transiently (event not created yet); retry for a
+    // bounded window before falling back to the wait-forever path below.
+    let mut handle = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    let mut attempts = 0u32;
+    while handle.is_null() && attempts < 60 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        handle = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+        attempts += 1;
+    }
+    if handle.is_null() {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    loop {
+        let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+        if wait == WAIT_OBJECT_0 {
+            break;
+        }
+        if wait == WAIT_FAILED {
+            let err = std::io::Error::last_os_error();
+            eprintln!("[piulink-host] WaitForSingleObject on prelogin handoff event failed: {err}");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            break;
+        }
+    }
+    unsafe { CloseHandle(handle) };
+}
+
+#[cfg(not(windows))]
+fn wait_for_prelogin_handoff_event() {}
 
 #[cfg(windows)]
 fn enable_per_monitor_v2_dpi_awareness() {
@@ -737,7 +1081,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("PiuLink.Host error: {err}");
-            ExitCode::FAILURE
+            if err.downcast_ref::<AlreadyRunningError>().is_some() {
+                ExitCode::from(EXIT_ALREADY_RUNNING)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -765,5 +1113,51 @@ mod tests {
 
         let audio = parse_args(&["--save-setup-audio".into()]).unwrap();
         assert_eq!(audio.audio_action.as_deref(), Some("--save-setup-audio"));
+
+        let prelogin = parse_args(&["--prelogin-bridge".into()]).unwrap();
+        assert!(prelogin.prelogin_bridge);
+        assert!(prelogin.silent);
+
+        let sign_in = parse_args(&["--sign-in".into()]).unwrap();
+        assert!(sign_in.silent);
+        assert!(!sign_in.prelogin_bridge);
+    }
+
+    #[test]
+    fn recovery_watcher_respects_grace_window_leases_pending_gates_and_poll_errors() {
+        use piulink_host_core::stream_admin::StreamHostState;
+
+        let mk = |active: u32, launch_pending: bool, display_prepared: bool| StreamHostState {
+            active_streams: active,
+            current_application_id: 0,
+            launch_pending,
+            display_prepared,
+            busy: active > 0 || launch_pending || display_prepared,
+            live_video_resize: true,
+            live_video_frame_rate: true,
+            per_session_capture_output: true,
+            live_display_inventory: true,
+            displays: Vec::new(),
+        };
+
+        let mut watcher = RecoveryWatcherState::default();
+        // Active stream starts.
+        assert!(!watcher.step(Some(&mk(1, false, false)), false, true));
+        assert!(watcher.saw_active);
+
+        // Stream drops to 0, but admin poll errors must NEVER trigger recovery.
+        assert!(!watcher.step(None, false, true));
+        assert!(!watcher.step(None, false, true));
+
+        // Unexpired companion lease or pending launch gate defers recovery.
+        assert!(!watcher.step(Some(&mk(0, true, false)), false, true));
+        assert!(!watcher.step(Some(&mk(0, false, true)), false, true));
+        assert!(!watcher.step(Some(&mk(0, false, false)), true, true));
+
+        // Confirmed idle requires POST_STREAM_GRACE_POLLS consecutive polls (>= 4.5s).
+        for _ in 0..(POST_STREAM_GRACE_POLLS - 1) {
+            assert!(!watcher.step(Some(&mk(0, false, false)), false, true));
+        }
+        assert!(watcher.step(Some(&mk(0, false, false)), false, true));
     }
 }

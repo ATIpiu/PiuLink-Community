@@ -16,20 +16,215 @@ use std::{
     time::{Duration, Instant},
 };
 
+const SECURE_SWITCH_MAX_ATTEMPTS: u32 = 4;
+const SECURE_SWITCH_DEADLINE: Duration = Duration::from_secs(12);
+const AUDIO_RESTART_MAX_ATTEMPTS: u32 = 5;
+const AUDIO_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct AudioRecovery {
+    attempts: u32,
+    next_retry_at: Option<Instant>,
+    exhausted: bool,
+}
+
+impl AudioRecovery {
+    fn backoff(attempts: u32) -> Duration {
+        match attempts {
+            0 => Duration::from_millis(250),
+            1 => Duration::from_millis(500),
+            2 => Duration::from_secs(1),
+            3 => Duration::from_secs(2),
+            _ => Duration::from_secs(4),
+        }
+    }
+
+    fn should_start(&self, now: Instant) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        self.next_retry_at
+            .is_none_or(|retry_at| now >= retry_at)
+    }
+
+    fn mark_attempt_started(&mut self) {
+        self.next_retry_at = None;
+    }
+
+    fn record_failure(&mut self, now: Instant, uptime: Duration, error: &anyhow::Error) {
+        if uptime >= AUDIO_HEALTHY_RESET_AFTER {
+            self.attempts = 0;
+        }
+        if self.attempts >= AUDIO_RESTART_MAX_ATTEMPTS {
+            self.exhausted = true;
+            self.next_retry_at = None;
+            eprintln!(
+                "Audio: worker stopped: {error}; restart limit ({AUDIO_RESTART_MAX_ATTEMPTS}) reached, disabling audio for this session"
+            );
+            return;
+        }
+        let delay = Self::backoff(self.attempts);
+        self.attempts = self.attempts.saturating_add(1);
+        self.next_retry_at = Some(now + delay);
+        eprintln!(
+            "Audio: worker stopped: {error}; scheduling restart {}/{AUDIO_RESTART_MAX_ATTEMPTS} in {}ms",
+            self.attempts,
+            delay.as_millis()
+        );
+    }
+}
+
+fn can_capture_secure_desktop() -> bool {
+    crate::secure_capture_client::configured()
+        || std::env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_some()
+}
+
+#[derive(Default)]
+struct SecureDesktopSwitch {
+    target_secure: Option<bool>,
+    deadline: Option<Instant>,
+    attempts: u32,
+    last_attempt: Option<Instant>,
+    exhausted: bool,
+}
+
+impl SecureDesktopSwitch {
+    fn backoff(attempts: u32) -> Duration {
+        match attempts {
+            0 => Duration::ZERO,
+            1 => Duration::from_secs(1),
+            2 => Duration::from_secs(2),
+            _ => Duration::from_secs(4),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.target_secure = None;
+        self.deadline = None;
+        self.attempts = 0;
+        self.last_attempt = None;
+        self.exhausted = false;
+    }
+
+    fn mark_exhausted(&mut self) {
+        self.exhausted = true;
+    }
+
+    fn next_attempt(
+        &mut self,
+        now: Instant,
+        now_secure: bool,
+        broker_available: bool,
+    ) -> Option<Instant> {
+        if self.target_secure != Some(now_secure) {
+            self.target_secure = Some(now_secure);
+            self.deadline = Some(now + SECURE_SWITCH_DEADLINE);
+            self.attempts = 0;
+            self.last_attempt = None;
+            self.exhausted = false;
+        }
+        if now_secure && !broker_available {
+            self.exhausted = true;
+            return None;
+        }
+        if self.exhausted {
+            return None;
+        }
+        let deadline = self.deadline.unwrap_or(now);
+        if now >= deadline || self.attempts >= SECURE_SWITCH_MAX_ATTEMPTS {
+            self.exhausted = true;
+            return None;
+        }
+        let delay = Self::backoff(self.attempts);
+        if self
+            .last_attempt
+            .is_some_and(|prev| now.saturating_duration_since(prev) < delay)
+        {
+            return None;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_attempt = Some(now);
+        Some(deadline)
+    }
+}
+
 #[derive(Default)]
 struct CaptureRecovery {
     worker: Option<thread::JoinHandle<()>>,
     last_attempt: Option<Instant>,
+    attempts: u32,
+}
+
+struct PrewarmCapture<T> {
+    generation: u64,
+    rx: mpsc::Receiver<T>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> PrewarmCapture<T> {
+    fn spawn(generation: u64, job: impl FnOnce() -> T + Send + 'static) -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("piulink-capture-prewarm".into())
+            .spawn(move || {
+                let _ = tx.send(job());
+            })
+            .ok()?;
+        Some(Self {
+            generation,
+            rx,
+            worker: Some(worker),
+        })
+    }
+
+    fn try_take_finished(&mut self) -> std::result::Result<T, mpsc::TryRecvError> {
+        let outcome = self.rx.try_recv()?;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        Ok(outcome)
+    }
+}
+
+impl<T> Drop for PrewarmCapture<T> {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        while let Ok(outcome) = self.rx.try_recv() {
+            drop(outcome);
+        }
+    }
 }
 
 impl CaptureRecovery {
+    fn backoff(&self) -> Duration {
+        match self.attempts {
+            0 | 1 => Duration::from_millis(300),
+            2 => Duration::from_millis(600),
+            3 => Duration::from_millis(1200),
+            4 => Duration::from_millis(2400),
+            _ => Duration::from_secs(5),
+        }
+    }
+
+    fn ready_at(&self, now: Instant) -> bool {
+        self.worker.as_ref().is_none_or(|job| job.is_finished())
+            && self
+                .last_attempt
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.backoff())
+    }
+
+    fn reset(&mut self) {
+        self.attempts = 0;
+    }
+
     fn schedule(&mut self, live: &Arc<LiveCapture>, deadline: Instant, display_changed: bool) -> Result<()> {
         let now = Instant::now();
         ensure!(now < deadline, "desktop capture did not recover");
-        if self.worker.as_ref().is_none_or(|job| job.is_finished())
-            && self.last_attempt.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(300))
-        {
+        if self.ready_at(now) {
             self.last_attempt = Some(now);
+            self.attempts = self.attempts.saturating_add(1);
             let live = live.clone();
             let attempt_deadline = deadline.min(
                 now + Duration::from_secs(if display_changed || secure_desktop_active() {
@@ -77,14 +272,19 @@ pub fn stream(
     let video_socket = video.socket();
     let mut capture = None;
     let mut capture_generation = 0;
+    let mut topology_recovery_deadline: Option<(u64, Instant)> = None;
     let mut first_sent = false;
     let mut stall_idr_requested = false;
+    let mut stall_restart_requested = false;
     let mut audio_socket = Some(audio);
-    let mut sound = None;
+    let mut audio_addr: Option<std::net::SocketAddr> = None;
+    let mut audio_recovery = AudioRecovery::default();
+    let mut sound: Option<crate::audio::RecoverableWorker> = None;
     let mut connected = false;
     let mut input = crate::input::SessionInput::new(input_settings);
     let mut display_switch: Option<thread::JoinHandle<()>> = None;
     let mut capture_recovery = CaptureRecovery::default();
+    let mut secure_switch = SecureDesktopSwitch::default();
     let mut refresh = Refresh::default();
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
@@ -120,36 +320,31 @@ pub fn stream(
         video_socket.try_clone().context("cloning video socket")?,
     )?;
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
-    let spawn_prewarm = |gen: u64, prewarm_mode: Mode| {
-        let (tx, rx) = mpsc::sync_channel(1);
+    let mut prewarm_deadline = Instant::now() + Duration::from_secs(9);
+    let spawn_prewarm = |gen: u64, prewarm_mode: Mode, deadline: Instant| {
         let prewarm_output = output.map(str::to_owned);
         let prewarm_method = capture_method.map(str::to_owned);
         let prewarm_adapter = capture_adapter.map(str::to_owned);
         let prewarm_feeds = feeds.cloned();
-        thread::Builder::new()
-            .name("piulink-capture-prewarm".into())
-            .spawn(move || {
-                let result = Capture::start_with_notice(
-                    prewarm_mode,
-                    prewarm_output.as_deref(),
-                    prewarm_method.as_deref(),
-                    prewarm_adapter.as_deref(),
-                    None,
-                    true,
-                    prewarm_feeds.as_ref(),
-                    |_| Ok(()),
-                );
-                let _ = tx.send(result);
-            })
-            .ok()
-            .map(|_| (gen, rx))
+        PrewarmCapture::spawn(gen, move || {
+            Capture::start_with_notice(
+                prewarm_mode,
+                prewarm_output.as_deref(),
+                prewarm_method.as_deref(),
+                prewarm_adapter.as_deref(),
+                Some(deadline),
+                true,
+                prewarm_feeds.as_ref(),
+                |_| Ok(()),
+            )
+        })
     };
-    let mut prewarm: Option<(u64, mpsc::Receiver<Result<(Capture, crate::input::PointerTarget)>>)> =
+    let mut prewarm: Option<PrewarmCapture<Result<(Capture, crate::input::PointerTarget)>>> =
         match feeds {
             Some(f) => f.try_display_generation()?.map(|g| *g),
             None => Some(0),
         }
-        .and_then(|gen| spawn_prewarm(gen, mode));
+        .and_then(|gen| spawn_prewarm(gen, mode, prewarm_deadline));
     let mut cursor = cursor::Session::begin();
     while !stop.load(Ordering::Acquire) && !last.expired() {
         while !stop.load(Ordering::Acquire) {
@@ -262,37 +457,65 @@ pub fn stream(
             let display_generation = generation_guard.as_deref().copied().unwrap_or_default();
             if capture.is_none() {
                 let mut ready_capture = None;
-                if let Some((gen, rx)) = prewarm.take() {
-                    if gen == display_generation {
-                        match rx.try_recv() {
-                            Ok(result) => {
-                                let (started, target) = result?;
+                if let Some(mut active_prewarm) = prewarm.take() {
+                    if active_prewarm.generation == display_generation {
+                        match active_prewarm.try_take_finished() {
+                            Ok(Ok((started, target))) => {
                                 if mode.control_v13 {
                                     rates.hdr(started.hdr, &control, key)?;
                                     control.flush();
                                 }
                                 ready_capture = Some((started, target));
                             }
+                            Ok(Err(err)) => {
+                                eprintln!(
+                                    "Capture prewarm failed ({err:#}); retrying live capture once"
+                                );
+                            }
                             Err(mpsc::TryRecvError::Empty) => {
-                                prewarm = Some((gen, rx));
+                                prewarm = Some(active_prewarm);
                                 drop(generation_guard);
                                 loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                                 continue;
                             }
                             Err(mpsc::TryRecvError::Disconnected) => {}
                         }
-                    } else if let Some(respawned) = spawn_prewarm(display_generation, mode) {
+                    } else {
+                        match active_prewarm.try_take_finished() {
+                            Ok(stale) => {
+                                drop(stale);
+                                drop(active_prewarm);
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                // Drain the in-flight stale prewarm before spawning a replacement
+                                // so two prewarm threads never open DXGI/NVENC concurrently.
+                                prewarm = Some(active_prewarm);
+                                drop(generation_guard);
+                                loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                                continue;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                drop(active_prewarm);
+                            }
+                        }
+                        prewarm_deadline = Instant::now() + Duration::from_secs(9);
+                        if let Some(respawned) = spawn_prewarm(display_generation, mode, prewarm_deadline) {
+                            prewarm = Some(respawned);
+                            drop(generation_guard);
+                            loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                            continue;
+                        }
+                    }
+                } else {
+                    prewarm_deadline = Instant::now() + Duration::from_secs(9);
+                    if let Some(respawned) = spawn_prewarm(display_generation, mode, prewarm_deadline) {
                         prewarm = Some(respawned);
                         drop(generation_guard);
                         loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                         continue;
                     }
-                } else if let Some(respawned) = spawn_prewarm(display_generation, mode) {
-                    prewarm = Some(respawned);
-                    drop(generation_guard);
-                    loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
-                    continue;
                 }
+                let live_deadline = prewarm_deadline.max(Instant::now() + Duration::from_secs(2));
                 let (started, target) = match ready_capture {
                     Some(pair) => pair,
                     None => Capture::start_with_notice(
@@ -300,7 +523,7 @@ pub fn stream(
                         output,
                         capture_method,
                         capture_adapter,
-                        None,
+                        Some(live_deadline),
                         true,
                         feeds,
                         |hdr| {
@@ -313,28 +536,66 @@ pub fn stream(
                 input.select_target(target)?;
                 capture = Some(started);
                 capture_generation = display_generation;
-                if let Some(route) = audio_route.take() {
-                    sound = crate::audio::Worker::start(
-                        audio_socket.take().context("missing audio socket")?,
-                        key,
-                        key_id,
-                        mode.audio_ms,
-                        mode.audio_bps,
-                        mode.audio_layout,
-                        route,
-                        mode.audio_qos,
-                        crate::session_timeout::Deadline::at(session_started, ping_timeout),
-                    )
-                    .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
-                    .ok();
-                } else {
+                if audio_route.is_none() {
                     eprintln!("Audio: disabled by stream_audio");
+                    audio_socket = None;
                 }
                 received_frame = Instant::now();
             }
-            if let Some(Err(error)) = sound.as_mut().map(crate::audio::Worker::check) {
-                eprintln!("Audio: worker stopped: {error}");
-                sound = None;
+            if let Some(mut active) = sound.take() {
+                match active.check() {
+                    Ok(()) => {
+                        sound = Some(active);
+                    }
+                    Err(error) => {
+                        let uptime = active.started_at().elapsed();
+                        let (ep, addr) = active.take_recovered();
+                        if addr.is_some() {
+                            audio_addr = addr;
+                        }
+                        audio_socket = ep;
+                        audio_recovery.record_failure(Instant::now(), uptime, &error);
+                        if audio_recovery.exhausted {
+                            audio_socket = None;
+                            audio_route = None;
+                        }
+                    }
+                }
+            }
+            if sound.is_none() {
+                if let (Some(route), Some(ep)) = (audio_route.as_ref(), audio_socket.take()) {
+                    if audio_recovery.should_start(Instant::now()) {
+                        audio_recovery.mark_attempt_started();
+                        match crate::audio::RecoverableWorker::start(
+                            ep,
+                            key,
+                            key_id,
+                            mode.audio_ms,
+                            mode.audio_bps,
+                            mode.audio_layout,
+                            crate::audio::clone_route(route),
+                            mode.audio_qos,
+                            crate::session_timeout::Deadline::new(ping_timeout),
+                            audio_addr,
+                        ) {
+                            Ok(worker) => sound = Some(worker),
+                            Err((ep, error)) => {
+                                audio_socket = Some(ep);
+                                audio_recovery.record_failure(
+                                    Instant::now(),
+                                    Duration::ZERO,
+                                    &error,
+                                );
+                                if audio_recovery.exhausted {
+                                    audio_socket = None;
+                                    audio_route = None;
+                                }
+                            }
+                        }
+                    } else {
+                        audio_socket = Some(ep);
+                    }
+                }
             }
             let capture = capture.as_mut().unwrap();
             match changes.try_recv() {
@@ -363,6 +624,10 @@ pub fn stream(
                     }
                     mode = next_mode;
                     refresh = Refresh::default();
+                    capture_recovery.reset();
+                    secure_switch.reset();
+                    stall_idr_requested = false;
+                    stall_restart_requested = false;
                     *capture = next;
                     if !matches!(capture.source, DesktopSource::Gdi { .. }) {
                         gdi_fallback_since = None;
@@ -375,49 +640,60 @@ pub fn stream(
                         eprintln!("Desktop capture replaced after display settings changed");
                         capture_generation = display_generation;
                     }
+                    topology_recovery_deadline = None;
                     Ok(())
                 })?,
                 Err(_) => {}
             }
             if last_desktop_check.elapsed() >= Duration::from_millis(250) {
-                last_desktop_check = Instant::now();
+                let now = Instant::now();
+                last_desktop_check = now;
                 let now_secure = secure_desktop_active();
                 if capture.secure_desktop != now_secure {
-                    crate::display_power::wake();
-                    let _ = crate::secure_input_client::wake_display();
-                    capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
-                } else if !now_secure
-                    && first_sent
-                    && capture.output_id.is_some()
-                    && matches!(capture.source, DesktopSource::Gdi { .. })
-                {
-                    let entered = *gdi_fallback_since.get_or_insert_with(Instant::now);
-                    let backoff = match gdi_upgrade_attempts {
-                        0 => Duration::from_millis(1500),
-                        1 => Duration::from_secs(3),
-                        _ => Duration::from_secs(6),
-                    };
-                    if gdi_upgrade_attempts < 3
-                        && entered.elapsed() >= Duration::from_millis(1500)
-                        && last_gdi_upgrade_attempt
-                            .is_none_or(|prev| prev.elapsed() >= backoff)
+                    if let Some(deadline) =
+                        secure_switch.next_attempt(now, now_secure, can_capture_secure_desktop())
                     {
-                        gdi_upgrade_attempts += 1;
-                        last_gdi_upgrade_attempt = Some(Instant::now());
-                        eprintln!(
-                            "Attempting GPU capture upgrade out of GDI fallback (attempt {}/3)",
-                            gdi_upgrade_attempts
-                        );
-                        let _ = capture_recovery.schedule(
-                            &live,
-                            Instant::now() + Duration::from_secs(6),
-                            false,
-                        );
+                        crate::display_power::wake();
+                        let _ = crate::secure_input_client::wake_display();
+                        if capture_recovery.schedule(&live, deadline, true).is_err() {
+                            secure_switch.mark_exhausted();
+                        }
                     }
-                } else if !matches!(capture.source, DesktopSource::Gdi { .. }) {
-                    gdi_fallback_since = None;
-                    last_gdi_upgrade_attempt = None;
-                    gdi_upgrade_attempts = 0;
+                } else {
+                    secure_switch.reset();
+                    if !now_secure
+                        && first_sent
+                        && capture.output_id.is_some()
+                        && matches!(capture.source, DesktopSource::Gdi { .. })
+                    {
+                        let entered = *gdi_fallback_since.get_or_insert_with(Instant::now);
+                        let backoff = match gdi_upgrade_attempts {
+                            0 => Duration::from_millis(1500),
+                            1 => Duration::from_secs(3),
+                            _ => Duration::from_secs(6),
+                        };
+                        if gdi_upgrade_attempts < 3
+                            && entered.elapsed() >= Duration::from_millis(1500)
+                            && last_gdi_upgrade_attempt
+                                .is_none_or(|prev| prev.elapsed() >= backoff)
+                        {
+                            gdi_upgrade_attempts += 1;
+                            last_gdi_upgrade_attempt = Some(Instant::now());
+                            eprintln!(
+                                "Attempting GPU capture upgrade out of GDI fallback (attempt {}/3)",
+                                gdi_upgrade_attempts
+                            );
+                            let _ = capture_recovery.schedule(
+                                &live,
+                                Instant::now() + Duration::from_secs(6),
+                                false,
+                            );
+                        }
+                    } else if !matches!(capture.source, DesktopSource::Gdi { .. }) {
+                        gdi_fallback_since = None;
+                        last_gdi_upgrade_attempt = None;
+                        gdi_upgrade_attempts = 0;
+                    }
                 }
             }
             if connected
@@ -438,12 +714,24 @@ pub fn stream(
                 last_sent_cursor_shape = None;
             }
             if capture_generation != display_generation {
-                if !live.topology_hold_active() {
-                    capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
+                if live.topology_hold_active() {
+                    topology_recovery_deadline = None;
+                } else {
+                    let deadline = match topology_recovery_deadline {
+                        Some((gen, d)) if gen == display_generation => d,
+                        _ => {
+                            let d = Instant::now() + Duration::from_secs(12);
+                            topology_recovery_deadline = Some((display_generation, d));
+                            d
+                        }
+                    };
+                    capture_recovery.schedule(&live, deadline, true)?;
                 }
                 drop(generation_guard);
                 loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                 continue;
+            } else {
+                topology_recovery_deadline = None;
             }
             if capture
                 .rate_request
@@ -452,9 +740,12 @@ pub fn stream(
             {
                 // A late driver reply cannot change the live session after failure.
                 let _ = capture.child.kill();
+                let _ = capture.child.wait();
                 capture.rate_request.take();
                 capture.first = None;
-                refresh.request(mode, capture);
+                if refresh.can_request_process_restart() {
+                    refresh.request(mode, capture);
+                }
             }
             refresh.poll(capture);
             capture.sync_cursor();
@@ -463,8 +754,11 @@ pub fn stream(
                 if let Some(pipe) = capture.child.stdin_mut() {
                     refresh.recover_native_queue(&capture.frames, pipe);
                 }
-            } else if refresh.can_request() && capture.frames.take_keyframe_request() {
-                refresh.request(mode, capture);
+            } else {
+                // Non-native FFmpeg encoders use a 1-second GOP (-g <fps>), so a
+                // transient capture queue overflow recovers on the next natural IDR
+                // without spawning a duplicate capture + encoder process pair.
+                let _ = capture.frames.take_keyframe_request();
             }
             match capture
                 .first
@@ -514,10 +808,13 @@ pub fn stream(
                             }
                             diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
                         }
-                        if refresh.pending.is_some() && is_key {
-                            refresh.pending.take();
+                        if (refresh.pending.is_some() || refresh.spawning.is_some()) && is_key {
+                            refresh.clear_pending();
                         }
+                        refresh.reset_restart_backoff();
+                        capture_recovery.reset();
                         stall_idr_requested = false;
+                        stall_restart_requested = false;
                         received_frame = Instant::now();
                         continue;
                     }
@@ -530,7 +827,9 @@ pub fn stream(
                         let deadline = received_frame + wait;
                         if !first_sent || capture.output_id.is_none() {
                             ensure!(Instant::now() < deadline, "desktop capture did not recover");
-                            refresh.request(mode, capture);
+                            if refresh.can_request_process_restart() {
+                                refresh.request_async(mode, capture);
+                            }
                         } else {
                             capture_recovery.schedule(&live, deadline, false)?;
                         }
@@ -549,13 +848,19 @@ pub fn stream(
                                 if let Some(pipe) = capture.child.stdin_mut() {
                                     refresh.request_native_idr(pipe);
                                     stall_idr_requested = true;
-                                } else {
+                                } else if refresh.can_request_process_restart() {
                                     refresh.request(mode, capture);
+                                    stall_idr_requested = true;
+                                    stall_restart_requested = true;
                                 }
-                            } else if !stall_idr_requested
-                                || received_frame.elapsed() >= Duration::from_secs(5)
+                            } else if !stall_restart_requested
+                                && (!stall_idr_requested
+                                    || received_frame.elapsed() >= Duration::from_secs(5))
+                                && refresh.can_request_process_restart()
                             {
                                 refresh.request(mode, capture);
+                                stall_idr_requested = true;
+                                stall_restart_requested = true;
                             }
                         }
                         let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
@@ -579,4 +884,214 @@ pub fn stream(
         control.flush();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AudioRecovery, CaptureRecovery, PrewarmCapture, SecureDesktopSwitch,
+        AUDIO_HEALTHY_RESET_AFTER, AUDIO_RESTART_MAX_ATTEMPTS, SECURE_SWITCH_DEADLINE,
+        SECURE_SWITCH_MAX_ATTEMPTS,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn capture_recovery_applies_exponential_backoff_and_resets() {
+        let mut recovery = CaptureRecovery::default();
+        let t0 = Instant::now();
+        assert_eq!(recovery.backoff(), Duration::from_millis(300));
+        assert!(recovery.ready_at(t0));
+
+        recovery.last_attempt = Some(t0);
+        recovery.attempts = 1;
+        assert_eq!(recovery.backoff(), Duration::from_millis(300));
+        assert!(!recovery.ready_at(t0 + Duration::from_millis(299)));
+        assert!(recovery.ready_at(t0 + Duration::from_millis(300)));
+
+        recovery.attempts = 2;
+        assert_eq!(recovery.backoff(), Duration::from_millis(600));
+        assert!(!recovery.ready_at(t0 + Duration::from_millis(599)));
+        assert!(recovery.ready_at(t0 + Duration::from_millis(600)));
+
+        recovery.attempts = 3;
+        assert_eq!(recovery.backoff(), Duration::from_millis(1200));
+        recovery.attempts = 4;
+        assert_eq!(recovery.backoff(), Duration::from_millis(2400));
+        recovery.attempts = 8;
+        assert_eq!(recovery.backoff(), Duration::from_secs(5));
+
+        recovery.reset();
+        assert_eq!(recovery.attempts, 0);
+        assert_eq!(recovery.backoff(), Duration::from_millis(300));
+    }
+
+    #[test]
+    fn secure_desktop_switch_persists_deadline_backs_off_and_stops_at_limit() {
+        let mut sw = SecureDesktopSwitch::default();
+        let t0 = Instant::now();
+
+        // First transition to secure desktop with broker available returns persistent deadline.
+        let d1 = sw.next_attempt(t0, true, true).expect("first attempt allowed");
+        assert_eq!(d1, t0 + SECURE_SWITCH_DEADLINE);
+
+        // 250ms later is within 1s backoff -> suppressed.
+        assert!(sw.next_attempt(t0 + Duration::from_millis(250), true, true).is_none());
+
+        // 1s later -> second attempt keeps the exact same persistent deadline.
+        let d2 = sw
+            .next_attempt(t0 + Duration::from_secs(1), true, true)
+            .expect("second attempt allowed");
+        assert_eq!(d2, d1);
+
+        // 2s backoff before third attempt.
+        assert!(sw.next_attempt(t0 + Duration::from_secs(2), true, true).is_none());
+        let d3 = sw
+            .next_attempt(t0 + Duration::from_secs(3), true, true)
+            .expect("third attempt allowed");
+        assert_eq!(d3, d1);
+
+        // 4s backoff before fourth (final) attempt.
+        assert!(sw.next_attempt(t0 + Duration::from_secs(6), true, true).is_none());
+        let d4 = sw
+            .next_attempt(t0 + Duration::from_secs(7), true, true)
+            .expect("fourth attempt allowed");
+        assert_eq!(d4, d1);
+        assert_eq!(sw.attempts, SECURE_SWITCH_MAX_ATTEMPTS);
+
+        // Further retries for the same `now_secure` state are suppressed.
+        assert!(sw.next_attempt(t0 + Duration::from_secs(11), true, true).is_none());
+
+        // Transitioning back to non-secure resets deadline and attempts.
+        let d_back = sw
+            .next_attempt(t0 + Duration::from_secs(12), false, true)
+            .expect("state flip must reset retry budget");
+        assert_eq!(d_back, t0 + Duration::from_secs(12) + SECURE_SWITCH_DEADLINE);
+        assert_eq!(sw.attempts, 1);
+    }
+
+    #[test]
+    fn secure_desktop_switch_stops_immediately_without_broker_until_state_changes() {
+        let mut sw = SecureDesktopSwitch::default();
+        let t0 = Instant::now();
+
+        // No broker available when entering secure desktop -> do not retry.
+        assert!(sw.next_attempt(t0, true, false).is_none());
+        assert!(sw.next_attempt(t0 + Duration::from_secs(5), true, false).is_none());
+
+        // Leaving secure desktop resets and allows switching back to normal desktop.
+        assert!(sw.next_attempt(t0 + Duration::from_secs(6), false, false).is_some());
+    }
+
+    #[test]
+    fn prewarm_capture_joins_worker_and_drops_produced_resource_before_replacement() {
+        struct Resource(Arc<AtomicBool>);
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let concurrent = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let first_dropped = Arc::new(AtomicBool::new(false));
+
+        let c1 = concurrent.clone();
+        let m1 = max_concurrent.clone();
+        let d1 = first_dropped.clone();
+        let mut p1 = PrewarmCapture::spawn(1, move || {
+            let active = c1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(active, Ordering::AcqRel);
+            std::thread::sleep(Duration::from_millis(40));
+            c1.fetch_sub(1, Ordering::AcqRel);
+            Resource(d1)
+        })
+        .unwrap();
+
+        // While generation 1 is in flight, try_take_finished reports Empty without dropping.
+        assert!(matches!(p1.try_take_finished(), Err(mpsc::TryRecvError::Empty)));
+
+        // Dropping p1 (on early return or stale generation) must wait for completion and drop Resource
+        // before generation 2 starts.
+        drop(p1);
+        assert_eq!(concurrent.load(Ordering::Acquire), 0);
+        assert!(first_dropped.load(Ordering::Acquire));
+
+        let c2 = concurrent.clone();
+        let m2 = max_concurrent.clone();
+        let p2_dropped = Arc::new(AtomicBool::new(false));
+        let d2 = p2_dropped.clone();
+        let mut p2 = PrewarmCapture::spawn(2, move || {
+            let active = c2.fetch_add(1, Ordering::AcqRel) + 1;
+            m2.fetch_max(active, Ordering::AcqRel);
+            c2.fetch_sub(1, Ordering::AcqRel);
+            Resource(d2)
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let res = loop {
+            match p2.try_take_finished() {
+                Ok(r) => break r,
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected disconnect: {e}"),
+            }
+        };
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        assert!(!p2_dropped.load(Ordering::Acquire));
+        drop(res);
+        assert!(p2_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn audio_recovery_backs_off_caps_retries_and_resets_after_healthy_uptime() {
+        let mut recovery = AudioRecovery::default();
+        let t0 = Instant::now();
+        let err = anyhow::anyhow!("transient COM glitch");
+
+        // Initial start is immediate.
+        assert!(recovery.should_start(t0));
+        recovery.mark_attempt_started();
+
+        // Five retries with exponential backoff: 250ms, 500ms, 1s, 2s, 4s.
+        let expected_delays = [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+        ];
+        for (idx, delay) in expected_delays.iter().enumerate() {
+            let fail_at = t0 + Duration::from_secs(idx as u64);
+            recovery.record_failure(fail_at, Duration::from_millis(100), &err);
+            assert!(!recovery.exhausted);
+            assert!(!recovery.should_start(fail_at + *delay - Duration::from_millis(1)));
+            assert!(recovery.should_start(fail_at + *delay));
+            recovery.mark_attempt_started();
+        }
+        assert_eq!(recovery.attempts, AUDIO_RESTART_MAX_ATTEMPTS);
+
+        // A failure after healthy uptime resets the budget before scheduling.
+        let healthy_at = t0 + Duration::from_secs(60);
+        recovery.record_failure(healthy_at, AUDIO_HEALTHY_RESET_AFTER, &err);
+        assert!(!recovery.exhausted);
+        assert_eq!(recovery.attempts, 1);
+        assert!(recovery.should_start(healthy_at + Duration::from_millis(250)));
+        recovery.mark_attempt_started();
+
+        // Rapid failures exhaust the budget and stop further restarts.
+        for _ in 1..AUDIO_RESTART_MAX_ATTEMPTS {
+            recovery.record_failure(healthy_at, Duration::from_millis(10), &err);
+        }
+        assert!(!recovery.exhausted);
+        recovery.record_failure(healthy_at, Duration::from_millis(10), &err);
+        assert!(recovery.exhausted);
+        assert!(!recovery.should_start(healthy_at + Duration::from_secs(60)));
+    }
 }

@@ -11,7 +11,7 @@ mod tests;
 
 use crate::{
     commands::{Answer, Application, Display, Prompt, Reply, StreamSettings},
-    native_session::{stream_advertisement_cancellable, PairedHost},
+    native_session::{stream_advertisement_cancellable_staged, PairedHost},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -189,6 +189,23 @@ struct PromptBridge<'a> {
 }
 
 impl PromptBridge<'_> {
+    fn notify(&self, kind: &str, host: &str) {
+        let id = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let (response, _inbox) = mpsc::channel();
+        (self.send)(
+            Prompt {
+                id,
+                kind: kind.into(),
+                host: host.into(),
+                fingerprint: String::new(),
+                status: String::new(),
+                sequence: None,
+                text: None,
+            },
+            response,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ask(
         &self,
@@ -294,8 +311,17 @@ fn run_stream(
     let label = request.label.unwrap_or(&address);
     let announcement = match request.paired_route {
         Some(peer) => peer.advertisement(),
-        None => match stream_advertisement_cancellable(&address, Some(cancel))
-            .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.host", format!("host: {err}")))
+        None => match stream_advertisement_cancellable_staged(&address, Some(cancel))
+            .inspect_err(|(stage, err)| {
+                log_session_failure(
+                    cancel,
+                    &session_id,
+                    started,
+                    "connect.host",
+                    format!("stage={stage} host: {err}"),
+                )
+            })
+            .map_err(|(_, err)| err)
         {
             Ok(announcement) => announcement,
             Err(error) if request.report_route_failure => {
@@ -375,7 +401,12 @@ fn run_stream(
     let inventory = Inventory::read(host, port, Instant::now() + Duration::from_secs(15), cancel)
         .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.control", format!("inventory: {err}")))?;
     let mut mode = mode;
-    if request.settings.resolution == "1920x1080" && request.settings.frames_per_second == 60 {
+    let needs_host_primary = request
+        .unlock_profile
+        .is_some_and(|id| !crate::devices::profile_has_saved_settings(id));
+    if needs_host_primary
+        || (request.settings.resolution == "1920x1080" && request.settings.frames_per_second == 60)
+    {
         if let Some(target) = inventory
             .displays
             .iter()
@@ -390,6 +421,17 @@ fn run_stream(
                         let rounded = rr.round() as u32;
                         if (30..=240).contains(&rounded) {
                             mode.fps = rounded as u16;
+                        }
+                    }
+                    if needs_host_primary {
+                        if let Some(profile_id) = request.unlock_profile {
+                            crate::devices::persist_live_stream_mode(
+                                profile_id,
+                                mode.width,
+                                mode.height,
+                                Some(mode.fps),
+                                Some(&target.device_id),
+                            );
                         }
                     }
                 }
@@ -423,7 +465,15 @@ fn run_stream(
     drop(permit);
     let lease = prepared
         .map_err(PrepareError::message)
-        .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.control", format!("lease_prepare: {err}")))?;
+        .inspect_err(|err| {
+            log_session_failure(
+                cancel,
+                &session_id,
+                started,
+                "connect.control",
+                format!("stage=lease_prepare lease_prepare: {err}"),
+            )
+        })?;
     if let Some(control) = request.reconfigure {
         control.publish_displays(inventory.to_command_displays());
     }
@@ -491,13 +541,85 @@ fn playback(
     };
     cancelled(cancel)?;
     (request.on_progress)("正在等待远端画面…");
-    let mut session = player.launch(&parameters, &pipe, live, request.auto_reconnect)?;
-    let foundation = lease.id.is_empty().then(|| microphone::foundation::Session::new(parameters.ri_key, parameters.ri_key_id as u32));
+    let mut session = player.launch(
+        &parameters,
+        &pipe,
+        live,
+        request.auto_reconnect,
+        request.unlock_profile,
+    )?;
+    let foundation = (lease.id.is_empty() && lease.port == 0)
+        .then(|| microphone::foundation::Session::new(parameters.ri_key, parameters.ri_key_id as u32));
     drop(parameters);
-    let startup = session
-        .startup(&mut pipe, cancel)
-        .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.frame", format!("startup_frame: {err}")))?;
+    let startup = match session.startup(&mut pipe, cancel, request.on_progress) {
+        Ok(outcome) => outcome,
+        Err(err)
+            if settings.video_codec != "H.264"
+                && (err.contains("0xC00D5212") || err.contains("未找到合适的转换")) =>
+        {
+            log_session_failure(
+                cancel,
+                &session_id,
+                started,
+                "connect.frame",
+                format!("codec_fallback_h264: {err}"),
+            );
+            (request.on_progress)("当前电脑缺少该编码解码器，正在自动切换 H.264 重连…");
+            let mut h264_settings = settings.clone();
+            h264_settings.video_codec = "H.264".into();
+            let fallback_request = StreamRequest {
+                address: request.address,
+                app: request.app,
+                app_id: request.app_id,
+                display: request.display,
+                settings: &h264_settings,
+                privacy: request.privacy,
+                label: request.label,
+                unlock_profile: request.unlock_profile,
+                invite: request.invite,
+                auto_reconnect: request.auto_reconnect,
+                report_route_failure: request.report_route_failure,
+                reconnect_to: request.reconnect_to,
+                expected_host: request.expected_host,
+                paired_route: request.paired_route,
+                reconfigure: request.reconfigure,
+                reconfigure_app_id: request.reconfigure_app_id,
+                on_progress: request.on_progress,
+                on_frame: request.on_frame,
+            };
+            return playback(
+                player,
+                lease,
+                endpoint,
+                app,
+                &fallback_request,
+                mode,
+                label,
+                live,
+                prompts,
+                cancel,
+                session_id,
+                started,
+            );
+        }
+        Err(err) => {
+            log_session_failure(
+                cancel,
+                &session_id,
+                started,
+                "connect.frame",
+                format!("startup_frame: {err}"),
+            );
+            return Err(err);
+        }
+    };
     if matches!(startup, StartOutcome::Interrupted) {
+        let last_err = session.last_error();
+        let detail = match last_err.as_deref() {
+            Some(err) => format!("startup_interrupted: {err}"),
+            None => "startup_interrupted".into(),
+        };
+        log_session_failure(cancel, &session_id, started, "connect.frame", detail);
         return if request.auto_reconnect {
             Ok(PlaybackEnd::Interrupted(recovery()))
         } else {
@@ -513,9 +635,23 @@ fn playback(
     let stopped = AtomicBool::new(false);
     thread::scope(|scope| {
         let stop = &stopped;
-        let clipboard_thread = (settings.share_clipboard && !lease.id.is_empty())
-            .then(|| scope.spawn(|| clipboard::sync(lease, prompts, stop)));
-        let control_thread = scope.spawn(move || control(pipe, lease, live, settings, foundation.as_ref(), stop));
+        let clipboard_privacy_filter = settings.extras.clipboard_privacy_filter;
+        let clipboard_thread = (settings.share_clipboard && !lease.id.is_empty()).then(|| {
+            scope.spawn(move || clipboard::sync(lease, prompts, stop, clipboard_privacy_filter))
+        });
+        let profile_id = request.unlock_profile;
+        let control_thread = scope.spawn(move || {
+            control(
+                pipe,
+                lease,
+                live,
+                settings,
+                profile_id,
+                foundation.as_ref(),
+                prompts,
+                stop,
+            )
+        });
         if let Ok(host_id) = Uuid::parse_str(lease.host.host_id()) {
             (request.on_frame)(application.clone(), host_id);
         }
@@ -528,6 +664,12 @@ fn playback(
             match session.poll() {
                 Ok(Some(exit)) if exit.success() => break Ok(PlaybackEnd::Closed),
                 Ok(Some(exit)) if request.auto_reconnect && exit.code() == Some(10) => {
+                    let last_err = session.last_error();
+                    let detail = match last_err.as_deref() {
+                        Some(err) => format!("player_interrupted: {exit} ({err})"),
+                        None => format!("player_interrupted: {exit}"),
+                    };
+                    log_session_failure(cancel, &session_id, started, "connect.ended", detail);
                     break Ok(PlaybackEnd::Interrupted(recovery()));
                 }
                 Ok(Some(exit)) => {
@@ -538,6 +680,9 @@ fn playback(
                     };
                     log_session_failure(cancel, &session_id, started, "connect.ended", detail);
                     break Err(match last_err {
+                        Some(ref err) if err.contains("0xC00D5212") || err.contains("未找到合适的转换") => {
+                            format!("当前电脑缺少所选视频编码（HEVC/AV1）的系统解码器，请在设置中切换为 H.264 后重试。（{err}）")
+                        }
                         Some(err) => format!("播放器异常退出（{exit}：{err}）。"),
                         None => format!("播放器异常退出（{exit}）。"),
                     });
@@ -573,19 +718,22 @@ fn playback(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn control(
     mut pipe: EnginePipe,
     lease: &Lease<'_>,
     live: bool,
     settings: &StreamSettings,
+    profile_id: Option<Uuid>,
     foundation: Option<&microphone::foundation::Session>,
+    prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     pipe.send(
         &json!({ "protocolVersion": 1, "command": "setContentAdaptive", "value": u8::from(settings.extras.content_adaptive) }),
         cancel,
     )?;
-    let mut coordinator = live.then(|| live::Coordinator::new(lease));
+    let mut coordinator = live.then(|| live::Coordinator::new(lease, profile_id));
     let stop_probing = AtomicBool::new(false);
     let demand_confirmed = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -598,19 +746,21 @@ fn control(
             let stop = &stop_probing;
             scope.spawn(move || microphone::demand::poll(lease, demand_events, confirmed, stop));
         }
+        let companion_mic_available = lease.port != 0;
         let start_microphone = |automatic: bool, port: Option<u16>| {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_capture = Arc::clone(&stop);
             let events = events.clone();
+            let foundation_arg = (!companion_mic_available).then_some(foundation).flatten().zip(port);
             scope.spawn(move || {
                 let result = microphone::run(
                     lease,
                     &stop_capture,
                     automatic.then_some(confirmed),
-                    foundation.zip(port),
+                    foundation_arg,
                     &settings.extras.microphone_backend,
                     |device| {
-                        let detail = if foundation.is_some() {
+                        let detail = if foundation_arg.is_some() {
                             "正在发送麦克风音频（Sunshine 未提供接收回执）".into()
                         } else if device.is_empty() {
                             "麦克风正在共享".into()
@@ -650,7 +800,7 @@ fn control(
                         if state == "failed" {
                             send_microphone_status(&mut pipe, state, &detail, cancel)?;
                         }
-                        if !lease.id.is_empty()
+                        if companion_mic_available
                             || (foundation.is_some() && port.is_some_and(|port| port != 0))
                         {
                             send_microphone_status(&mut pipe, "starting", "正在开启麦克风", cancel)?;
@@ -706,11 +856,11 @@ fn control(
                         Some(true) if active.is_some() => {
                             pending_enable = None;
                         }
-                        Some(true) if !lease.id.is_empty() || (foundation.is_some() && message.microphone_port.is_some_and(|port| port != 0)) => {
+                        Some(true) if companion_mic_available || (foundation.is_some() && message.microphone_port.is_some_and(|port| port != 0)) => {
                             pending_enable = None;
                             active = Some(start_microphone(false, message.microphone_port));
                         }
-                        Some(true) if lease.id.is_empty() => {
+                        Some(true) => {
                             pending_enable = None;
                             send_microphone_status(
                                 &mut pipe,
@@ -729,6 +879,9 @@ fn control(
                             }
                         }
                         _ => {}
+                    }
+                    if message.open_file_transfer {
+                        prompts.notify("open_file_transfer", lease.host.host_id());
                     }
                     if let Some(coordinator) = &mut coordinator {
                         coordinator.handle(
@@ -776,6 +929,8 @@ struct Telemetry {
     display_menu_supported: bool,
     microphone_requested: Option<bool>,
     microphone_port: Option<u16>,
+    #[serde(default)]
+    open_file_transfer: bool,
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {

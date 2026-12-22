@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     env,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -30,6 +30,45 @@ const UDP_VIDEO_BATCH_SIZE: usize = 24;
 const UDP_VIDEO_BATCH_SLEEP: Duration = Duration::from_micros(100);
 const UDP_VIDEO_WOULD_BLOCK_RETRIES: usize = 32;
 const UDP_VIDEO_WOULD_BLOCK_SLEEP: Duration = Duration::from_micros(150);
+const UDP_INTERRUPTED_RETRIES: usize = 64;
+
+pub(super) fn is_transient_udp_send_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ECONNREFUSED
+                | libc::ECONNRESET
+                | libc::ENOBUFS
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::EHOSTDOWN
+                | libc::EMSGSIZE
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    ) {
+        return true;
+    }
+    false
+}
 
 #[derive(Default)]
 pub(super) struct UdpVideoPacer {
@@ -68,6 +107,7 @@ impl UdpVideoPacer {
             }
         }
         let mut attempts = 0usize;
+        let mut interrupted = 0usize;
         loop {
             if stopped.load(Ordering::Acquire) {
                 return Ok(false);
@@ -83,6 +123,12 @@ impl UdpVideoPacer {
                         "partial video datagram",
                     ));
                 }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    interrupted += 1;
+                    if interrupted >= UDP_INTERRUPTED_RETRIES {
+                        return Ok(false);
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     attempts += 1;
                     if attempts >= UDP_VIDEO_WOULD_BLOCK_RETRIES || stopped.load(Ordering::Acquire)
@@ -90,6 +136,9 @@ impl UdpVideoPacer {
                         return Ok(false);
                     }
                     sleep(UDP_VIDEO_WOULD_BLOCK_SLEEP);
+                }
+                Err(error) if is_transient_udp_send_error(&error) => {
+                    return Ok(false);
                 }
                 Err(error) => return Err(error),
             }
@@ -99,11 +148,36 @@ impl UdpVideoPacer {
 
 struct PortableSession {
     owner: Vec<u8>,
-    stream: PortableStream,
+    key: [u8; 16],
+    stopped: Arc<AtomicBool>,
+    stream: Arc<Mutex<PortableStream>>,
 }
 
 const PORTABLE_MAX_CONNECTIONS: usize = 32;
 const PORTABLE_MAX_CONNECTIONS_PER_PEER: usize = 8;
+
+const MAX_RECENT_SESSION_KEYS: usize = 4096;
+
+#[derive(Default)]
+struct BoundedKeySet {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl BoundedKeySet {
+    fn insert(&mut self, fingerprint: [u8; 32]) -> bool {
+        if !self.set.insert(fingerprint) {
+            return false;
+        }
+        self.order.push_back(fingerprint);
+        while self.order.len() > MAX_RECENT_SESSION_KEYS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+}
 
 struct PortableHost {
     identity: Identity,
@@ -113,7 +187,7 @@ struct PortableHost {
     connections: Arc<AtomicUsize>,
     peers: PeerLimiter,
     network: MediaUdp,
-    used_keys: Mutex<HashSet<[u8; 32]>>,
+    used_keys: Mutex<BoundedKeySet>,
     pending_session: Mutex<Option<PortableSession>>,
 }
 
@@ -156,7 +230,7 @@ impl PortableHost {
         use sha2::{Digest, Sha256};
         let fingerprint: [u8; 32] = Sha256::digest(key).into();
         let mut used = self.used_keys.lock().unwrap();
-        used.len() < 65_536 && used.insert(fingerprint)
+        used.insert(fingerprint)
     }
 
     fn desktop_id() -> i32 {
@@ -169,7 +243,7 @@ impl PortableHost {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|s| !s.stream.stopped.load(Ordering::Acquire));
+            .is_some_and(|s| !s.stopped.load(Ordering::Acquire));
         let current = if busy { Self::desktop_id() } else { 0 };
         let state = if busy {
             "SUNSHINE_SERVER_BUSY"
@@ -393,7 +467,7 @@ impl PortableHost {
                 let (ri_key, ri_key_id) = session_key(&q).context("invalid session key")?;
                 let mut pending = self.pending_session.lock().unwrap();
                 let owner = owner_der.context("missing authenticated owner")?;
-                if pending.as_ref().is_some_and(|p| !p.stream.stopped.load(Ordering::Acquire)
+                if pending.as_ref().is_some_and(|p| !p.stopped.load(Ordering::Acquire)
                     && p.owner != owner) {
                     (409, "<root status_code=\"409\" status_message=\"session busy\"/>".into())
                 } else if !self.reserve_session_key(&ri_key) {
@@ -401,7 +475,14 @@ impl PortableHost {
                 } else {
                 drop(pending.take());
                 let stream = PortableStream::new(&self.network, local, peer, self.port, ri_key, ri_key_id)?;
-                *pending = Some(PortableSession { owner: owner.to_vec(), stream });
+                let key = stream.key;
+                let stopped = stream.stopped.clone();
+                *pending = Some(PortableSession {
+                    owner: owner.to_vec(),
+                    key,
+                    stopped,
+                    stream: Arc::new(Mutex::new(stream)),
+                });
                 let rtsp_port = self.port + 21;
                 let field = if path == "/resume" { "resume" } else { "gamesession" };
                 let host_fmt = format_rtsp_authority(local, rtsp_port);
@@ -416,7 +497,7 @@ impl PortableHost {
             "/cancel" if authenticated => {
                 let mut pending = self.pending_session.lock().unwrap();
                 if pending.as_ref().is_some_and(|p| p.owner.as_slice() != owner_der.unwrap_or_default()
-                    && !p.stream.stopped.load(Ordering::Acquire)) {
+                    && !p.stopped.load(Ordering::Acquire)) {
                     (403, String::new())
                 } else {
                     drop(pending.take());
@@ -517,15 +598,14 @@ impl PortableHost {
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let peer = stream.peer_addr()?;
         let mut stream = DeadlineStream::new(stream, Instant::now() + Duration::from_secs(15), None);
-        let key = self
-            .pending_session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|p| p.stream.permits(peer))
-            .context("no pending RTSP session")?
-            .stream
-            .key;
+        let (key, session_stream) = {
+            let pending = self.pending_session.lock().unwrap();
+            let p = pending.as_ref().context("no pending RTSP session")?;
+            (p.key, Arc::clone(&p.stream))
+        };
+        if !session_stream.lock().unwrap().permits(peer) {
+            anyhow::bail!("no pending RTSP session");
+        }
         loop {
             let mut hdr = [0; rtsp_record::HEADER];
             match stream.read_exact(&mut hdr) {
@@ -548,15 +628,20 @@ impl PortableHost {
             let client_close = request
                 .lines()
                 .any(|l| l.eq_ignore_ascii_case("Connection: close"));
+            let still_active = self
+                .pending_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(&p.stream, &session_stream));
+            ensure!(still_active, "session closed");
             let (outgoing, reply) = {
-                let mut sessions = self.pending_session.lock().unwrap();
-                let session = sessions
-                    .as_mut()
-                    .filter(|p| p.stream.key == key && p.stream.permits(peer))
-                    .context("session closed")?;
-                session
-                    .stream
-                    .request(seq, &request, self.platform.as_ref())?
+                let mut stream_guard = session_stream.lock().unwrap();
+                ensure!(
+                    stream_guard.key == key && stream_guard.permits(peer),
+                    "session closed"
+                );
+                stream_guard.request(seq, &request, self.platform.as_ref())?
             };
             let mut record = vec![0; rtsp_record::HEADER];
             record.extend_from_slice(reply.as_bytes());
@@ -849,6 +934,47 @@ mod tests {
     }
 
     #[test]
+    fn udp_pacer_retries_interrupted_and_drops_transient_udp_errors() {
+        let mut pacer = UdpVideoPacer::new();
+        let stopped = AtomicBool::new(false);
+        let pkt = [0x33u8; 16];
+        let mut attempts = 0usize;
+        let mut sleeps = 0usize;
+
+        let ok = pacer
+            .send_packet_with_sleep(
+                &pkt,
+                &stopped,
+                |buf| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(io::Error::from(io::ErrorKind::Interrupted))
+                    } else {
+                        Ok(buf.len())
+                    }
+                },
+                |_| sleeps += 1,
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(attempts, 2);
+        assert_eq!(sleeps, 0);
+
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkDown,
+        ] {
+            let sent = pacer
+                .send_packet_with_sleep(&pkt, &stopped, |_| Err(io::Error::from(kind)), |_| {})
+                .unwrap();
+            assert!(!sent, "{kind:?} must drop packet instead of crashing session");
+        }
+    }
+
+    #[test]
     fn portable_rtsp_keeps_connection_alive_for_multiple_requests() {
         let dir = tempfile::tempdir().unwrap();
         let identity = Identity::open_or_create(dir.path()).unwrap();
@@ -869,9 +995,12 @@ mod tests {
         let local = addr;
         let stream =
             PortableStream::new(&host.network, local, local, host.port, key, 1).unwrap();
+        let stopped = stream.stopped.clone();
         *host.pending_session.lock().unwrap() = Some(PortableSession {
             owner: b"owner".to_vec(),
-            stream,
+            key: stream.key,
+            stopped,
+            stream: Arc::new(Mutex::new(stream)),
         });
 
         let client = thread::spawn(move || {

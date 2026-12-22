@@ -8,6 +8,8 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use std::{
+    io,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, Weak,
@@ -21,6 +23,10 @@ pub struct DisplayModes(Arc<Reversion>);
 
 #[derive(Default)]
 struct Reversion {
+    // Lock ordering rule: never acquire `ops` while holding `state`.
+    // `state` guards in-memory transitions only; `ops` serializes Win32 CCD /
+    // journal I/O / `feeds.reconfigure` so callers never block on slow OS calls.
+    ops: Mutex<()>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -30,17 +36,120 @@ struct State {
     closed: bool,
     worker_running: bool,
     pending: Option<Pending>,
-    retry: Option<(Instant, ModeRetry)>,
+    retry: Option<PendingRetry>,
     apply: Option<PendingApply>,
 }
 
-#[derive(PartialEq, Eq)]
+struct PendingRetry {
+    deadline: Instant,
+    attempts: u32,
+    retry: ModeRetry,
+    hdr: Option<HdrLease>,
+    mode: Option<ModeLease>,
+    topology: Option<TopologyLease>,
+}
+
+impl PendingRetry {
+    fn from_applied(applied: Option<Applied>) -> Self {
+        let (hdr, mode, topology) = applied.map_or((None, None, None), |applied| {
+            (applied.hdr, applied.mode, applied.topology)
+        });
+        Self {
+            deadline: Instant::now(),
+            attempts: 0,
+            retry: ModeRetry::default(),
+            hdr,
+            mode,
+            topology,
+        }
+    }
+}
+
+const MAX_APPLY_ATTEMPTS: u32 = 3;
+const MAX_RESTORE_ATTEMPTS: u32 = 5;
+
+fn restore_backoff(attempts: u32) -> Duration {
+    match attempts {
+        0 | 1 => RETRY_INTERVAL,
+        2 => Duration::from_secs(10),
+        3 => Duration::from_secs(20),
+        4 => Duration::from_secs(40),
+        _ => Duration::from_secs(60),
+    }
+}
+
+fn is_corrupt_journal_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<serde_json::Error>() || cause.is::<uuid::Error>())
+        || {
+            let text = format!("{error:#}");
+            text.contains("unsupported HDR recovery schema")
+                || text.contains("invalid HDR recovery generation")
+                || text.contains("invalid HDR recovery target")
+                || text.contains("invalid display recovery entry")
+        }
+}
+
+fn is_waiting_for_display_error(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("waiting for a recorded display to become available")
+        || text.contains("waiting for a recorded display path to return")
+}
+
+fn archive_faulted_journal_in(dir: &Path, file_name: &str, prefix: &str) {
+    let path = dir.join(file_name);
+    if !path.is_file() {
+        return;
+    }
+    match crate::display_persistence::archive_superseded(
+        &path,
+        prefix,
+        crate::display_persistence::MAX_SUPERSEDED_FILES,
+    ) {
+        Ok(()) => eprintln!(
+            "Display recovery archived faulted journal {} with prefix {prefix}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "Display recovery failed to archive faulted journal {}: {error}",
+            path.display()
+        ),
+    }
+}
+
+fn archive_faulted_journals_in_dirs(recovery_dir: Option<&Path>, legacy_dir: Option<&Path>) {
+    if let Some(dir) = recovery_dir {
+        archive_faulted_journal_in(dir, "hdr.json", "hdr-fault-");
+        archive_faulted_journal_in(dir, "mode.json", "mode-fault-");
+        archive_faulted_journal_in(dir, "topology.json", "topology-fault-");
+    }
+    if let Some(dir) = legacy_dir {
+        archive_faulted_journal_in(dir, "mode.json", "mode-fault-");
+        archive_faulted_journal_in(dir, "topology.json", "topology-fault-");
+    }
+}
+
+fn archive_faulted_journals() {
+    let recovery = crate::display_persistence::recovery_dir().ok();
+    let legacy = crate::display_persistence::legacy_recovery_dir().ok();
+    archive_faulted_journals_in_dirs(recovery.as_deref(), legacy.as_deref());
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct Target {
     output: Option<String>,
     adapter: Option<String>,
     change: Option<ModeChange>,
     hdr: Option<bool>,
     preparation: Option<Preparation>,
+}
+
+impl Target {
+    fn clone_for_retry(&self) -> Self {
+        self.clone()
+    }
 }
 
 struct Applied {
@@ -55,6 +164,7 @@ type AppliedLease = Mutex<Option<Applied>>;
 struct PendingApply {
     target: Target,
     deadline: Instant,
+    attempts: u32,
     owner: ApplyOwner,
 }
 
@@ -242,8 +352,20 @@ impl DisplayModes {
     }
 
     pub fn recover_on_start(&self) {
-        let mut state = self.0.state.lock().unwrap();
-        self.0.restore(&mut state, None);
+        let _ops = self.0.ops.lock().unwrap();
+        if let Err(error) = recover_pending() {
+            if is_waiting_for_display_error(&error) {
+                self.0.schedule_deferred_retry(
+                    PendingRetry::from_applied(None),
+                    Some(&error),
+                    true,
+                );
+            } else {
+                eprintln!("Display restoration pending on start: {error:#}");
+                self.0
+                    .schedule_retry(PendingRetry::from_applied(None), Some(&error), true);
+            }
+        }
     }
 
     pub fn begin(
@@ -257,15 +379,19 @@ impl DisplayModes {
         application: Option<&Arc<ApplicationSession>>,
         stop: &Arc<SessionStop>,
     ) -> Result<Option<StreamDisplayMode>> {
-        let mut state = self.0.state.lock().unwrap();
-        ensure!(!state.closed, "display mode coordinator is closed");
-        state.apply = None;
+        let _ops = self.0.ops.lock().unwrap();
         let application = application.map(Arc::downgrade);
-        let mut pending = state.pending.take();
-        self.0.changed.notify_one();
-        if change.is_none() && hdr.is_none() && preparation.is_none() {
+        let (pending, is_empty_target) = {
+            let mut state = self.0.state.lock().unwrap();
+            ensure!(!state.closed, "display mode coordinator is closed");
+            state.apply = None;
+            let pending = state.pending.take();
+            self.0.changed.notify_one();
+            (pending, change.is_none() && hdr.is_none() && preparation.is_none())
+        };
+        if is_empty_target {
             if let Some(pending) = pending {
-                self.0.restore(&mut state, Some(pending.applied));
+                self.0.restore_locked(Some(pending.applied));
             }
             return Ok(None);
         }
@@ -276,6 +402,7 @@ impl DisplayModes {
             hdr,
             preparation,
         };
+        let mut pending = pending;
         let matching = |pending: &mut Pending| {
             let same_app = match (pending.application.as_ref(), application.as_ref()) {
                 (None, None) => true,
@@ -293,18 +420,26 @@ impl DisplayModes {
         } else {
             // Complete the previous restoration before taking a new baseline.
             if let Some(pending) = pending {
-                self.0.restore(&mut state, Some(pending.applied));
+                self.0.restore_locked(Some(pending.applied));
             }
-            ensure!(state.retry.is_none(), "a previous display restoration is pending");
+            {
+                let state = self.0.state.lock().unwrap();
+                if state.retry.is_some() {
+                    eprintln!("Display preparation deferred: a previous display restoration is still pending");
+                    anyhow::bail!("a previous display restoration is pending");
+                }
+            }
             if let Err(error) = display::validate_current_database() {
                 eprintln!(
                     "Display apply retry scheduled in {} ms: {error:#}",
                     RETRY_INTERVAL.as_millis()
                 );
                 let lease = Arc::new(Mutex::new(None));
+                let mut state = self.0.state.lock().unwrap();
                 state.apply = Some(PendingApply {
                     target,
                     deadline: Instant::now() + RETRY_INTERVAL,
+                    attempts: 0,
                     owner: ApplyOwner::Viewers {
                         lease: Arc::downgrade(&lease),
                         stops: vec![Arc::downgrade(stop)],
@@ -314,7 +449,7 @@ impl DisplayModes {
                 self.0.start_worker(&mut state);
                 lease
             } else {
-                let Some(applied) = self.0.apply(&mut state, target)? else {
+                let Some(applied) = self.0.apply_locked(target)? else {
                     return Ok(None);
                 };
                 Arc::new(Mutex::new(Some(applied)))
@@ -330,14 +465,22 @@ impl DisplayModes {
     }
 
     pub fn close(&self) {
-        let mut state = self.0.state.lock().unwrap();
-        state.closed = true;
-        if let Some(pending) = state.pending.take() {
+        let _ops = self.0.ops.lock().unwrap();
+        let (pending, retry) = {
+            let mut state = self.0.state.lock().unwrap();
+            state.closed = true;
+            state.apply = None;
+            let pending = state.pending.take();
+            let retry = state.retry.take();
+            self.0.changed.notify_one();
+            (pending, retry)
+        };
+        if let Some(pending) = pending {
             restore_once(pending.applied);
         }
-        state.retry = None;
-        state.apply = None;
-        self.0.changed.notify_one();
+        if let Some(mut retry) = retry {
+            let _ = Reversion::attempt(&mut retry);
+        }
     }
 }
 
@@ -349,83 +492,85 @@ impl Drop for DisplayModes {
 
 impl Drop for StreamDisplayMode {
     fn drop(&mut self) {
-        let mut state = self.reversion.state.lock().unwrap();
-        if state.finish_apply_lease(&self.applied, self.application.as_ref(), self.release) {
-            self.reversion.changed.notify_one();
-        }
-        let Some(applied) = self.applied.lock().unwrap().take() else {
-            return;
+        let (closed, applied, hold) = {
+            let mut state = self.reversion.state.lock().unwrap();
+            if state.finish_apply_lease(&self.applied, self.application.as_ref(), self.release) {
+                self.reversion.changed.notify_one();
+            }
+            let Some(applied) = self.applied.lock().unwrap().take() else {
+                return;
+            };
+            let hold = self
+                .release
+                .wait_for_application(application_running(self.application.as_ref()));
+            if state.closed {
+                (true, Some(applied), hold)
+            } else {
+                let unplayed_display = !self.first_frame.load(Ordering::Acquire);
+                if unplayed_display || (!hold && self.release.delay.is_zero()) {
+                    (false, Some(applied), hold)
+                } else {
+                    if hold {
+                        eprintln!("Display mode retained for the running application");
+                    } else {
+                        eprintln!(
+                            "Display mode restoration scheduled in {} ms",
+                            self.release.delay.as_millis(),
+                        );
+                    }
+                    state.pending = Some(Pending {
+                        applied,
+                        application: self.application.take(),
+                        delay: self.release.delay,
+                        deadline: (!hold).then(|| Instant::now() + self.release.delay),
+                    });
+                    self.reversion.start_worker(&mut state);
+                    return;
+                }
+            }
         };
-        let hold = self
-            .release
-            .wait_for_application(application_running(self.application.as_ref()));
-        if state.closed {
-            restore_once(applied);
-            return;
+        let _ = hold;
+        if let Some(applied) = applied {
+            let _ops = self.reversion.ops.lock().unwrap();
+            if closed {
+                restore_once(applied);
+            } else {
+                self.reversion.restore_locked(Some(applied));
+            }
         }
-        let unplayed_display = (applied.hdr.is_some() || applied.topology.is_some())
-            && !self.first_frame.load(Ordering::Acquire);
-        if unplayed_display || (!hold && self.release.delay.is_zero()) {
-            self.reversion.restore(&mut state, Some(applied));
-            return;
-        }
-        if hold {
-            eprintln!("Display mode retained for the running application");
-        } else {
-            eprintln!(
-                "Display mode restoration scheduled in {} ms",
-                self.release.delay.as_millis(),
-            );
-        }
-        state.pending = Some(Pending {
-            applied,
-            application: self.application.take(),
-            delay: self.release.delay,
-            deadline: (!hold).then(|| Instant::now() + self.release.delay),
-        });
-        self.reversion.start_worker(&mut state);
     }
-}
-
-fn restore_applied(applied: Option<Applied>) -> Result<(Option<ModeLease>, Option<TopologyLease>)> {
-    let (hdr, mode, topology) = applied.map_or((None, None, None), |applied| {
-        (applied.hdr, applied.mode, applied.topology)
-    });
-    match hdr {
-        Some(hdr) => hdr.restore()?,
-        None => HdrLease::recover_pending()?,
-    }
-    Ok((mode, topology))
 }
 
 pub(crate) fn recover_pending() -> Result<()> {
-    restore_applied(None)?;
+    HdrLease::recover_pending()?;
     ModeLease::recover_pending()?;
     TopologyLease::recover_pending()
 }
 
+fn recover_pending_with_retry(mode_retry: &mut ModeRetry) -> Result<bool> {
+    HdrLease::recover_pending()?;
+    let mut mode = None;
+    if !mode_retry.attempt(&mut mode)? {
+        return Ok(false);
+    }
+    TopologyLease::recover_pending()?;
+    Ok(true)
+}
+
 fn restore_once(applied: Applied) {
-    if let Err(error) = restore_applied(Some(applied)).and_then(|(mode, topology)| {
-        mode.map_or_else(ModeLease::recover_pending, ModeLease::restore)?;
-        topology.map_or_else(TopologyLease::recover_pending, TopologyLease::restore)
-    }) {
+    let mut retry = PendingRetry::from_applied(Some(applied));
+    if let Err(error) = Reversion::attempt(&mut retry) {
         eprintln!("Display restoration failed: {error:#}");
     }
 }
 
 impl Reversion {
-    fn apply(self: &Arc<Self>, state: &mut State, target: Target) -> Result<Option<Applied>> {
+    fn apply_locked(self: &Arc<Self>, target: Target) -> Result<Option<Applied>> {
         let topology = match target.preparation {
             Some(choice) => TopologyLease::apply(choice, target.output.as_deref()),
             None => Ok(None),
         };
-        let topology = match topology {
-            Ok(topology) => topology,
-            Err(error) => {
-                self.restore(state, None);
-                return Err(error);
-            }
-        };
+        let topology = topology?;
         let mut applied = Applied { target, topology, mode: None, hdr: None };
         let target = &applied.target;
         let primary = target.preparation == Some(Preparation::Primary);
@@ -439,7 +584,7 @@ impl Reversion {
         applied.mode = match mode {
             Ok(mode) => mode,
             Err(error) => {
-                self.restore(state, Some(applied));
+                self.restore_locked(Some(applied));
                 return Err(error);
             }
         };
@@ -451,29 +596,40 @@ impl Reversion {
         match hdr {
             Ok(hdr) => applied.hdr = hdr,
             Err(error) => {
-                self.restore(state, Some(applied));
+                self.restore_locked(Some(applied));
                 return Err(error);
             }
         }
         Ok((applied.topology.is_some() || applied.mode.is_some() || applied.hdr.is_some()).then_some(applied))
     }
 
-    fn retry_apply(self: &Arc<Self>, state: &mut State, mut pending: PendingApply) {
+    fn retry_apply_locked(self: &Arc<Self>, mut pending: PendingApply) {
         if !pending.owner.permits_write() {
             return;
         }
         if let Err(error) = display::validate_current_database() {
-            eprintln!("Display apply still unavailable: {error:#}");
-            pending.deadline = Instant::now() + RETRY_INTERVAL;
-            state.apply = Some(pending);
+            pending.attempts += 1;
+            if pending.attempts < MAX_APPLY_ATTEMPTS {
+                eprintln!(
+                    "Display apply still unavailable (attempt {}/{MAX_APPLY_ATTEMPTS}): {error:#}",
+                    pending.attempts
+                );
+                pending.deadline = Instant::now() + RETRY_INTERVAL;
+                let mut state = self.state.lock().unwrap();
+                if state.apply.is_none() && !state.closed {
+                    state.apply = Some(pending);
+                }
+            } else {
+                eprintln!("Display apply retry exhausted after {MAX_APPLY_ATTEMPTS} attempts: {error:#}");
+            }
             return;
         }
-        let PendingApply { target, owner, .. } = pending;
+        let PendingApply { target, owner, attempts, .. } = pending;
         let apply = || {
             if !owner.permits_write() {
                 return (Ok(None), false);
             }
-            let result = self.apply(state, target);
+            let result = self.apply_locked(target.clone_for_retry());
             // A failed transaction may briefly have changed Windows before rollback.
             let changed = !matches!(&result, Ok(None));
             (result, changed)
@@ -496,21 +652,45 @@ impl Reversion {
                             eprintln!("Display apply retry completed before capture binding");
                         }
                     } else {
-                        self.restore(state, Some(applied));
+                        self.restore_locked(Some(applied));
                     }
                 }
                 ApplyOwner::Application { application, release_delay } => {
-                    state.pending = Some(Pending {
-                        applied,
-                        application: Some(application),
-                        delay: release_delay,
-                        deadline: None,
-                    });
+                    let mut state = self.state.lock().unwrap();
+                    if !state.closed {
+                        state.pending = Some(Pending {
+                            applied,
+                            application: Some(application),
+                            delay: release_delay,
+                            deadline: None,
+                        });
+                    } else {
+                        drop(state);
+                        restore_once(applied);
+                    }
                     eprintln!("Display apply retry completed for the retained application");
                 }
             },
             Ok(None) => {}
-            Err(error) => eprintln!("Display apply retry failed: {error:#}"),
+            Err(error) => {
+                let next_attempts = attempts + 1;
+                if next_attempts < MAX_APPLY_ATTEMPTS && owner.permits_write() {
+                    eprintln!(
+                        "Display apply retry failed (attempt {next_attempts}/{MAX_APPLY_ATTEMPTS}), rescheduling: {error:#}"
+                    );
+                    let mut state = self.state.lock().unwrap();
+                    if state.apply.is_none() && !state.closed {
+                        state.apply = Some(PendingApply {
+                            target,
+                            deadline: Instant::now() + RETRY_INTERVAL,
+                            attempts: next_attempts,
+                            owner,
+                        });
+                    }
+                } else {
+                    eprintln!("Display apply retry failed after {next_attempts} attempts: {error:#}");
+                }
+            }
         }
     }
 
@@ -535,54 +715,192 @@ impl Reversion {
         self.changed.notify_one();
     }
 
-    fn attempt(mut retry: ModeRetry, applied: Option<Applied>) -> Option<(Instant, ModeRetry)> {
-        match restore_applied(applied).and_then(|(mode, topology)| {
-            if !retry.attempt(mode)? {
+    fn attempt(pending: &mut PendingRetry) -> Result<bool> {
+        if let Some(hdr) = pending.hdr.as_ref() {
+            hdr.restore()?;
+            pending.hdr = None;
+        }
+        if pending.mode.is_some() {
+            if !pending.retry.attempt(&mut pending.mode)? {
                 return Ok(false);
             }
-            topology.map_or_else(TopologyLease::recover_pending, TopologyLease::restore)?;
-            Ok(true)
-        }) {
-            Ok(true) => return None,
-            Ok(false) => {}
-            Err(error) => eprintln!("Display restoration pending: {error:#}"),
         }
-        Some((Instant::now() + RETRY_INTERVAL, retry))
+        if let Some(topology) = pending.topology.as_mut() {
+            topology.restore()?;
+            pending.topology = None;
+        }
+        Ok(true)
     }
 
-    fn restore(self: &Arc<Self>, state: &mut State, applied: Option<Applied>) {
-        state.retry = Self::attempt(ModeRetry::default(), applied);
-        if state.retry.is_some() {
-            self.start_worker(state);
+    fn schedule_deferred_retry(
+        self: &Arc<Self>,
+        mut retry: PendingRetry,
+        reason: Option<&anyhow::Error>,
+        start_worker: bool,
+    ) {
+        if let Some(error) = reason {
+            eprintln!(
+                "Display restoration deferred until recorded display returns (rechecking in {} s): {error:#}",
+                RETRY_INTERVAL.as_secs()
+            );
+        }
+        retry.deadline = Instant::now() + RETRY_INTERVAL;
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.retry = Some(retry);
+            if start_worker {
+                self.start_worker(&mut state);
+            }
+        }
+    }
+
+    fn schedule_retry(
+        self: &Arc<Self>,
+        retry: PendingRetry,
+        error: Option<&anyhow::Error>,
+        start_worker: bool,
+    ) {
+        self.schedule_retry_with(retry, error, start_worker, archive_faulted_journals);
+    }
+
+    fn schedule_retry_with(
+        self: &Arc<Self>,
+        mut retry: PendingRetry,
+        error: Option<&anyhow::Error>,
+        start_worker: bool,
+        archive_journals: impl FnOnce(),
+    ) {
+        let corrupt = error.is_some_and(is_corrupt_journal_error);
+        retry.attempts = retry.attempts.saturating_add(1);
+        if corrupt || retry.attempts >= MAX_RESTORE_ATTEMPTS {
+            if corrupt {
+                if let Some(error) = error {
+                    eprintln!(
+                        "Display restoration encountered a corrupt journal; archiving residual journals and clearing pending retry: {error:#}"
+                    );
+                }
+            } else if let Some(error) = error {
+                eprintln!(
+                    "Display restoration exhausted after {} attempts; archiving residual journals and clearing pending retry so future sessions are not blocked: {error:#}",
+                    retry.attempts
+                );
+            } else {
+                eprintln!(
+                    "Display restoration exhausted after {} attempts; archiving residual journals and clearing pending retry so future sessions are not blocked",
+                    retry.attempts
+                );
+            }
+            // Drop held leases before archiving so exclusive recovery locks are released first.
+            drop(retry);
+            archive_journals();
+            let mut state = self.state.lock().unwrap();
+            state.retry = None;
+            return;
+        }
+        let delay = restore_backoff(retry.attempts);
+        if let Some(error) = error {
+            eprintln!(
+                "Display restoration pending (attempt {}/{MAX_RESTORE_ATTEMPTS}, retrying in {} s): {error:#}",
+                retry.attempts,
+                delay.as_secs()
+            );
+        }
+        retry.deadline = Instant::now() + delay;
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.retry = Some(retry);
+            if start_worker {
+                self.start_worker(&mut state);
+            }
+        }
+    }
+
+    fn restore_locked(self: &Arc<Self>, applied: Option<Applied>) {
+        let mut retry = PendingRetry::from_applied(applied);
+        match Self::attempt(&mut retry) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.schedule_deferred_retry(retry, None, true);
+            }
+            Err(error) if is_waiting_for_display_error(&error) => {
+                self.schedule_deferred_retry(retry, Some(&error), true);
+            }
+            Err(error) => {
+                self.schedule_retry(retry, Some(&error), true);
+            }
         }
     }
 
     fn run(self: Arc<Self>) {
-        let mut state = self.state.lock().unwrap();
         loop {
-            let now = Instant::now();
-            let remaining = if let Some(pending) = state.pending.as_mut() {
-                pending.remaining(now)
-            } else if let Some((deadline, _)) = state.retry.as_ref() {
-                deadline.saturating_duration_since(now)
-            } else if let Some(pending) = state.apply.as_ref() {
-                pending.deadline.saturating_duration_since(now)
-            } else {
-                break;
-            };
-            if remaining.is_zero() {
-                if let Some(pending) = state.pending.take() {
-                    self.restore(&mut state, Some(pending.applied));
-                } else if let Some((_, retry)) = state.retry.take() {
-                    state.retry = Self::attempt(retry, None);
-                } else if let Some(pending) = state.apply.take() {
-                    self.retry_apply(&mut state, pending);
+            enum Work {
+                Restore(Applied),
+                Retry(PendingRetry),
+                Apply(PendingApply),
+                Exit,
+            }
+            let work = {
+                let mut state = self.state.lock().unwrap();
+                loop {
+                    let now = Instant::now();
+                    let remaining = if let Some(pending) = state.pending.as_mut() {
+                        pending.remaining(now)
+                    } else if let Some(retry) = state.retry.as_ref() {
+                        retry.deadline.saturating_duration_since(now)
+                    } else if let Some(pending) = state.apply.as_ref() {
+                        pending.deadline.saturating_duration_since(now)
+                    } else {
+                        state.worker_running = false;
+                        break Work::Exit;
+                    };
+                    if remaining.is_zero() {
+                        if let Some(pending) = state.pending.take() {
+                            break Work::Restore(pending.applied);
+                        } else if let Some(retry) = state.retry.take() {
+                            break Work::Retry(retry);
+                        } else if let Some(pending) = state.apply.take() {
+                            break Work::Apply(pending);
+                        }
+                    } else {
+                        state = self.changed.wait_timeout(state, remaining).unwrap().0;
+                    }
                 }
-            } else {
-                state = self.changed.wait_timeout(state, remaining).unwrap().0;
+            };
+            match work {
+                Work::Exit => break,
+                Work::Restore(applied) => {
+                    let _ops = self.ops.lock().unwrap();
+                    self.restore_locked(Some(applied));
+                }
+                Work::Retry(mut retry) => {
+                    let _ops = self.ops.lock().unwrap();
+                    let pending_result = if retry.hdr.is_none()
+                        && retry.mode.is_none()
+                        && retry.topology.is_none()
+                    {
+                        recover_pending_with_retry(&mut retry.retry)
+                    } else {
+                        Self::attempt(&mut retry)
+                    };
+                    match pending_result {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.schedule_deferred_retry(retry, None, false);
+                        }
+                        Err(error) if is_waiting_for_display_error(&error) => {
+                            self.schedule_deferred_retry(retry, Some(&error), false);
+                        }
+                        Err(error) => {
+                            self.schedule_retry(retry, Some(&error), false);
+                        }
+                    }
+                }
+                Work::Apply(pending) => {
+                    let _ops = self.ops.lock().unwrap();
+                    self.retry_apply_locked(pending);
+                }
             }
         }
-        state.worker_running = false;
     }
 }
 
@@ -606,7 +924,7 @@ mod tests {
                 application: Some(owner.clone()), delay, deadline: None,
             }),
             apply: Some(PendingApply {
-                target: target(), deadline: now,
+                target: target(), deadline: now, attempts: 0,
                 owner: ApplyOwner::Application { application: owner.clone(), release_delay: delay },
             }),
             ..Default::default()
@@ -634,6 +952,7 @@ mod tests {
             apply: Some(PendingApply {
                 target: Target { output: None, adapter: None, change: None, hdr: Some(true), preparation: None },
                 deadline: Instant::now(),
+                attempts: 0,
                 owner: ApplyOwner::Viewers {
                     lease: Arc::downgrade(&current),
                     stops: vec![Arc::downgrade(&stop)],
@@ -660,6 +979,7 @@ mod tests {
             apply: Some(PendingApply {
                 target: Target { output: None, adapter: None, change: None, hdr: Some(true), preparation: None },
                 deadline,
+                attempts: 0,
                 owner: ApplyOwner::Viewers {
                     lease: Arc::downgrade(&lease),
                     stops: vec![Arc::downgrade(&stop)],
@@ -696,5 +1016,124 @@ mod tests {
         assert!(has_live_receiver(&stops));
         second.request();
         assert!(!has_live_receiver(&stops));
+    }
+
+    #[test]
+    fn restore_retry_backs_off_archives_faulted_journals_and_clears_after_max_attempts() {
+        assert_eq!(restore_backoff(1), Duration::from_secs(5));
+        assert_eq!(restore_backoff(2), Duration::from_secs(10));
+        assert_eq!(restore_backoff(3), Duration::from_secs(20));
+        assert_eq!(restore_backoff(4), Duration::from_secs(40));
+        assert_eq!(restore_backoff(5), Duration::from_secs(60));
+
+        let recovery_dir = tempfile::tempdir().unwrap();
+        let legacy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(recovery_dir.path().join("hdr.json"), b"{}").unwrap();
+        std::fs::write(recovery_dir.path().join("mode.json"), b"{}").unwrap();
+        std::fs::write(recovery_dir.path().join("topology.json"), b"{}").unwrap();
+        std::fs::write(legacy_dir.path().join("mode.json"), b"{}").unwrap();
+
+        let reversion = Arc::new(Reversion::default());
+        let mut retry = PendingRetry::from_applied(None);
+        for expected in 1..MAX_RESTORE_ATTEMPTS {
+            reversion.schedule_retry_with(retry, None, false, || {
+                archive_faulted_journals_in_dirs(Some(recovery_dir.path()), Some(legacy_dir.path()));
+            });
+            retry = reversion.state.lock().unwrap().retry.take().expect("retry retained");
+            assert_eq!(retry.attempts, expected);
+            assert!(recovery_dir.path().join("hdr.json").exists());
+        }
+        reversion.schedule_retry_with(retry, None, false, || {
+            archive_faulted_journals_in_dirs(Some(recovery_dir.path()), Some(legacy_dir.path()));
+        });
+        assert!(reversion.state.lock().unwrap().retry.is_none());
+        assert!(!recovery_dir.path().join("hdr.json").exists());
+        assert!(!recovery_dir.path().join("mode.json").exists());
+        assert!(!recovery_dir.path().join("topology.json").exists());
+        assert!(!legacy_dir.path().join("mode.json").exists());
+
+        let archived: Vec<String> = std::fs::read_dir(recovery_dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        assert!(archived.iter().any(|name| name.starts_with("hdr-fault-") && name.ends_with(".json")));
+        assert!(archived.iter().any(|name| name.starts_with("mode-fault-") && name.ends_with(".json")));
+        assert!(archived.iter().any(|name| name.starts_with("topology-fault-") && name.ends_with(".json")));
+    }
+
+    #[test]
+    fn corrupt_journal_error_archives_immediately_and_clears_retry() {
+        let json_err: anyhow::Error =
+            serde_json::from_str::<serde_json::Value>("{corrupt").unwrap_err().into();
+        let schema_err = anyhow::anyhow!("unsupported HDR recovery schema");
+        let transient_err = anyhow::anyhow!("CCD busy");
+        assert!(is_corrupt_journal_error(&json_err));
+        assert!(is_corrupt_journal_error(&schema_err));
+        assert!(!is_corrupt_journal_error(&transient_err));
+
+        let recovery_dir = tempfile::tempdir().unwrap();
+        std::fs::write(recovery_dir.path().join("hdr.json"), b"{corrupt").unwrap();
+
+        let reversion = Arc::new(Reversion::default());
+        reversion.schedule_retry_with(
+            PendingRetry::from_applied(None),
+            Some(&json_err),
+            false,
+            || archive_faulted_journals_in_dirs(Some(recovery_dir.path()), None),
+        );
+        assert!(reversion.state.lock().unwrap().retry.is_none());
+        assert!(!recovery_dir.path().join("hdr.json").exists());
+        let has_fault_archive = std::fs::read_dir(recovery_dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("hdr-fault-") && name.ends_with(".json"))
+            });
+        assert!(has_fault_archive);
+    }
+
+    #[test]
+    fn deferred_waiting_for_monitor_never_increments_attempts_or_wipes_journals() {
+        let missing_mode_err =
+            anyhow::anyhow!("waiting for a recorded display to become available");
+        let missing_topo_err = anyhow::anyhow!("waiting for a recorded display path to return");
+        let driver_err = anyhow::anyhow!("SetDisplayConfig apply failed");
+        assert!(is_waiting_for_display_error(&missing_mode_err));
+        assert!(is_waiting_for_display_error(&missing_topo_err));
+        assert!(!is_waiting_for_display_error(&driver_err));
+
+        let recovery_dir = tempfile::tempdir().unwrap();
+        std::fs::write(recovery_dir.path().join("hdr.json"), b"{}").unwrap();
+        std::fs::write(recovery_dir.path().join("mode.json"), b"{}").unwrap();
+        std::fs::write(recovery_dir.path().join("topology.json"), b"{}").unwrap();
+
+        let reversion = Arc::new(Reversion::default());
+        let mut retry = PendingRetry::from_applied(None);
+        for tick in 0..25 {
+            let reason = if tick == 0 {
+                Some(&missing_mode_err)
+            } else {
+                None
+            };
+            reversion.schedule_deferred_retry(retry, reason, false);
+            retry = reversion
+                .state
+                .lock()
+                .unwrap()
+                .retry
+                .take()
+                .expect("deferred retry must remain pending");
+            assert_eq!(
+                retry.attempts, 0,
+                "deferred waiting-for-monitor ticks must never consume MAX_RESTORE_ATTEMPTS"
+            );
+        }
+        assert!(recovery_dir.path().join("hdr.json").exists());
+        assert!(recovery_dir.path().join("mode.json").exists());
+        assert!(recovery_dir.path().join("topology.json").exists());
     }
 }

@@ -27,7 +27,7 @@ pub(super) struct ChromeLayout {
     client: [i32; 4],
     viewport: [i32; 4],
     target: Option<[i32; 4]>,
-    overlays: [Option<[i32; 4]>; 3],
+    overlays: [Option<[i32; 4]>; 4],
     fullscreen: bool,
 }
 
@@ -35,7 +35,7 @@ pub(super) struct ChromeLayout {
 pub(super) struct GpuPresentKey {
     serial: u64,
     target: [i32; 4],
-    overlays: [Option<[i32; 4]>; 3],
+    overlays: [Option<[i32; 4]>; 4],
     monitor: isize,
 }
 
@@ -165,7 +165,7 @@ impl State {
         window: HWND,
         picture: &Arc<Picture>,
         area: RECT,
-        overlays: [Option<RECT>; 3],
+        overlays: [Option<RECT>; 4],
     ) -> bool {
         if area.right <= area.left || area.bottom <= area.top {
             return false;
@@ -210,11 +210,21 @@ impl State {
                 .prepare(area, overlays, self.enable_vsync, moved)
                 .is_ok();
             if prepared && (newly_created || self.presented.get() != picture.serial) {
-                surface.handle().submit_frame(
-                    Arc::clone(picture) as Arc<dyn piulink_windows_player::FrameBytes>,
-                    (picture.width, picture.height),
-                    picture.serial,
-                );
+                let fallback = Arc::clone(picture) as Arc<dyn piulink_windows_player::FrameBytes>;
+                if let Some(gpu) = picture.gpu_frame.clone() {
+                    surface.handle().submit_gpu_frame(
+                        gpu,
+                        fallback,
+                        (picture.width, picture.height),
+                        picture.serial,
+                    );
+                } else {
+                    surface.handle().submit_frame(
+                        fallback,
+                        (picture.width, picture.height),
+                        picture.serial,
+                    );
+                }
             }
             prepared
         });
@@ -273,16 +283,36 @@ impl State {
             });
         let target = letterbox(viewport, frame.width as i32, frame.height as i32);
         if let (Some(skin), Some(panel)) = (chrome.as_ref(), stats_panel) {
+            let mut pending_hud_log = None;
             if let Ok(info) = self.controls.performance.lock() {
-                let lines = info.lines(frame.width, frame.height);
+                let mode = self.controls.hud_mode_value();
+                let lines = if mode.should_log_detailed() {
+                    pending_hud_log = Some(*info);
+                    info.lines(frame.width, frame.height)
+                } else {
+                    info.simple_lines(frame.width, frame.height)
+                };
                 if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
                     let _ = hud.update(window, skin, panel, &lines);
                 }
             }
+            if let Some(info) = pending_hud_log {
+                // File IO outside the performance lock: the lock is hot on the
+                // bitrate-sampling path.
+                self.controls.maybe_log_detailed_hud(info, frame.width, frame.height);
+            }
         } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
             hud.hide();
         }
-        let overlays = [toolbar, None, mic_panel];
+        let guide_panel = chrome
+            .as_ref()
+            .filter(|_| self.show_guide.get())
+            .and_then(|skin| skin.guide_panel(viewport, fullscreen, toolbar));
+        let toast_panel = guide_panel.is_none().then(|| {
+            crate::stream_bar::current_hot_apply_toast()
+                .and_then(|_| chrome.as_ref()?.toast_panel(viewport))
+        }).flatten();
+        let overlays = [toolbar, None, mic_panel, guide_panel.or(toast_panel)];
         let layout = ChromeLayout {
             client: rect_key(rect),
             viewport: rect_key(viewport),
@@ -324,7 +354,14 @@ impl State {
                 let frame = frame.as_ref()?;
                 let info = *self.controls.performance.lock().ok()?;
                 let panel = skin.performance_panel(viewport, toolbar)?;
-                Some((panel, info.lines(frame.width, frame.height)))
+                let mode = self.controls.hud_mode_value();
+                let lines = if mode.should_log_detailed() {
+                    self.controls.maybe_log_detailed_hud(info, frame.width, frame.height);
+                    info.lines(frame.width, frame.height)
+                } else {
+                    info.simple_lines(frame.width, frame.height)
+                };
+                Some((panel, lines))
             })
             .flatten();
         let microphone = self
@@ -357,6 +394,16 @@ impl State {
                 hud.hide();
             }
         }
+        let guide_panel = chrome
+            .as_ref()
+            .filter(|_| self.show_guide.get())
+            .and_then(|skin| skin.guide_panel(viewport, fullscreen, toolbar));
+        let toast = if guide_panel.is_none() {
+            crate::stream_bar::current_hot_apply_toast()
+                .and_then(|msg| Some((msg, chrome.as_ref()?.toast_panel(viewport)?)))
+        } else {
+            None
+        };
         let overlays = [
             toolbar,
             if hud_rendered {
@@ -365,6 +412,7 @@ impl State {
                 stats.as_ref().map(|(panel, _)| *panel)
             },
             microphone.map(|(_, rect)| rect),
+            guide_panel.or_else(|| toast.as_ref().map(|(_, rect)| *rect)),
         ];
         let now = Instant::now();
         let presenting = print_dc.is_null() && self.controls.painting.load(Ordering::Relaxed);
@@ -430,7 +478,7 @@ impl State {
                         .bitmap
                         .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
                         .draw(dc, target));
-            if presenting && painted && frame.serial != self.presented.replace(frame.serial) {
+            if !on_gpu && presenting && painted && frame.serial != self.presented.replace(frame.serial) {
                 self.controls.first_presented.store(true, Ordering::Release);
                 if let Ok(mut render) = self.controls.render_measurement.lock() {
                     render.0 = render.0.saturating_add(1);
@@ -448,6 +496,11 @@ impl State {
                 }
                 if let Some((label, panel)) = microphone {
                     skin.paint_microphone(dc, panel, label);
+                }
+                if let Some(panel) = guide_panel {
+                    skin.paint_guide(dc, panel, fullscreen, self.hovered.get());
+                } else if let Some((msg, panel)) = toast.as_ref() {
+                    skin.paint_toast(dc, *panel, msg);
                 }
             }
             if print_dc.is_null() {
@@ -491,7 +544,17 @@ pub(super) struct Bitmap {
 }
 
 impl Bitmap {
+    fn has_complete_pixels(&self) -> bool {
+        usize::try_from(self.width)
+            .ok()
+            .and_then(|w| usize::try_from(self.height).ok().and_then(|h| w.checked_mul(h)))
+            .is_some_and(|expected| expected > 0 && self.pixels.len() >= expected)
+    }
+
     unsafe fn draw(&self, dc: HDC, rect: RECT) -> bool {
+        if !self.has_complete_pixels() {
+            return false;
+        }
         let bitmap = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -681,5 +744,20 @@ mod render_tests {
             surface_monitor.replace(monitor_handle),
             monitor_handle
         ));
+    }
+
+    #[test]
+    fn gdi_bitmap_fallback_rejects_empty_zero_copy_picture_without_oob_draw() {
+        let zero_copy_picture = Picture {
+            width: 1920,
+            height: 1080,
+            bytes: Vec::new(),
+            gpu_frame: None,
+            serial: 1,
+            format: PictureFormat::Nv12,
+            bitmap: std::sync::OnceLock::new(),
+        };
+        let bitmap = Bitmap::from_frame(&zero_copy_picture, false);
+        assert!(!bitmap.has_complete_pixels());
     }
 }

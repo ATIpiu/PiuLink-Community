@@ -13,8 +13,8 @@
 </details>
 <details><summary>Approve on the host</summary>
 <p>For owner approval, leave the connection password empty. If prompted, verify the host identifier with its owner. On the Windows host, check the requesting device name and identifier.</p>
-<p>Choose Allow once for one session. To trust your own device, follow the Windows Hello prompt. If Hello is unsupported or not set up for this account, check the device identifier and confirm trust on the host itself. Decline unfamiliar requests.</p>
-<p>Only enter a four-digit pairing code if a legacy pairing screen specifically displays one.</p>
+<p>Choose Allow once for one session, or enter the host's <strong>connection password</strong> directly on the controller (a correct password automatically dismisses the waiting prompt on the host). To grant permanent password-free access, enable <strong>Permanent trust</strong> manually in the host's Security &amp; Paired Devices list (requires a connection password to be set). Decline unfamiliar requests.</p>
+<p>The legacy four-digit PIN pairing flow has been retired in favor of the connection password plus TCP <code>48011</code> mTLS device certificates.</p>
 </details>
 <details><summary>Open the desktop and disconnect</summary>
 <p>After approval, return to the controller and wait for the desktop picture. If the computer list is still open, select Desktop on that computer. Online means the PC was discovered.</p>

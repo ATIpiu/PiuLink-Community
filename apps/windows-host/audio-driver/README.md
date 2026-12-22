@@ -26,8 +26,4 @@ Windows x64，目标为 Windows 10 2004（19041）及以上。设备硬件 ID �
 
 在无 Steam 的干净 x64 Windows 上安装签名 MSI，记录安装前后的默认录音与播放角色，确认 PiuLink 录音设备在首次启动 Host 前即已出现。用平板连接后，让普通 Windows 录音应用打开系统默认输入，核对按需提示和实际波形。断开并重新连接，确认之前的默认设备得到恢复、手动切换受到保留、设备实例没有重复。另从 0.2.100 升级，覆盖安装失败回滚、修复安装和卸载。上述实机步骤仍待正式签名包。
 
-在空闲主机上可用以下命令复测切换和回录。测试会短暂切换系统默认录音角色，读回原设备后进行双音测试。
-
-```powershell
-dotnet run --project apps/windows-host/tests/PiuLink.Host.Ssh.Tests -c Release -- --microphone-device-test
-```
+> 注：原 `apps/windows-host/tests/PiuLink.Host.Ssh.Tests`（`.NET` 测试工程）已随 Windows Host 纯 Rust 迁移下线，上述实机切换/回录测试请改用当前 Rust Host 单元测试与实机验证流程。

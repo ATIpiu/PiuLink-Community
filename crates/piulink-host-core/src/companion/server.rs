@@ -34,9 +34,13 @@ impl DisplayCompanionServer {
         let peer_limiter = PeerConnectionLimiter::new(MAX_CONNECTIONS_PER_PEER);
 
         let thread = thread::spawn(move || {
+            let mut accept_backoff = Duration::from_millis(50);
+            let mut accept_error_streak: u32 = 0;
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        accept_backoff = Duration::from_millis(50);
+                        accept_error_streak = 0;
                         let Some(peer_guard) = peer_limiter.try_acquire(peer.ip()) else {
                             drop(stream);
                             continue;
@@ -55,7 +59,9 @@ impl DisplayCompanionServer {
                             .spawn(move || {
                                 let _peer_guard = peer_guard;
                                 let _guard = guard;
-                                let _ = handle_connection(stream, peer_ip, &conn_ctx);
+                                if let Err(err) = handle_connection(stream, peer_ip, &conn_ctx) {
+                                    eprintln!("[piulink-host] companion connection error from {peer_ip}: {err}");
+                                }
                             })
                             .is_err()
                         {
@@ -66,9 +72,20 @@ impl DisplayCompanionServer {
                         thread::sleep(Duration::from_millis(25));
                     }
                     Err(err) if is_transient_accept_error(&err) => {
-                        thread::sleep(Duration::from_millis(50));
+                        accept_error_streak = accept_error_streak.saturating_add(1);
+                        if accept_error_streak == 1 || accept_error_streak % 20 == 0 {
+                            eprintln!(
+                                "[piulink-host] companion accept error (streak={accept_error_streak}, backoff={}ms): {err}",
+                                accept_backoff.as_millis()
+                            );
+                        }
+                        thread::sleep(accept_backoff);
+                        accept_backoff = (accept_backoff * 2).min(Duration::from_secs(1));
                     }
-                    Err(_) => break,
+                    Err(err) => {
+                        eprintln!("[piulink-host] companion listener fatal accept error: {err}");
+                        break;
+                    }
                 }
             }
         });
@@ -163,11 +180,22 @@ impl TerminalHttpStream for PrefixedStream {
         self.inner.set_write_timeout(Some(Duration::from_secs(10)))?;
         Ok(())
     }
+
+    fn set_microphone_streaming_mode(&mut self) -> std::io::Result<()> {
+        let _ = self.inner.set_nodelay(true);
+        self.inner.set_read_timeout(Some(Duration::from_secs(5)))?;
+        self.inner.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(())
+    }
 }
 
 impl TerminalHttpStream for StreamOwned<ServerConnection, PrefixedStream> {
     fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()> {
         self.sock.set_terminal_streaming_mode()
+    }
+
+    fn set_microphone_streaming_mode(&mut self) -> std::io::Result<()> {
+        self.sock.set_microphone_streaming_mode()
     }
 }
 
@@ -184,12 +212,13 @@ fn handle_connection(
     stream.read_exact(&mut marker)?;
     match marker[0] {
         1 => {
-            let Some(tls_config) = &ctx.tls_config else {
+            let (tls_config, _) = ctx.live_tls_and_fingerprint();
+            let Some(tls_config) = tls_config else {
                 return Ok(());
             };
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-            let conn = ServerConnection::new(tls_config.clone())
+            let conn = ServerConnection::new(tls_config)
                 .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
             let mut tls_stream = StreamOwned::new(conn, stream);
             while tls_stream.conn.is_handshaking() {
@@ -199,26 +228,29 @@ fn handle_connection(
         }
         2 => {
             // Exact 64-byte ASCII fingerprint expected by rust-client `advertised_pin`.
-            let bytes = ctx.host_fingerprint.as_bytes();
+            let (_, live_fp) = ctx.live_tls_and_fingerprint();
+            let bytes = live_fp.as_bytes();
             if bytes.len() == 64 {
                 stream.write_all(bytes)?;
                 stream.flush()?;
             }
         }
         3 => {
-            let inventory = build_inventory(&ctx.host_fingerprint, &[]);
+            let (_, live_fp) = ctx.live_tls_and_fingerprint();
+            let inventory = build_inventory(&live_fp, &[]);
             let payload = serde_json::to_vec(&inventory).unwrap_or_default();
             stream.write_all(&(payload.len() as u32).to_be_bytes())?;
             stream.write_all(&payload)?;
             stream.flush()?;
         }
         0x16 => {
-            let Some(tls_config) = &ctx.tls_config else {
+            let (tls_config, _) = ctx.live_tls_and_fingerprint();
+            let Some(tls_config) = tls_config else {
                 return Ok(());
             };
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-            let conn = ServerConnection::new(tls_config.clone())
+            let conn = ServerConnection::new(tls_config)
                 .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
             let prefixed = PrefixedStream {
                 prefix: Some(0x16),
@@ -237,6 +269,9 @@ fn handle_connection(
             handle_http_request(&mut tls_stream, peer_ip, peer_fp.as_deref(), paired, ctx)?;
         }
         b'G' | b'P' | b'D' => {
+            if !canonical_peer_ip(peer_ip).is_loopback() {
+                return Ok(());
+            }
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             stream.set_write_timeout(Some(Duration::from_secs(10)))?;
             let mut prefixed = PrefixedStream {

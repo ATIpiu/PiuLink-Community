@@ -17,7 +17,7 @@ import { LengthMetrics } from '@kit.ArkUI';
 import { SuppressWarnings, SuppressWarningsType } from '@ohos.annotation';
 import { AppNav } from '../common/AppNav';
 import { StreamPageParams } from '../common/PageParams';
-import { display } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { getDisplayRequestHz } from '../utils/DisplayFrameRate';
 import { promptAction } from '@kit.ArkUI';
 import { common, abilityAccessCtrl, bundleManager, Permissions } from '@kit.AbilityKit';
@@ -27,6 +27,8 @@ import { VirtualControllerOverlay } from '../components/virtual/VirtualControlle
 import { PerformanceOverlay } from '../components/PerformanceOverlay';
 import { OptionPickerDialog, OptionPickerDialogConfig } from '../components/dialogs/OptionPickerDialog';
 import { GameMenuDialog, GameMenuCallbacks, StreamDisplayItem } from '../components/dialogs/GameMenuDialog';
+import { InStreamTransferDialog } from '../components/dialogs/InStreamTransferDialog';
+import { BottomBarShortcutDialog, CustomBottomShortcut } from '../components/dialogs/BottomBarShortcutDialog';
 import { StreamMenuManager } from '../components/StreamMenuManager';
 import { StreamViewModel, TouchMode, StreamConnectionState } from '../viewmodel/StreamViewModel';
 import { TouchInputHandler, TouchInputMode } from '../service/input/TouchInputHandler';
@@ -65,6 +67,22 @@ import { StreamLifecycleManager } from '../service/streaming/StreamLifecycleMana
 import { StreamIMEManager } from '../service/streaming/StreamIMEManager';
 import { VirtualKeyboard } from '../components/virtual/VirtualKeyboard';
 import { CustomKeyOverlay } from '../components/CustomKeyOverlay';
+import {
+  RightQuickDock,
+  RightQuickDockEditorDialog,
+  RightDockItem,
+  defaultRightDockItems,
+  loadRightDockItems,
+  saveRightDockItems,
+  rightDockKeysFromChord
+} from '../components/RightQuickDock';
+import {
+  VirtualWasdOverlay,
+  VirtualWasdConfig,
+  defaultVirtualWasdConfig,
+  loadVirtualWasdConfig,
+  saveVirtualWasdConfig
+} from '../components/VirtualWasdOverlay';
 import { StreamSessionReport, StreamReportData, StreamReportStats, StreamReportConfigSnapshot, createEmptyStreamReport, createStreamReportConfigSnapshot, buildStreamReportDataFromSnapshot, buildStreamDiagnosticsText, markStreamReportAiLoading } from '../components/StreamSessionReport';
 import { CustomKeyManager, CustomKeyManagerHost, SessionLike } from '../service/customkey/CustomKeyManager';
 import { CustomKeyStore } from '../service/customkey/CustomKeyStore';
@@ -96,6 +114,37 @@ import { UI } from '../common/UI';
 
 /** 串流 NavDestination 的焦点 key，供 requestStreamFocus 拉回键盘焦点 */
 const STREAM_FOCUS_KEY = 'streamNavDestination';
+
+/** 底部独立快捷键栏持久化键 */
+const BOTTOM_SHORTCUT_BAR_PREF_KEY = 'piulink.bottomShortcutBar.visible';
+const BOTTOM_SHORTCUT_BAR_OFFSET_Y_PREF_KEY = 'piulink.bottomShortcutBar.offsetY';
+const BOTTOM_SHORTCUT_BAR_CUSTOM_PREF_KEY = 'piulink.bottomShortcutBar.customShortcuts';
+const FLOATING_HANDLE_AUTO_DIM_PREF_KEY = 'piulink.floatingHandle.autoDim';
+const FLOATING_HANDLE_HIDE_LEFT_PREF_KEY = 'piulink.floatingHandle.hideLeft';
+const FLOATING_HANDLE_HIDE_RIGHT_PREF_KEY = 'piulink.floatingHandle.hideRight';
+const STREAM_ORIENTATION_MODE_PREF_KEY = 'piulink.stream.orientationMode';
+const GAMEPAD_LAYOUT_PREF_KEY = 'piulink.virtualGamepad.layout';
+const FLOATING_HANDLE_IDLE_MS = 4000;
+
+interface VirtualGamepadLayoutConfig {
+  offsetX: number;
+  offsetY: number;
+}
+
+interface BottomShortcutPreset {
+  label: string;
+  keys: number[];
+}
+
+const BOTTOM_SHORTCUT_PRESETS: BottomShortcutPreset[] = [
+  { label: 'Ctrl+C', keys: [VirtualKey.VK_CONTROL, 0x43] },
+  { label: 'Ctrl+V', keys: [VirtualKey.VK_CONTROL, 0x56] },
+  { label: 'Alt+Tab', keys: [VirtualKey.VK_MENU, VirtualKey.VK_TAB] },
+  { label: 'Win+D', keys: [VirtualKey.VK_LWIN, VirtualKey.VK_D] },
+  { label: 'Esc', keys: [VirtualKey.VK_ESCAPE] },
+  { label: 'Ctrl+Z', keys: [VirtualKey.VK_CONTROL, 0x5A] },
+  { label: 'Ctrl+S', keys: [VirtualKey.VK_CONTROL, 0x53] }
+];
 
 /** MouseEmulationCallback 的具体实现，桥接 MoonBridge 鼠标 API */
 class MoonBridgeMouseCallback implements MouseEmulationCallback {
@@ -220,10 +269,57 @@ struct StreamPage {
   @State xComponentOffsetX: number = 0;  // 画面水平偏移 (vp)
   @State xComponentOffsetY: number = 0;  // 画面垂直偏移 (vp)
   @State showKeyboardPanel: boolean = false;  // 系统键盘输入面板
+  @State showEntryGuide: boolean = false;     // 首次串流轻量引导胶囊
+  private entryGuideTimer: number = -1;
+  private textFocusProbeTimer: number = -1;
+  private textFocusProbing: boolean = false;
   /** IME bar 锁定状态：锁定后点击串流画面不会收起 IME / IME bar */
   @State imePanelLocked: boolean = false;
   @State keyboardHeight: number = 0;  // IME 键盘高度 (vp)
   @State showVirtualKeyboard: boolean = false;  // PC 虚拟键盘
+  @State rightDockItems: RightDockItem[] = defaultRightDockItems();
+  @State private rightDockEditorOpen: boolean = false;
+  private rightDockEditorController: CustomDialogController | null = null;
+  @State gameLookMode: boolean = false;  // 3D 游戏视角模式（滑动发送相对鼠标增量）
+  private gameLookPointerId: number = -1;
+  private gameLookLastX: number = 0;
+  private gameLookLastY: number = 0;
+  private gameLookAccumX: number = 0;
+  private gameLookAccumY: number = 0;
+  private readonly gameLookSensitivity: number = 1.6;
+  private savedLocalCursorBeforeGameLook: boolean = false;
+  @State showVirtualWasd: boolean = false;  // 王者荣耀风格虚拟 WASD 摇杆
+  @State wasdEditMode: boolean = false;  // 虚拟 WASD 摇杆编辑模式
+  @State wasdConfig: VirtualWasdConfig = defaultVirtualWasdConfig();
+  @State showBottomShortcutBar: boolean = false;  // 底部独立快捷键栏（0 遮挡远程画面）
+  @State bottomBarCollapsed: boolean = false;  // 底部快捷键栏折叠为胶囊
+  @State bottomBarOffsetY: number = 0;  // 底部快捷键栏垂直拖拽偏移 (vp, 向上为正)
+  private bottomBarDragStartOffsetY: number = 0;
+  @State stickyCtrl: boolean = false;
+  @State stickyAlt: boolean = false;
+  @State stickyShift: boolean = false;
+  @State stickyWin: boolean = false;
+  @State customBottomShortcuts: CustomBottomShortcut[] = [];
+  private bottomBarShortcutDialogController: CustomDialogController | null = null;
+  private inStreamTransferController: CustomDialogController | null = null;
+  // 悬浮按钮闲置半透明与隐藏开关
+  @State floatingHandleAutoDim: boolean = true;
+  @State floatingHandlesDimmed: boolean = false;
+  private floatingHandleIdleTimer: number = -1;
+  @State hideLeftFloatingBall: boolean = false;
+  @State hideRightQuickDock: boolean = false;
+  @State screenOrientationMode: 'auto' | 'landscape' | 'portrait' = 'auto';
+  // 虚拟手柄位置与安全区适配
+  @StorageProp('bottomSafeHeight') bottomSafeHeight: number = 0;
+  @State gamepadOffsetX: number = 0;
+  @State gamepadOffsetY: number = 0;
+  @State gamepadEditMode: boolean = false;
+  private gamepadDragStartX: number = 0;
+  private gamepadDragStartY: number = 0;
+  private gamepadOriginOffsetX: number = 0;
+  private gamepadOriginOffsetY: number = 0;
+  @State streamContainerWidthVp: number = 0;
+  @State streamContainerHeightVp: number = 0;
   @State showCustomKeys: boolean = false;  // 自定义按键覆盖层
   @State customKeyEditMode: boolean = false;  // 自定义按键编辑模式
   @State customKeyProfileVersion: number = 0;  // 配置切换信号（递增触发 Overlay 重载）
@@ -354,7 +450,9 @@ struct StreamPage {
   private autoPipEnabled: boolean = false;       // 切后台自动画中画
   private touchpadSensitivity: number = 1.5;     // 触控板灵敏度
   private hostScreenOff: boolean = false;        // 被控端息屏状态
+  private hostScreenOffPollGen: number = 0;      // 防止并发切换竞态
   private lockOnDisconnect: boolean = false;     // 断开后锁定主机状态
+  private lockOnDisconnectPollGen: number = 0;   // 防止并发切换竞态
   private superScreenActive: boolean = false;    // 超级屏状态
   private cachedDisplays: StreamDisplayItem[] = [];
   private companionPort: number = DEFAULT_COMPANION_PORT;
@@ -394,6 +492,13 @@ struct StreamPage {
     }
     // 每次进入随机选一条小课堂提示
     this.connectingTip = pickRandomConnectingTip();
+    // 主机息屏状态仅绑定当前主机与当前会话实测确认结果，不跨主机复用全局持久化键值
+    this.hostScreenOff = false;
+    PreferencesUtil.get<boolean>('PiuLink.LockOnDisconnect', false).then((enabled: boolean) => {
+      if (!this.pageDisposed) {
+        this.lockOnDisconnect = enabled;
+      }
+    }).catch(() => {});
 
     // 自动加载游戏关联的自定义按键配置
     if (this.appId > 0) {
@@ -439,6 +544,7 @@ struct StreamPage {
         // 防止 KEY_UP 丢失导致主机端修饰键/普通键卡住
         this.inputHandler.releaseAllKeys();
         this.touchInputHandler.cancelActiveInput();
+        this.resetGameLookTouch();
         this.inputHandler.stopMouseInterceptor();
         this.stopMouseKeepAlive();
       } else {
@@ -531,6 +637,23 @@ struct StreamPage {
     });
     // 帮助浮层跨重连留存且关闭时新会话未就绪：CONNECTED 翻转（首帧上屏）后补做恢复 + 锁屏自动解锁
     this.viewModel.onConnected = (): void => {
+      if (!this.pageDisposed && !this.streamExiting && !this.viewModel.isStopping) {
+        this.lifecycleManager.markStreamConnected();
+      }
+      if (this.hostScreenOff && !this.pageDisposed && !this.streamExiting) {
+        try {
+          MoonBridge.sendPiuLinkControl(6, 1);
+        } catch {
+          // ignore if host or protocol does not support host-screen-off
+        }
+      }
+      if (this.lockOnDisconnect && !this.pageDisposed && !this.streamExiting) {
+        try {
+          MoonBridge.sendPiuLinkControl(7, 1);
+        } catch {
+          // ignore if host or protocol does not support lock-on-disconnect
+        }
+      }
       if (this.isDs5TouchMode(this.viewModel.touchMode)) {
         this.showDs5TouchpadZoneReveal();
       }
@@ -549,14 +672,9 @@ struct StreamPage {
       this.videoScale = state.scale;
       this.videoTranslateX = state.translateX;
       this.videoTranslateY = state.translateY;
-      // 缩放状态下设置坐标逆变换，确保触摸坐标映射到正确的游戏画面位置
-      if (this.panZoomHandler.isZoomed()) {
-        this.touchInputHandler.setCoordinateTransform((x: number, y: number): PointXY => {
-          return this.panZoomHandler.inverseTransform(x, y);
-        });
-      } else {
-        this.touchInputHandler.setCoordinateTransform(null);
-      }
+      // ArkUI Stack 上的 .scale/.translate 已在 hit-test 阶段将 XComponent.onTouch 坐标转换到局部坐标系，
+      // 不再叠加 panZoomHandler.inverseTransform，避免缩放状态下双重逆变换导致触控偏移。
+      this.touchInputHandler.setCoordinateTransform(null);
     });
     
     // 初始化生命周期管理器
@@ -595,6 +713,7 @@ struct StreamPage {
     this.imeManager.initialize(this.viewModel, {
       onKeyboardVisibilityChanged: (visible: boolean) => {
         this.showKeyboardPanel = visible;
+        this.updateKeyboardViewportOffset();
         // IME 真正关闭时同步释放锁定状态
         if (!visible) {
           this.imePanelLocked = false;
@@ -604,6 +723,7 @@ struct StreamPage {
       },
       onKeyboardHeightChanged: (height: number) => {
         this.keyboardHeight = height;
+        this.updateKeyboardViewportOffset();
       }
     });
     
@@ -901,7 +1021,43 @@ struct StreamPage {
     }
   }
   
+  private hudLogTimer: number = -1;
+
+  private startDetailedHudLogging(): void {
+    this.stopDetailedHudLogging();
+    Logger.info('StreamHud', '高级 HUD 已开启，自动开始记录串流详细日志');
+    this.hudLogTimer = setInterval(() => {
+      if (this.pageDisposed || AppStorage.get<string>('piulink_hud_mode') !== 'detailed' || !this.viewModel.isConnected) {
+        this.stopDetailedHudLogging();
+        return;
+      }
+      const s = this.viewModel.performanceStats;
+      Logger.info('StreamHud', JSON.stringify({
+        event: 'stream.hud.detailed_stats',
+        platform: 'harmonyos',
+        ts_ms: Date.now(),
+        fps: s?.fps ?? 0,
+        rendered_fps: s?.renderedFps ?? 0,
+        host_encode_ms: s?.hostLatency ?? 0,
+        decode_ms: s?.latency ?? 0,
+        rtt_ms: s?.networkLatency ?? 0,
+        bitrate_kbps: s?.bitrate ?? 0,
+        packet_loss_pct: s?.packetLoss ?? 0,
+        dropped_frames: s?.droppedFrames ?? 0,
+      }));
+    }, 1000);
+  }
+
+  private stopDetailedHudLogging(): void {
+    if (this.hudLogTimer !== -1) {
+      clearInterval(this.hudLogTimer);
+      this.hudLogTimer = -1;
+      Logger.info('StreamHud', '高级 HUD 已关闭，停止记录串流详细日志');
+    }
+  }
+
   aboutToDisappear(): void {
+    this.stopDetailedHudLogging();
     Logger.info('StreamPage', 'StreamPage aboutToDisappear - cleaning up');
 
     // 标记销毁：阻止异步启动链路在销毁后重新启用帧率保活
@@ -921,6 +1077,7 @@ struct StreamPage {
     this.streamReportAiRequestId++;
 
     this.stopClipboardSync();
+    this.clearFloatingHandleIdleTimer();
     this.releaseActiveDisplayLease();
     if (this.netSceneListener) {
       NetworkBoostService.getInstance().removeSceneListener(this.netSceneListener);
@@ -1002,6 +1159,13 @@ struct StreamPage {
       return true;
     }
 
+    // 虚拟 WASD 编辑模式时，优先退出编辑
+    if (this.wasdEditMode) {
+      this.wasdEditMode = false;
+      saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+      return true;
+    }
+
     // 自定义按键编辑模式时，优先退出编辑
     if (this.customKeyEditMode) {
       this.customKeyEditMode = false;
@@ -1061,6 +1225,68 @@ struct StreamPage {
     return enable;
   }
 
+  private maybeShowEntryGuide(): void {
+    PreferencesUtil.get('piulink.stream.entryGuideSeen.v1', false).then((seen) => {
+      if (seen || !this.viewModel.isConnected) return;
+      PreferencesUtil.put('piulink.stream.entryGuideSeen.v1', true).catch(() => {});
+      this.showEntryGuide = true;
+      if (this.entryGuideTimer !== -1) {
+        clearTimeout(this.entryGuideTimer);
+      }
+      this.entryGuideTimer = setTimeout(() => {
+        this.entryGuideTimer = -1;
+        this.showEntryGuide = false;
+      }, 6500);
+    }).catch(() => {});
+  }
+
+  private dismissEntryGuide(): void {
+    if (this.entryGuideTimer !== -1) {
+      clearTimeout(this.entryGuideTimer);
+      this.entryGuideTimer = -1;
+    }
+    this.showEntryGuide = false;
+  }
+
+  private scheduleAutoTextFocusProbe(): void {
+    if (!this.viewModel.isConnected || this.showKeyboardPanel || this.showVirtualKeyboard || this.gameLookMode) {
+      return;
+    }
+    if (this.textFocusProbeTimer !== -1) {
+      clearTimeout(this.textFocusProbeTimer);
+    }
+    this.textFocusProbeTimer = setTimeout(() => {
+      this.textFocusProbeTimer = -1;
+      void this.probeRemoteTextFocus();
+    }, 180);
+  }
+
+  private async probeRemoteTextFocus(): Promise<void> {
+    if (this.textFocusProbing || !this.viewModel.isConnected || this.showKeyboardPanel || this.showVirtualKeyboard) {
+      return;
+    }
+    const target = this.getCompanionTarget();
+    const sessionId = this.getActiveSessionId();
+    if (!target || !sessionId) return;
+    this.textFocusProbing = true;
+    try {
+      const resp = await HostCompanionService.queryInputStatus(
+        target.host,
+        target.companionPort,
+        sessionId,
+        'textFocus',
+        target.serverCert
+      );
+      if (resp && resp['active'] === true && this.viewModel.isConnected && !this.showKeyboardPanel) {
+        this.imeManager.show();
+      }
+    } catch (_err) {
+      // ignore transient probe errors
+    } finally {
+      this.textFocusProbing = false;
+    }
+  }
+
   /**
    * 获取当前串流主机的 Companion 连接信息
    */
@@ -1081,49 +1307,105 @@ struct StreamPage {
     return target;
   }
 
+  private static readonly UUID_REGEX: RegExp =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
   private getActiveSessionId(): string {
-    return this.preparedRequestId.length > 0 ? this.preparedRequestId : 'default';
+    const fromSession = (this.viewModel.getSession()?.getPreparedRequestId() ?? '').trim();
+    if (fromSession.length > 0 && StreamPage.UUID_REGEX.test(fromSession)) {
+      if (this.preparedRequestId !== fromSession) {
+        this.preparedRequestId = fromSession;
+      }
+      return fromSession;
+    }
+    const current = this.preparedRequestId.trim();
+    if (current.length > 0 && StreamPage.UUID_REGEX.test(current)) {
+      return current;
+    }
+    return '';
   }
 
   /**
-   * 被控端息屏切换（op=6）
+   * 隐私屏（隐藏被控端）切换（op=6）：等待主机 0x55A1 ACK 确认后再更新开关状态
    */
-  private toggleHostScreenOff(off: boolean): void {
-    const rc = MoonBridge.sendPiuLinkControl(6, off ? 1 : 0);
+  private async toggleHostScreenOff(off: boolean): Promise<void> {
+    const gen = ++this.hostScreenOffPollGen;
+    const previous = this.hostScreenOff;
+    const requestValue = off ? 1 : 0;
+    const expectedAck = off ? 2 : 1;
+    const rc = MoonBridge.sendPiuLinkControl(6, requestValue);
     if (rc < 0) {
-      this.hostScreenOff = false;
-      ToastQueue.show({ message: '当前主机或协议版本暂不支持被控端息屏控制', duration: 2200 });
+      if (this.hostScreenOffPollGen === gen) {
+        this.hostScreenOff = previous;
+        ToastQueue.show({ message: '当前主机或协议版本暂不支持隐私屏控制', duration: 2200 });
+      }
       return;
     }
-    this.hostScreenOff = off;
-    ToastQueue.show({ message: off ? '已请求关闭被控端屏幕' : '已请求恢复被控端屏幕', duration: 1800 });
+    ToastQueue.show({ message: off ? '已请求开启隐私屏' : '已请求关闭隐私屏', duration: 1200 });
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      if (this.hostScreenOffPollGen !== gen || this.pageDisposed) {
+        return;
+      }
+      const ack = MoonBridge.getPiuLinkControlAck(6);
+      if (ack === expectedAck) {
+        this.hostScreenOff = off;
+        ToastQueue.show({ message: off ? '隐私屏 · 已开启' : '隐私屏 · 已关闭', duration: 1800 });
+        return;
+      }
+      if (ack === 0) {
+        this.hostScreenOff = previous;
+        ToastQueue.show({ message: '当前主机或协议版本暂不支持隐私屏控制', duration: 2200 });
+        return;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, 50));
+    }
+    if (this.hostScreenOffPollGen === gen && !this.pageDisposed) {
+      this.hostScreenOff = previous;
+      ToastQueue.show({ message: '主机未确认隐私屏设置，已保留原状态', duration: 2200 });
+    }
   }
 
   /**
    * 断开后锁定主机切换（op=7）：等待主机 0x55A1 ACK 确认后再更新开关状态
    */
   private async toggleLockOnDisconnect(enabled: boolean): Promise<void> {
+    const gen = ++this.lockOnDisconnectPollGen;
     const previous = this.lockOnDisconnect;
-    const expected = enabled ? 1 : 0;
-    const rc = MoonBridge.sendPiuLinkControl(7, expected);
+    const requestValue = enabled ? 1 : 0;
+    const expectedAck = enabled ? 2 : 1;
+    const rc = MoonBridge.sendPiuLinkControl(7, requestValue);
     if (rc < 0) {
-      this.lockOnDisconnect = previous;
-      ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
+      if (this.lockOnDisconnectPollGen === gen) {
+        this.lockOnDisconnect = previous;
+        ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
+      }
       return;
     }
     ToastQueue.show({ message: '正在等待主机确认断开后锁屏...', duration: 1200 });
     const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
+      if (this.lockOnDisconnectPollGen !== gen || this.pageDisposed) {
+        return;
+      }
       const ack = MoonBridge.getPiuLinkControlAck(7);
-      if (ack === expected) {
+      if (ack === expectedAck) {
         this.lockOnDisconnect = enabled;
+        PreferencesUtil.put('PiuLink.LockOnDisconnect', enabled).catch(() => {});
         ToastQueue.show({ message: enabled ? '断开后锁定主机 · 已开启' : '断开后锁定主机 · 已关闭', duration: 1800 });
+        return;
+      }
+      if (ack === 0) {
+        this.lockOnDisconnect = previous;
+        ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
         return;
       }
       await new Promise<void>(resolve => setTimeout(resolve, 50));
     }
-    this.lockOnDisconnect = previous;
-    ToastQueue.show({ message: '主机未确认断开后锁屏设置，已保留原状态', duration: 2200 });
+    if (this.lockOnDisconnectPollGen === gen && !this.pageDisposed) {
+      this.lockOnDisconnect = previous;
+      ToastQueue.show({ message: '主机未确认断开后锁屏设置，已保留原状态', duration: 2200 });
+    }
   }
 
   /**
@@ -1135,57 +1417,58 @@ struct StreamPage {
       ToastQueue.show({ message: '未找到当前主机连接信息', duration: 2000 });
       return false;
     }
+    const sessionId = this.getActiveSessionId();
+    if (!sessionId) {
+      ToastQueue.show({ message: '当前串流会话未分配主机显示控制租约，请重连后重试', duration: 2400 });
+      return false;
+    }
     if (enter) {
-      const requestId = this.preparedRequestId || `piulink-hm-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
       const cfg = this.viewModel.streamConfig;
-      const payload: SelectDisplayPayload = {
-        exclusive: true,
-        width: cfg?.width ?? 1920,
-        height: cfg?.height ?? 1080,
-        fps: cfg?.fps ?? 60,
-        requestId: requestId
+      const rawW = Math.max(320, Math.min(8192, Math.floor(cfg?.width ?? 1920)));
+      const rawH = Math.max(320, Math.min(8192, Math.floor(cfg?.height ?? 1080)));
+      const evenW = rawW - (rawW % 2);
+      const evenH = rawH - (rawH % 2);
+      const fps = Math.max(15, Math.min(240, Math.floor(cfg?.fps ?? 60)));
+      const payload: DisplaySessionPayload = {
+        sessionId: sessionId,
+        action: 'enter-super-screen',
+        width: evenW,
+        height: evenH,
+        fps: fps
       };
-      const result = await HostCompanionService.selectDisplay(
+      const resp = await HostCompanionService.displaySessionAction(
         target.host,
         target.companionPort,
         payload,
         target.serverCert
       );
-      if (result.ok) {
-        this.preparedRequestId = result.requestId || requestId;
+      if (resp) {
+        this.cachedDisplays = this.mapOutputsToDisplayItems(resp.outputs, []);
         this.superScreenActive = true;
         ToastQueue.show({ message: '已进入超级屏模式', duration: 2000 });
         return true;
       }
-      ToastQueue.show({ message: `进入超级屏失败: ${result.error || '主机未响应'}`, duration: 2400 });
+      ToastQueue.show({ message: '进入超级屏失败，请确认主机已安装虚拟屏驱动', duration: 2400 });
       return false;
     } else {
-      let ok = false;
-      if (this.preparedRequestId.length > 0) {
-        ok = await HostCompanionService.releaseDisplayLease(
-          target.host,
-          target.companionPort,
-          this.preparedRequestId,
-          'abort',
-          target.serverCert
-        );
-        this.preparedRequestId = '';
-      } else {
-        const sessionPayload: DisplaySessionPayload = {
-          sessionId: this.getActiveSessionId(),
-          action: 'close-virtual-extension'
-        };
-        const resp = await HostCompanionService.displaySessionAction(
-          target.host,
-          target.companionPort,
-          sessionPayload,
-          target.serverCert
-        );
-        ok = resp !== null;
+      const sessionPayload: DisplaySessionPayload = {
+        sessionId: sessionId,
+        action: 'exit-super-screen'
+      };
+      const resp = await HostCompanionService.displaySessionAction(
+        target.host,
+        target.companionPort,
+        sessionPayload,
+        target.serverCert
+      );
+      if (resp) {
+        this.cachedDisplays = this.mapOutputsToDisplayItems(resp.outputs, []);
+        this.superScreenActive = false;
+        ToastQueue.show({ message: '已退出超级屏模式', duration: 2000 });
+        return true;
       }
-      this.superScreenActive = false;
-      ToastQueue.show({ message: ok ? '已退出超级屏模式' : '已请求退出超级屏', duration: 2000 });
-      return true;
+      ToastQueue.show({ message: '退出超级屏失败，主机未确认恢复物理显示器', duration: 2400 });
+      return false;
     }
   }
 
@@ -1233,16 +1516,15 @@ struct StreamPage {
     if (!target) {
       return this.cachedDisplays;
     }
-    const listPayload: DisplaySessionPayload = {
-      sessionId: this.getActiveSessionId(),
-      action: 'list'
-    };
-    const sessionResp = await HostCompanionService.displaySessionAction(
-      target.host,
-      target.companionPort,
-      listPayload,
-      target.serverCert
-    );
+    const sessionId = this.getActiveSessionId();
+    const sessionResp = sessionId.length > 0
+      ? await HostCompanionService.displaySessionAction(
+          target.host,
+          target.companionPort,
+          { sessionId: sessionId, action: 'list' },
+          target.serverCert
+        )
+      : null;
     const displaysResp = await HostCompanionService.listDisplays(
       target.host,
       target.companionPort,
@@ -1265,8 +1547,13 @@ struct StreamPage {
       ToastQueue.show({ message: '未找到当前主机连接信息', duration: 2000 });
       return false;
     }
+    const sessionId = this.getActiveSessionId();
+    if (!sessionId) {
+      ToastQueue.show({ message: '当前串流会话未分配主机显示控制租约', duration: 2200 });
+      return false;
+    }
     const payload: DisplaySessionPayload = {
-      sessionId: this.getActiveSessionId(),
+      sessionId: sessionId,
       action: 'capture',
       key: outputId
     };
@@ -1294,13 +1581,14 @@ struct StreamPage {
       ToastQueue.show({ message: '未找到当前主机连接信息', duration: 2000 });
       return false;
     }
-    const cfg = this.viewModel.streamConfig;
+    const sessionId = this.getActiveSessionId();
+    if (!sessionId) {
+      ToastQueue.show({ message: '当前串流会话未分配主机显示控制租约', duration: 2200 });
+      return false;
+    }
     const payload: DisplaySessionPayload = {
-      sessionId: this.getActiveSessionId(),
-      action: 'extend-virtual',
-      width: cfg?.width ?? 1920,
-      height: cfg?.height ?? 1080,
-      fps: cfg?.fps ?? 60
+      sessionId: sessionId,
+      action: 'extend-virtual'
     };
     const resp = await HostCompanionService.displaySessionAction(
       target.host,
@@ -1326,8 +1614,13 @@ struct StreamPage {
       ToastQueue.show({ message: '未找到当前主机连接信息', duration: 2000 });
       return false;
     }
+    const sessionId = this.getActiveSessionId();
+    if (!sessionId) {
+      ToastQueue.show({ message: '当前串流会话未分配主机显示控制租约', duration: 2200 });
+      return false;
+    }
     const payload: DisplaySessionPayload = {
-      sessionId: this.getActiveSessionId(),
+      sessionId: sessionId,
       action: 'close-virtual-extension'
     };
     const resp = await HostCompanionService.displaySessionAction(
@@ -1370,11 +1663,12 @@ struct StreamPage {
     }
 
     const target = this.getCompanionTarget();
-    if (target) {
+    const sessionId = this.getActiveSessionId();
+    if (target && sessionId.length > 0) {
       const resp = await HostCompanionService.syncClipboard(
         target.host,
         target.companionPort,
-        this.getActiveSessionId(),
+        sessionId,
         ++this.clipboardSequence,
         text,
         target.serverCert
@@ -1660,6 +1954,63 @@ struct StreamPage {
       },
       onToggleAutoPip: (enabled: boolean) => {
         this.setAutoPipEnabled(enabled);
+      },
+      onToggleGameLook: (enabled: boolean) => {
+        this.setGameLookMode(enabled, true);
+      },
+      onToggleVirtualWasd: (enabled: boolean) => {
+        if (!enabled && this.wasdEditMode) {
+          this.wasdEditMode = false;
+          saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+        }
+        this.showVirtualWasd = enabled;
+        PreferencesUtil.put('piulink.virtualWasd.visible', enabled).catch(() => {});
+      },
+      onEditWasdLayout: () => {
+        this.showVirtualWasd = true;
+        PreferencesUtil.put('piulink.virtualWasd.visible', true).catch(() => {});
+        this.wasdEditMode = true;
+        ToastQueue.show({ message: '已进入按键编辑模式：拖动摇杆调整位置、大小和透明度', duration: 2200 });
+      },
+      onOpenRightDockEditor: () => {
+        setTimeout(() => this.openRightDockEditor(), 260);
+      },
+      onToggleBottomShortcutBar: (visible: boolean) => {
+        this.setBottomShortcutBarVisible(visible);
+      },
+      onToggleFloatingHandleAutoDim: (enabled: boolean) => {
+        this.floatingHandleAutoDim = enabled;
+        PreferencesUtil.put(FLOATING_HANDLE_AUTO_DIM_PREF_KEY, enabled).catch(() => {});
+        if (!enabled) {
+          this.clearFloatingHandleIdleTimer();
+          this.floatingHandlesDimmed = false;
+        } else {
+          this.resetFloatingHandleIdleTimer();
+        }
+      },
+      onToggleHideLeftFloatingBall: (hidden: boolean) => {
+        this.hideLeftFloatingBall = hidden;
+        PreferencesUtil.put(FLOATING_HANDLE_HIDE_LEFT_PREF_KEY, hidden).catch(() => {});
+      },
+      onToggleHideRightQuickDock: (hidden: boolean) => {
+        this.hideRightQuickDock = hidden;
+        PreferencesUtil.put(FLOATING_HANDLE_HIDE_RIGHT_PREF_KEY, hidden).catch(() => {});
+      },
+      onChangeScreenOrientation: (mode: 'auto' | 'landscape' | 'portrait') => {
+        this.applyScreenOrientation(mode);
+      },
+      onEditGamepadPosition: () => {
+        if (!this.viewModel.showController) {
+          this.viewModel.toggleController();
+        }
+        this.gamepadEditMode = true;
+        ToastQueue.show({ message: '已进入手柄布局编辑：拖动画面调整位置、大小和透明度', duration: 2200 });
+      },
+      onResetGamepadPosition: () => {
+        this.resetGamepadLayout();
+      },
+      onOpenInStreamTransfer: () => {
+        setTimeout(() => this.openInStreamTransferDialog(), 240);
       }
     };
   }
@@ -1802,6 +2153,450 @@ struct StreamPage {
   /**
    * 显示串流菜单
    */
+  private handleRightDockAction(item: RightDockItem): void {
+    if (!this.viewModel.isConnected) return;
+    const session = this.viewModel.getSession();
+    if (item.type === 'shortcut') {
+      if (session && item.keyCodes.length > 0) {
+        session.sendKeys(rightDockKeysFromChord(item.keyCodes[0], item.modifiers));
+      }
+      return;
+    }
+    switch (item.action) {
+      case 'keyboard':
+        if (this.useVirtualKeyboard) {
+          this.showVirtualKeyboard = !this.showVirtualKeyboard;
+        } else {
+          this.imeManager.show();
+        }
+        break;
+      case 'show_desktop':
+        session?.sendKeys([VirtualKey.VK_LWIN, 0x44]);
+        break;
+      case 'screenshot':
+        session?.sendKeys([VirtualKey.VK_LWIN, 0x10, 0x53]);
+        break;
+      case 'print_screen':
+        session?.sendKeys([0x2C]);
+        break;
+      case 'task_view':
+        session?.sendKeys([VirtualKey.VK_LWIN, VirtualKey.VK_TAB]);
+        break;
+      case 'window_next':
+        session?.sendKeys([0x12, VirtualKey.VK_TAB]);
+        break;
+      case 'window_previous':
+        session?.sendKeys([0x12, 0x10, VirtualKey.VK_TAB]);
+        break;
+      case 'close_window':
+        session?.sendKeys([0x12, VirtualKey.VK_F4]);
+        break;
+      case 'task_manager':
+        session?.sendKeys([VirtualKey.VK_CONTROL, 0x10, VirtualKey.VK_ESCAPE]);
+        break;
+      case 'stats': {
+        const cur = (AppStorage.get<string>('piulink_hud_mode') ?? (this.viewModel.showOverlay ? 'simple' : 'off'));
+        const next = cur === 'off' ? 'simple' : (cur === 'simple' ? 'detailed' : 'off');
+        AppStorage.setOrCreate('piulink_hud_mode', next);
+        this.viewModel.showOverlay = next !== 'off';
+        if (this.viewModel.overlayState?.config) {
+          this.viewModel.overlayState.configVersion++;
+        }
+        if (next === 'detailed') {
+          this.startDetailedHudLogging();
+          ToastQueue.show({ message: '性能浮层 · 高级（自动记录日志）', duration: 1500 });
+        } else {
+          this.stopDetailedHudLogging();
+          ToastQueue.show({ message: next === 'simple' ? '性能浮层 · 简单' : '性能浮层 · 已关闭', duration: 1200 });
+        }
+        break;
+      }
+      case 'mouse_mode':
+        if (this.gameLookMode) {
+          this.setGameLookMode(false, false);
+        }
+        this.viewModel.touchMode = this.viewModel.touchMode === TouchMode.TRACKPAD
+          ? TouchMode.DIRECT
+          : TouchMode.TRACKPAD;
+        ToastQueue.show({
+          message: this.viewModel.touchMode === TouchMode.TRACKPAD
+            ? '已切换触控板模式 · 单指移动 / 双指右键与滚动'
+            : '已切换直触模式 · 点哪按哪 / 长按右键',
+          duration: 1800
+        });
+        break;
+      case 'game_look':
+        this.setGameLookMode(!this.gameLookMode, true);
+        break;
+      case 'virtual_wasd':
+        if (this.showVirtualWasd && this.wasdEditMode) {
+          this.wasdEditMode = false;
+          saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+        }
+        this.showVirtualWasd = !this.showVirtualWasd;
+        PreferencesUtil.put('piulink.virtualWasd.visible', this.showVirtualWasd).catch(() => {});
+        break;
+      case 'edit_controls':
+        this.showVirtualWasd = true;
+        PreferencesUtil.put('piulink.virtualWasd.visible', true).catch(() => {});
+        this.wasdEditMode = !this.wasdEditMode;
+        if (!this.wasdEditMode) {
+          saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+        } else {
+          ToastQueue.show({ message: '已进入按键编辑模式：拖动摇杆调整位置、大小和透明度', duration: 2200 });
+        }
+        break;
+      case 'menu':
+        this.showStreamMenu();
+        break;
+      case 'shortcut_bar':
+        this.setBottomShortcutBarVisible(!this.showBottomShortcutBar);
+        break;
+      case 'custom_keys':
+        this.showCustomKeys = !this.showCustomKeys;
+        break;
+      default:
+        break;
+    }
+  }
+
+  private setBottomShortcutBarVisible(visible: boolean): void {
+    this.showBottomShortcutBar = visible;
+    if (visible) {
+      this.bottomBarCollapsed = false;
+    }
+    PreferencesUtil.put(BOTTOM_SHORTCUT_BAR_PREF_KEY, visible).catch(() => {});
+  }
+
+  private clearFloatingHandleIdleTimer(): void {
+    if (this.floatingHandleIdleTimer !== -1) {
+      clearTimeout(this.floatingHandleIdleTimer);
+      this.floatingHandleIdleTimer = -1;
+    }
+  }
+
+  private resetFloatingHandleIdleTimer(): void {
+    this.clearFloatingHandleIdleTimer();
+    this.floatingHandlesDimmed = false;
+    if (!this.floatingHandleAutoDim || this.pageDisposed) {
+      return;
+    }
+    this.floatingHandleIdleTimer = setTimeout(() => {
+      this.floatingHandleIdleTimer = -1;
+      if (!this.pageDisposed && this.floatingHandleAutoDim) {
+        this.floatingHandlesDimmed = true;
+      }
+    }, FLOATING_HANDLE_IDLE_MS);
+  }
+
+  private applyScreenOrientation(mode: 'auto' | 'landscape' | 'portrait'): void {
+    this.screenOrientationMode = mode;
+    PreferencesUtil.put(STREAM_ORIENTATION_MODE_PREF_KEY, mode).catch(() => {});
+    const orientation = mode === 'landscape'
+      ? window.Orientation.AUTO_ROTATION_LANDSCAPE_RESTRICTED
+      : (mode === 'portrait' ? window.Orientation.PORTRAIT : window.Orientation.AUTO_ROTATION_RESTRICTED);
+    const label = mode === 'landscape' ? '横屏' : (mode === 'portrait' ? '竖屏' : '自动旋转');
+    window.getLastWindow(this.context).then((win: window.Window) => {
+      return win.setPreferredOrientation(orientation);
+    }).then(() => {
+      ToastQueue.show({ message: `屏幕方向 · ${label}`, duration: 1500 });
+    }).catch((err: Error) => {
+      Logger.warn('StreamPage', `切换屏幕方向失败: ${err.message}`);
+    });
+  }
+
+  private clearStickyModifiers(): void {
+    this.stickyCtrl = false;
+    this.stickyAlt = false;
+    this.stickyShift = false;
+    this.stickyWin = false;
+  }
+
+  private sendKeysWithStickyModifiers(baseKeys: number[]): void {
+    const merged: number[] = [];
+    if (this.stickyCtrl && !baseKeys.includes(VirtualKey.VK_CONTROL)) {
+      merged.push(VirtualKey.VK_CONTROL);
+    }
+    if (this.stickyAlt && !baseKeys.includes(VirtualKey.VK_MENU)) {
+      merged.push(VirtualKey.VK_MENU);
+    }
+    if (this.stickyShift && !baseKeys.includes(0x10)) {
+      merged.push(0x10);
+    }
+    if (this.stickyWin && !baseKeys.includes(VirtualKey.VK_LWIN)) {
+      merged.push(VirtualKey.VK_LWIN);
+    }
+    for (let i = 0; i < baseKeys.length; i++) {
+      merged.push(baseKeys[i]);
+    }
+    if (merged.length > 0) {
+      this.viewModel.getSession()?.sendKeys(merged);
+    }
+    if (this.stickyCtrl || this.stickyAlt || this.stickyShift || this.stickyWin) {
+      this.clearStickyModifiers();
+    }
+  }
+
+  private async loadCustomBottomShortcuts(): Promise<void> {
+    try {
+      const raw = await PreferencesUtil.get<string>(BOTTOM_SHORTCUT_BAR_CUSTOM_PREF_KEY, '');
+      if (!raw || raw.trim().length === 0) {
+        this.customBottomShortcuts = [];
+        return;
+      }
+      const parsed = JSON.parse(raw) as CustomBottomShortcut[];
+      if (Array.isArray(parsed)) {
+        this.customBottomShortcuts = parsed.filter(
+          (item: CustomBottomShortcut) => item && typeof item.label === 'string' && Array.isArray(item.keys) && item.keys.length > 0
+        );
+      }
+    } catch (_e) {
+      this.customBottomShortcuts = [];
+    }
+  }
+
+  private saveCustomBottomShortcuts(): void {
+    PreferencesUtil.put(BOTTOM_SHORTCUT_BAR_CUSTOM_PREF_KEY, JSON.stringify(this.customBottomShortcuts)).catch(() => {});
+  }
+
+  private openAddBottomShortcutDialog(): void {
+    this.bottomBarShortcutDialogController = new CustomDialogController({
+      builder: BottomBarShortcutDialog({
+        onAdd: (item: CustomBottomShortcut) => {
+          this.customBottomShortcuts = [...this.customBottomShortcuts, item];
+          this.saveCustomBottomShortcuts();
+          ToastQueue.show({ message: `已添加快捷键「${item.label}」`, duration: 1500 });
+        },
+        onDismiss: () => {
+          this.bottomBarShortcutDialogController = null;
+          this.requestStreamFocus();
+        }
+      }),
+      autoCancel: true,
+      customStyle: true,
+      alignment: DialogAlignment.Center
+    });
+    this.bottomBarShortcutDialogController.open();
+  }
+
+  private deleteCustomBottomShortcut(id: string): void {
+    const target = this.customBottomShortcuts.find((it: CustomBottomShortcut) => it.id === id);
+    this.customBottomShortcuts = this.customBottomShortcuts.filter((it: CustomBottomShortcut) => it.id !== id);
+    this.saveCustomBottomShortcuts();
+    if (target) {
+      ToastQueue.show({ message: `已删除自定义快捷键「${target.label}」`, duration: 1500 });
+    }
+  }
+
+  private async loadGamepadLayout(): Promise<void> {
+    try {
+      const raw = await PreferencesUtil.get<string>(GAMEPAD_LAYOUT_PREF_KEY, '');
+      if (!raw || raw.trim().length === 0) {
+        this.gamepadOffsetX = 0;
+        this.gamepadOffsetY = 0;
+        return;
+      }
+      const parsed = JSON.parse(raw) as VirtualGamepadLayoutConfig;
+      this.gamepadOffsetX = typeof parsed?.offsetX === 'number' && Number.isFinite(parsed.offsetX) ? parsed.offsetX : 0;
+      this.gamepadOffsetY = typeof parsed?.offsetY === 'number' && Number.isFinite(parsed.offsetY) ? parsed.offsetY : 0;
+      this.clampGamepadOffsetsForContainer();
+    } catch (_e) {
+      this.gamepadOffsetX = 0;
+      this.gamepadOffsetY = 0;
+    }
+  }
+
+  private saveGamepadLayout(): void {
+    const payload: VirtualGamepadLayoutConfig = {
+      offsetX: Math.round(this.gamepadOffsetX),
+      offsetY: Math.round(this.gamepadOffsetY)
+    };
+    PreferencesUtil.put(GAMEPAD_LAYOUT_PREF_KEY, JSON.stringify(payload)).catch(() => {});
+  }
+
+  private resetGamepadLayout(): void {
+    this.gamepadOffsetX = 0;
+    this.gamepadOffsetY = 0;
+    this.controllerScaleValue = 1.0;
+    this.controllerOpacityValue = 0.75;
+    VirtualControllerOverlay.saveScale(1.0);
+    VirtualControllerOverlay.saveOpacity(0.75);
+    this.saveGamepadLayout();
+    ToastQueue.show({ message: '虚拟手柄位置与外观已重置', duration: 1600 });
+  }
+
+  private clampGamepadOffsetsForContainer(): void {
+    const maxX = this.streamContainerWidthVp > 0 ? Math.min(220, Math.round(this.streamContainerWidthVp * 0.25)) : 160;
+    const maxY = this.streamContainerHeightVp > 0 ? Math.min(220, Math.round(this.streamContainerHeightVp * 0.3)) : 160;
+    if (this.gamepadOffsetX < -maxX) this.gamepadOffsetX = -maxX;
+    if (this.gamepadOffsetX > maxX) this.gamepadOffsetX = maxX;
+    if (this.gamepadOffsetY < -maxY) this.gamepadOffsetY = -maxY;
+    if (this.gamepadOffsetY > maxY) this.gamepadOffsetY = maxY;
+  }
+
+  private getGamepadBottomClearanceVp(): number {
+    const barClearance = (this.showBottomShortcutBar && !this.bottomBarCollapsed)
+      ? (52 + Math.max(0, this.bottomBarOffsetY))
+      : 0;
+    return barClearance + Math.max(0, this.bottomSafeHeight);
+  }
+
+  private openInStreamTransferDialog(): void {
+    const target = this.getCompanionTarget();
+    if (!target) {
+      ToastQueue.show({ message: '当前会话缺少主机连接信息，无法打开文件传输', duration: 2000 });
+      return;
+    }
+    const computerName = ComputerManager.getInstance().getComputer(this.computerId)?.name || target.host;
+    this.inStreamTransferController = new CustomDialogController({
+      builder: InStreamTransferDialog({
+        host: target.host,
+        companionPort: target.companionPort,
+        computerName: computerName,
+        serverCert: target.serverCert,
+        onDismiss: () => {
+          this.inStreamTransferController = null;
+          this.requestStreamFocus();
+        }
+      }),
+      autoCancel: true,
+      customStyle: true,
+      alignment: DialogAlignment.Center
+    });
+    this.inStreamTransferController.open();
+  }
+
+  private getRightDockActiveActions(): string[] {
+    const active: string[] = [];
+    if (this.gameLookMode) active.push('game_look');
+    if (this.showVirtualWasd) active.push('virtual_wasd');
+    if (this.wasdEditMode) active.push('edit_controls');
+    if (this.showBottomShortcutBar) active.push('shortcut_bar');
+    if (this.showCustomKeys) active.push('custom_keys');
+    return active;
+  }
+
+  private setGameLookMode(enabled: boolean, notify: boolean): void {
+    if (this.gameLookMode === enabled) return;
+    this.resetGameLookTouch();
+    this.touchInputHandler.cancelActiveInput();
+    this.gameLookMode = enabled;
+    if (enabled) {
+      this.savedLocalCursorBeforeGameLook = this.viewModel.showLocalCursor;
+      this.viewModel.showLocalCursor = false;
+      if (notify) {
+        ToastQueue.show({ message: '游戏视角模式已开启：滑动画面旋转 3D 视角', duration: 2000 });
+      }
+    } else {
+      this.viewModel.showLocalCursor = this.savedLocalCursorBeforeGameLook;
+      if (notify) {
+        ToastQueue.show({ message: '游戏视角模式已关闭', duration: 1500 });
+      }
+    }
+  }
+
+  private resetGameLookTouch(): void {
+    this.gameLookPointerId = -1;
+    this.gameLookAccumX = 0;
+    this.gameLookAccumY = 0;
+  }
+
+  /**
+   * 3D 游戏视角模式：仅发送平滑相对鼠标增量（sendMouseMove），
+   * 完全抑制本地光标干扰与误触点击。
+   */
+  private handleGameLookTouch(event: TouchEvent): boolean {
+    if (!this.gameLookMode || !this.viewModel.isConnected) return false;
+    if (this.menuMouseSuspended || this.hotkeyHelpVisible || !this.streamWindowFocused || this.wasdEditMode) {
+      this.resetGameLookTouch();
+      return true;
+    }
+    const changed = event.changedTouches;
+    if (!changed || changed.length === 0) return true;
+
+    if (event.type === TouchType.Down && this.gameLookPointerId === -1) {
+      const t = changed[0];
+      this.gameLookPointerId = t.id;
+      this.gameLookLastX = t.windowX;
+      this.gameLookLastY = t.windowY;
+      this.gameLookAccumX = 0;
+      this.gameLookAccumY = 0;
+      return true;
+    }
+
+    if (event.type === TouchType.Move) {
+      const active = changed.find((t) => t.id === this.gameLookPointerId);
+      if (active) {
+        const rawDx = active.windowX - this.gameLookLastX;
+        const rawDy = active.windowY - this.gameLookLastY;
+        this.gameLookLastX = active.windowX;
+        this.gameLookLastY = active.windowY;
+        const sensitivity = this.gameLookSensitivity * Math.max(0.5, this.touchpadSensitivity / 1.5);
+        this.gameLookAccumX += rawDx * sensitivity;
+        this.gameLookAccumY += rawDy * sensitivity;
+        const sendDx = Math.trunc(this.gameLookAccumX);
+        const sendDy = Math.trunc(this.gameLookAccumY);
+        if (sendDx !== 0 || sendDy !== 0) {
+          this.gameLookAccumX -= sendDx;
+          this.gameLookAccumY -= sendDy;
+          MoonBridge.sendMouseMove(sendDx, sendDy);
+        }
+      }
+      return true;
+    }
+
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      const ended = changed.find((t) => t.id === this.gameLookPointerId);
+      if (ended || event.type === TouchType.Cancel) {
+        this.resetGameLookTouch();
+      }
+      return true;
+    }
+
+    return true;
+  }
+
+  private sendWasdKey(vk: number, isDown: boolean): void {
+    const session = this.viewModel.getSession();
+    if (session) {
+      session.sendKeyboardInput(vk, isDown ? 0x03 : 0x04);
+    }
+  }
+
+  private openRightDockEditor(): void {
+    this.touchInputHandler.cancelActiveInput();
+    this.resetGameLookTouch();
+    this.rightDockEditorOpen = true;
+    const handleDismiss = (): void => {
+      if (!this.rightDockEditorOpen && this.rightDockEditorController === null) {
+        return;
+      }
+      this.rightDockEditorOpen = false;
+      this.rightDockEditorController = null;
+      this.requestStreamFocus();
+    };
+    this.rightDockEditorController = new CustomDialogController({
+      builder: RightQuickDockEditorDialog({
+        initialItems: this.rightDockItems,
+        onSave: (items: RightDockItem[]): void => {
+          this.rightDockItems = items;
+          saveRightDockItems(items).catch(() => {});
+        },
+        onDismiss: (): void => {
+          handleDismiss();
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      customStyle: true,
+      backgroundColor: Color.Transparent,
+      onWillDismiss: (action: DismissDialogAction): void => {
+        action.dismiss();
+        handleDismiss();
+      }
+    });
+    this.rightDockEditorController.open();
+  }
+
   showStreamMenu(): void {
     if (!this.menuManager) return;
 
@@ -1835,6 +2630,14 @@ struct StreamPage {
         backgroundTaskEnabled: this.enableBackgroundTask,
         autoPipEnabled: this.autoPipEnabled,
         hasAutoUnlockCredential: this.hasAutoUnlockCredential,
+        hostDisplayTitle: this.appName || ComputerManager.getInstance().getComputer(this.computerId)?.name || '',
+        gameLookMode: this.gameLookMode,
+        showVirtualWasd: this.showVirtualWasd,
+        showBottomShortcutBar: this.showBottomShortcutBar,
+        floatingHandleAutoDim: this.floatingHandleAutoDim,
+        hideLeftFloatingBall: this.hideLeftFloatingBall,
+        hideRightQuickDock: this.hideRightQuickDock,
+        screenOrientationMode: this.screenOrientationMode,
         callbacks: this.buildGameMenuCallbacks()
       }),
       alignment: DialogAlignment.CenterEnd,
@@ -1907,7 +2710,22 @@ struct StreamPage {
     const baseWidth = this.getXComponentWidthVp();
     const baseHeight = this.getXComponentHeightVp();
     this.xComponentOffsetX = baseWidth * this.viewModel.displayInfo.screenOffsetX / 100;
-    this.xComponentOffsetY = baseHeight * this.viewModel.displayInfo.screenOffsetY / 100;
+    const configuredOffsetY = baseHeight * this.viewModel.displayInfo.screenOffsetY / 100;
+    this.xComponentOffsetY = this.computeKeyboardAdjustedOffsetY(configuredOffsetY, baseHeight);
+  }
+
+  private computeKeyboardAdjustedOffsetY(configuredOffsetY: number, baseHeight: number): number {
+    if (!this.showKeyboardPanel || this.keyboardHeight <= 0 || baseHeight <= 0) {
+      return configuredOffsetY;
+    }
+    const maxShift = Math.min(this.keyboardHeight * 0.5, baseHeight * 0.45);
+    return configuredOffsetY - Math.max(0, maxShift);
+  }
+
+  private updateKeyboardViewportOffset(): void {
+    const baseHeight = this.getXComponentHeightVp();
+    const configuredOffsetY = baseHeight * this.viewModel.displayInfo.screenOffsetY / 100;
+    this.xComponentOffsetY = this.computeKeyboardAdjustedOffsetY(configuredOffsetY, baseHeight);
   }
 
   /**
@@ -2206,6 +3024,7 @@ struct StreamPage {
    */
   private hasInteractiveOverlay(): boolean {
     return this.showVirtualKeyboard || this.showKeyboardPanel || this.customKeyEditMode ||
+      this.wasdEditMode || this.rightDockEditorOpen || this.rightDockEditorController !== null ||
       this.gameMenuDialogController !== null || this.showStreamReport || this.hotkeyHelpVisible;
   }
 
@@ -2260,6 +3079,10 @@ struct StreamPage {
     await this.viewModel.startStreaming(this.computerId, this.appId, surfaceId, this.context, this.displayGuid, this.useVdd);
     // Startup may finish after the page has already released its frame-rate resources.
     if (this.pageDisposed || this.viewModel.isStopping || this.streamExiting) return;
+    const preparedId = (this.viewModel.getSession()?.getPreparedRequestId() ?? '').trim();
+    if (preparedId.length > 0 && StreamPage.UUID_REGEX.test(preparedId)) {
+      this.preparedRequestId = preparedId;
+    }
     if ((this.viewModel.streamConfig?.fps ?? 60) !== requestedFps) {
       this.resetStreamFrameHints();
       this.configureStreamFrameHints();
@@ -2377,6 +3200,19 @@ struct StreamPage {
 
       // 初始化自定义按键存储
       await this.customKeyManager?.init();
+      this.rightDockItems = await loadRightDockItems();
+      this.wasdConfig = await loadVirtualWasdConfig();
+      this.showVirtualWasd = await PreferencesUtil.get<boolean>('piulink.virtualWasd.visible', false);
+      this.showBottomShortcutBar = await PreferencesUtil.get<boolean>(BOTTOM_SHORTCUT_BAR_PREF_KEY, false);
+      this.bottomBarOffsetY = await PreferencesUtil.get<number>(BOTTOM_SHORTCUT_BAR_OFFSET_Y_PREF_KEY, 0);
+      await this.loadCustomBottomShortcuts();
+      this.floatingHandleAutoDim = await PreferencesUtil.get<boolean>(FLOATING_HANDLE_AUTO_DIM_PREF_KEY, true);
+      this.hideLeftFloatingBall = await PreferencesUtil.get<boolean>(FLOATING_HANDLE_HIDE_LEFT_PREF_KEY, false);
+      this.hideRightQuickDock = await PreferencesUtil.get<boolean>(FLOATING_HANDLE_HIDE_RIGHT_PREF_KEY, false);
+      const savedOri = await PreferencesUtil.get<string>(STREAM_ORIENTATION_MODE_PREF_KEY, 'auto');
+      this.screenOrientationMode = (savedOri === 'landscape' || savedOri === 'portrait') ? savedOri : 'auto';
+      await this.loadGamepadLayout();
+      this.resetFloatingHandleIdleTimer();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
 
       // 配置窗口（分辨率→全屏→方向→屏幕尺寸→XComponent 尺寸）
@@ -2421,7 +3257,6 @@ struct StreamPage {
       await this.launchStream();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
       this.streamStartedAtMs = Date.now();
-      this.lifecycleManager.markStreamConnected();
 
       // 串流就绪后再做 AI 服务可用性探测，避免与启动链路抢带宽
       this.probeAiAvailableDeferred();
@@ -2885,6 +3720,7 @@ struct StreamPage {
     this.lifecycleManager.cancelPendingReconnect();
 
     this.stopClipboardSync();
+    this.clearFloatingHandleIdleTimer();
     this.releaseActiveDisplayLease();
     this.touchInputHandler.cancelActiveInput();
     this.clearDs5TouchIndicators();
@@ -2938,6 +3774,7 @@ struct StreamPage {
     this.lifecycleManager.cancelPendingReconnect();
 
     this.stopClipboardSync();
+    this.clearFloatingHandleIdleTimer();
     this.releaseActiveDisplayLease();
     this.touchInputHandler.cancelActiveInput();
 
@@ -2985,6 +3822,7 @@ struct StreamPage {
    */
   async reconnectStreaming(): Promise<void> {
     if (!await this.confirmStreamPeer()) return;
+    this.lifecycleManager.consumeReconnectAttempt();
     Logger.info('StreamPage', '[StreamPage] 开始重连串流...');
     try {
       this.stopClipboardSync();
@@ -3010,7 +3848,6 @@ struct StreamPage {
       await this.launchStream();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
       this.streamStartedAtMs = Date.now();
-      this.lifecycleManager.markStreamConnected();
 
       // 连接终止时已停用键盘转发，重连成功后恢复（条件判断在 startKeyInterceptor
       // 内部；复核逻辑同 startStreaming：不能用等首帧才翻转的 isConnected，
@@ -3029,9 +3866,9 @@ struct StreamPage {
 
       await this.startClipboardSync();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
-      Logger.info('StreamPage', '[StreamPage] 重连串流成功');
+      Logger.info('StreamPage', '[StreamPage] 重连串流已发起，等待首帧');
 
-      ToastQueue.show({ message: '已重新连接' });
+      ToastQueue.show({ message: '正在连接...' });
     } catch (err) {
       this.resetStreamFrameHints();
       Logger.error('StreamPage', '[StreamPage] 重连串流失败:', err);
@@ -3069,6 +3906,10 @@ struct StreamPage {
    */
   handleTouch(event: TouchEvent, coordinateSpace?: TouchEventCoordinateSpace): void {
     if (!this.viewModel.isConnected) {
+      return;
+    }
+    if (this.gameLookMode) {
+      this.handleGameLookTouch(event);
       return;
     }
     // 虚拟手柄显示时，默认不处理触摸输入（避免与虚拟按键手势竞争）
@@ -3453,8 +4294,9 @@ struct StreamPage {
   @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
   build() {
     NavDestination() {
-    Stack() {
-      // 视频渲染层 — 包裹在独立 Stack 中实现 9 宫格定位 + 偏移
+      Column() {
+        Stack() {
+          // 视频渲染层 — 包裹在独立 Stack 中实现 9 宫格定位 + 偏移
       Stack() {
         XComponent({
           id: 'streamSurface',
@@ -3473,12 +4315,16 @@ struct StreamPage {
           .offset({ x: this.xComponentOffsetX, y: this.xComponentOffsetY })
           .attributeModifier(this.aihdrModifier)
           .hitTestBehavior(this.viewModel.showController &&
-            (!this.touchPassthrough && !this.isDs5TouchMode(this.viewModel.touchMode))
+            (!this.touchPassthrough && !this.gameLookMode && !this.isDs5TouchMode(this.viewModel.touchMode))
             ? HitTestMode.None : HitTestMode.Default)
           .onTouch((event: TouchEvent) => {
             // 过滤鼠标源触摸事件：物理鼠标点击会同时触发 .onMouse 和 .onTouch，
             // 鼠标事件已在 .onMouse 中处理，此处跳过避免重复发送为触摸
             if (event.source === SourceType.Mouse) return;
+            if (this.gameLookMode && this.viewModel.isConnected) {
+              this.handleGameLookTouch(event);
+              return;
+            }
             // 系统手势和双指缩放可能消费后续事件，先更新 DS5 区域的视觉状态，
             // 确保它们结束时也能正确收起轮廓。
             if (this.viewModel.isConnected && this.isDs5TouchMode(this.viewModel.touchMode)) {
@@ -3487,6 +4333,10 @@ struct StreamPage {
             }
             if (this.handleSystemTouchGesture(event)) return;
             this.handleTouchAfterSystemGesture(event);
+            if (event.type === TouchType.Up && event.touches.length <= 1) {
+              this.maybeShowEntryGuide();
+              this.scheduleAutoTextFocusProbe();
+            }
           })
           .onMouse((event: MouseEvent) => {
             // 物理鼠标事件处理 → 委托给输入处理器
@@ -3548,7 +4398,7 @@ struct StreamPage {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Center)
-        .position({ bottom: 48 })
+        .position({ bottom: 56 })
         .hitTestBehavior(HitTestMode.Transparent)
       }
 
@@ -3559,7 +4409,7 @@ struct StreamPage {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Center)
-        .position({ bottom: 48 })
+        .position({ bottom: 56 })
         .hitTestBehavior(HitTestMode.None)
       }
 
@@ -3572,34 +4422,46 @@ struct StreamPage {
         })
       }
 
-      // 虚拟控制器层
+      // 虚拟控制器层（动态避让底部快捷键栏与安全区，支持偏移与可视化编辑）
       if (this.viewModel.isConnected && this.viewModel.showController) {
-        VirtualControllerOverlay({
-          touchPassthrough: $touchPassthrough,
-          allowUnderlyingTouch: this.isDs5TouchMode(this.viewModel.touchMode),
-          controllerScale: $controllerScaleValue,
-          controllerOpacity: $controllerOpacityValue,
-          onlyL3R3: this.viewModel.inputSettings?.onlyL3R3 ?? false,
-          showGuideButton: this.viewModel.inputSettings?.showGuideButton ?? true,
-          vibrateOsc: this.viewModel.inputSettings?.vibrateOsc ?? true,
-          halfHeightPortrait: this.viewModel.inputSettings?.halfHeightOscPortrait ?? true,
-          onInput: (input) => {
-            this.viewModel.sendInput(input);
-          },
-          onSystemTouchGesture: (event: TouchEvent): boolean => {
-            return this.handleVirtualControllerSystemTouchGesture(event);
-          },
-          onUnderlyingTouch: (event: TouchEvent): void => {
-            this.handleTouchAfterSystemGesture(event, this.getDs5TouchCoordinateSpace());
-          },
-          onUnderlyingMouse: (event: MouseEvent): void => {
-            const point = this.getDs5TouchCoordinateSpace()?.toSurfacePoint(event.x, event.y);
-            this.inputHandler.handleMouseEvent(event, this.getUIContext().vp2px(1), point?.x, point?.y);
-          },
-          onUnderlyingAxis: (event: AxisEvent): void => {
-            this.inputHandler.handleAxisEvent(event);
-          }
-        })
+        Stack() {
+          VirtualControllerOverlay({
+            touchPassthrough: $touchPassthrough,
+            allowUnderlyingTouch: this.gameLookMode || this.isDs5TouchMode(this.viewModel.touchMode),
+            controllerScale: $controllerScaleValue,
+            controllerOpacity: $controllerOpacityValue,
+            onlyL3R3: this.viewModel.inputSettings?.onlyL3R3 ?? false,
+            showGuideButton: this.viewModel.inputSettings?.showGuideButton ?? true,
+            vibrateOsc: this.viewModel.inputSettings?.vibrateOsc ?? true,
+            halfHeightPortrait: this.viewModel.inputSettings?.halfHeightOscPortrait ?? true,
+            onInput: (input) => {
+              this.viewModel.sendInput(input);
+            },
+            onSystemTouchGesture: (event: TouchEvent): boolean => {
+              return this.handleVirtualControllerSystemTouchGesture(event);
+            },
+            onUnderlyingTouch: (event: TouchEvent): void => {
+              this.handleTouchAfterSystemGesture(event, this.getDs5TouchCoordinateSpace());
+            },
+            onUnderlyingMouse: (event: MouseEvent): void => {
+              const point = this.getDs5TouchCoordinateSpace()?.toSurfacePoint(event.x, event.y);
+              this.inputHandler.handleMouseEvent(event, this.getUIContext().vp2px(1), point?.x, point?.y);
+            },
+            onUnderlyingAxis: (event: AxisEvent): void => {
+              this.inputHandler.handleAxisEvent(event);
+            }
+          })
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ bottom: this.getGamepadBottomClearanceVp() })
+        .translate({ x: this.gamepadOffsetX, y: this.gamepadOffsetY })
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
+
+      // 虚拟手柄布局编辑模式浮层（拖动偏移 + 实时缩放/透明度 + 重置/完成）
+      if (this.viewModel.isConnected && this.viewModel.showController && this.gamepadEditMode) {
+        this.GamepadLayoutEditorOverlay()
       }
 
       // DS5 区域触控板只提供轻量视觉提示，触摸仍由底层 XComponent 接收。
@@ -3617,9 +4479,9 @@ struct StreamPage {
       if (this.showCustomKeys && this.viewModel.isConnected) {
         Column() {
           CustomKeyOverlay({
-            inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && this.streamWindowFocused,
+            inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && !this.rightDockEditorOpen && this.streamWindowFocused,
             onMouseLookMovement: (dx: number, dy: number): void => {
-              if (!this.viewModel.isConnected || this.menuMouseSuspended || this.hotkeyHelpVisible || !this.streamWindowFocused) return;
+              if (!this.viewModel.isConnected || this.menuMouseSuspended || this.hotkeyHelpVisible || this.rightDockEditorOpen || !this.streamWindowFocused) return;
               this.customKeyManager?.handleMouseLookMovement(dx, dy);
             },
             editMode: $customKeyEditMode,
@@ -3670,6 +4532,97 @@ struct StreamPage {
 
       // 移除悬浮菜单按钮，改用返回手势触发菜单
 
+      // 王者荣耀风格虚拟 WASD 摇杆（支持拖动位置、缩放、透明度、重置）
+      if (this.viewModel.isConnected && (this.showVirtualWasd || this.wasdEditMode) && !this.showStreamReport) {
+        VirtualWasdOverlay({
+          editMode: this.wasdEditMode,
+          inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && !this.rightDockEditorOpen && this.streamWindowFocused,
+          config: this.wasdConfig,
+          onVirtualKeyEvent: (vk: number, isDown: boolean): void => {
+            this.sendWasdKey(vk, isDown);
+          },
+          onConfigChange: (cfg: VirtualWasdConfig): void => {
+            this.wasdConfig = cfg;
+          },
+          onExitEditMode: (): void => {
+            this.wasdEditMode = false;
+            saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+            ToastQueue.show({ message: '摇杆布局已保存', duration: 1500 });
+          }
+        })
+      }
+
+      // 首次进入串流轻量引导胶囊
+      if (this.viewModel.isConnected && this.showEntryGuide && !this.showKeyboardPanel) {
+        Row({ space: 10 }) {
+          Text('点左侧悬浮球打开菜单/退出 · 右侧快捷栏呼出键盘 · 点输入框自动弹键盘')
+            .fontSize(12)
+            .fontColor('#F1F5F9')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Button('知道了')
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#0F1C22')
+            .backgroundColor('#8EC5D0')
+            .height(24)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(12)
+            .onClick(() => {
+              this.dismissEntryGuide();
+            })
+        }
+        .padding({ left: 14, right: 8, top: 6, bottom: 6 })
+        .backgroundColor('#E616222B')
+        .backdropBlur(20)
+        .border({ width: 1, color: '#558EC5D0' })
+        .borderRadius(18)
+        .position({ top: 14, left: '50%' })
+        .translate({ x: '-50%' })
+      }
+
+      // 左侧悬浮菜单球（支持闲置半透明与菜单隐藏开关）
+      if (this.viewModel.isConnected && !this.hideLeftFloatingBall && !this.showKeyboardPanel && !this.showVirtualKeyboard && !this.showStreamReport) {
+        Button() {
+          Text('≡')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#F0F4FF')
+        }
+        .type(ButtonType.Circle)
+        .width(42)
+        .height(42)
+        .backgroundColor('#E6181F2E')
+        .backdropBlur(24)
+        .border({ width: 1, color: '#2C374B' })
+        .shadow({ radius: 10, color: '#55050913', offsetY: 2 })
+        .opacity(this.floatingHandlesDimmed ? 0.35 : 1.0)
+        .animation({ duration: 250, curve: Curve.EaseInOut })
+        .position({ left: 8, top: '50%' })
+        .translate({ y: '-50%' })
+        .onClick(() => {
+          this.resetFloatingHandleIdleTimer();
+          this.showStreamMenu();
+        })
+      }
+
+      // 右侧自定义快捷按钮栏（支持功能键、自定义图标快捷键、闲置半透明与隐藏开关）
+      if (this.viewModel.isConnected && !this.hideRightQuickDock && !this.showKeyboardPanel && !this.showVirtualKeyboard && !this.showStreamReport) {
+        RightQuickDock({
+          items: this.rightDockItems,
+          activeActions: this.getRightDockActiveActions(),
+          dockOpacity: this.floatingHandlesDimmed ? 0.35 : 1.0,
+          onAction: (item: RightDockItem): void => {
+            this.resetFloatingHandleIdleTimer();
+            this.handleRightDockAction(item);
+          },
+          onEdit: (): void => {
+            this.resetFloatingHandleIdleTimer();
+            this.openRightDockEditor();
+          }
+        })
+      }
+
       // 系统键盘输入面板
       if (this.showKeyboardPanel) {
         this.KeyboardInputPanel()
@@ -3701,27 +4654,45 @@ struct StreamPage {
         })
       }
 
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(Color.Black)
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      // 记录容器全局原点，供画面之外的鼠标坐标换算使用（#152）
-      const globalPos = newArea.globalPosition;
-      if (globalPos) {
-        const screenX = globalPos.x as number;
-        const screenY = globalPos.y as number;
-        this.containerGlobalLeftVp = screenX;
-        this.containerGlobalTopVp = screenY;
-        this.inputHandler.updateContainerOrigin(screenX, screenY);
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .backgroundColor(Color.Black)
+        .onAreaChange((_oldArea: Area, newArea: Area) => {
+          // 记录容器尺寸，供虚拟手柄旋转/尺寸变化动态约束使用
+          const areaW = typeof newArea.width === 'number' ? newArea.width : 0;
+          const areaH = typeof newArea.height === 'number' ? newArea.height : 0;
+          if (areaW > 0 && areaH > 0 && (areaW !== this.streamContainerWidthVp || areaH !== this.streamContainerHeightVp)) {
+            this.streamContainerWidthVp = areaW;
+            this.streamContainerHeightVp = areaH;
+            this.clampGamepadOffsetsForContainer();
+          }
+          // 记录容器全局原点，供画面之外的鼠标坐标换算使用（#152）
+          const globalPos = newArea.globalPosition;
+          if (globalPos) {
+            const screenX = globalPos.x as number;
+            const screenY = globalPos.y as number;
+            this.containerGlobalLeftVp = screenX;
+            this.containerGlobalTopVp = screenY;
+            this.inputHandler.updateContainerOrigin(screenX, screenY);
+          }
+        })
+        .onMouse((event: MouseEvent) => {
+          // 视频画面之外的鼠标移动（letterbox/pillarbox 黑边）在容器层兜底转发（#152）；
+          // 有交互弹层时不动主机光标，避免操作界面时误移动远端指针
+          if (this.hasInteractiveOverlay()) return;
+          this.inputHandler.handleContainerMouseEvent(event);
+        })
+
+        // 底部独立快捷键栏：位于顶层 Column 最底端，与上方远程画面 Stack 完全分离（0vp 遮挡）
+        if (this.viewModel.isConnected && this.showBottomShortcutBar &&
+          !this.showKeyboardPanel && !this.showVirtualKeyboard && !this.showStreamReport) {
+          this.BottomShortcutBar()
+        }
       }
-    })
-    .onMouse((event: MouseEvent) => {
-      // 视频画面之外的鼠标移动（letterbox/pillarbox 黑边）在容器层兜底转发（#152）；
-      // 有交互弹层时不动主机光标，避免操作界面时误移动远端指针
-      if (this.hasInteractiveOverlay()) return;
-      this.inputHandler.handleContainerMouseEvent(event);
-    })
+      .width('100%')
+      .height('100%')
+      .backgroundColor(Color.Black)
     }
     .id(STREAM_FOCUS_KEY)
     .focusable(true)
@@ -3866,6 +4837,345 @@ struct StreamPage {
       .hitTestBehavior(HitTestMode.None)
   }
 
+  /**
+   * 虚拟手柄布局编辑模式浮层
+   */
+  @Builder
+  GamepadLayoutEditorOverlay() {
+    Stack({ alignContent: Alignment.Top }) {
+      // 全屏拖拽区域
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#28000000')
+        .gesture(
+          PanGesture({ direction: PanDirection.All })
+            .onActionStart((event: GestureEvent) => {
+              this.gamepadDragStartX = event.offsetX;
+              this.gamepadDragStartY = event.offsetY;
+              this.gamepadOriginOffsetX = this.gamepadOffsetX;
+              this.gamepadOriginOffsetY = this.gamepadOffsetY;
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              this.gamepadOffsetX = Math.round(this.gamepadOriginOffsetX + (event.offsetX - this.gamepadDragStartX));
+              this.gamepadOffsetY = Math.round(this.gamepadOriginOffsetY + (event.offsetY - this.gamepadDragStartY));
+              this.clampGamepadOffsetsForContainer();
+            })
+            .onActionEnd(() => {
+              this.saveGamepadLayout();
+            })
+        )
+
+      // 顶部编辑工具条
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Text('编辑手柄位置')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+          Text(`偏移 (${Math.round(this.gamepadOffsetX)}, ${Math.round(this.gamepadOffsetY)})`)
+            .fontSize(11)
+            .fontColor('#94B7FF')
+          Blank()
+          Button('重置')
+            .height(28)
+            .fontSize(12)
+            .padding({ left: 10, right: 10 })
+            .backgroundColor('#222C3E')
+            .fontColor('#B1BDD1')
+            .borderRadius(8)
+            .onClick(() => {
+              this.resetGamepadLayout();
+            })
+          Button('完成')
+            .height(28)
+            .fontSize(12)
+            .padding({ left: 12, right: 12 })
+            .backgroundColor('#3261E7')
+            .fontColor('#FFFFFF')
+            .borderRadius(8)
+            .onClick(() => {
+              this.saveGamepadLayout();
+              this.gamepadEditMode = false;
+              ToastQueue.show({ message: '虚拟手柄布局已保存', duration: 1500 });
+            })
+        }
+        .width('100%')
+
+        Row({ space: 8 }) {
+          Text('大小').fontSize(11).fontColor('#B1BDD1').width(28)
+          Slider({
+            value: Math.round(this.controllerScaleValue * 100),
+            min: 50,
+            max: 200,
+            step: 5,
+            style: SliderStyle.OutSet
+          })
+            .layoutWeight(1)
+            .selectedColor('#3261E7')
+            .trackColor('#2C374B')
+            .onChange((val: number) => {
+              this.controllerScaleValue = Math.round(val) / 100;
+              VirtualControllerOverlay.saveScale(this.controllerScaleValue);
+            })
+          Text(`${Math.round(this.controllerScaleValue * 100)}%`)
+            .fontSize(11).fontColor('#94B7FF').width(38).textAlign(TextAlign.End)
+        }
+        .width('100%')
+
+        Row({ space: 8 }) {
+          Text('透明').fontSize(11).fontColor('#B1BDD1').width(28)
+          Slider({
+            value: Math.round(this.controllerOpacityValue * 100),
+            min: 20,
+            max: 100,
+            step: 5,
+            style: SliderStyle.OutSet
+          })
+            .layoutWeight(1)
+            .selectedColor('#3261E7')
+            .trackColor('#2C374B')
+            .onChange((val: number) => {
+              this.controllerOpacityValue = Math.round(val) / 100;
+              VirtualControllerOverlay.saveOpacity(this.controllerOpacityValue);
+            })
+          Text(`${Math.round(this.controllerOpacityValue * 100)}%`)
+            .fontSize(11).fontColor('#94B7FF').width(38).textAlign(TextAlign.End)
+        }
+        .width('100%')
+      }
+      .width('90%')
+      .constraintSize({ maxWidth: 420 })
+      .padding(14)
+      .margin({ top: 14 })
+      .borderRadius(16)
+      .backgroundColor('#F0181F2E')
+      .backdropBlur(28)
+      .border({ width: 1, color: '#2C374B' })
+      .shadow({ radius: 14, color: '#66050913', offsetY: 4 })
+      .hitTestBehavior(HitTestMode.Block)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  /**
+   * 底部独立快捷键栏（支持折叠胶囊 ⌄/⌃、垂直拖拽把手 ↕、粘滞修饰键 Ctrl/Alt/Shift/Win、+ 自定义快捷键与长按删除）
+   */
+  @Builder
+  BottomShortcutBar() {
+    if (this.bottomBarCollapsed) {
+      Row() {
+        Row({ space: 4 }) {
+          Text('⌃')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#94B7FF')
+          Text('快捷键')
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#F0F4FF')
+        }
+        .height(28)
+        .padding({ left: 12, right: 12 })
+        .borderRadius(14)
+        .backgroundColor('#E6181F2E')
+        .border({ width: 1, color: '#2C374B' })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+        .onClick(() => {
+          this.bottomBarCollapsed = false;
+        })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .padding({ top: 4, bottom: 4 + Math.max(0, this.bottomBarOffsetY) })
+      .backgroundColor(Color.Transparent)
+      .hitTestBehavior(HitTestMode.Transparent)
+    } else {
+      Row() {
+        // 垂直拖拽把手 ↕
+        Text('↕')
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#94B7FF')
+          .width(28)
+          .height(30)
+          .margin({ left: 6 })
+          .textAlign(TextAlign.Center)
+          .borderRadius(8)
+          .backgroundColor('#20365A')
+          .border({ width: 1, color: '#4494B7FF' })
+          .gesture(
+            PanGesture({ direction: PanDirection.Vertical })
+              .onActionStart(() => {
+                this.bottomBarDragStartOffsetY = this.bottomBarOffsetY;
+              })
+              .onActionUpdate((event: GestureEvent) => {
+                const next = Math.round(this.bottomBarDragStartOffsetY - event.offsetY);
+                this.bottomBarOffsetY = Math.max(0, Math.min(240, next));
+              })
+              .onActionEnd(() => {
+                PreferencesUtil.put(BOTTOM_SHORTCUT_BAR_OFFSET_Y_PREF_KEY, this.bottomBarOffsetY).catch(() => {});
+              })
+          )
+
+        Scroll() {
+          Row({ space: 6 }) {
+            // 粘滞修饰键（点击锁存，下一次按键自动合并发送后释放）
+            this.StickyModifierChip('Ctrl', this.stickyCtrl, () => { this.stickyCtrl = !this.stickyCtrl; })
+            this.StickyModifierChip('Alt', this.stickyAlt, () => { this.stickyAlt = !this.stickyAlt; })
+            this.StickyModifierChip('Shift', this.stickyShift, () => { this.stickyShift = !this.stickyShift; })
+            this.StickyModifierChip('Win', this.stickyWin, () => { this.stickyWin = !this.stickyWin; })
+
+            ForEach(BOTTOM_SHORTCUT_PRESETS, (preset: BottomShortcutPreset) => {
+              Text(preset.label)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#F0F4FF')
+                .height(30)
+                .padding({ left: 10, right: 10 })
+                .textAlign(TextAlign.Center)
+                .borderRadius(8)
+                .backgroundColor('#222C3E')
+                .border({ width: 1, color: '#2C374B' })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                .onClick(() => {
+                  this.sendKeysWithStickyModifiers(preset.keys);
+                })
+            }, (preset: BottomShortcutPreset) => preset.label)
+
+            ForEach(this.shortcutManager.getShortcuts(), (shortcut: Shortcut) => {
+              Row({ space: 3 }) {
+                if (shortcut.icon) {
+                  Text(shortcut.icon)
+                    .fontSize(11)
+                }
+                Text(shortcut.name)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#F0F4FF')
+              }
+              .height(30)
+              .padding({ left: 10, right: 10 })
+              .alignItems(VerticalAlign.Center)
+              .borderRadius(8)
+              .backgroundColor('#20365A')
+              .border({ width: 1, color: '#4494B7FF' })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+              .onClick(() => {
+                if (this.stickyCtrl || this.stickyAlt || this.stickyShift || this.stickyWin) {
+                  this.sendKeysWithStickyModifiers(shortcut.keys);
+                } else {
+                  this.sendShortcut(shortcut);
+                }
+              })
+            }, (shortcut: Shortcut) => shortcut.id)
+
+            // 用户自定义快捷键（长按删除）
+            ForEach(this.customBottomShortcuts, (custom: CustomBottomShortcut) => {
+              Text(custom.label)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+                .height(30)
+                .padding({ left: 10, right: 10 })
+                .textAlign(TextAlign.Center)
+                .borderRadius(8)
+                .backgroundColor('#2A416E')
+                .border({ width: 1, color: '#6694B7FF' })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                .onClick(() => {
+                  this.sendKeysWithStickyModifiers(custom.keys);
+                })
+                .gesture(
+                  LongPressGesture({ repeat: false })
+                    .onAction(() => {
+                      this.deleteCustomBottomShortcut(custom.id);
+                    })
+                )
+            }, (custom: CustomBottomShortcut) => custom.id)
+
+            // + 添加自定义快捷键
+            Text('+')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#94B7FF')
+              .width(30)
+              .height(30)
+              .textAlign(TextAlign.Center)
+              .borderRadius(8)
+              .backgroundColor('#20365A')
+              .border({ width: 1, color: '#4494B7FF' })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+              .onClick(() => {
+                this.openAddBottomShortcutDialog();
+              })
+
+            Text('⋯')
+              .fontSize(13)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#B1BDD1')
+              .width(30)
+              .height(30)
+              .textAlign(TextAlign.Center)
+              .borderRadius(8)
+              .backgroundColor('#222C3E')
+              .border({ width: 1, color: '#2C374B' })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+              .onClick(() => {
+                this.showShortcutEditor();
+              })
+
+            // 折叠为底部胶囊 ⌄
+            Text('⌄')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#B1BDD1')
+              .width(30)
+              .height(30)
+              .textAlign(TextAlign.Center)
+              .borderRadius(8)
+              .backgroundColor('#222C3E')
+              .border({ width: 1, color: '#2C374B' })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+              .onClick(() => {
+                this.bottomBarCollapsed = true;
+              })
+          }
+          .justifyContent(FlexAlign.Center)
+          .constraintSize({ minWidth: '100%' })
+          .padding({ left: 8, right: 10, top: 6, bottom: 6 })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ bottom: Math.max(0, this.bottomBarOffsetY) })
+      .backgroundColor('#181F2E')
+      .border({ width: { top: 1 }, color: '#2C374B' })
+      .hitTestBehavior(HitTestMode.Block)
+    }
+  }
+
+  @Builder
+  StickyModifierChip(label: string, active: boolean, onTap: () => void) {
+    Text(label)
+      .fontSize(11.5)
+      .fontWeight(active ? FontWeight.Bold : FontWeight.Medium)
+      .fontColor(active ? '#FFFFFF' : '#94B7FF')
+      .height(30)
+      .padding({ left: 9, right: 9 })
+      .textAlign(TextAlign.Center)
+      .borderRadius(8)
+      .backgroundColor(active ? '#3261E7' : '#1E2A40')
+      .border({ width: 1, color: active ? '#94B7FF' : '#35486B' })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+      .onClick(() => {
+        onTap();
+      })
+  }
+
   @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
   @Builder
   KeyboardInputPanel() {
@@ -3881,11 +5191,11 @@ struct StreamPage {
             .fillColor('#D0FFFFFF')
 
           Button('主机键盘')
-            .fontSize(11)
+            .fontSize(11.5)
             .fontColor('#FFFFFF')
-            .backgroundColor('#3B82F6')
-            .height(26)
-            .borderRadius(13)
+            .backgroundColor('#3261E7')
+            .height(28)
+            .borderRadius(9)
             .padding({ left: 10, right: 10 })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
             .onClick(() => {
@@ -3895,11 +5205,12 @@ struct StreamPage {
 
           // ── 切换到虚拟键盘 ──
           Button('虚拟键盘')
-            .fontSize(11)
-            .fontColor('#FFFFFF')
-            .backgroundColor('#8B5CF6')
-            .height(26)
-            .borderRadius(13)
+            .fontSize(11.5)
+            .fontColor('#94B7FF')
+            .backgroundColor('#20365A')
+            .border({ width: 1, color: '#4494B7FF' })
+            .height(28)
+            .borderRadius(9)
             .padding({ left: 10, right: 10 })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
             .onClick(() => {
@@ -3975,65 +5286,68 @@ struct StreamPage {
     }
     .direction(Direction.Ltr)
     .width('100%')
-    .height(40)
-    .backgroundColor('#CC1A1A2E')
-    .backdropBlur(40)
+    .height(44)
+    .backgroundColor('#F0181F2E')
+    .backdropBlur(36)
+    .border({ width: { top: 1 }, color: '#2C374B' })
     .borderRadius({ topLeft: 16, topRight: 16 })
-    .shadow({ radius: 12, color: '#40000000', offsetY: -2 })
-    .position({ left: 0, bottom: this.keyboardHeight })
+    .shadow({ radius: 14, color: '#44050913', offsetY: -2 })
+    .position({ left: 0, bottom: Math.max(56, this.keyboardHeight) })
 
     // 右上角关闭按钮（悬浮在工具条上方）
     Text('✕')
       .fontSize(13)
-      .fontColor('#99FFFFFF')
-      .width(24)
-      .height(24)
+      .fontColor('#B1BDD1')
+      .width(26)
+      .height(26)
       .textAlign(TextAlign.Center)
-      .borderRadius(12)
-      .backgroundColor('#661A1A2E')
+      .borderRadius(9)
+      .backgroundColor('#E6181F2E')
+      .border({ width: 1, color: '#2C374B' })
       .backdropBlur(20)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.85 })
       .onClick(() => {
         this.imeManager.hide();
       })
-      .position({ right: 8, bottom: this.keyboardHeight + 44 })
+      .position({ right: 8, bottom: Math.max(56, this.keyboardHeight) + 48 })
 
     // 锁定按钮（紧邻 ✕ 左侧）：开启后点击其他区域不会收回 IME / 工具条；✕ 仍可关闭
     Text(this.imePanelLocked ? '🔒' : '🔓')
       .fontSize(12)
-      .fontColor(this.imePanelLocked ? '#A8D8EA' : '#99FFFFFF')
-      .width(24)
-      .height(24)
+      .fontColor(this.imePanelLocked ? '#94B7FF' : '#B1BDD1')
+      .width(26)
+      .height(26)
       .textAlign(TextAlign.Center)
-      .borderRadius(12)
-      .backgroundColor(this.imePanelLocked ? '#66395A78' : '#661A1A2E')
+      .borderRadius(9)
+      .backgroundColor(this.imePanelLocked ? '#E620365A' : '#E6181F2E')
+      .border({ width: 1, color: this.imePanelLocked ? '#6694B7FF' : '#2C374B' })
       .backdropBlur(20)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.85 })
       .onClick(() => {
         this.imePanelLocked = !this.imePanelLocked;
         this.imeManager.setLocked(this.imePanelLocked);
       })
-      .position({ right: 38, bottom: this.keyboardHeight + 44 })
+      .position({ right: 40, bottom: Math.max(56, this.keyboardHeight) + 48 })
   }
 
   @Builder
   ConnectionWarningOverlay() {
     Row({ space: 8 }) {
       Text('⚠')
-        .fontSize(16)
-        .fontColor('#FFFFB74D')
+        .fontSize(15)
+        .fontColor('#FFC97E')
       Text(this.viewModel.streamConfig && this.viewModel.streamConfig.bitrate > 5000
         ? '网速慢，请尝试降低码率或使用有线连接'
         : '网络连接不稳定')
         .fontSize(13)
-        .fontColor('#EEFFFFFF')
+        .fontColor('#F0F4FF')
     }
     .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-    .borderRadius(20)
-    .backgroundColor('#B01A1A2E')
+    .borderRadius(16)
+    .backgroundColor('#F0181F2E')
     .backdropBlur(30)
-    .border({ width: 1, color: '#18FFFFFF' })
-    .shadow({ radius: 12, color: '#40000000', offsetY: 4 })
+    .border({ width: 1, color: '#2C374B' })
+    .shadow({ radius: 14, color: '#44050913', offsetY: 4 })
     .hitTestBehavior(HitTestMode.None)
     .transition(TransitionEffect.OPACITY.animation({ duration: 300 }))
   }
@@ -4133,32 +5447,34 @@ struct StreamPage {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Text('✕')
-          .fontSize(16)
-          .fontColor('#FFEF5350')
+          .fontSize(15)
+          .fontColor('#FF949A')
         Text(this.viewModel.errorMessage)
           .fontSize(13)
-          .fontColor('#EEFFFFFF')
+          .fontColor('#F0F4FF')
           .constraintSize({ maxWidth: 280 })
           .maxLines(3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
 
       Text('返回')
-        .fontSize(12)
-        .fontColor('#EEFFFFFF')
-        .padding({ left: 20, right: 20, top: 6, bottom: 6 })
-        .borderRadius(14)
-        .backgroundColor('#30FFFFFF')
+        .fontSize(12.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#F0F4FF')
+        .padding({ left: 20, right: 20, top: 7, bottom: 7 })
+        .borderRadius(10)
+        .backgroundColor('#222C3E')
+        .border({ width: 1, color: '#2C374B' })
         .onClick(() => {
           AppNav.pop();
         })
     }
     .padding({ left: 20, right: 20, top: 14, bottom: 14 })
-    .borderRadius(20)
-    .backgroundColor('#B01A1A2E')
+    .borderRadius(16)
+    .backgroundColor('#F0181F2E')
     .backdropBlur(30)
-    .border({ width: 1, color: '#18FFFFFF' })
-    .shadow({ radius: 12, color: '#40000000', offsetY: 4 })
+    .border({ width: 1, color: '#2C374B' })
+    .shadow({ radius: 14, color: '#44050913', offsetY: 4 })
     .transition(TransitionEffect.OPACITY.animation({ duration: 300 }))
   }
 }

@@ -149,8 +149,8 @@ fn run() -> Result<()> {
     );
     let period = frame_period(rate)?;
     ensure!(
-        (64..=3840).contains(&width)
-            && (64..=2160).contains(&height)
+        (64..=8192).contains(&width)
+            && (64..=8192).contains(&height)
             && width % 2 == 0
             && height % 2 == 0
             && (!pq || main10)
@@ -178,11 +178,12 @@ fn run() -> Result<()> {
         || {
             capture_topology::ensure_current(&current_output.factory)?;
             if let Some(mode) = wgc_mode {
-                Ok(capture::Source::Graphics(wgc::Capture::open(
+                Ok(capture::Source::Graphics(wgc::Capture::open_with_interval(
                     &current_output.adapter,
                     current_output.desc.Monitor,
                     mode.captures_linear(),
                     current_cursor,
+                    Some(period * 85 / 100),
                 )?))
             } else {
                 let mut source = capture::Source::Duplication(capture::Desktop::open(

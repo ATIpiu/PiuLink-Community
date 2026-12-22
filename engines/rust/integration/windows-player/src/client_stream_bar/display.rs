@@ -1,7 +1,7 @@
 use std::{
     ffi::c_char,
     slice,
-    sync::atomic::{AtomicI32, Ordering::Relaxed},
+    sync::atomic::{AtomicI32, Ordering, Ordering::Relaxed},
     sync::Mutex,
 };
 
@@ -125,15 +125,22 @@ pub extern "C" fn pl_client_stream_display_queue(value: i32) {
         || FRAME_RATES.contains(&value)
         || value == REFRESH_DISPLAY_MENU
         || value >= FIRST_DISPLAY_TOKEN)
-        && DISPLAY_STATUS.swap(DISPLAY_PENDING, Relaxed) != DISPLAY_PENDING
     {
-        DISPLAY_REQUEST.store(value, Relaxed);
+        // Only an in-flight request blocks a new one; IDLE/APPLIED/FAILED all accept.
+        let cur = DISPLAY_STATUS.load(Ordering::Acquire);
+        if cur != DISPLAY_PENDING
+            && DISPLAY_STATUS
+                .compare_exchange(cur, DISPLAY_PENDING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            DISPLAY_REQUEST.store(value, Ordering::Release);
+        }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_take() -> i32 {
-    DISPLAY_REQUEST.swap(0, Relaxed)
+    DISPLAY_REQUEST.swap(0, Ordering::AcqRel)
 }
 
 #[no_mangle]

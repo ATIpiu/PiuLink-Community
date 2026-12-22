@@ -142,10 +142,6 @@ public class NetHelper {
         }
     }
 
-    public static boolean shouldPreferLocalAddress(boolean hasDirectLanRoute, boolean activeNetworkIsVpn) {
-        return hasDirectLanRoute || !activeNetworkIsVpn;
-    }
-
     /**
      * Returns true when Android has a direct Wi-Fi or Ethernet route to the host.
      * This deliberately inspects every network rather than only the active network,

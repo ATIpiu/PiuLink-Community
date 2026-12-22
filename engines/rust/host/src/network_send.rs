@@ -26,8 +26,10 @@ impl LinkPacing {
         let frame_period_ns = 1_000_000_000 / u64::from(fps.max(1));
         let max_spread_ns = if kbps >= 30_000 {
             frame_period_ns
+        } else if kbps >= 12_000 {
+            (frame_period_ns * 2).min(24_000_000)
         } else {
-            (frame_period_ns * 3).max(50_000_000)
+            (frame_period_ns * 3).min(40_000_000)
         };
         let interval_ns = wire_ns.min(max_spread_ns / u64::from(shards.max(1))).max(1);
         // Keep WAN micro-bursts <= 8 packets (~11 KB) for shallow Wi-Fi/NAT
@@ -62,11 +64,11 @@ mod pacing_tests {
         assert!(lan_idr_120.interval * 800 <= Duration::from_nanos(1_000_000_000 / 120));
         assert_eq!(lan_idr_120.batch_size, 32);
 
-        // 500-shard IDR at 15 Mbps WAN must not blast into <=8 ms (~700 Mbps).
+        // 500-shard IDR at 15 Mbps WAN must stay bounded (no 50 ms stall).
         let wan_idr = LinkPacing::new(1072, 500, 15_000, 60);
-        assert!(wan_idr.interval * 500 >= Duration::from_millis(45));
-        assert!(wan_idr.interval * 500 <= Duration::from_millis(50));
-        assert!(wan_idr.batch_size <= 8);
+        assert!(wan_idr.interval * 500 <= Duration::from_millis(24));
+        assert!(wan_idr.interval * 500 >= Duration::from_millis(20));
+        assert!(wan_idr.batch_size <= 16);
         assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
     }
 
@@ -111,7 +113,7 @@ mod pacing_tests {
         verify(&unequal);
     }
 }
-fn is_transient_udp_send_error(error: &io::Error) -> bool {
+pub(crate) fn is_transient_udp_send_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock

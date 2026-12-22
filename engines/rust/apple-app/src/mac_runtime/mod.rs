@@ -30,8 +30,9 @@ pub use paths::{
     local_rfc1918_ipv4s, rendezvous_servers_json_path, HelperPaths,
 };
 pub use persistence::{
-    load_hosts_json, load_rendezvous_servers, read_host_port, save_hosts_json,
-    save_rendezvous_servers, write_host_port,
+    load_hosts_json, load_rendezvous_servers, read_host_audio_sink, read_host_port,
+    read_host_super_screen_isolate, save_hosts_json, save_rendezvous_servers,
+    write_host_audio_sink, write_host_port, write_host_super_screen_isolate,
 };
 pub use stream::AccessAuthOutcome;
 
@@ -51,6 +52,7 @@ pub struct MacRuntime {
     pub(super) p2p_client_child: Option<Child>,
     pub(super) approval_child: Option<Child>,
     pub(super) approval_cancel: Arc<AtomicBool>,
+    pub(super) clipboard_cancel: Arc<AtomicBool>,
     pub stream_child: Option<Child>,
 }
 
@@ -68,6 +70,7 @@ impl MacRuntime {
             p2p_client_child: None,
             approval_child: None,
             approval_cancel: Arc::new(AtomicBool::new(false)),
+            clipboard_cancel: Arc::new(AtomicBool::new(false)),
             stream_child: None,
         }
     }
@@ -114,6 +117,16 @@ impl MacRuntime {
             if !g.logs.is_empty() {
                 state.logs_text = g.logs.join("\n") + "\n";
             }
+            if let Some(ref sid) = g.live_session_id {
+                state.live_stream.session_id = Some(sid.clone());
+            }
+            if let Some(ref telem) = g.live_telemetry {
+                state.live_stream.telemetry = Some(telem.clone());
+            }
+            if let Some(isolate) = g.super_screen_isolate.take() {
+                state.host_settings.super_screen_isolate = isolate;
+                let _ = write_host_super_screen_isolate(&host_profile_dir(), isolate);
+            }
             let refresh = g.ready && g.needs_device_refresh;
             g.needs_device_refresh = false;
             refresh
@@ -133,9 +146,16 @@ impl MacRuntime {
     pub fn refresh_on_wake(&mut self, state: &mut AppleAppState) {
         self.probe_helpers(state);
         self.sync_from_shared(state);
+        state.host_settings.auto_start = self.has_auto_start();
+        let local_ips = local_rfc1918_ipv4s();
+        if !local_ips.is_empty() {
+            let port = state.host_settings.port;
+            state.host_settings.addresses = local_ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+        }
         if state.host_settings.running {
             let _ = self.refresh_device_access(state);
             let _ = self.refresh_invite_state(state);
+            let _ = self.list_host_virtual_displays(state);
         }
     }
 }

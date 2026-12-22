@@ -104,17 +104,30 @@ fn contains(data: &[u8], term: &[u8]) -> bool {
 }
 fn video_format(sdp: &[u8], client: u32, host: u32) -> i32 {
     let av1 = client & 0xf000 != 0 && contains(sdp, b"AV1/90000");
-    let hevc = client & 0xf00 != 0 && contains(sdp, b"sprop-parameter-sets=AAAAAU");
-    // A client Main10 bit represents an HDR request. A common HDR profile
-    // takes precedence over an 8-bit profile in another codec.
-    if av1 && client & 0x2000 != 0 && host & 0x20000 != 0 {
-        0x2000
-    } else if hevc && client & 0x200 != 0 && host & 0x200 != 0 {
-        0x200
-    } else if av1 {
+    let hevc = client & 0x0f00 != 0 && contains(sdp, b"sprop-parameter-sets=AAAAAU");
+    // Negotiate across codecs by profile tier so HDR / 4:4:4 requests pick a
+    // matching profile rather than downgrading to 8-bit 4:2:0.
+    let tiers: &[(bool, u32, i32)] = &[
+        // 10-bit 4:4:4
+        (av1, 0x400000, 0x8000),
+        (hevc, 0x100000, 0x0800),
+        // 10-bit 4:2:0
+        (av1, 0x020000, 0x2000),
+        (hevc, 0x000200, 0x0200),
+        // 8-bit 4:4:4
+        (av1, 0x200000, 0x4000),
+        (hevc, 0x080000, 0x0400),
+        (true, 0x040000, 0x0004),
+    ];
+    if let Some(format) = tiers.iter().find_map(|&(enabled, capability, format)| {
+        (enabled && host & capability != 0 && client & (format as u32) != 0).then_some(format)
+    }) {
+        return format;
+    }
+    if av1 {
         0x1000
     } else if hevc {
-        0x100
+        0x0100
     } else {
         1
     }

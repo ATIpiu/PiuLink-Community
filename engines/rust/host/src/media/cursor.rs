@@ -84,14 +84,17 @@ pub(super) const SHAPE_CROSS: u32 = 10;
 pub(super) const SHAPE_NO: u32 = 11;
 pub(super) const SHAPE_HELP: u32 = 12;
 pub(super) const SHAPE_HIDDEN: u32 = 13;
+pub(super) const SHAPE_RELATIVE_LOCK: u32 = 14;
 
 #[cfg(windows)]
 pub(super) fn current_shape() -> u32 {
     use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, IDC_APPSTARTING, IDC_ARROW,
-        IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-        IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+        GetClipCursor, GetCursorInfo, GetSystemMetrics, LoadCursorW, CURSORINFO, CURSOR_SHOWING,
+        IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
+        IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
     static STANDARD_CURSORS: OnceLock<[(usize, u32); 13]> = OnceLock::new();
@@ -123,6 +126,25 @@ pub(super) fn current_shape() -> u32 {
         return SHAPE_ARROW;
     }
     if (info.flags & CURSOR_SHOWING) == 0 {
+        let mut clip = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetClipCursor(&mut clip) } != 0 {
+            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if vw > 0 && vh > 0 {
+                let cw = clip.right - clip.left;
+                let ch = clip.bottom - clip.top;
+                if clip.left > vx || clip.top > vy || cw < vw || ch < vh {
+                    return SHAPE_RELATIVE_LOCK;
+                }
+            }
+        }
         return SHAPE_HIDDEN;
     }
     let handle = info.hCursor as usize;

@@ -24,11 +24,12 @@ pub unsafe extern "C" fn pl_android_video_rfi_packet(
             *received_oos = true;
             return LEFT_SPECULATIVE_MODE;
         }
-    } else if *received_oos
-        && presentation_timestamp > (*last_oos_timestamp).wrapping_add(COOLDOWN_MS)
-    {
-        *received_oos = false;
-        return ENTERED_SPECULATIVE_MODE;
+    } else if *received_oos {
+        let elapsed = presentation_timestamp.wrapping_sub(*last_oos_timestamp);
+        if elapsed > COOLDOWN_MS && elapsed < 0x8000_0000 {
+            *received_oos = false;
+            return ENTERED_SPECULATIVE_MODE;
+        }
     }
     NO_CHANGE
 }
@@ -97,6 +98,47 @@ mod tests {
             assert_eq!(pl_android_video_rfi_packet(&mut active, &mut last, 1, false, false), NO_CHANGE);
             assert!(active);
             assert_eq!(pl_android_video_rfi_packet(&mut active, &mut last, 300_001, false, false), ENTERED_SPECULATIVE_MODE);
+            assert!(!active);
+        }
+    }
+
+    #[test]
+    fn handles_u32_max_wraparound_without_premature_cooldown_expiry() {
+        let mut active = true;
+        let mut last = u32::MAX - 100_000;
+        unsafe {
+            // Pre-wrap timestamps (1ms and 99_999ms after last, before crossing u32::MAX) must NOT
+            // trigger early speculative re-entry even though last.wrapping_add(COOLDOWN_MS) == 199_999.
+            assert_eq!(
+                pl_android_video_rfi_packet(&mut active, &mut last, u32::MAX - 99_999, false, false),
+                NO_CHANGE
+            );
+            assert!(active);
+            assert_eq!(
+                pl_android_video_rfi_packet(&mut active, &mut last, u32::MAX, false, false),
+                NO_CHANGE
+            );
+            assert!(active);
+
+            // Slightly older reordered timestamp (wrapping_sub >= 0x8000_0000) must be ignored.
+            assert_eq!(
+                pl_android_video_rfi_packet(&mut active, &mut last, last - 50, false, false),
+                NO_CHANGE
+            );
+            assert!(active);
+
+            // Exact COOLDOWN_MS (300_000ms) across u32::MAX wraparound (199_999) stays in non-speculative mode.
+            assert_eq!(
+                pl_android_video_rfi_packet(&mut active, &mut last, 199_999, false, false),
+                NO_CHANGE
+            );
+            assert!(active);
+
+            // COOLDOWN_MS + 1 (300_001ms -> 200_000) cleanly re-enters speculative mode.
+            assert_eq!(
+                pl_android_video_rfi_packet(&mut active, &mut last, 200_000, false, false),
+                ENTERED_SPECULATIVE_MODE
+            );
             assert!(!active);
         }
     }

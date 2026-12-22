@@ -209,6 +209,10 @@ $expectedManifests = [ordered]@{
     'piulink-windows-host'   = 'apps/windows-host/rust-host/Cargo.toml'
     'piulink-linux-host'     = 'apps/linux-host/rust-host/Cargo.toml'
     'piulink-linux-client'   = 'apps/linux-client/rust-client/Cargo.toml'
+    'piulink-linux-player'   = 'engines/rust/integration/linux-player/Cargo.toml'
+    'piulink-linux-suite'    = 'apps/linux-suite/rust-suite/Cargo.toml'
+    'piulink-macos-player'   = 'engines/rust/integration/macos-player/Cargo.toml'
+    'nix'                    = 'engines/rust/integration/portable/nix-shim/Cargo.toml'
 }
 
 # Each rule entry defines:
@@ -222,7 +226,7 @@ $layerRules = @{
             'piulink-client-core', 'piulink-wire', 'piulink-tunnel', 'piulink-client-engine',
             'piulink-stream-host', 'piulink-windows-player', 'piulink-macos-capture',
             'piulink-web-host', 'piulink-file-transfer', 'moonlight-core', 'piulink-stream-core',
-            'piulink-windows-client', 'piulink-linux-sender',
+            'piulink-windows-client',
             'tokio', 'windows', 'windows-sys'
         )
     }
@@ -233,7 +237,7 @@ $layerRules = @{
             'piulink-stream-host', 'piulink-client-engine', 'piulink-tunnel', 'piulink-wire',
             'piulink-windows-player', 'piulink-macos-capture', 'piulink-web-host',
             'piulink-file-transfer', 'moonlight-core', 'piulink-stream-core',
-            'piulink-windows-client', 'piulink-linux-sender',
+            'piulink-windows-client',
             'tokio', 'windows', 'windows-sys'
         )
     }
@@ -244,7 +248,7 @@ $layerRules = @{
         Forbidden = @(
             'piulink-stream-host', 'piulink-client-engine', 'piulink-windows-player',
             'piulink-macos-capture', 'piulink-web-host', 'piulink-file-transfer',
-            'moonlight-core', 'piulink-stream-core', 'piulink-windows-client', 'piulink-linux-sender',
+            'moonlight-core', 'piulink-stream-core', 'piulink-windows-client',
             'tokio', 'windows', 'windows-sys'
         )
         ScopedForbidden = @{
@@ -258,7 +262,7 @@ $layerRules = @{
             'piulink-stream-host', 'piulink-client-engine', 'piulink-windows-player',
             'piulink-macos-capture', 'piulink-web-host', 'piulink-file-transfer',
             'moonlight-core', 'piulink-stream-core', 'piulink-wire',
-            'piulink-windows-client', 'piulink-linux-sender'
+            'piulink-windows-client'
         )
     }
 
@@ -267,7 +271,7 @@ $layerRules = @{
         Forbidden = @(
             'piulink-stream-host', 'piulink-windows-player', 'piulink-macos-capture',
             'piulink-web-host', 'piulink-file-transfer', 'moonlight-core', 'piulink-stream-core',
-            'piulink-windows-client', 'piulink-linux-sender',
+            'piulink-windows-client',
             'windows', 'windows-sys'
         )
     }
@@ -284,7 +288,7 @@ $layerRules = @{
     'piulink-windows-player' = @{
         Forbidden = @(
             'piulink-stream-host', 'piulink-macos-capture', 'piulink-web-host',
-            'moonlight-core', 'piulink-stream-core', 'piulink-linux-sender'
+            'moonlight-core', 'piulink-stream-core'
         )
     }
 
@@ -329,7 +333,7 @@ $layerRules = @{
             'piulink-stream-host', 'piulink-client-engine', 'piulink-tunnel',
             'piulink-wire', 'piulink-client-core', 'piulink-windows-player',
             'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
-            'piulink-stream-core', 'piulink-windows-client', 'piulink-linux-sender',
+            'piulink-stream-core', 'piulink-windows-client',
             'tokio', 'windows'
         )
     }
@@ -380,10 +384,10 @@ $layerRules = @{
         )
     }
 
-    # Pure-Rust Windows client desktop shell & CLI
+    # Pure-Rust Windows unified client desktop shell & CLI (embeds local host management via piulink-host-core)
     'piulink-windows-client' = @{
         Forbidden = @(
-            'piulink-stream-host', 'piulink-host-core', 'piulink-windows-host',
+            'piulink-stream-host', 'piulink-windows-host',
             'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
             'piulink-stream-core', 'piulink-linux-host', 'piulink-linux-client',
             'piulink-apple-app'
@@ -418,6 +422,55 @@ $layerRules = @{
             'piulink-web-host', 'moonlight-core', 'piulink-stream-core',
             'piulink-linux-host', 'piulink-apple-app',
             'windows', 'windows-sys'
+        )
+    }
+
+    # Pure-Rust Linux video/input player binary
+    'piulink-linux-player' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-host-core', 'piulink-windows-host',
+            'piulink-windows-player', 'piulink-windows-client', 'piulink-macos-capture',
+            'piulink-macos-player', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-linux-host', 'piulink-linux-client',
+            'piulink-apple-app', 'windows', 'windows-sys'
+        )
+    }
+
+    # Pure-Rust Linux integrated suite lifecycle manager & DEB packager (leaf crate)
+    'piulink-linux-suite' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-host-core', 'piulink-client-engine',
+            'piulink-client-core', 'piulink-wire', 'piulink-tunnel',
+            'piulink-windows-player', 'piulink-windows-client', 'piulink-windows-host',
+            'piulink-macos-capture', 'piulink-macos-player', 'piulink-linux-player',
+            'piulink-linux-host', 'piulink-linux-client', 'piulink-apple-app',
+            'piulink-web-host', 'moonlight-core', 'piulink-stream-core',
+            'tokio', 'windows', 'windows-sys'
+        )
+    }
+
+    # Pure-Rust macOS video/input player binary
+    'piulink-macos-player' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-host-core', 'piulink-windows-host',
+            'piulink-windows-player', 'piulink-windows-client', 'piulink-linux-host',
+            'piulink-linux-client', 'piulink-linux-player', 'piulink-linux-suite',
+            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-apple-app', 'windows', 'windows-sys'
+        )
+    }
+
+    # Minimal HarmonyOS/portable nix compatibility shim (leaf crate)
+    'nix' = @{
+        Forbidden = @(
+            'piulink-stream-rate', 'piulink-client-core', 'piulink-wire',
+            'piulink-tunnel', 'piulink-client-engine', 'piulink-stream-host',
+            'piulink-host-core', 'piulink-windows-player', 'piulink-macos-capture',
+            'piulink-macos-player', 'piulink-linux-player', 'piulink-linux-suite',
+            'piulink-web-host', 'piulink-file-transfer', 'moonlight-core',
+            'piulink-stream-core', 'piulink-windows-client', 'piulink-windows-host',
+            'piulink-linux-host', 'piulink-linux-client', 'piulink-apple-app',
+            'piulink-client-app', 'piulink-matte-ui', 'tokio', 'windows', 'windows-sys'
         )
     }
 }

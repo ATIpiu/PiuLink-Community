@@ -196,7 +196,7 @@ pub(super) fn negotiate<'a>(
         fps: mode.fps,
         codec: &settings.video_codec,
         bitrate_kbps: startup_bitrate(settings, mode, peer.ip()),
-        bitrate_ceiling_kbps: settings.bitrate_kbps.min(150_000),
+        bitrate_ceiling_kbps: settings.bitrate_kbps.max(120_000).min(150_000),
         audio_channels: channels,
         display_mode: &settings.display_mode,
         desktop_mouse_mode: settings.desktop_mouse_mode,
@@ -592,15 +592,15 @@ mod tests {
         };
         assert_eq!(
             startup_bitrate(&settings, mode, "192.168.0.2".parse().unwrap()),
-            18_000
+            28_000
         );
         assert_eq!(
             startup_bitrate(&settings, mode, "::ffff:100.64.0.2".parse().unwrap()),
-            20_000
+            30_000
         );
         assert_eq!(
             startup_bitrate(&settings, mode, "2001:db8::2".parse().unwrap()),
-            18_000
+            28_000
         );
         settings.bitrate_kbps = 6_000;
         assert_eq!(

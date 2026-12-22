@@ -8,9 +8,15 @@ use piulink_linux_player::{
     config::{parse_cli_args, CliAction, PlayerConfig},
     ffmpeg::{probe_ffmpeg, DecodedFrame},
     ipc::{IpcBridge, IpcCommand, TelemetryMessage},
-    keymap::PlayerHotkey,
+    keymap::{
+        encode_moonlight_key, PlayerHotkey, BUTTON_ACTION_PRESS, BUTTON_LEFT, KEY_ACTION_DOWN,
+        KEY_ACTION_UP, KEY_PREFIX, MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT,
+    },
     x11::{probe_x11, WindowEvent, X11Window},
-    yuv::{draw_stats_banner, scale_bgrx_nearest},
+    yuv::{
+        draw_floating_bar_overlay, draw_stats_banner, draw_toast_pill, hit_test_floating_bar,
+        is_in_floating_bar_hot_zone, scale_bgrx_nearest, FloatingBarAction,
+    },
 };
 use serde::Serialize;
 use std::process::ExitCode;
@@ -69,9 +75,9 @@ fn print_help() {
            -h, --help                 Show this help\n\
          \n\
          Hotkeys (GUI mode):\n\
+           F11 / Ctrl+Alt+Shift+F     Toggle fullscreen\n\
            Ctrl+Alt+Shift+Q           Quit stream\n\
            Ctrl+Alt+Shift+S           Toggle stats HUD overlay\n\
-           Ctrl+Alt+Shift+F           Toggle fullscreen\n\
            Ctrl+Alt+Shift+Z           Toggle relative mouse capture"
     );
 }
@@ -145,6 +151,51 @@ fn build_start_params(cfg: &PlayerConfig) -> StartParams {
         video_capabilities: 0x01, // direct submit
         color_space: 1,           // Rec.709
         color_range: 0,           // Limited
+    }
+}
+
+fn send_key_chord(vk: u16, modifiers: u8) {
+    let mut mod_keys: Vec<(u8, u8)> = Vec::new();
+    if modifiers & MODIFIER_CTRL != 0 {
+        mod_keys.push((0xA2, MODIFIER_CTRL)); // VK_LCONTROL
+    }
+    if modifiers & MODIFIER_ALT != 0 {
+        mod_keys.push((0xA4, MODIFIER_ALT)); // VK_LMENU
+    }
+    if modifiers & MODIFIER_SHIFT != 0 {
+        mod_keys.push((0xA0, MODIFIER_SHIFT)); // VK_LSHIFT
+    }
+    if modifiers & MODIFIER_META != 0 {
+        mod_keys.push((0x5B, MODIFIER_META)); // VK_LWIN
+    }
+
+    let mut active_mods = 0u8;
+    for &(mod_vk, bit) in &mod_keys {
+        active_mods |= bit;
+        session::send_keyboard_input(
+            encode_moonlight_key(mod_vk),
+            KEY_ACTION_DOWN,
+            active_mods as i8,
+            0,
+        );
+    }
+
+    let key_code = if vk < KEY_PREFIX {
+        (KEY_PREFIX | (vk & 0x00FF)) as i16
+    } else {
+        vk as i16
+    };
+    session::send_keyboard_input(key_code, KEY_ACTION_DOWN, modifiers as i8, 0);
+    session::send_keyboard_input(key_code, KEY_ACTION_UP, modifiers as i8, 0);
+
+    for &(mod_vk, bit) in mod_keys.iter().rev() {
+        active_mods &= !bit;
+        session::send_keyboard_input(
+            encode_moonlight_key(mod_vk),
+            KEY_ACTION_UP,
+            active_mods as i8,
+            0,
+        );
     }
 }
 
@@ -227,7 +278,16 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
     let started = Instant::now();
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-    let mut show_stats = cfg.show_performance_overlay;
+    let mut hud_mode = if cfg.show_performance_overlay {
+        piulink_client_app::HudMode::Simple
+    } else {
+        piulink_client_app::HudMode::Off
+    };
+    let mut last_hud_log = Instant::now() - Duration::from_secs(2);
+    let linux_hud_log_path = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".local/share/piulink/logs/stream-hud.jsonl"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/piulink-stream-hud.jsonl"));
+    let mut view_only = false;
     let mut scaled_buf: Vec<u8> = Vec::new();
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
@@ -235,6 +295,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut first_frame_sent = false;
     let mut last_ipc_tick = Instant::now();
     let mut exit_code = ExitCode::SUCCESS;
+    let mut guide_until: Option<Instant> = Some(Instant::now() + Duration::from_secs(6));
+    let mut active_toast: Option<(String, Instant)> = None;
+    let mut bar_hovered = false;
+    let mut hovered_action: Option<FloatingBarAction> = None;
+    let mut local_press_consumed = false;
 
     loop {
         // Check remote/engine termination
@@ -259,7 +324,57 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         let _ = session::send_piulink_control(1, kbps);
                     }
                     IpcCommand::SetDisplay(idx) => {
-                        let _ = session::send_piulink_control(2, idx);
+                        eprintln!(
+                            "piulink-linux-player: runtime SetDisplay({idx}) requires host Companion /v1/displays/select"
+                        );
+                    }
+                    IpcCommand::SetPrivacyScreen { enabled } => {
+                        let _ = session::send_piulink_control(6, if enabled { 1 } else { 0 });
+                    }
+                    IpcCommand::SetLockOnDisconnect { enabled } => {
+                        let _ = session::send_piulink_control(7, if enabled { 1 } else { 0 });
+                    }
+                    IpcCommand::SendKeyChord { vk, modifiers } => {
+                        send_key_chord(vk, modifiers);
+                    }
+                    IpcCommand::SendCtrlAltDel => {
+                        send_key_chord(0x2E, MODIFIER_CTRL | MODIFIER_ALT);
+                    }
+                    IpcCommand::ToggleMute => {
+                        let _ = bridge.toggle_mute();
+                    }
+                    IpcCommand::ToggleViewOnly => {
+                        view_only = !view_only;
+                        active_toast = Some((
+                            if view_only {
+                                "VIEW-ONLY: ON (INPUT PAUSED)".to_string()
+                            } else {
+                                "VIEW-ONLY: OFF".to_string()
+                            },
+                            Instant::now() + Duration::from_millis(2200),
+                        ));
+                    }
+                    IpcCommand::ToggleStats => {
+                        hud_mode = hud_mode.next();
+                        let label = match hud_mode {
+                            piulink_client_app::HudMode::Off => "HUD: OFF",
+                            piulink_client_app::HudMode::Simple => "HUD: SIMPLE",
+                            piulink_client_app::HudMode::Detailed => "HUD: DETAIL (LOGGING ON)",
+                        };
+                        active_toast = Some((
+                            label.to_string(),
+                            Instant::now() + Duration::from_millis(2200),
+                        ));
+                    }
+                    IpcCommand::ToggleFullscreen => {
+                        if let Some(ref mut win) = window {
+                            win.toggle_fullscreen();
+                            guide_until = if win.is_fullscreen() {
+                                Some(Instant::now() + Duration::from_secs(6))
+                            } else {
+                                None
+                            };
+                        }
                     }
                     IpcCommand::Stop => stop_requested = true,
                 }
@@ -295,37 +410,145 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         // Handle X11 window events
         if let Some(ref mut win) = window {
             let mut quit = false;
+            let now_ev = Instant::now();
+            if guide_until.is_some_and(|until| now_ev >= until) {
+                guide_until = None;
+            }
             for ev in win.poll_events() {
+                let show_guide = guide_until.is_some();
+                let is_fs = win.is_fullscreen();
+                let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
                 match ev {
                     WindowEvent::CloseRequested => quit = true,
                     WindowEvent::Resized { .. } => {}
                     WindowEvent::Hotkey(hk) => match hk {
                         PlayerHotkey::Quit => quit = true,
-                        PlayerHotkey::ToggleStats => show_stats = !show_stats,
-                        PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
-                        PlayerHotkey::ToggleMouseCapture => win.toggle_mouse_capture(),
+                        PlayerHotkey::ToggleStats => {
+                            hud_mode = hud_mode.next();
+                            let label = match hud_mode {
+                                piulink_client_app::HudMode::Off => "HUD: OFF",
+                                piulink_client_app::HudMode::Simple => "HUD: SIMPLE",
+                                piulink_client_app::HudMode::Detailed => "HUD: DETAIL (LOGGING ON)",
+                            };
+                            active_toast = Some((
+                                label.to_string(),
+                                Instant::now() + Duration::from_millis(2200),
+                            ));
+                        }
+                        PlayerHotkey::ToggleFullscreen => {
+                            win.toggle_fullscreen();
+                            guide_until = if win.is_fullscreen() {
+                                Some(Instant::now() + Duration::from_secs(6))
+                            } else {
+                                None
+                            };
+                        }
+                        PlayerHotkey::ToggleMouseCapture => {
+                            win.toggle_mouse_capture();
+                            let label = if win.is_pointer_grabbed() {
+                                "MOUSE LOCKED | CTRL+ALT+SHIFT+Z TO RELEASE"
+                            } else {
+                                "DESKTOP MOUSE MODE"
+                            };
+                            active_toast = Some((
+                                label.to_string(),
+                                Instant::now() + Duration::from_millis(2600),
+                            ));
+                        }
                     },
                     WindowEvent::Key {
                         vk_moonlight,
                         action,
                         modifiers,
                     } => {
-                        session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                        if !view_only {
+                            session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                        }
                     }
-                    WindowEvent::MouseButton { button, action } => {
-                        session::send_mouse_button(action, button);
+                    WindowEvent::MouseButton { button, action, x, y } => {
+                        let (win_w, win_h) = win.size();
+                        if button == BUTTON_LEFT && action == BUTTON_ACTION_PRESS {
+                            if let Some(act) = hit_test_floating_bar(
+                                win_w, win_h, x, y, is_fs, show_bar, show_guide,
+                            ) {
+                                local_press_consumed = true;
+                                match act {
+                                    FloatingBarAction::ToggleFullscreen => {
+                                        win.toggle_fullscreen();
+                                        guide_until = if win.is_fullscreen() {
+                                            Some(Instant::now() + Duration::from_secs(6))
+                                        } else {
+                                            None
+                                        };
+                                    }
+                                    FloatingBarAction::ToggleHud => {
+                                        hud_mode = hud_mode.next();
+                                        let label = match hud_mode {
+                                            piulink_client_app::HudMode::Off => "HUD: OFF",
+                                            piulink_client_app::HudMode::Simple => "HUD: SIMPLE",
+                                            piulink_client_app::HudMode::Detailed => "HUD: DETAIL (LOGGING ON)",
+                                        };
+                                        active_toast = Some((
+                                            label.to_string(),
+                                            Instant::now() + Duration::from_millis(2200),
+                                        ));
+                                    }
+                                    FloatingBarAction::Disconnect => {
+                                        quit = true;
+                                    }
+                                    FloatingBarAction::DismissGuide => {
+                                        guide_until = None;
+                                    }
+                                }
+                                continue;
+                            }
+                        } else if button == BUTTON_LEFT && local_press_consumed {
+                            local_press_consumed = false;
+                            continue;
+                        }
+                        if !view_only {
+                            session::send_mouse_button(action, button);
+                        }
                     }
                     WindowEvent::MouseAbsolute { x, y, ref_w, ref_h } => {
-                        session::send_mouse_position(x, y, ref_w, ref_h);
+                        let (win_w, win_h) = win.size();
+                        bar_hovered = is_in_floating_bar_hot_zone(
+                            win_w,
+                            win_h,
+                            i32::from(x),
+                            i32::from(y),
+                            show_bar,
+                            is_fs,
+                            show_guide,
+                        );
+                        let active_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
+                        hovered_action = hit_test_floating_bar(
+                            win_w,
+                            win_h,
+                            i32::from(x),
+                            i32::from(y),
+                            is_fs,
+                            active_bar,
+                            show_guide,
+                        );
+                        if !view_only && !bar_hovered {
+                            session::send_mouse_position(x, y, ref_w, ref_h);
+                        }
                     }
                     WindowEvent::MouseRelative { dx, dy } => {
-                        session::send_mouse_move(dx, dy);
+                        if !view_only {
+                            session::send_mouse_move(dx, dy);
+                        }
                     }
                     WindowEvent::ScrollVertical(delta) => {
-                        session::send_high_res_scroll(delta);
+                        if !view_only {
+                            session::send_high_res_scroll(delta);
+                        }
                     }
                     WindowEvent::ScrollHorizontal(delta) => {
-                        session::send_high_res_hscroll(delta);
+                        if !view_only {
+                            session::send_high_res_hscroll(delta);
+                        }
                     }
                 }
             }
@@ -345,15 +568,61 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                 presented = true;
                 let (win_w, win_h) = win.size();
                 if frame.width == win_w && frame.height == win_h {
-                    if show_stats {
-                        let hud = format!(
-                            "FPS:{:.0} RTT:{}MS {}X{}",
-                            measured_fps,
-                            current_rtt_ms(),
-                            frame.width,
-                            frame.height
-                        );
+                    if hud_mode.is_visible() {
+                        let rtt = current_rtt_ms();
+                        let hud = if hud_mode.should_log_detailed() {
+                            if last_hud_log.elapsed() >= Duration::from_secs(1) {
+                                last_hud_log = Instant::now();
+                                let snap = piulink_client_app::HudSnapshot {
+                                    width: frame.width as u32,
+                                    height: frame.height as u32,
+                                    codec: cfg.codec.clone(),
+                                    decoder_backend: "Linux Native".to_string(),
+                                    audio_backend: "PulseAudio/ALSA".to_string(),
+                                    received_fps: measured_fps as f32,
+                                    decoded_fps: measured_fps as f32,
+                                    rendered_fps: measured_fps as f32,
+                                    bitrate_mbps: cfg.bitrate_kbps as f32 / 1000.0,
+                                    target_bitrate_mbps: cfg.bitrate_kbps as f32 / 1000.0,
+                                    rtt_ms: rtt.max(0) as u32,
+                                    ..Default::default()
+                                };
+                                let line = snap.format_detailed_log_jsonl("linux");
+                                let _ = piulink_client_app::append_bounded_log_line(
+                                    &linux_hud_log_path,
+                                    &line,
+                                    piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+                                );
+                            }
+                            format!(
+                                "DETAIL FPS:{:.1} RTT:{}MS {}X{} {}KBPS LOG:ON",
+                                measured_fps, rtt, frame.width, frame.height, cfg.bitrate_kbps
+                            )
+                        } else {
+                            format!(
+                                "FPS:{:.0} RTT:{}MS {}X{}",
+                                measured_fps, rtt, frame.width, frame.height
+                            )
+                        };
                         draw_stats_banner(&mut frame.bgrx, frame.width, frame.height, &hud);
+                    }
+                    let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
+                    let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
+                    draw_floating_bar_overlay(
+                        &mut frame.bgrx,
+                        frame.width,
+                        frame.height,
+                        win.is_fullscreen(),
+                        show_bar,
+                        show_guide,
+                        hovered_action,
+                    );
+                    if let Some((ref msg, until)) = active_toast {
+                        if Instant::now() < until {
+                            draw_toast_pill(&mut frame.bgrx, frame.width, frame.height, msg);
+                        } else {
+                            active_toast = None;
+                        }
                     }
                     win.present_bgrx(&frame.bgrx, frame.width, frame.height);
                 } else {
@@ -365,15 +634,61 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         win_h,
                         &mut scaled_buf,
                     );
-                    if show_stats {
-                        let hud = format!(
-                            "FPS:{:.0} RTT:{}MS {}X{}",
-                            measured_fps,
-                            current_rtt_ms(),
-                            frame.width,
-                            frame.height
-                        );
+                    if hud_mode.is_visible() {
+                        let rtt = current_rtt_ms();
+                        let hud = if hud_mode.should_log_detailed() {
+                            if last_hud_log.elapsed() >= Duration::from_secs(1) {
+                                last_hud_log = Instant::now();
+                                let snap = piulink_client_app::HudSnapshot {
+                                    width: frame.width as u32,
+                                    height: frame.height as u32,
+                                    codec: cfg.codec.clone(),
+                                    decoder_backend: "Linux Native".to_string(),
+                                    audio_backend: "PulseAudio/ALSA".to_string(),
+                                    received_fps: measured_fps as f32,
+                                    decoded_fps: measured_fps as f32,
+                                    rendered_fps: measured_fps as f32,
+                                    bitrate_mbps: cfg.bitrate_kbps as f32 / 1000.0,
+                                    target_bitrate_mbps: cfg.bitrate_kbps as f32 / 1000.0,
+                                    rtt_ms: rtt.max(0) as u32,
+                                    ..Default::default()
+                                };
+                                let line = snap.format_detailed_log_jsonl("linux");
+                                let _ = piulink_client_app::append_bounded_log_line(
+                                    &linux_hud_log_path,
+                                    &line,
+                                    piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+                                );
+                            }
+                            format!(
+                                "DETAIL FPS:{:.1} RTT:{}MS {}X{} {}KBPS LOG:ON",
+                                measured_fps, rtt, frame.width, frame.height, cfg.bitrate_kbps
+                            )
+                        } else {
+                            format!(
+                                "FPS:{:.0} RTT:{}MS {}X{}",
+                                measured_fps, rtt, frame.width, frame.height
+                            )
+                        };
                         draw_stats_banner(&mut scaled_buf, win_w, win_h, &hud);
+                    }
+                    let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
+                    let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
+                    draw_floating_bar_overlay(
+                        &mut scaled_buf,
+                        win_w,
+                        win_h,
+                        win.is_fullscreen(),
+                        show_bar,
+                        show_guide,
+                        hovered_action,
+                    );
+                    if let Some((ref msg, until)) = active_toast {
+                        if Instant::now() < until {
+                            draw_toast_pill(&mut scaled_buf, win_w, win_h, msg);
+                        } else {
+                            active_toast = None;
+                        }
                     }
                     win.present_bgrx(&scaled_buf, win_w, win_h);
                 }
@@ -416,7 +731,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         }
 
         if !presented {
-            thread::sleep(Duration::from_millis(2));
+            let idle_us = (1_000_000u64 / u64::from(cfg.fps.max(1)) / 4).clamp(500, 2_000);
+            thread::sleep(Duration::from_micros(idle_us));
         }
     }
 

@@ -1,24 +1,15 @@
 # 开发与验证
 
-## Windows 与 .NET
+## Rust 统一主线
 
-从主工程根目录使用 PowerShell 7 和 .NET 8 SDK。解决方案涵盖 Windows Host、Windows / Mac Client、共享库和历史激活服务的项目及测试。
+本仓库 `main` 为全端纯 Rust 统一主线，从主工程根目录使用 PowerShell 7 和 Rust/Cargo 工具链进行检查与测试：
 
 ```powershell
 pwsh ./tools/Check-Project.ps1
-pwsh ./tools/Check-Project.ps1 -Build -Tests
+cargo test
 ```
 
-也可以单独构建平台项目：
-
-```powershell
-dotnet build apps/windows-host/PiuLink.Host.sln -c Release
-pwsh ./apps/windows-client/installers/Build-Client.ps1 -Configuration Release -SkipArchive
-dotnet build apps/macos-client/src/PiuLink.Mac/PiuLink.Mac.csproj -c Release
-dotnet run --project packages/client-core/tests/PiuLink.Client.Core.Tests -c Release
-```
-
-根解决方案包含 Windows 专属项目。在 macOS 上直接构建 Mac 客户端项目和共享库。项目验证与安装、部署分开执行。
+各平台客户端、被控端与打包脚本均以独立入口维护（不再使用历史 `.NET 8` `PiuLink.Host.sln` 或 `PiuLink.Mac.csproj`）。项目验证与安装、部署分开执行。
 
 ## Android
 

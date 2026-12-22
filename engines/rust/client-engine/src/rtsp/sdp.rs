@@ -97,8 +97,15 @@ pub(super) fn parse_opus_layouts(
 }
 
 pub(super) fn sdp_value(sdp: &str, name: &str) -> Option<u32> {
-    sdp.lines()
+    let raw = sdp
+        .lines()
         .filter_map(|l| l.strip_prefix("a=")?.split_once(':'))
-        .find(|(k, _)| *k == name)
-        .and_then(|(_, v)| v.trim().parse().ok())
+        .find(|(k, _)| *k == name)?
+        .1
+        .trim();
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        raw.parse().ok()
+    }
 }

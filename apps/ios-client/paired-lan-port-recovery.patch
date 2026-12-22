@@ -18,7 +18,7 @@ diff --git a/Limelight/Network/DiscoveryManager.m b/Limelight/Network/DiscoveryM
 index 515efd2..9d0a49f 100644
 --- a/Limelight/Network/DiscoveryManager.m
 +++ b/Limelight/Network/DiscoveryManager.m
-@@ -614,6 +614,109 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -614,9 +614,113 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
      }
  }
  
@@ -128,7 +128,11 @@ index 515efd2..9d0a49f 100644
  - (void) resetDiscoveryState {
      // Allow us to rediscover hosts that were already found before
      [_mdnsMan forgetHosts];
-@@ -672,6 +775,11 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
++    [_mdnsMan refreshResolvedHosts];
+ }
+ 
+ - (void) startDiscovery {
+@@ -672,6 +776,11 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
      
      TemporaryHost *existingHost = [self getHostInDiscovery:host.uuid];
      if (existingHost != nil) {

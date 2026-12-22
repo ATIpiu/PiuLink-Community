@@ -1,9 +1,9 @@
 use super::{
     all_v4_srflx, birthday_params, compute_dual_predict_target, compute_start_after,
-    dual_predict_socket_count, has_plausible_lan, is_plausible_lan_target, launch_birthday_side,
-    launch_cone_predict_sweep, launch_dual_predict_side, launch_sym_easy_side, path_bonus,
-    refresh_for_kind, FrameKind, IncomingPacket, PunchCrypto, PunchFrame, PunchOptions,
-    PunchTelemetry, SocketPool, WinResult, WonCandidate,
+    dual_predict_socket_count, has_plausible_lan, is_hard_birthday_side, is_plausible_lan_target,
+    launch_birthday_side, launch_cone_predict_sweep, launch_dual_predict_side,
+    launch_sym_easy_side, path_bonus, refresh_for_kind, FrameKind, IncomingPacket, PunchCrypto,
+    PunchFrame, PunchOptions, PunchTelemetry, SocketPool, WinResult, WonCandidate,
 };
 use crate::{
     nat_probe::{NatKind, ProbeResult},
@@ -28,6 +28,29 @@ use tokio::{
     sync::{mpsc, Mutex as AsyncMutex},
     task::JoinHandle,
 };
+
+const MAX_OBSERVED_SRC_TASKS: usize = 64;
+
+/// Computes how long Stage 1 waits before aborting and escalating to Stage 2.
+/// Asymmetric `PredictDelta` needs at least 900ms (plus half signaling RTT) so
+/// high-RTT / cellular peers receive `StageSync` and return predicted packets
+/// before Stage 1 is torn down, while preserving budget for Stage 2 when the
+/// overall timeout is tight.
+pub(super) fn compute_stage1_wait_ms(
+    is_dual_predict: bool,
+    is_simulated: bool,
+    local_sig_rtt: u32,
+    remote_sig_rtt: u32,
+    remaining_ms: u64,
+) -> u64 {
+    let base = if is_dual_predict {
+        if is_simulated { 950 } else { 1200 }
+    } else {
+        (compute_start_after(local_sig_rtt, remote_sig_rtt) + 700).max(900)
+    };
+    let cap = remaining_ms.saturating_sub(2500).max(450);
+    base.min(cap).min(remaining_ms)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_punch_loop(
@@ -78,6 +101,11 @@ pub(super) async fn run_punch_loop(
     let mut host_acked: Option<(usize, SocketAddr)> = None;
     let mut tx_seq: u64 = 1;
     let mut rx_packets: u64 = 0;
+    let mut rx_ping: u64 = 0;
+    let mut rx_pong: u64 = 0;
+    let mut rx_confirm: u64 = 0;
+    let mut rx_ack: u64 = 0;
+    let mut last_spray_sockets: usize = 0;
     let v4_ttl_lock = Arc::new(AsyncMutex::new(()));
     let lan_netmask = probe.v4_iface.as_ref().and_then(|iface| iface.netmask);
     let mut sig_tasks: Vec<JoinHandle<()>> = Vec::new();
@@ -220,13 +248,18 @@ pub(super) async fn run_punch_loop(
             abort_all(&mut spray_tasks).await;
             abort_all(&mut sig_tasks).await;
             return Err(format!(
-                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={})",
+                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={}, rx_ping={}, rx_pong={}, rx_confirm={}, rx_ack={}, spray_sockets={})",
                 probe.profile.v4_kind,
                 remote_hello.as_ref().map(|h| h.nat.v4_kind),
                 stage,
                 remote_hello.as_ref().map(|h| h.nat.v4_delta),
                 remote_cands.len(),
-                rx_packets
+                rx_packets,
+                rx_ping,
+                rx_pong,
+                rx_confirm,
+                rx_ack,
+                last_spray_sockets
             ));
         }
 
@@ -437,24 +470,38 @@ tokio::task::yield_now().await;
                             enqueue_stage_sync(&mut sig_tasks, sync);
                             tokio::task::yield_now().await;
                         }
-                        let stage1_wait_ms = if local_kind.is_easy_sym() && remote_kind.is_easy_sym() {
-                            if factory.is_simulated() { 950 } else { 1800 }
-                        } else {
-                            1400
-                        };
-                        stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage1_wait_ms);
+                        let now_after_s1 = tokio::time::Instant::now();
+                        let remaining_ms = deadline
+                            .saturating_duration_since(now_after_s1)
+                            .as_millis() as u64;
+                        let stage1_wait_ms = compute_stage1_wait_ms(
+                            local_kind.is_easy_sym() && remote_kind.is_easy_sym(),
+                            factory.is_simulated(),
+                            local_sig_rtt,
+                            r_hello.signal_rtt_ms,
+                            remaining_ms,
+                        );
+                        stage_timer = now_after_s1 + Duration::from_millis(stage1_wait_ms);
                     } else if (any_sym || any_multi_or_unknown)
                         && !opts.disable_sym_birthday
                         && !stage2_done
                     {
                         stage = 2;
                         stage2_done = true;
-                        let start_after = 15u64;
+                        let (local_start_after, peer_start_after) = compute_birthday_start_delays(
+                            role,
+                            local_kind,
+                            remote_kind,
+                            factory.is_simulated(),
+                            local_sig_rtt,
+                            r_hello.signal_rtt_ms,
+                        );
                         let (spray_sockets, probe_count) = birthday_params(factory.as_ref());
+                        last_spray_sockets = spray_sockets;
                         let sync = StageSyncPayload {
                             stage: 2,
                             mode: SyncMode::BirthdaySpray,
-                            start_after_ms: start_after,
+                            start_after_ms: peer_start_after,
                             anchor_addr: None,
                             delta: 0,
                             spray_sockets,
@@ -462,14 +509,14 @@ tokio::task::yield_now().await;
                             port_pool: probe.profile.v4_port_hint,
                         };
                         enqueue_stage_sync(&mut sig_tasks, sync);
-tokio::task::yield_now().await;
+                        tokio::task::yield_now().await;
                         launch_birthday_side(
                             role,
                             factory.as_ref(),
                             probe,
                             &r_hello.nat,
                             all_v4_srflx(&remote_cands),
-                            start_after,
+                            local_start_after,
                             spray_sockets,
                             probe_count,
                             pool,
@@ -487,13 +534,21 @@ tokio::task::yield_now().await;
                         // Escalate to a gentle BirthdaySpray fallback instead of idling until timeout.
                         stage = 2;
                         stage2_done = true;
-                        let start_after = 15u64;
+                        let (local_start_after, peer_start_after) = compute_birthday_start_delays(
+                            role,
+                            local_kind,
+                            remote_kind,
+                            factory.is_simulated(),
+                            local_sig_rtt,
+                            r_hello.signal_rtt_ms,
+                        );
                         let (max_sockets, probe_count) = birthday_params(factory.as_ref());
                         let gentle_sockets = max_sockets.min(48);
+                        last_spray_sockets = gentle_sockets;
                         let sync = StageSyncPayload {
                             stage: 2,
                             mode: SyncMode::BirthdaySpray,
-                            start_after_ms: start_after,
+                            start_after_ms: peer_start_after,
                             anchor_addr: None,
                             delta: 0,
                             spray_sockets: gentle_sockets,
@@ -508,7 +563,7 @@ tokio::task::yield_now().await;
                             probe,
                             &r_hello.nat,
                             all_v4_srflx(&remote_cands),
-                            start_after,
+                            local_start_after,
                             gentle_sockets,
                             probe_count,
                             pool,
@@ -542,16 +597,25 @@ tokio::task::yield_now().await;
                         };
                         enqueue_stage_sync(&mut sig_tasks, sync);
                         tokio::task::yield_now().await;
-                        let stage2_wait_ms = if factory.is_simulated() { 1100 } else { 2000 };
+                        let stage2_wait_ms = if factory.is_simulated() { 700 } else { 850 };
                         stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage2_wait_ms);
                     } else {
-                        let peer_start_after = if !probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
-                            120u64
+                        let (local_start_after, peer_start_after) = if !probe.profile.v4_kind.is_easy_sym()
+                            && r_hello.nat.v4_kind.is_easy_sym()
+                        {
+                            (0u64, if factory.is_simulated() { 120u64 } else { 280u64 })
                         } else {
-                            15u64
+                            compute_birthday_start_delays(
+                                role,
+                                probe.profile.v4_kind,
+                                r_hello.nat.v4_kind,
+                                factory.is_simulated(),
+                                local_sig_rtt,
+                                r_hello.signal_rtt_ms,
+                            )
                         };
-                        let local_start_after = if peer_start_after > 15 { 0u64 } else { 15u64 };
                         let (spray_sockets, probe_count) = birthday_params(factory.as_ref());
+                        last_spray_sockets = spray_sockets;
                         let sync = StageSyncPayload {
                             stage: 2,
                             mode: SyncMode::BirthdaySpray,
@@ -670,6 +734,12 @@ tokio::task::yield_now().await;
                         abort_all(&mut sig_tasks).await;
                         return Ok(WinResult::FallbackToV2);
                     }
+                    Some(PeerSignalEvent::PeerCancelled) => {
+                        abort_all(&mut stage0_tasks).await;
+                        abort_all(&mut spray_tasks).await;
+                        abort_all(&mut sig_tasks).await;
+                        return Err("cancelled".into());
+                    }
                     Some(PeerSignalEvent::Closed(msg)) => {
                         if remote_hello.is_none() {
                             abort_all(&mut stage0_tasks).await;
@@ -685,9 +755,10 @@ tokio::task::yield_now().await;
                             if !crate::net_iface::usable(c.addr.ip()) {
                                 continue;
                             }
-                            remote_cand_kinds.insert(c.addr, c.kind);
-                            remote_cands.push(c.clone());
-                            new_cands.push(c.clone());
+                            if remote_cand_kinds.insert(c.addr, c.kind).is_none() {
+                                remote_cands.push(c.clone());
+                                new_cands.push(c.clone());
+                            }
                         }
                         for c in &new_cands {
                             if c.kind != CandidateKind::LanV4
@@ -751,14 +822,14 @@ tokio::task::yield_now().await;
                             {
                                 400
                             } else if !has_fast_path && any_multi_or_unknown {
-                                800
+                                500
                             } else if !local_kind.is_symmetric()
                                 && !remote_kind.is_symmetric()
                                 && !any_multi_or_unknown
                             {
-                                4500
+                                1800
                             } else {
-                                1200
+                                850
                             };
                             stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage0_ms);
                             if role == Role::Source && !h.fingerprint.is_empty() {
@@ -801,9 +872,10 @@ tokio::task::yield_now().await;
                             if !crate::net_iface::usable(c.addr.ip()) {
                                 continue;
                             }
-                            remote_cand_kinds.insert(c.addr, c.kind);
-                            remote_cands.push(c.clone());
-                            new_cands.push(c);
+                            if remote_cand_kinds.insert(c.addr, c.kind).is_none() {
+                                remote_cands.push(c.clone());
+                                new_cands.push(c);
+                            }
                         }
                         for c in &new_cands {
                             if c.kind != CandidateKind::LanV4
@@ -857,6 +929,7 @@ tokio::task::yield_now().await;
                         match sync.mode {
                             SyncMode::PredictDelta => {
                                 if role == Role::Host {
+                                    stage = stage.max(sync.stage.max(1));
                                     if probe.profile.v4_kind.is_easy_sym() {
                                         if sync.probe_count == 192 && sync.anchor_addr.is_some() {
                                             // Fast zero-RTT PredictDelta: Source already used Host's Hello anchor.
@@ -950,6 +1023,7 @@ tokio::task::yield_now().await;
                                         }
                                     };
                                 if role == Role::Host {
+                                    stage = stage.max(sync.stage.max(1));
                                     abort_all(&mut spray_tasks).await;
                                     if sync.probe_count == 256 {
                                         // Fast zero-RTT DualPredict: both sides already have Hello anchors.
@@ -1034,6 +1108,7 @@ tokio::task::yield_now().await;
                                     if let Some(ref r_hello) = remote_hello {
                                         let (max_sockets, max_probes) = birthday_params(factory.as_ref());
                                         let bounded_sockets = sync.spray_sockets.min(max_sockets);
+                                        last_spray_sockets = bounded_sockets;
                                         let bounded_probes = sync.probe_count.min(max_probes);
                                         launch_birthday_side(
                                             role,
@@ -1066,6 +1141,7 @@ tokio::task::yield_now().await;
                 rx_packets = rx_packets.saturating_add(1);
                 match frame.kind {
                     FrameKind::Ping => {
+                        rx_ping = rx_ping.saturating_add(1);
                         let pong = PunchFrame {
                             kind: FrameKind::Pong,
                             stage: frame.stage,
@@ -1075,7 +1151,15 @@ tokio::task::yield_now().await;
                             send_ts_ms: frame.send_ts_ms,
                         };
                         let sock = pool.entries[sock_idx].sock.clone();
-                        let _ = sock.send_to(&pong.encode(crypto), src).await;
+                        let pong_bytes = pong.encode(crypto);
+                        let _ = sock.send_to(&pong_bytes, src).await;
+                        // Under Stage 1/2 spray or on unknown source addresses, send a duplicate Pong
+                        // immediately so 5-10% mobile/campus packet loss does not drop a lucky hit.
+                        let is_unknown_src = !remote_cand_kinds.contains_key(&src);
+                        let is_spray_sock = Some(sock_idx) != v4_sock_idx && Some(sock_idx) != v6_sock_idx;
+                        if stage >= 1 || is_unknown_src || is_spray_sock {
+                            let _ = sock.send_to(&pong_bytes, src).await;
+                        }
                         // Triggered reverse Ping so the peer also sees bidirectional confirmation
                         let now = Instant::now();
                         let should_trigger = triggered_last
@@ -1094,10 +1178,13 @@ tokio::task::yield_now().await;
                             tx_seq += 1;
                             let _ = sock.send_to(&ping.encode(crypto), src).await;
                         }
-                        // Dynamic source-address observation: if peer's real source address is not in
-                        // known candidates (port drift / multi-layer NAT), launch a deduplicated
-                        // lightweight directed burst (2 pkts every 200ms x 4 rounds).
-                        if !remote_cand_kinds.contains_key(&src)
+                        // Dynamic source-address / spray-socket reinforcement: once any Ping arrives
+                        // from an unobserved peer address or on a Stage 1/2 ephemeral socket, launch a
+                        // deduplicated directed burst (Pong + 2x Ping every 120ms x 6 rounds) so a
+                        // one-way pinhole reliably locks in bidirectionally even under packet loss.
+                        // Capped at MAX_OBSERVED_SRC_TASKS to prevent task explosion under spray.
+                        if (is_unknown_src || is_spray_sock)
+                            && observed_src_tasks.len() < MAX_OBSERVED_SRC_TASKS
                             && observed_src_tasks.insert((sock_idx, src))
                         {
                             let sock_c = sock.clone();
@@ -1105,9 +1192,11 @@ tokio::task::yield_now().await;
                             let base_tx = tx_seq;
                             tx_seq += 16;
                             let cur_stage = stage;
+                            let pong_dup = pong_bytes;
                             stage0_tasks.push(tokio::spawn(async move {
-                                for round in 0..4u64 {
-                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                for round in 0..6u64 {
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                    let _ = sock_c.send_to(&pong_dup, src).await;
                                     for pkt_i in 0..2u64 {
                                         let ping = PunchFrame {
                                             kind: FrameKind::Ping,
@@ -1124,6 +1213,7 @@ tokio::task::yield_now().await;
                         }
                     }
                     FrameKind::Pong => {
+                        rx_pong = rx_pong.saturating_add(1);
                         if role == Role::Source {
                             let rtt = (started.elapsed().as_millis() as u32)
                                 .saturating_sub(frame.send_ts_ms)
@@ -1193,6 +1283,7 @@ tokio::task::yield_now().await;
                         }
                     }
                     FrameKind::Confirm => {
+                        rx_confirm = rx_confirm.saturating_add(1);
                         if role == Role::Host {
                             let ack = PunchFrame {
                                 kind: FrameKind::ConfirmAck,
@@ -1206,12 +1297,17 @@ tokio::task::yield_now().await;
                             let encoded = ack.encode(crypto);
                             let _ = sock.send_to(&encoded, src).await;
                             let _ = sock.send_to(&encoded, src).await;
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                            let _ = sock.send_to(&encoded, src).await;
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                let _ = sock.send_to(&encoded, src).await;
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                let _ = sock.send_to(&encoded, src).await;
+                            });
                             host_acked = Some((sock_idx, src));
                         }
                     }
                     FrameKind::ConfirmAck => {
+                        rx_ack = rx_ack.saturating_add(1);
                         if role == Role::Source {
                             let matched_confirm = confirming
                                 .is_some_and(|(win_idx, win_peer, _, _, _)| {
@@ -1271,11 +1367,92 @@ tokio::task::yield_now().await;
     }
 }
 
+/// Computes `(local_start_after_ms, peer_start_after_ms)` for Stage 2 `BirthdaySpray`
+/// initiated by `Role::Source`, ensuring the multi-socket ("hard") side always opens
+/// its NAT pinholes before the spraying ("easy") side fires its highest-priority ports.
+pub(super) fn compute_birthday_start_delays(
+    role: Role,
+    local_kind: NatKind,
+    remote_kind: NatKind,
+    is_simulated: bool,
+    local_sig_rtt: u32,
+    remote_sig_rtt: u32,
+) -> (u64, u64) {
+    if local_kind.is_hard_sym() && remote_kind.is_hard_sym() {
+        // Bilateral SymHard <-> SymHard: Source delays by ~half signaling RTT so both
+        // sides open sockets and spray simultaneously.
+        return (compute_start_after(local_sig_rtt, remote_sig_rtt), 0);
+    }
+    if is_hard_birthday_side(role, local_kind, remote_kind) {
+        // Local (Source) is multi-socket hard side: open sockets immediately; give Peer
+        // (Host, sprayer) a brief stagger so Source's initial pinhole wave lands first.
+        (0, if is_simulated { 40 } else { 120 })
+    } else {
+        // Peer (Host) is multi-socket hard side: Host opens sockets immediately upon
+        // receiving StageSync; Source (sprayer) waits for signaling delivery + socket bind.
+        let local_wait = if is_simulated {
+            80
+        } else {
+            (compute_start_after(local_sig_rtt, remote_sig_rtt) + 180).min(400)
+        };
+        (local_wait, 0)
+    }
+}
+
 async fn abort_all(tasks: &mut Vec<JoinHandle<()>>) {
     for task in tasks.iter() {
         task.abort();
     }
     for task in tasks.drain(..) {
         let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage1_wait_ms_widens_predict_delta_and_preserves_stage2_budget() {
+        // Low RTT PredictDelta is floored at 900ms (up from 450ms).
+        assert_eq!(compute_stage1_wait_ms(false, false, 10, 10, 10_000), 900);
+        // High RTT PredictDelta scales with (compute_start_after + 700).max(900).
+        // compute_start_after(200, 200) clamps to 160 => 160 + 700 = 860 => floored at 900.
+        let high_rtt = compute_stage1_wait_ms(false, false, 200, 200, 10_000);
+        assert_eq!(high_rtt, (compute_start_after(200, 200) + 700).max(900));
+        // DualPredict keeps 950ms (sim) / 1200ms (real).
+        assert_eq!(compute_stage1_wait_ms(true, true, 10, 10, 10_000), 950);
+        assert_eq!(compute_stage1_wait_ms(true, false, 10, 10, 10_000), 1200);
+        // Tight remaining timeout reserves 2500ms for Stage 2 (floor 450ms).
+        assert_eq!(compute_stage1_wait_ms(false, false, 10, 10, 3_100), 600);
+        assert_eq!(compute_stage1_wait_ms(false, false, 10, 10, 2_000), 450);
+        assert_eq!(compute_stage1_wait_ms(false, false, 10, 10, 300), 300);
+    }
+
+    #[test]
+    fn birthday_start_delays_let_hard_side_open_pinholes_before_sprayer() {
+        // Source=SymHard (hard), Host=Cone (easy sprayer): Source starts immediately, Host staggers.
+        let (local, peer) =
+            compute_birthday_start_delays(Role::Source, NatKind::SymHard, NatKind::Cone, false, 40, 40);
+        assert_eq!(local, 0);
+        assert_eq!(peer, 120);
+
+        // Source=Cone (easy sprayer), Host=SymHard (hard): Host starts immediately, Source waits.
+        let (local, peer) =
+            compute_birthday_start_delays(Role::Source, NatKind::Cone, NatKind::SymHard, false, 40, 40);
+        assert!(local >= 200, "Source sprayer must wait for Host SymHard sockets: local={local}");
+        assert_eq!(peer, 0);
+
+        // Bilateral SymHard <-> SymHard: Source delays by ~half RTT, Host starts at 0.
+        let (local, peer) = compute_birthday_start_delays(
+            Role::Source,
+            NatKind::SymHard,
+            NatKind::SymHard,
+            false,
+            40,
+            40,
+        );
+        assert_eq!(local, compute_start_after(40, 40));
+        assert_eq!(peer, 0);
     }
 }

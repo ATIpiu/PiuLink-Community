@@ -24,9 +24,9 @@ export function usbGamepadQuery(selected: boolean, paired: boolean, modes: strin
   return selected && paired && modes.split(',').some((mode: string) => mode.trim() === 'ds5') ? '&gamepad=ds5' : '';
 }
 
-export function usbUpgradeDevice(text: string): string {
+export function usbUpgradeBackend(text: string): string {
   const lines = text.split('\r\n');
-  if (!/^HTTP\/1\.[01] 101(?: |$)/.test(lines[0])) throw new Error('主机未开启 USB/IP 麦克风，请检查驱动和当前会话。');
+  if (!/^HTTP\/1\.[01] 101(?: |$)/.test(lines[0])) throw new Error('主机未开启虚拟麦克风，请检查音频/USB 驱动和当前会话。');
   const fields = new Map<string,string>();
   for (const line of lines.slice(1)) {
     if (!line) continue;
@@ -36,9 +36,24 @@ export function usbUpgradeDevice(text: string): string {
     if (fields.has(key)) throw new Error('主机的麦克风回执包含重复字段。');
     fields.set(key,line.slice(i+1).trim());
   }
+  const backend = (fields.get('x-piulink-microphone-backend') || '').toLowerCase();
   if (fields.get('connection')?.toLowerCase() !== 'upgrade' ||
-      fields.get('upgrade') !== 'piulink-microphone-v1' || fields.get('x-piulink-microphone-backend') !== 'usbip')
-    throw new Error('主机没有确认 USB/IP 麦克风。');
+      fields.get('upgrade') !== 'piulink-microphone-v1' ||
+      (backend !== 'usbip' && backend !== 'wasapi'))
+    throw new Error('主机没有确认虚拟麦克风。');
+  return backend;
+}
+
+export function usbUpgradeDevice(text: string): string {
+  usbUpgradeBackend(text);
+  const lines = text.split('\r\n');
+  const fields = new Map<string,string>();
+  for (const line of lines.slice(1)) {
+    if (!line) continue;
+    const i = line.indexOf(':');
+    if (i < 1) continue;
+    fields.set(line.slice(0,i).trim().toLowerCase(), line.slice(i+1).trim());
+  }
   const encoded = fields.get('x-piulink-input') || '';
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length > 1368) throw new Error('主机的录音设备名称无效。');
   const name = StringUtil.uint8ArrayToString(CryptoUtil.base64Decode(encoded));
@@ -74,8 +89,12 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       this.ensureOpen();
       if (reply.statusCode !== 200) throw new Error('当前会话无法查询主机麦克风。');
       const info = JSON.parse(reply.body) as InputStatus;
-      if (!info.supported || !Array.isArray(info.backends) || !info.backends.includes('usbip'))
-        throw new Error('主机未提供 USB/IP 麦克风，请检查 USB/IP 驱动。');
+      const backends = Array.isArray(info.backends)
+        ? info.backends.map((b: string) => b.trim().toLowerCase())
+        : [];
+      const preferredBackend = backends.find((b: string) => b === 'wasapi' || b === 'usbip');
+      if (!info.supported || !preferredBackend)
+        throw new Error('主机未提供虚拟麦克风（WASAPI / USB/IP），请检查音频或 USB 驱动。');
       if (!await permission()) throw new Error('麦克风录音权限未获准。');
       this.ensureOpen();
       const tcp = await connectTcp(lease.host,lease.port);
@@ -94,7 +113,7 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       this.ensureOpen();
       await tls.send(StringUtil.stringToUint8Array('GET /v1/microphone HTTP/1.1\r\nHost: ' + authority +
         '\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\nX-PiuLink-Session: ' + lease.session +
-        '\r\nX-PiuLink-Microphone-Backend: usbip\r\n\r\n').buffer);
+        '\r\nX-PiuLink-Microphone-Backend: ' + preferredBackend + '\r\n\r\n').buffer);
       const until = Date.now()+25000;
       let head = '';
       while (!head.endsWith('\r\n\r\n')) {
@@ -103,6 +122,7 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
           throw new Error('主机的麦克风回执无效。');
         head += String.fromCharCode(part[0]);
       }
+      const activeBackend = usbUpgradeBackend(head);
       const device = usbUpgradeDevice(head);
       this.ensureOpen();
       const capture = new MicrophoneCapturer(this,true);
@@ -111,7 +131,8 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       this.capture = capture;
       await this.readAck(1);
       this.ensureOpen();
-      this.active = true; this.status = device + '（USB/IP）';
+      this.active = true;
+      this.status = device + (activeBackend === 'wasapi' ? '（WASAPI）' : '（USB/IP）');
       this.monitor();
       return true;
     } catch (error) {

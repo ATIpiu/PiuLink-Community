@@ -18,14 +18,7 @@ Windows Host 识别 x64 MttVDD 的 `ROOT\MttVDD` 显示设备。打包输入目�
 
 在安装实验版 Host 的双实体屏 Windows 本地控制台执行。每次抓取时同时打开 Windows「设置 → 系统 → 屏幕」，保存显示器编号的截图。下面的工具只读取 Windows 的活动和已连接路径、实体屏布局与缩放，以及 PiuLink 专用设备的状态。
 
-从仓库根目录构建测试程序：
-
-```powershell
-dotnet build apps/windows-host/tests/PiuLink.Host.Display.Tests
-$probe = 'apps/windows-host/tests/PiuLink.Host.Display.Tests/bin/Debug/net8.0-windows/PiuLink.Host.Display.Tests.exe'
-New-Item -ItemType Directory -Force ./display-acceptance
-& $probe --capture-managed-display ./display-acceptance/baseline.json
-```
+> 注：原 `apps/windows-host/tests/PiuLink.Host.Display.Tests`（`.NET` 探针工程）已随 Windows Host 纯 Rust 迁移下线，请改用 `crates/piulink-host-core` 显示拓扑测试与实机日志验收。
 
 按下表顺序开始每个新串流会话。开启扩展屏或超级屏后，抓取对应的 `-active.json`。退出或断线后，等实体屏恢复，再抓取 `-restored.json`。异常场景在平板断开网络或强制结束客户端进程，另保留断线和恢复时间以对应 Host 日志。
 

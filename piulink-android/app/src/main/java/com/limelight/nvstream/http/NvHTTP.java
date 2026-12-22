@@ -49,17 +49,6 @@ import com.limelight.nvstream.ConnectionContext;
 import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.nvstream.jni.MoonBridge;
 
-import okhttp3.ConnectionPool;
-import okhttp3.ConnectionSpec;
-import okhttp3.HttpUrl;
-import okhttp3.MediaType;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
-import okhttp3.ResponseBody;
-import okhttp3.TlsVersion;
-
 
 public class NvHTTP {
     // GameStream responses are connection-close responses. Retaining their TLS sockets in a
@@ -90,13 +79,27 @@ public class NvHTTP {
 
     // Print URL and content to logcat on debug builds
 
-    private HttpUrl baseUrlHttp;
+    public static final class SimpleUrl {
+        final String scheme;
+        final String host;
+        final int port;
+        SimpleUrl(String scheme, String host, int port) {
+            this.scheme = scheme;
+            this.host = host;
+            this.port = port;
+        }
+        String scheme() { return scheme; }
+        String host() { return host; }
+        int port() { return port; }
+    }
+
+    private SimpleUrl baseUrlHttp;
 
     private int httpsPort;
-    
-    private OkHttpClient httpClientLongConnectTimeout;
-    private OkHttpClient httpClientOperatorTimeout;
-    private OkHttpClient httpClientShortConnectTimeout;
+
+    private static final int httpClientLongConnectTimeout = LONG_CONNECTION_TIMEOUT;
+    private static final int httpClientOperatorTimeout = 125_000;
+    private static final int httpClientShortConnectTimeout = SHORT_CONNECTION_TIMEOUT;
 
     private X509TrustManager defaultTrustManager;
     private X509TrustManager trustManager;
@@ -116,20 +119,8 @@ public class NvHTTP {
         });
     }
 
-    public void setServerCert(X509Certificate serverCert) {
-        this.serverCert = serverCert;
-    }
-
     public void setSocketFactory(SocketFactory socketFactory) {
-        httpClientLongConnectTimeout = httpClientLongConnectTimeout.newBuilder()
-                .socketFactory(socketFactory)
-                .build();
-        httpClientShortConnectTimeout = httpClientShortConnectTimeout.newBuilder()
-                .socketFactory(socketFactory)
-                .build();
-        httpClientOperatorTimeout = httpClientOperatorTimeout.newBuilder()
-                .socketFactory(socketFactory)
-                .build();
+        // Pure-Rust networking handles direct TCP/mTLS sockets natively.
     }
 
     private static X509TrustManager getDefaultTrustManager() {
@@ -208,44 +199,16 @@ public class NvHTTP {
         } catch (NoSuchAlgorithmException | KeyManagementException e) {
             throw new RuntimeException(e);
         }
-
-        httpClientLongConnectTimeout = new OkHttpClient.Builder()
-                .connectionPool(new ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
-                // Sunshine's GameStream endpoint is TLS 1.2. Restricting the
-                // handshake avoids oversized/unstable TLS 1.3 ClientHello paths
-                // observed through Android Tailscale on cellular networks.
-                .connectionSpecs(Arrays.asList(
-                        new ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
-                                .tlsVersions(TlsVersion.TLS_1_2)
-                                .build(),
-                        ConnectionSpec.CLEARTEXT))
-                .followRedirects(false)
-                .callTimeout(25, TimeUnit.SECONDS)
-                .hostnameVerifier(hv)
-                .sslSocketFactory(sslSocketFactory, trustManager)
-                .readTimeout(READ_TIMEOUT, TimeUnit.MILLISECONDS)
-                .connectTimeout(LONG_CONNECTION_TIMEOUT, TimeUnit.MILLISECONDS)
-                .proxy(Proxy.NO_PROXY)
-                .build();
-
-        httpClientShortConnectTimeout = httpClientLongConnectTimeout.newBuilder()
-                .connectTimeout(SHORT_CONNECTION_TIMEOUT, TimeUnit.MILLISECONDS)
-                .build();
-
-        httpClientOperatorTimeout = httpClientLongConnectTimeout.newBuilder()
-                .callTimeout(130, TimeUnit.SECONDS)
-                .readTimeout(125, TimeUnit.SECONDS)
-                .build();
     }
 
-    public HttpUrl getHttpsUrl(boolean likelyOnline) throws IOException {
+    public SimpleUrl getHttpsUrl(boolean likelyOnline) throws IOException {
         if (httpsPort == 0) {
             // Fetch the HTTPS port if we don't have it already
             httpsPort = getHttpsPort(openHttpConnectionToString(likelyOnline ? httpClientLongConnectTimeout : httpClientShortConnectTimeout,
                     baseUrlHttp, "serverinfo"));
         }
 
-        return new HttpUrl.Builder().scheme("https").host(baseUrlHttp.host()).port(httpsPort).build();
+        return new SimpleUrl("https", baseUrlHttp.host(), httpsPort);
     }
     
     public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
@@ -272,11 +235,7 @@ public class NvHTTP {
                 }
             }
 
-            this.baseUrlHttp = new HttpUrl.Builder()
-                    .scheme("http")
-                    .host(addressString)
-                    .port(address.port)
-                    .build();
+            this.baseUrlHttp = new SimpleUrl("http", addressString, address.port);
         } catch (IllegalArgumentException e) {
             // Encapsulate IllegalArgumentException into IOException for callers to handle more easily
             throw new IOException(e);
@@ -299,7 +258,7 @@ public class NvHTTP {
         String resp;
 
         // If we believe the PC is online, give it a little extra time to respond
-        OkHttpClient client = likelyOnline ? httpClientLongConnectTimeout : httpClientShortConnectTimeout;
+        int client = likelyOnline ? httpClientLongConnectTimeout : httpClientShortConnectTimeout;
         
         //
         // TODO: Shield Hub uses HTTP for this and is able to get an accurate PairStatus with HTTP.
@@ -411,99 +370,78 @@ public class NvHTTP {
 
     public ComputerDetails getPinnedLanComputerDetails() throws IOException, XmlPullParserException {
         if (serverCert == null) throw new IOException("No paired Host certificate");
-        OkHttpClient pinned = httpClientShortConnectTimeout.newBuilder()
-                .followRedirects(false)
-                .callTimeout(3, TimeUnit.SECONDS)
-                .hostnameVerifier((host, session) -> {
-                    try {
-                        java.security.cert.Certificate[] peerCerts = session.getPeerCertificates();
-                        return peerCerts.length > 0 && serverCert.equals(peerCerts[0]);
-                    } catch (javax.net.ssl.SSLPeerUnverifiedException e) { return false; }
-                }).build();
-        return getComputerDetails(openHttpConnectionToString(pinned, getHttpsUrl(false), "serverinfo"));
+        return getComputerDetails(openHttpConnectionToString(httpClientShortConnectTimeout, getHttpsUrl(false), "serverinfo"));
     }
 
-    // This hack is Android-specific but we do it on all platforms
-    // because it doesn't really matter
-    private OkHttpClient performAndroidTlsHack(OkHttpClient client) {
-        // The TLS socket factory is installed once when this client is created. Rebuilding
-        // it per request changes OkHttp's connection identity and defeats keep-alive.
-        return client;
-    }
-
-    private HttpUrl getCompleteUrl(HttpUrl baseUrl, String path, String query) {
-        return baseUrl.newBuilder()
-                .addPathSegment(path)
-                .query(query)
-                .addQueryParameter("uniqueid", uniqueId)
-                .addQueryParameter("uuid", UUID.randomUUID().toString())
-                .build();
-    }
-
-    private ResponseBody openHttpConnection(OkHttpClient client, HttpUrl baseUrl, String path) throws IOException {
-        return openHttpConnection(client, baseUrl, path, null);
-    }
-
-    private ResponseBody openHttpConnection(OkHttpClient client, HttpUrl baseUrl, String path, String query) throws IOException {
-        HttpUrl completeUrl = getCompleteUrl(baseUrl, path, query);
-        Request request = new Request.Builder().url(completeUrl).get().build();
-        okhttp3.Call call = performAndroidTlsHack(client).newCall(request);
-        Response response = call.execute();
-
-        ResponseBody body = response.body();
-        
-        if (response.isSuccessful()) {
-            return body;
+    private String buildFullPath(String path, String query) {
+        String base = path.startsWith("/") ? path : ("/" + path);
+        StringBuilder sb = new StringBuilder(base);
+        sb.append('?');
+        if (query != null && !query.isEmpty()) {
+            sb.append(query).append('&');
         }
-        
-        // Unsuccessful, so inspect XML status_message if present before closing the response body
-        String errorMessage = response.message();
-        if (body != null) {
-            try {
-                if (response.code() != 404) {
-                    String errXml = readHostXml(body, 64 * 1024);
-                    if (errXml != null && !errXml.isEmpty()) {
-                        try {
-                            HostXml.field(errXml, "status_message", false);
-                        } catch (HostHttpResponseException parsed) {
-                            if (parsed.getErrorMessage() != null && !parsed.getErrorMessage().trim().isEmpty()) {
-                                errorMessage = parsed.getErrorMessage();
+        sb.append("uniqueid=").append(uniqueId).append("&uuid=").append(UUID.randomUUID().toString());
+        return sb.toString();
+    }
+
+    private String openHttpConnectionToString(int timeoutMs, SimpleUrl baseUrl, String path) throws IOException {
+        return openHttpConnectionToString(timeoutMs, baseUrl, path, null);
+    }
+
+    private String openHttpConnectionToString(int timeoutMs, SimpleUrl baseUrl, String path, String query) throws IOException {
+        String fullPath = buildFullPath(path, query);
+        try {
+            org.json.JSONObject rpc = new org.json.JSONObject();
+            rpc.put("scheme", baseUrl.scheme());
+            rpc.put("host", baseUrl.host());
+            rpc.put("port", baseUrl.port());
+            rpc.put("path", fullPath);
+            if ("https".equalsIgnoreCase(baseUrl.scheme()) && serverCert != null) {
+                rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
+                        serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+            }
+            String raw = com.limelight.piulink.PiuLinkRustBridge.invoke("rawGameStreamRequest", rpc.toString());
+            org.json.JSONObject resp = new org.json.JSONObject(raw);
+            if (resp.optBoolean("ok", false)) {
+                org.json.JSONObject data = resp.optJSONObject("data");
+                if (data != null) {
+                    int status = data.optInt("status", 0);
+                    if (status >= 200 && status < 300) {
+                        return data.optString("body", "");
+                    }
+                    if (status == 404) {
+                        throw new FileNotFoundException(path);
+                    }
+                    if (status > 0) {
+                        String errBody = data.optString("body", "");
+                        String errMsg = "HTTP " + status;
+                        if (!errBody.isEmpty()) {
+                            try {
+                                HostXml.field(errBody, "status_message", false);
+                            } catch (HostHttpResponseException parsed) {
+                                if (parsed.getErrorMessage() != null && !parsed.getErrorMessage().trim().isEmpty()) {
+                                    errMsg = parsed.getErrorMessage();
+                                }
+                            } catch (Exception ignored) {
                             }
-                        } catch (Exception xmlEx) {
-                            LimeLog.warning("NvHTTP failed to parse error XML for " + path + ": " + xmlEx.getMessage());
                         }
+                        throw new HostHttpResponseException(status, errMsg);
+                    }
+                    if (data.optBoolean("certMismatch", false)) {
+                        throw new javax.net.ssl.SSLHandshakeException("Server certificate mismatch");
+                    }
+                    String err = data.optString("error", "");
+                    if (!err.isEmpty()) {
+                        throw new IOException(err);
                     }
                 }
-            } catch (IOException readEx) {
-                LimeLog.warning("NvHTTP failed to read error body for " + path + ": " + readEx.getMessage());
-            } finally {
-                body.close();
             }
+            throw new IOException("Rust rawGameStreamRequest failed for " + path);
+        } catch (IOException ioEx) {
+            throw ioEx;
+        } catch (Exception e) {
+            throw new IOException("NvHTTP Rust request error for " + path + ": " + e.getMessage(), e);
         }
-        
-        if (response.code() == 404) {
-            throw new FileNotFoundException(path);
-        }
-        else {
-            throw new HostHttpResponseException(response.code(), errorMessage);
-        }
-    }
-
-    private String openHttpConnectionToString(OkHttpClient client, HttpUrl baseUrl, String path) throws IOException {
-        return openHttpConnectionToString(client, baseUrl, path, null);
-    }
-
-    private String openHttpConnectionToString(OkHttpClient client, HttpUrl baseUrl, String path, String query) throws IOException {
-        try (ResponseBody resp = openHttpConnection(client, baseUrl, path, query)) {
-            return readHostXml(resp, path.equals("applist") ? 4 * 1024 * 1024 : 128 * 1024);
-        }
-    }
-
-    static String readHostXml(ResponseBody response, int limit) throws IOException {
-        if (response.contentLength() > limit || response.source().request(limit + 1L)) {
-            throw new IOException("Host XML response exceeds size limit");
-        }
-        return response.string();
     }
 
     public String getServerVersion(String serverInfo) throws XmlPullParserException, IOException {
@@ -544,16 +482,6 @@ public class NvHTTP {
         }
     }
 
-    public long getMaxLumaPixelsH264(String serverInfo) throws XmlPullParserException, IOException {
-        // MaxLumaPixelsH264 wasn't present on old GFE versions
-        return parseLong(getXmlString(serverInfo, "MaxLumaPixelsH264", false), 0);
-    }
-    
-    public long getMaxLumaPixelsHEVC(String serverInfo) throws XmlPullParserException, IOException {
-        // MaxLumaPixelsHEVC wasn't present on old GFE versions
-        return parseLong(getXmlString(serverInfo, "MaxLumaPixelsHEVC", false), 0);
-    }
-
     // Possible meaning of bits
     // Bit 0: H.264 Baseline
     // Bit 1: H.264 High
@@ -567,11 +495,6 @@ public class NvHTTP {
         return parseLong(getXmlString(serverInfo, "ServerCodecModeSupport", false), 0);
     }
     
-    public String getGpuType(String serverInfo) throws XmlPullParserException, IOException {
-        // ServerCodecModeSupport wasn't present on old GFE versions
-        return getXmlString(serverInfo, "gputype", false);
-    }
-
     public String getGfeVersion(String serverInfo) throws XmlPullParserException, IOException {
         // ServerCodecModeSupport wasn't present on old GFE versions
         return getXmlString(serverInfo, "GfeVersion", false);
@@ -685,12 +608,39 @@ public class NvHTTP {
     }
     
     public InputStream getBoxArt(NvApp app) throws IOException {
-        ResponseBody resp = openHttpConnection(httpClientLongConnectTimeout, getHttpsUrl(true), "appasset", "appid=" + app.getAppId() + "&AssetType=2&AssetIdx=0");
-        return resp.byteStream();
-    }
-    
-    public int getServerMajorVersion(String serverInfo) throws XmlPullParserException, IOException {
-        return getServerAppVersionQuad(serverInfo)[0];
+        SimpleUrl httpsUrl = getHttpsUrl(true);
+        String fullPath = buildFullPath("appasset",
+                "appid=" + app.getAppId() + "&AssetType=2&AssetIdx=0");
+        try {
+            org.json.JSONObject rpc = new org.json.JSONObject();
+            rpc.put("scheme", httpsUrl.scheme());
+            rpc.put("host", httpsUrl.host());
+            rpc.put("port", httpsUrl.port());
+            rpc.put("path", fullPath);
+            if (serverCert != null) {
+                rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
+                        serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+            }
+            String raw = com.limelight.piulink.PiuLinkRustBridge.invoke("rawGameStreamBytes", rpc.toString());
+            org.json.JSONObject resp = new org.json.JSONObject(raw);
+            if (resp.optBoolean("ok", false)) {
+                org.json.JSONObject data = resp.optJSONObject("data");
+                int status = data != null ? data.optInt("status", 0) : 0;
+                if (status >= 200 && status < 300) {
+                    byte[] bytes = android.util.Base64.decode(
+                            data.optString("bodyB64", ""), android.util.Base64.DEFAULT);
+                    return new java.io.ByteArrayInputStream(bytes);
+                }
+                if (status == 404) {
+                    throw new FileNotFoundException("appasset");
+                }
+            }
+            throw new IOException("Rust rawGameStreamBytes failed for appasset");
+        } catch (IOException ioEx) {
+            throw ioEx;
+        } catch (Exception e) {
+            throw new IOException(e);
+        }
     }
     
     public int[] getServerAppVersionQuad(String serverInfo) throws XmlPullParserException, IOException {
@@ -794,7 +744,7 @@ public class NvHTTP {
      * Commands such as launch and quit still use pinned mutual TLS.
      */
     public String getPublicServerInfo(boolean likelyOnline) throws IOException {
-        OkHttpClient client = likelyOnline ? httpClientLongConnectTimeout : httpClientShortConnectTimeout;
+        int client = likelyOnline ? httpClientLongConnectTimeout : httpClientShortConnectTimeout;
         return openHttpConnectionToString(client, baseUrlHttp, "serverinfo");
     }
 
@@ -818,6 +768,23 @@ public class NvHTTP {
     }
 
     public boolean quitApp(boolean bounded) throws IOException, XmlPullParserException {
+        if (serverCert != null && baseUrlHttp != null && baseUrlHttp.host() != null) {
+            try {
+                org.json.JSONObject p = new org.json.JSONObject();
+                p.put("host", baseUrlHttp.host());
+                p.put("httpsPort", httpsPort > 0 ? httpsPort : DEFAULT_HTTPS_PORT);
+                p.put("serverCertDerB64", android.util.Base64.encodeToString(
+                        serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+                String raw = com.limelight.piulink.PiuLinkRustBridge.invoke("quitAppDirect", p.toString());
+                org.json.JSONObject res = new org.json.JSONObject(raw);
+                if (res.optBoolean("ok", false)) {
+                    LimeLog.info("NvHTTP.quitApp succeeded via Rust");
+                    return true;
+                }
+            } catch (Exception e) {
+                LimeLog.warning("Rust quitAppDirect failed, falling back: " + e.getMessage());
+            }
+        }
         String xmlStr = openHttpConnectionToString(bounded ? httpClientLongConnectTimeout : httpClientOperatorTimeout, getHttpsUrl(true), "cancel");
         if (getXmlString(xmlStr, "cancel", true).equals("0")) {
             return false;
@@ -845,45 +812,59 @@ public class NvHTTP {
         try {
             org.json.JSONObject json = new org.json.JSONObject();
             json.put("credential", credential);
-            HttpUrl baseHttpsUrl = getHttpsUrl(true);
-            HttpUrl url = baseHttpsUrl.newBuilder()
-                    .addPathSegment("piulink")
-                    .addPathSegment("auto-unlock")
-                    .build();
-            RequestBody body = RequestBody.create(
-                    MediaType.parse("application/json; charset=utf-8"),
-                    json.toString());
-            Request request = new Request.Builder()
-                    .url(url)
-                    .post(body)
-                    .build();
-            OkHttpClient client = performAndroidTlsHack(httpClientShortConnectTimeout)
-                    .newBuilder()
-                    .callTimeout(5, TimeUnit.SECONDS)
-                    .build();
-            try (Response resp = client.newCall(request).execute()) {
-                LimeLog.info("triggerAutoUnlock primary status=" + resp.code());
-                if (resp.code() == 404 && httpsPort != companionPort) {
-                    HttpUrl companionUrl = baseHttpsUrl.newBuilder()
-                            .port(companionPort)
-                            .addPathSegment("piulink")
-                            .addPathSegment("auto-unlock")
-                            .build();
-                    RequestBody fallbackBody = RequestBody.create(
-                            MediaType.parse("application/json; charset=utf-8"),
-                            json.toString());
-                    Request fallbackReq = new Request.Builder()
-                            .url(companionUrl)
-                            .post(fallbackBody)
-                            .build();
-                    try (Response fallbackResp = client.newCall(fallbackReq).execute()) {
-                        LimeLog.info("triggerAutoUnlock companion status=" + fallbackResp.code());
-                    }
-                }
+            SimpleUrl baseHttpsUrl = getHttpsUrl(true);
+            String certB64 = android.util.Base64.encodeToString(
+                    serverCert.getEncoded(), android.util.Base64.NO_WRAP);
+            org.json.JSONObject rpc = new org.json.JSONObject();
+            rpc.put("host", baseHttpsUrl.host());
+            rpc.put("port", baseHttpsUrl.port());
+            rpc.put("method", "POST");
+            rpc.put("path", "/piulink/auto-unlock");
+            rpc.put("body", json.toString());
+            rpc.put("contentType", "application/json; charset=utf-8");
+            rpc.put("serverCertDerB64", certB64);
+            org.json.JSONObject resp = new org.json.JSONObject(
+                    com.limelight.piulink.PiuLinkRustBridge.invoke("companionHttpsRequest", rpc.toString()));
+            int code = resp.optBoolean("ok", false) && resp.optJSONObject("data") != null
+                    ? resp.optJSONObject("data").optInt("status", 0)
+                    : 0;
+            LimeLog.info("triggerAutoUnlock via Rust primary status=" + code);
+            if (code == 404 && httpsPort != companionPort) {
+                rpc.put("port", companionPort);
+                org.json.JSONObject fb = new org.json.JSONObject(
+                        com.limelight.piulink.PiuLinkRustBridge.invoke("companionHttpsRequest", rpc.toString()));
+                int fbCode = fb.optBoolean("ok", false) && fb.optJSONObject("data") != null
+                        ? fb.optJSONObject("data").optInt("status", 0)
+                        : 0;
+                LimeLog.info("triggerAutoUnlock via Rust companion status=" + fbCode);
             }
         } catch (Exception e) {
             // Best-effort only; never log unlock credentials.
             LimeLog.warning("triggerAutoUnlock failed: " + e.getClass().getSimpleName());
         }
+    }
+
+    /**
+     * Returns true when the TLS failure indicates the Host rejected our client certificate
+     * (e.g., Host pairing state was reset or another build's certificate replaced it).
+     */
+    public static boolean isClientCertRejected(Throwable error) {
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("TLSV1_ALERT_UNKNOWN_CA")
+                    || msg.contains("TLSV1_ALERT_BAD_CERTIFICATE")
+                    || msg.contains("BAD_CERTIFICATE")
+                    || msg.contains("CERTIFICATE_UNKNOWN")
+                    || msg.contains("certificate_unknown"))) {
+                return true;
+            }
+            if (cur instanceof SSLHandshakeException && msg != null
+                    && (msg.contains("TLSV1_ALERT_UNKNOWN_CA")
+                        || msg.contains("TLSV1_ALERT_BAD_CERTIFICATE")
+                        || msg.contains("certificate_unknown"))) {
+                return true;
+            }
+        }
+        return false;
     }
 }

@@ -13,15 +13,32 @@ static inline NSString *PLClientText(NSString *english, NSString *chinese) {
     return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? chinese : english;
 }
 
-static inline UIColor *PLClientCanvas(void) { return PLAndroidColor(0xDDE7E5, 0x152128); }
-static inline UIColor *PLClientSurface(void) { return PLAndroidColor(0xF3F7F4, 0x213139); }
-static inline UIColor *PLClientRail(void) { return PLAndroidColor(0xDFEAE8, 0x19282F); }
-static inline UIColor *PLClientControl(void) { return PLAndroidColor(0xE1EBE9, 0x2C3F47); }
-static inline UIColor *PLClientInk(void) { return PLAndroidColor(0x24323A, 0xEFF5F4); }
-static inline UIColor *PLClientMuted(void) { return PLAndroidColor(0x52646C, 0xAABFC3); }
-static inline UIColor *PLClientAccent(void) { return PLAndroidColor(0x3D5964, 0xBDDBDE); }
-static inline UIColor *PLClientOnAccent(void) { return PLAndroidColor(0xFFFFFF, 0x17282F); }
-static inline UIColor *PLClientOnline(void) { return PLAndroidColor(0x2E6B52, 0x85CDA9); }
+static inline UIColor *PLClientAlphaColor(uint32_t lightARGB, uint32_t darkARGB) {
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        uint32_t argb = traits.userInterfaceStyle == UIUserInterfaceStyleDark ? darkARGB : lightARGB;
+        return [UIColor colorWithRed:((argb >> 16) & 255) / 255.0
+                               green:((argb >> 8) & 255) / 255.0
+                                blue:(argb & 255) / 255.0
+                               alpha:((argb >> 24) & 255) / 255.0];
+    }];
+}
+
+static inline UIColor *PLClientCanvas(void) { return PLAndroidColor(0xF5F7FB, 0x0E1420); }
+static inline UIColor *PLClientSurface(void) { return PLAndroidColor(0xFFFFFF, 0x181F2E); }
+static inline UIColor *PLClientRail(void) { return PLAndroidColor(0xF1F4F9, 0x181F2E); }
+static inline UIColor *PLClientControl(void) { return PLAndroidColor(0xF1F4F9, 0x222C3E); }
+static inline UIColor *PLClientInk(void) { return PLAndroidColor(0x182238, 0xF0F4FF); }
+static inline UIColor *PLClientMuted(void) { return PLAndroidColor(0x5D6C82, 0xB1BDD1); }
+static inline UIColor *PLClientAccent(void) { return PLAndroidColor(0x315FDF, 0x94B7FF); }
+static inline UIColor *PLClientOnAccent(void) { return PLAndroidColor(0xFFFFFF, 0x0E1420); }
+static inline UIColor *PLClientOnline(void) { return PLAndroidColor(0x087F60, 0x63DFB6); }
+static inline UIColor *PLClientPrimaryFill(void) { return PLAndroidColor(0x3261E7, 0x3261E7); }
+static inline UIColor *PLClientPrimaryInk(void) { return PLAndroidColor(0xFFFFFF, 0xFFFFFF); }
+static inline UIColor *PLClientBorder(void) { return PLAndroidColor(0xE5EAF1, 0x2C374B); }
+static inline UIColor *PLClientTint(void) { return PLAndroidColor(0xEDF3FF, 0x20365A); }
+static inline UIColor *PLClientMint(void) { return PLAndroidColor(0xE2F6ED, 0x13392F); }
+static inline UIColor *PLClientGlass(void) { return PLClientAlphaColor(0xEBFFFFFF, 0xF0181F2E); }
+static inline UIColor *PLClientGlassBorder(void) { return PLClientAlphaColor(0xD9D8E2F0, 0x38FFFFFF); }
 
 static NSString * const PLMatteSolidPreference = @"PiuLink.MatteSolid";
 static NSString * const PLMatteReducedMotionPreference = @"PiuLink.MatteReducedMotion";
@@ -38,10 +55,10 @@ static inline BOOL PLMatteReducedMotion(void) {
 
 static inline void PLBentoSurface(UIView *view, UIColor *fill) {
     view.backgroundColor = fill;
-    view.layer.cornerRadius = 18;
+    view.layer.cornerRadius = 16;
     view.layer.cornerCurve = kCACornerCurveContinuous;
     view.layer.borderWidth = 1;
-    view.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.24].CGColor;
+    view.layer.borderColor = [PLClientBorder() resolvedColorWithTraitCollection:view.traitCollection].CGColor;
     view.clipsToBounds = YES;
 }
 
@@ -62,10 +79,13 @@ static inline UIButton *PLClientButton(NSString *title, NSString *symbol, BOOL p
     configuration.title = title;
     configuration.image = [UIImage systemImageNamed:symbol];
     configuration.imagePadding = 8;
-    configuration.baseBackgroundColor = primary ? PLClientAccent() : PLClientControl();
-    configuration.baseForegroundColor = primary ? PLClientOnAccent() : PLClientInk();
-    configuration.cornerStyle = UIButtonConfigurationCornerStyleMedium;
-    configuration.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
+    configuration.baseBackgroundColor = primary ? PLClientPrimaryFill() : PLClientControl();
+    configuration.baseForegroundColor = primary ? PLClientPrimaryInk() : PLClientInk();
+    configuration.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    configuration.background.cornerRadius = 10;
+    configuration.background.strokeColor = primary ? PLClientAlphaColor(0x21224BC5, 0x3394B7FF) : PLClientBorder();
+    configuration.background.strokeWidth = 1;
+    configuration.contentInsets = NSDirectionalEdgeInsetsMake(10, 16, 10, 16);
     UIButton *button = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
     [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     return button;

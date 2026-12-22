@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, SocketAddr},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
@@ -168,6 +168,73 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
     })
 }
 
+fn is_official_rendezvous_base(url: &str) -> bool {
+    const OFFICIAL: [&str; 3] = [
+        "https://47.93.41.226:8443/piulink/",
+        "https://atipiu.org:8443/piulink/",
+        "https://piulink.atipiu.org:8443/piulink/",
+    ];
+    OFFICIAL.iter().any(|o| url.eq_ignore_ascii_case(o))
+}
+
+fn candidate_bases(primary: &str) -> Vec<String> {
+    let mut bases = vec![primary.to_owned()];
+    // Only fall back between built-in official servers when `primary` is itself official.
+    // Never forward a custom self-hosted rendezvous server's room bearer token to official hosts.
+    if is_official_rendezvous_base(primary) {
+        for fallback in [
+            "https://47.93.41.226:8443/piulink/",
+            "https://atipiu.org:8443/piulink/",
+        ] {
+            if !bases
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(fallback))
+            {
+                bases.push(fallback.to_owned());
+            }
+        }
+    }
+    bases
+}
+
+fn map_invite_status(code: u16) -> (u8, String) {
+    match code {
+        401 => (
+            3,
+            "邀请凭据被拒绝（HTTP 401）。请在被控电脑重新复制邀请链接".to_string(),
+        ),
+        403 => (
+            3,
+            "主机的公网入口未开启（HTTP 403）。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string(),
+        ),
+        404 => (
+            2,
+            "邀请已关闭、已过期或主机离线（HTTP 404）。请在被控电脑检查邀请状态".to_string(),
+        ),
+        429 => (
+            2,
+            "主机正在建立其他直连（HTTP 429），请稍后重试".to_string(),
+        ),
+        code => (1, format!("invitation service returned HTTP {code}")),
+    }
+}
+
+fn map_invite_error(err: ureq::Error) -> (u8, String) {
+    match err {
+        ureq::Error::StatusCode(code) => map_invite_status(code),
+        other => (
+            0,
+            format!("could not contact the invitation service ({other})"),
+        ),
+    }
+}
+
+fn record_invite_error(best: &mut Option<(u8, String)>, next: (u8, String)) {
+    if best.as_ref().is_none_or(|(prio, _)| next.0 > *prio) {
+        *best = Some(next);
+    }
+}
+
 pub fn start_invite(
     link: &str,
     cert_pem: &[u8],
@@ -195,10 +262,12 @@ pub fn start_invite(
 
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
         .into();
     let auth_hdr = format!("Bearer {room}");
+    let candidates = candidate_bases(&base);
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -208,30 +277,44 @@ pub fn start_invite(
         #[serde(default)]
         public_direct: Option<String>,
     }
-    let map_invite_error = |err: ureq::Error| -> String {
-        match err {
-            ureq::Error::StatusCode(403) => {
-                "主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string()
+    let mut best_identity_err: Option<(u8, String)> = None;
+    let mut identity_hit = None;
+    for candidate in &candidates {
+        match client
+            .post(&format!("{candidate}v2/identity"))
+            .header("Authorization", &auth_hdr)
+            .send_empty()
+        {
+            Ok(resp) if resp.status().is_success() => {
+                identity_hit = Some((candidate.clone(), resp));
+                break;
             }
-            ureq::Error::StatusCode(404) => {
-                "邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态".to_string()
+            Ok(resp) => {
+                record_invite_error(
+                    &mut best_identity_err,
+                    map_invite_status(resp.status().as_u16()),
+                );
             }
-            ureq::Error::StatusCode(429) => {
-                "主机正在建立其他直连，请稍后重试".to_string()
-            }
-            _ => "could not contact the invitation service".to_string(),
+            Err(err) => record_invite_error(&mut best_identity_err, map_invite_error(err)),
         }
-    };
-    let peer: PeerIdentity = client
-        .post(&format!("{base}v2/identity"))
-        .header("Authorization", &auth_hdr)
-        .send_empty()
-        .map_err(&map_invite_error)?
+    }
+    let (identity_base, identity_resp) = identity_hit.ok_or_else(|| {
+        best_identity_err
+            .map(|(_, msg)| msg)
+            .unwrap_or_else(|| "could not contact the invitation service".to_string())
+    })?;
+    let server_clock = identity_resp
+        .headers()
+        .get("Date")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_unix)
+        .map(|unix| (unix, Instant::now()));
+    let peer: PeerIdentity = identity_resp
         .into_body()
         .into_with_config()
         .limit(8192)
         .read_json()
-        .map_err(|_| "invalid invitation response".to_string())?;
+        .map_err(|e| format!("invalid invitation response: {e}"))?;
 
     if pinned_der.is_empty() && details.host_key.is_empty() {
         return Err("Host invitation is missing a verified Host certificate pin".into());
@@ -259,55 +342,100 @@ pub fn start_invite(
     }
 
     let mut key = Zeroizing::new([0u8; 32]);
-    let mut id_bytes = [0u8; 16];
     OsRng.fill_bytes(key.as_mut());
-    OsRng.fill_bytes(&mut id_bytes);
-    let wrapped = host_pub
-        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
-        .map_err(|_| "encrypt session key failed".to_string())?;
-    let request_id = hex_lower(&id_bytes);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock error".to_string())?
-        .as_secs();
-    let wrapped_b64 = STANDARD.encode(&wrapped);
-    let digest = Sha256::digest(
-        format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
-    );
-    let sig = signer
-        .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
-        .map_err(|_| "sign punch request failed".to_string())?;
-
-    let offer = serde_json::to_vec(&serde_json::json!({
-        "id": request_id,
-        "time": now,
-        "wrapped": wrapped_b64,
-        "cert": STANDARD.encode(client_cert_der.as_ref()),
-        "signature": STANDARD.encode(&sig),
-    }))
-    .map_err(|e| e.to_string())?;
 
     #[derive(Deserialize)]
     struct OpenReply {
         ticket: String,
     }
-    let reply: OpenReply = client
-        .post(&format!("{base}v2/open"))
-        .header("Authorization", &auth_hdr)
-        .content_type("application/json")
-        .send(offer.as_slice())
-        .map_err(&map_invite_error)?
+    let mut ordered = Vec::with_capacity(candidates.len());
+    ordered.push(identity_base.clone());
+    for candidate in candidates {
+        if candidate != identity_base {
+            ordered.push(candidate);
+        }
+    }
+    let mut best_open_err: Option<(u8, String)> = None;
+    let mut open_hit = None;
+    for candidate in ordered {
+        let mut local_clock = server_clock;
+        for clock_attempt in 0..2 {
+            let mut id_bytes = [0u8; 16];
+            OsRng.fill_bytes(&mut id_bytes);
+            let wrapped = host_pub
+                .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
+                .map_err(|_| "encrypt session key failed".to_string())?;
+            let request_id = hex_lower(&id_bytes);
+            let now = anchored_unix_secs(local_clock)?;
+            let wrapped_b64 = STANDARD.encode(&wrapped);
+            let digest = Sha256::digest(
+                format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
+            );
+            let sig = signer
+                .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
+                .map_err(|_| "sign punch request failed".to_string())?;
+
+            let offer = serde_json::to_vec(&serde_json::json!({
+                "id": request_id,
+                "time": now,
+                "wrapped": wrapped_b64,
+                "cert": STANDARD.encode(client_cert_der.as_ref()),
+                "signature": STANDARD.encode(&sig),
+            }))
+            .map_err(|e| e.to_string())?;
+
+            match client
+                .post(&format!("{candidate}v2/open"))
+                .header("Authorization", &auth_hdr)
+                .content_type("application/json")
+                .send(offer.as_slice())
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    open_hit = Some((candidate.clone(), request_id, resp));
+                    break;
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let resp_clock = resp
+                        .headers()
+                        .get("Date")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_http_date_unix)
+                        .map(|unix| (unix, Instant::now()));
+                    if code == 400 && clock_attempt == 0 && resp_clock.is_some() {
+                        local_clock = resp_clock;
+                        continue;
+                    }
+                    record_invite_error(&mut best_open_err, map_invite_status(code));
+                    break;
+                }
+                Err(err) => {
+                    record_invite_error(&mut best_open_err, map_invite_error(err));
+                    break;
+                }
+            }
+        }
+        if open_hit.is_some() {
+            break;
+        }
+    }
+    let (open_base, winning_request_id, open_resp) = open_hit.ok_or_else(|| {
+        best_open_err
+            .map(|(_, msg)| msg)
+            .unwrap_or_else(|| "could not contact the invitation service".to_string())
+    })?;
+    let reply: OpenReply = open_resp
         .into_body()
         .into_with_config()
         .limit(8192)
         .read_json()
-        .map_err(|_| "invalid invitation response".to_string())?;
+        .map_err(|e| format!("invalid invitation response: {e}"))?;
 
     let cfg = Config::from_input(
         InputConfig {
             lease: Lease {
-                service_base: base,
-                lease_id: request_id,
+                service_base: open_base,
+                lease_id: winning_request_id,
                 ticket: reply.ticket,
                 transport_key: URL_SAFE_NO_PAD.encode(key.as_ref()),
                 source_client_id: "source".into(),
@@ -325,16 +453,192 @@ pub fn start_invite(
             tcp_ports: Vec::new(),
             udp_ports: Vec::new(),
             reverse_file_transfer: false,
+            default_gateway_v4: None,
         },
         true,
         0,
     );
 
-    TunnelSession::start(cfg, None).map_err(|_| {
+    TunnelSession::start(cfg, None).map_err(|err| {
         if !details.host_key.is_empty() && peer.public_direct.as_deref() == Some("enabled") {
-            "主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换网络，并检查当前网络是否允许 UDP".into()
+            format!("主机报告公网入口已开启，但本次 P2P 打洞未成功（{err}）。请尝试切换网络，并检查当前网络是否允许 UDP")
         } else {
-            "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」".into()
+            format!("本次 P2P 打洞未成功（{err}），暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」")
         }
     })
+}
+
+fn parse_http_month(name: &str) -> Option<i64> {
+    if name.eq_ignore_ascii_case("Jan") {
+        Some(1)
+    } else if name.eq_ignore_ascii_case("Feb") {
+        Some(2)
+    } else if name.eq_ignore_ascii_case("Mar") {
+        Some(3)
+    } else if name.eq_ignore_ascii_case("Apr") {
+        Some(4)
+    } else if name.eq_ignore_ascii_case("May") {
+        Some(5)
+    } else if name.eq_ignore_ascii_case("Jun") {
+        Some(6)
+    } else if name.eq_ignore_ascii_case("Jul") {
+        Some(7)
+    } else if name.eq_ignore_ascii_case("Aug") {
+        Some(8)
+    } else if name.eq_ignore_ascii_case("Sep") {
+        Some(9)
+    } else if name.eq_ignore_ascii_case("Oct") {
+        Some(10)
+    } else if name.eq_ignore_ascii_case("Nov") {
+        Some(11)
+    } else if name.eq_ignore_ascii_case("Dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn days_in_http_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// Parses an RFC 9110 HTTP `Date` header (IMF-fixdate, RFC 850, or ANSI C `asctime()`)
+/// into Unix epoch seconds so client offer timestamps stay anchored to the server clock.
+fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.trim().split_whitespace().collect();
+    let (day, month, year, hms_str) = match parts.as_slice() {
+        // IMF-fixdate: Fri, 18 Dec 2026 16:37:42 GMT
+        [wkday, d, m, y, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
+        // RFC 850: Friday, 18-Dec-26 16:37:42 GMT
+        [wkday, dmy, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            let mut segs = dmy.split('-');
+            let d: i64 = segs.next()?.parse().ok()?;
+            let m = parse_http_month(segs.next()?)?;
+            let y_raw = segs.next()?;
+            if segs.next().is_some() {
+                return None;
+            }
+            let y: i64 = if y_raw.len() == 2 {
+                let yy: i64 = y_raw.parse().ok()?;
+                if yy < 70 { 2000 + yy } else { 1900 + yy }
+            } else {
+                y_raw.parse().ok()?
+            };
+            (d, m, y, *hms)
+        }
+        // ANSI C asctime(): Fri Dec 18 16:37:42 2026
+        [wkday, m, d, hms, y] if !wkday.ends_with(',') => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
+        _ => return None,
+    };
+    let mut hms = hms_str.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1970..=9999).contains(&year)
+        || !(1..=days_in_http_month(year, month)).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn anchored_unix_secs(server_clock: Option<(i64, Instant)>) -> Result<u64, String> {
+    if let Some((server_unix, captured_at)) = server_clock {
+        if let Ok(ts) = u64::try_from(server_unix.saturating_add(captured_at.elapsed().as_secs() as i64)) {
+            return Ok(ts);
+        }
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock error".to_string())
+        .map(|d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{anchored_unix_secs, candidate_bases, parse_http_date_unix, record_invite_error};
+    use std::time::Instant;
+
+    #[test]
+    fn parse_http_date_unix_valid_and_invalid() {
+        assert_eq!(
+            parse_http_date_unix("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_http_date_unix("Fri, 18 Dec 2026 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(
+            parse_http_date_unix("Thu, 29 Feb 2024 12:00:00 GMT"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(
+            parse_http_date_unix("Friday, 18-Dec-26 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(
+            parse_http_date_unix("Fri Dec 18 16:37:42 2026"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(parse_http_date_unix("Thu, 29 Feb 2025 12:00:00 GMT"), None);
+        assert_eq!(parse_http_date_unix("Fri, 18 Dec 2026 16:37:42 UTC"), None);
+        assert_eq!(parse_http_date_unix("invalid"), None);
+    }
+
+    #[test]
+    fn anchored_unix_secs_prefers_server_clock() {
+        let now = anchored_unix_secs(Some((1_797_611_862, Instant::now()))).unwrap();
+        assert!((1_797_611_862..=1_797_611_865).contains(&now));
+    }
+
+    #[test]
+    fn candidate_bases_deduplicates_and_preserves_primary_order() {
+        let bases = candidate_bases("https://47.93.41.226:8443/piulink/");
+        assert_eq!(
+            bases,
+            vec![
+                "https://47.93.41.226:8443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+        let custom = candidate_bases("https://example.org:8443/piulink/");
+        assert_eq!(
+            custom,
+            vec!["https://example.org:8443/piulink/".to_string()]
+        );
+    }
+
+    #[test]
+    fn invite_error_priority_keeps_disabled_and_404_over_tls_error() {
+        let mut best = None;
+        record_invite_error(&mut best, (2, "offline".into()));
+        record_invite_error(&mut best, (0, "tls error".into()));
+        assert_eq!(best, Some((2, "offline".into())));
+        record_invite_error(&mut best, (3, "disabled".into()));
+        assert_eq!(best, Some((3, "disabled".into())));
+    }
 }

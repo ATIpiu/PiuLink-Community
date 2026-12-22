@@ -8,10 +8,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntPredicate;
 
-import org.jcodec.codecs.h264.H264Utils;
-import org.jcodec.codecs.h264.io.model.SeqParameterSet;
-import org.jcodec.codecs.h264.io.model.VUIParameters;
 
 import com.limelight.BuildConfig;
 import com.limelight.DiagnosticReport;
@@ -19,6 +17,7 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import android.annotation.TargetApi;
@@ -27,6 +26,7 @@ import android.content.Context;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.net.ConnectivityManager;
 import android.media.MediaCodec.BufferInfo;
 import android.media.MediaCodec.CodecException;
 import android.os.Build;
@@ -39,9 +39,6 @@ import android.view.Choreographer;
 import android.view.SurfaceHolder;
 
 public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements Choreographer.FrameCallback {
-
-    private static final boolean USE_FRAME_RENDER_TIME = false;
-    private static final boolean FRAME_RENDER_TIME_ONLY = USE_FRAME_RENDER_TIME && false;
 
     // Used on versions < 5.0
     private ByteBuffer[] legacyInputBuffers;
@@ -77,15 +74,82 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private volatile long firstSizePts = Long.MAX_VALUE;
     private android.util.Size nextOutputSize;
 
-    public boolean supportsLiveSize(int width, int height) {
-        return supportsLiveMode(width, height, refreshRate);
-    }
-
     public boolean supportsLiveMode(int width, int height, int fps) {
         MediaCodecInfo.VideoCapabilities caps = liveVideoCaps;
         if (caps == null && width == initialWidth && height == initialHeight) caps = frameRateCaps;
         return caps != null && width <= maxDecodeWidth && height <= maxDecodeHeight &&
                 width % 2 == 0 && height % 2 == 0 && caps.areSizeAndRateSupported(width, height, fps);
+    }
+
+    /** Decoder capability check used before a stream exists, matching the live-mode gate. */
+    public static IntPredicate settingsLiveFrameRateSupport(Activity activity,
+                                                            PreferenceConfiguration prefs,
+                                                            int width, int height) {
+        if (activity == null || prefs == null || width <= 0 || height <= 0 ||
+                (width & 1) != 0 || (height & 1) != 0) {
+            return fps -> false;
+        }
+        try {
+            MediaCodecHelper.initialize(activity, GlPreferences.readPreferences(activity).glRenderer);
+            DecoderChoice choice = findSettingsLiveDecoder(activity, prefs, width, height);
+            if (choice == null || choice.decoder == null) {
+                return fps -> false;
+            }
+            MediaCodecInfo.VideoCapabilities caps =
+                    choice.decoder.getCapabilitiesForType(choice.mimeType).getVideoCapabilities();
+            return fps -> fps > 0 && caps.areSizeAndRateSupported(width, height, fps);
+        } catch (RuntimeException | LinkageError ignored) {
+            return fps -> false;
+        }
+    }
+
+    private static final class DecoderChoice {
+        final MediaCodecInfo decoder;
+        final String mimeType;
+
+        DecoderChoice(MediaCodecInfo decoder, String mimeType) {
+            this.decoder = decoder;
+            this.mimeType = mimeType;
+        }
+    }
+
+    private static DecoderChoice findSettingsLiveDecoder(Activity activity, PreferenceConfiguration prefs,
+                                                         int width, int height) {
+        boolean metered = false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) activity.getSystemService(Context.CONNECTIVITY_SERVICE);
+            metered = cm != null && cm.isActiveNetworkMetered();
+        } catch (RuntimeException ignored) {
+        }
+        PreferenceConfiguration.FormatOption format = prefs.videoFormat;
+        boolean preferAv1 = format == PreferenceConfiguration.FormatOption.FORCE_AV1 ||
+                (format == PreferenceConfiguration.FormatOption.AUTO &&
+                        (metered || (long) width * height > 1920L * 1080L));
+
+        if (format == PreferenceConfiguration.FormatOption.FORCE_AV1) {
+            MediaCodecInfo av1 = MediaCodecHelper.findProbableSafeDecoder("video/av01", -1);
+            if (av1 != null) return new DecoderChoice(av1, "video/av01");
+        }
+        if (preferAv1 && format == PreferenceConfiguration.FormatOption.AUTO) {
+            MediaCodecInfo av1 = MediaCodecHelper.findProbableSafeDecoder("video/av01", -1);
+            if (av1 != null && MediaCodecHelper.isDecoderWhitelistedForAv1(av1)) {
+                return new DecoderChoice(av1, "video/av01");
+            }
+        }
+        if (format != PreferenceConfiguration.FormatOption.FORCE_H264 &&
+                format != PreferenceConfiguration.FormatOption.FORCE_AV1) {
+            MediaCodecInfo hevc = MediaCodecHelper.findProbableSafeDecoder("video/hevc", -1);
+            if (hevc != null && (format == PreferenceConfiguration.FormatOption.FORCE_HEVC ||
+                    MediaCodecHelper.decoderIsWhitelistedForHevc(hevc))) {
+                return new DecoderChoice(hevc, "video/hevc");
+            }
+        }
+        MediaCodecInfo avc = MediaCodecHelper.findProbableSafeDecoder(
+                "video/avc", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+        if (avc == null) {
+            avc = MediaCodecHelper.findFirstDecoder("video/avc");
+        }
+        return avc == null ? null : new DecoderChoice(avc, "video/avc");
     }
 
     private void readOutputSize() {
@@ -140,13 +204,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private int codecRecoveryAttempts = 0;
     private static final int MAX_STALL_RECOVERIES_PER_EPISODE = 3;
     private int stallRecoveryCount = 0;
+    private final DecoderOperatingRatePolicy operatingRatePolicy = new DecoderOperatingRatePolicy();
+    private volatile boolean pendingHdrRestart = false;
+    private MediaCodecInfo activeDecoderInfo;
+    private String activeMimeType;
 
     private MediaFormat inputFormat;
     private MediaFormat outputFormat;
     private MediaFormat configuredFormat;
 
     private boolean needsBaselineSpsHack;
-    private SeqParameterSet savedSps;
 
     private RendererException initialException;
     private long initialExceptionTimestamp;
@@ -158,7 +225,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private volatile int recentReceivedVideoKbps;
     private volatile long recentVideoSampleAtMs;
     private volatile long lastDecodeUnitAtMs;
-    private volatile long lastRenderedFrameAtMs;
+    private final VideoRenderWatchdog renderWatchdog =
+            new VideoRenderWatchdog(Build.VERSION.SDK_INT >= Build.VERSION_CODES.M);
+    private boolean firstFrameSubmitted;
 
     private long lastTimestampUs;
     private int lastFrameNumber;
@@ -626,6 +695,32 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         videoDecoder.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT);
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
+                private boolean reported;
+                private android.util.Size renderedSize;
+                @Override
+                public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
+                    if (presentationTimeUs != Long.MAX_VALUE) {
+                        renderWatchdog.noteFrameRendered(SystemClock.elapsedRealtime());
+                        stallRecoveryCount = 0;
+                    }
+                    if (!reported && presentationTimeUs != Long.MAX_VALUE) {
+                        reported = true;
+                        LimeLog.info("PiuLink desktop first frame monotonicMs=" + renderTimeNanos / 1000000L);
+                        perfListener.onFirstVideoFrameRendered();
+                    }
+                    android.util.Size size = decodedSize;
+                    if (size != null && !size.equals(renderedSize) && presentationTimeUs != Long.MAX_VALUE &&
+                            presentationTimeUs >= firstSizePts) {
+                        renderedSize = size;
+                        LimeLog.info("PiuLink rendered " + size + " monotonicMs=" + renderTimeNanos / 1000000L);
+                        perfListener.onVideoSizeRendered(size.getWidth(), size.getHeight());
+                    }
+                }
+            }, null);
+        }
+
         // Start the decoder
         videoDecoder.start();
 
@@ -672,12 +767,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         maxDecodeHeight = initialHeight;
         liveVideoCaps = null;
         try {
-            frameRateCaps = activity.getIntent().hasExtra(com.limelight.Game.EXTRA_DISPLAY_PREPARATION) ?
-                    decoderInfo.getCapabilitiesForType(mimeType).getVideoCapabilities() : null;
+            // Keep the active decoder's full capability profile for every stream, not only
+            // display-preparation sessions. The in-stream resolution/FPS pickers and the
+            // settings page must observe the same codec limits.
+            frameRateCaps = decoderInfo.getCapabilitiesForType(mimeType).getVideoCapabilities();
         } catch (IllegalArgumentException ignored) {
             frameRateCaps = null;
         }
-        if (adaptivePlayback && frameRateCaps != null) {
+        boolean allowAdaptiveExpansion =
+                activity.getIntent().hasExtra(com.limelight.Game.EXTRA_DISPLAY_PREPARATION);
+        if (adaptivePlayback && frameRateCaps != null && allowAdaptiveExpansion) {
             MediaCodecInfo.VideoCapabilities caps = frameRateCaps;
             for (int[] size : new int[][] {{3840, 2160}, {2560, 1440}, {1920, 1080}}) {
                 int w = initialWidth >= initialHeight ? size[0] : size[1];
@@ -691,18 +790,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             liveVideoCaps = caps;
         }
 
-        return MoonBridge.rustCodec(0, 0, false, (operation, attempt) -> {
+        int result = MoonBridge.rustCodec(0, 0, false, (operation, attempt) -> {
             if (operation == 1) {
                 maxDecodeWidth = initialWidth;
                 maxDecodeHeight = initialHeight;
                 return 0;
             }
             MediaFormat format = createBaseMediaFormat(mimeType);
-            boolean more = MediaCodecHelper.setDecoderLowLatencyOptions(format, decoderInfo, attempt);
+            boolean more = MediaCodecHelper.setDecoderLowLatencyOptions(
+                    format, decoderInfo, attempt, operatingRatePolicy.isAllowed());
             boolean expanded = maxDecodeWidth != initialWidth || maxDecodeHeight != initialHeight;
             if (tryConfigureDecoder(decoderInfo, format, !expanded && !more && throwOnCodecError)) return 1;
             return more ? 2 : expanded ? 3 : 0;
         });
+        if (result == 0) {
+            activeDecoderInfo = decoderInfo;
+            activeMimeType = mimeType;
+        }
+        return result;
     }
 
     public int initializeDecoder(boolean throwOnCodecError) {
@@ -798,35 +903,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
-                private boolean reported;
-                private android.util.Size renderedSize;
-                @Override
-                public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
-                    if (!reported && presentationTimeUs != Long.MAX_VALUE) {
-                        reported = true;
-                        LimeLog.info("PiuLink desktop first frame monotonicMs=" + renderTimeNanos / 1000000L);
-                        perfListener.onFirstVideoFrameRendered();
-                        if (!USE_FRAME_RENDER_TIME && liveVideoCaps == null) mediaCodec.setOnFrameRenderedListener(null, null);
-                    }
-                    android.util.Size size = decodedSize;
-                    if (size != null && !size.equals(renderedSize) && presentationTimeUs != Long.MAX_VALUE &&
-                            presentationTimeUs >= firstSizePts) {
-                        renderedSize = size;
-                        LimeLog.info("PiuLink rendered " + size + " monotonicMs=" + renderTimeNanos / 1000000L);
-                        perfListener.onVideoSizeRendered(size.getWidth(), size.getHeight());
-                    }
-                    long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
-                    if (delta >= 0 && delta < 1000) {
-                        if (USE_FRAME_RENDER_TIME) {
-                            activeWindowVideoStats.totalTimeMs += delta;
-                        }
-                    }
-                }
-            }, null);
-        }
-
+        renderWatchdog.reset();
         return 0;
     }
 
@@ -840,6 +917,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.hasLastMinLatencyPresent = false;
         this.cachedVsyncPeriodNs = 0L;
         this.stallRecoveryCount = 0;
+        this.firstFrameSubmitted = false;
+        this.renderWatchdog.reset();
+        this.operatingRatePolicy.reset();
+        this.pendingHdrRestart = false;
 
         DiagnosticReport.playbackEvent("stream.android.video_format",
                 "PiuLink negotiated video format=0x" + Integer.toHexString(format) +
@@ -875,6 +956,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 hasLastMinLatencyPresent = false;
                 cachedVsyncPeriodNs = 0L;
 
+                boolean expectedHdrRestart = pendingHdrRestart;
+                pendingHdrRestart = false;
+
                 try {
                     int result = MoonBridge.rustCodec(1, codecRecoveryType.get(),
                             Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP, (stage, ignored) -> {
@@ -886,12 +970,21 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         try {
                             DiagnosticReport.playbackEvent("stream.android.decoder_recovery",
                                     "Decoder recovery step " + stage, stage);
+                            if (stage >= 2 && operatingRatePolicy.onRuntimeRecovery(expectedHdrRestart)) {
+                                LimeLog.warning("Disabling max operating rate for remainder of session after runtime decoder recovery (stage=" + stage + ")");
+                                stripAggressiveOperatingRateFromConfiguredFormat();
+                            }
                             switch (stage) {
                                 case 1: videoDecoder.flush(); break;
                                 case 2: videoDecoder.stop(); configureAndStartDecoder(configuredFormat); break;
-                                case 3: videoDecoder.reset(); configureAndStartDecoder(configuredFormat); break;
+                                case 3:
+                                    videoDecoder.reset();
+                                    renderWatchdog.reset();
+                                    configureAndStartDecoder(configuredFormat);
+                                    break;
                                 case 4:
                                     videoDecoder.release();
+                                    renderWatchdog.reset();
                                     int err = initializeDecoder(true);
                                     if (err != 0) throw new IllegalStateException("Decoder reset failed: " + err);
                                     break;
@@ -1056,10 +1149,26 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return false;
     }
 
+    private void stripAggressiveOperatingRateFromConfiguredFormat() {
+        if (configuredFormat == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                !configuredFormat.containsKey(MediaFormat.KEY_OPERATING_RATE)) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            configuredFormat.removeKey(MediaFormat.KEY_OPERATING_RATE);
+        } else if (activeMimeType != null && activeDecoderInfo != null) {
+            MediaFormat fallback = createBaseMediaFormat(activeMimeType);
+            MediaCodecHelper.setDecoderLowLatencyOptions(fallback, activeDecoderInfo, 0, false);
+            configuredFormat = fallback;
+        }
+    }
+
     private void noteFrameSubmitted() {
-        boolean first = lastRenderedFrameAtMs == 0;
-        lastRenderedFrameAtMs = SystemClock.elapsedRealtime();
-        stallRecoveryCount = 0;
+        boolean first = !firstFrameSubmitted;
+        firstFrameSubmitted = true;
+        if (renderWatchdog.noteFrameSubmitted(SystemClock.elapsedRealtime())) {
+            stallRecoveryCount = 0;
+        }
         activeWindowVideoStats.totalFramesRendered++;
         // Lollipop has no MediaCodec.OnFrameRenderedListener. A successful
         // release to the Surface is the earliest available confirmation.
@@ -1243,9 +1352,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             long delta = SystemClock.uptimeMillis() - (presentationTimeUs / 1000);
                             if (delta >= 0 && delta < 1000) {
                                 activeWindowVideoStats.decoderTimeMs += delta;
-                                if (!USE_FRAME_RENDER_TIME) {
-                                    activeWindowVideoStats.totalTimeMs += delta;
-                                }
+                                activeWindowVideoStats.totalTimeMs += delta;
                             }
                         } else {
                             switch (outIndex) {
@@ -1394,7 +1501,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         // Wait for the renderer thread to shut down
         try {
-            rendererThread.join();
+            if (rendererThread != null) {
+                rendererThread.join();
+            }
         } catch (InterruptedException e) {
             e.printStackTrace();
 
@@ -1407,7 +1516,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     @Override
     public void cleanup() {
-        videoDecoder.release();
+        if (videoDecoder != null) {
+            videoDecoder.release();
+            videoDecoder = null;
+        }
     }
 
     @Override
@@ -1432,6 +1544,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
             // HACK: Reset codec recovery attempt counter, since this is an expected "recovery"
             codecRecoveryAttempts = 0;
+            pendingHdrRestart = true;
 
             // Promote None/Flush to Restart and leave Reset alone
             if (!codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESTART)) {
@@ -1473,23 +1586,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // codec recovery happening in fetchNextInputBuffer(). If we don't, we'll
         // never get an IDR frame to complete the recovery process.
         return fetchNextInputBuffer();
-    }
-
-    private void doProfileSpecificSpsPatching(SeqParameterSet sps) {
-        // Some devices benefit from setting constraint flags 4 & 5 to make this Constrained
-        // High Profile which allows the decoder to assume there will be no B-frames and
-        // reduce delay and buffering accordingly. Some devices (Marvell, Exynos 4) don't
-        // like it so we only set them on devices that are confirmed to benefit from it.
-        if (sps.profileIdc == 100 && constrainedHighProfile) {
-            LimeLog.info("Setting constraint set flags for constrained high profile");
-            sps.constraintSet4Flag = true;
-            sps.constraintSet5Flag = true;
-        }
-        else {
-            // Force the constraints unset otherwise (some may be set by default)
-            sps.constraintSet4Flag = false;
-            sps.constraintSet5Flag = false;
-        }
     }
 
     @SuppressWarnings("deprecation")
@@ -1553,35 +1649,45 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 }
 
                 float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
-                StringBuilder sb = new StringBuilder();
                 float lossPercent = lastTwo.totalFrames > 0
                         ? (float) lastTwo.framesLost / lastTwo.totalFrames * 100 : 0;
-                sb.append(context.getString(R.string.perf_compact_video,
-                        decodedSize == null ? initialWidth : decodedSize.getWidth(), decodedSize == null ? initialHeight : decodedSize.getHeight(),
-                        fps.receivedFps, fps.renderedFps, refreshRate)).append('\n');
-                sb.append(context.getString(R.string.perf_compact_network,
-                        receivedVideoMbps, lossPercent, (int)(rttInfo >> 32), (int)rttInfo)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_decoder, decoder));
+                List<PerformanceOverlayData.Row> perfRows = new ArrayList<>();
+                perfRows.add(new PerformanceOverlayData.Row(
+                        context.getString(R.string.perf_row_video),
+                        (decodedSize == null ? initialWidth : decodedSize.getWidth())
+                                + "×" + (decodedSize == null ? initialHeight : decodedSize.getHeight()),
+                        context.getString(R.string.perf_video_detail,
+                                refreshRate, fps.receivedFps, fps.renderedFps)));
+                perfRows.add(new PerformanceOverlayData.Row(
+                        context.getString(R.string.perf_row_transport),
+                        context.getString(R.string.perf_transport_value, receivedVideoMbps),
+                        context.getString(R.string.perf_transport_detail,
+                                lossPercent, (int)(rttInfo >> 32), (int)rttInfo)));
+
+                List<String> decodeParts = new ArrayList<>();
                 if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
-                    sb.append(" (10-bit)");
+                    decodeParts.add("10-bit");
                 }
                 int transfer = outputTransfer;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     if (transfer == MediaFormat.COLOR_TRANSFER_ST2084) {
-                        sb.append(" | HDR PQ");
+                        decodeParts.add("HDR PQ");
                     } else if (transfer == MediaFormat.COLOR_TRANSFER_HLG) {
-                        sb.append(" | HDR HLG");
+                        decodeParts.add("HDR HLG");
                     } else if (transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
-                        sb.append(" | SDR");
+                        decodeParts.add("SDR");
                     }
                 }
+                decodeParts.add(context.getString(R.string.perf_compact_decode, decodeTimeMs));
                 if (lastTwo.framesWithHostProcessingLatency > 0) {
-                    sb.append(" | ").append(context.getString(R.string.perf_compact_host_latency,
+                    decodeParts.add(context.getString(R.string.perf_compact_host_latency,
                             (float)lastTwo.totalHostProcessingLatency / 10 /
                                     lastTwo.framesWithHostProcessingLatency));
                 }
-                sb.append(" | ").append(context.getString(R.string.perf_compact_decode, decodeTimeMs));
-                perfListener.onPerfUpdate(sb.toString());
+                perfRows.add(new PerformanceOverlayData.Row(
+                        context.getString(R.string.perf_row_decode), decoder,
+                        String.join(" · ", decodeParts)));
+                perfListener.onPerfUpdate(new PerformanceOverlayData(perfRows));
             }
 
             globalVideoStats.add(activeWindowVideoStats);
@@ -1594,142 +1700,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         // IDR frames require special handling for CSD buffer submission
         if (frameType == MoonBridge.FRAME_TYPE_IDR) {
-            // H264 SPS
-            if (decodeUnitType == MoonBridge.BUFFER_TYPE_SPS && (videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H264) != 0) {
-                numSpsIn++;
-
-                ByteBuffer spsBuf = ByteBuffer.wrap(decodeUnitData);
-                int startSeqLen = decodeUnitData[2] == 0x01 ? 3 : 4;
-
-                // Skip to the start of the NALU data
-                spsBuf.position(startSeqLen + 1);
-
-                // The H264Utils.readSPS function safely handles
-                // Annex B NALUs (including NALUs with escape sequences)
-                SeqParameterSet sps = H264Utils.readSPS(spsBuf);
-
-                // Some decoders rely on H264 level to decide how many buffers are needed
-                // Since we only need one frame buffered, we'll set the level as low as we can
-                // for known resolution combinations. Reference frame invalidation may need
-                // these, so leave them be for those decoders.
-                if (!refFrameInvalidationActive && liveVideoCaps == null) {
-                    if (initialWidth <= 720 && initialHeight <= 480 && refreshRate <= 60) {
-                        // Max 5 buffered frames at 720x480x60
-                        LimeLog.info("Patching level_idc to 31");
-                        sps.levelIdc = 31;
-                    }
-                    else if (initialWidth <= 1280 && initialHeight <= 720 && refreshRate <= 60) {
-                        // Max 5 buffered frames at 1280x720x60
-                        LimeLog.info("Patching level_idc to 32");
-                        sps.levelIdc = 32;
-                    }
-                    else if (initialWidth <= 1920 && initialHeight <= 1080 && refreshRate <= 60) {
-                        // Max 4 buffered frames at 1920x1080x64
-                        LimeLog.info("Patching level_idc to 42");
-                        sps.levelIdc = 42;
-                    }
-                    else {
-                        // Leave the profile alone (currently 5.0)
-                    }
-                }
-
-                // TI OMAP4 requires a reference frame count of 1 to decode successfully. Exynos 4
-                // also requires this fixup.
-                //
-                // I'm doing this fixup for all devices because I haven't seen any devices that
-                // this causes issues for. At worst, it seems to do nothing and at best it fixes
-                // issues with video lag, hangs, and crashes.
-                //
-                // It does break reference frame invalidation, so we will not do that for decoders
-                // where we've enabled reference frame invalidation.
-                if (!refFrameInvalidationActive) {
-                    LimeLog.info("Patching num_ref_frames in SPS");
-                    sps.numRefFrames = 1;
-                }
-
-                // GFE 2.5.11 changed the SPS to add additional extensions. Some devices don't like these
-                // so we remove them here on old devices unless these devices also support HEVC.
-                // See getPreferredColorSpace() for further information.
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O &&
-                        sps.vuiParams != null &&
-                        hevcDecoder == null &&
-                        av1Decoder == null) {
-                    sps.vuiParams.videoSignalTypePresentFlag = false;
-                    sps.vuiParams.colourDescriptionPresentFlag = false;
-                    sps.vuiParams.chromaLocInfoPresentFlag = false;
-                }
-
-                // Some older devices used to choke on a bitstream restrictions, so we won't provide them
-                // unless explicitly whitelisted. For newer devices, leave the bitstream restrictions present.
-                if (needsSpsBitstreamFixup || isExynos4 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    // The SPS that comes in the current H264 bytestream doesn't set bitstream_restriction_flag
-                    // or max_dec_frame_buffering which increases decoding latency on Tegra.
-
-                    // If the encoder didn't include VUI parameters in the SPS, add them now
-                    if (sps.vuiParams == null) {
-                        LimeLog.info("Adding VUI parameters");
-                        sps.vuiParams = new VUIParameters();
-                    }
-
-                    // GFE 2.5.11 started sending bitstream restrictions
-                    if (sps.vuiParams.bitstreamRestriction == null) {
-                        LimeLog.info("Adding bitstream restrictions");
-                        sps.vuiParams.bitstreamRestriction = new VUIParameters.BitstreamRestriction();
-                        sps.vuiParams.bitstreamRestriction.motionVectorsOverPicBoundariesFlag = true;
-                        sps.vuiParams.bitstreamRestriction.maxBytesPerPicDenom = 2;
-                        sps.vuiParams.bitstreamRestriction.maxBitsPerMbDenom = 1;
-                        sps.vuiParams.bitstreamRestriction.log2MaxMvLengthHorizontal = 16;
-                        sps.vuiParams.bitstreamRestriction.log2MaxMvLengthVertical = 16;
-                        sps.vuiParams.bitstreamRestriction.numReorderFrames = 0;
-                    }
-                    else {
-                        LimeLog.info("Patching bitstream restrictions");
-                    }
-
-                    // Some devices throw errors if maxDecFrameBuffering < numRefFrames
-                    sps.vuiParams.bitstreamRestriction.maxDecFrameBuffering = sps.numRefFrames;
-
-                    // These values are the defaults for the fields, but they are more aggressive
-                    // than what GFE sends in 2.5.11, but it doesn't seem to cause picture problems.
-                    // We'll leave these alone for "modern" devices just in case they care.
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-                        sps.vuiParams.bitstreamRestriction.maxBytesPerPicDenom = 2;
-                        sps.vuiParams.bitstreamRestriction.maxBitsPerMbDenom = 1;
-                    }
-
-                    // log2_max_mv_length_horizontal and log2_max_mv_length_vertical are set to more
-                    // conservative values by GFE 2.5.11. We'll let those values stand.
-                }
-                else if (sps.vuiParams != null) {
-                    // Devices that didn't/couldn't get bitstream restrictions before GFE 2.5.11
-                    // will continue to not receive them now
-                    sps.vuiParams.bitstreamRestriction = null;
-                }
-
-                // If we need to hack this SPS to say we're baseline, do so now
-                if (needsBaselineSpsHack) {
-                    LimeLog.info("Hacking SPS to baseline");
-                    sps.profileIdc = 66;
-                    savedSps = sps;
-                }
-
-                // Patch the SPS constraint flags
-                doProfileSpecificSpsPatching(sps);
-
-                // The H264Utils.writeSPS function safely handles
-                // Annex B NALUs (including NALUs with escape sequences)
-                ByteBuffer escapedNalu = H264Utils.writeSPS(sps, decodeUnitLength);
-
-                // Construct the patched SPS
-                byte[] naluBuffer = new byte[startSeqLen + 1 + escapedNalu.limit()];
-                System.arraycopy(decodeUnitData, 0, naluBuffer, 0, startSeqLen + 1);
-                escapedNalu.get(naluBuffer, startSeqLen + 1, escapedNalu.limit());
-
-                // Batch this to submit together with other CSD per AOSP docs
-                spsBuffers.add(naluBuffer);
-                return MoonBridge.DR_OK;
-            }
-            else if (decodeUnitType == MoonBridge.BUFFER_TYPE_VPS) {
+            if (decodeUnitType == MoonBridge.BUFFER_TYPE_VPS) {
                 numVpsIn++;
 
                 // Batch this to submit together with other CSD per AOSP docs
@@ -1786,16 +1757,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
                     // Remember that we submitted CSD globally for this MediaCodec instance
                     submittedCsd = true;
-
-                    if (needsBaselineSpsHack) {
-                        needsBaselineSpsHack = false;
-
-                        if (!replaySps()) {
-                            return MoonBridge.DR_NEED_IDR;
-                        }
-
-                        LimeLog.info("SPS replay complete");
-                    }
                 }
             }
         }
@@ -1815,12 +1776,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         activeWindowVideoStats.videoBytesReceived += decodeUnitLength;
         activeWindowVideoStats.totalFrames++;
 
-        if (!FRAME_RENDER_TIME_ONLY) {
-            // Count time from first packet received to enqueue time as receive time
-            // We will count DU queue time as part of decoding, because it is directly
-            // caused by a slow decoder.
-            activeWindowVideoStats.totalTimeMs += enqueueTimeMs - receiveTimeMs;
-        }
+        // Count time from first packet received to enqueue time as receive time
+        // We will count DU queue time as part of decoding, because it is directly
+        // caused by a slow decoder.
+        activeWindowVideoStats.totalTimeMs += enqueueTimeMs - receiveTimeMs;
 
         if (!fetchNextInputBuffer()) {
             return MoonBridge.DR_NEED_IDR;
@@ -1875,32 +1834,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return MoonBridge.DR_OK;
     }
 
-    private boolean replaySps() {
-        if (!fetchNextInputBuffer()) {
-            return false;
-        }
-
-        // Write the Annex B header
-        nextInputBuffer.put(new byte[]{0x00, 0x00, 0x00, 0x01, 0x67});
-
-        // Switch the H264 profile back to high
-        savedSps.profileIdc = 100;
-
-        // Patch the SPS constraint flags
-        doProfileSpecificSpsPatching(savedSps);
-
-        // The H264Utils.writeSPS function safely handles
-        // Annex B NALUs (including NALUs with escape sequences)
-        ByteBuffer escapedNalu = H264Utils.writeSPS(savedSps, 128);
-        nextInputBuffer.put(escapedNalu);
-
-        // No need for the SPS anymore
-        savedSps = null;
-
-        // Queue the new SPS
-        return queueNextInputBuffer(0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
-    }
-
     @Override
     public int getCapabilities() {
         int capabilities = 0;
@@ -1941,54 +1874,21 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return (int)(globalVideoStats.decoderTimeMs / globalVideoStats.totalFramesReceived);
     }
 
-    public float getTotalFrameLossPercentage() {
-        int totalFrames = globalVideoStats.totalFrames + activeWindowVideoStats.totalFrames;
-        if (totalFrames <= 0) {
-            return 0;
-        }
-
-        int framesLost = globalVideoStats.framesLost + activeWindowVideoStats.framesLost;
-        return framesLost * 100f / totalFrames;
-    }
-
-    public float getRecentFrameLossPercentage() {
-        if (getLastDecodeUnitAgeMs() > 3_000) return 0;
-        int totalFrames = lastWindowVideoStats.totalFrames + activeWindowVideoStats.totalFrames;
-        if (totalFrames <= 0) {
-            return 0;
-        }
-
-        int framesLost = lastWindowVideoStats.framesLost + activeWindowVideoStats.framesLost;
-        return framesLost * 100f / totalFrames;
-    }
-
-    public int getRecentReceivedVideoKbps() {
-        long sampledAt = recentVideoSampleAtMs;
-        return sampledAt > 0 && SystemClock.elapsedRealtime() - sampledAt <= 3_000
-                ? recentReceivedVideoKbps : 0;
-    }
-
     public long getLastDecodeUnitAgeMs() {
         long last = lastDecodeUnitAtMs;
         return last == 0 ? -1 : Math.max(0, SystemClock.elapsedRealtime() - last);
     }
 
     public long getLastRenderedFrameAgeMs() {
-        long last = lastRenderedFrameAtMs;
-        return last == 0 ? -1 : Math.max(0, SystemClock.elapsedRealtime() - last);
+        return renderWatchdog.getEffectiveRenderAgeMs(SystemClock.elapsedRealtime());
     }
 
-    public int getRecentAverageDecoderLatency() {
-        if (getLastDecodeUnitAgeMs() > 3_000) return 0;
-        int framesReceived = lastWindowVideoStats.totalFramesReceived +
-                activeWindowVideoStats.totalFramesReceived;
-        if (framesReceived <= 0) {
-            return 0;
-        }
+    public long getLastSubmittedFrameAgeMs() {
+        return renderWatchdog.getLastSubmittedFrameAgeMs(SystemClock.elapsedRealtime());
+    }
 
-        long decoderTimeMs = lastWindowVideoStats.decoderTimeMs +
-                activeWindowVideoStats.decoderTimeMs;
-        return (int)(decoderTimeMs / framesReceived);
+    public boolean isRenderCallbackObserved() {
+        return renderWatchdog.isRenderCallbackObserved();
     }
 
     static class DecoderHungException extends RuntimeException {

@@ -1,4 +1,4 @@
-use crate::d3d_video::D3dVideo;
+use crate::d3d_video::{D3dVideo, GpuFrame};
 use std::{marker::PhantomData, mem::ManuallyDrop, ptr, slice};
 use windows::{
     core::{Error, Interface, Result, GUID},
@@ -39,12 +39,13 @@ pub enum Nv12 {}
 #[derive(Debug)]
 pub enum P010 {}
 
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct DecodedFrame<Pixel> {
     pub width: u32,
     pub height: u32,
     pub timestamp: Option<i64>,
     pub bytes: Vec<u8>,
+    pub gpu_frame: Option<GpuFrame>,
     _pixel: PhantomData<Pixel>,
 }
 
@@ -219,6 +220,8 @@ pub struct Decoder {
     output: MFT_OUTPUT_STREAM_INFO,
     pixel: PixelFormat,
     gpu: Option<D3dVideo>,
+    zero_copy: bool,
+    copy_scratch: Vec<u8>,
     #[cfg(test)]
     hardware_frame: bool,
     _runtime: Runtime,
@@ -240,6 +243,18 @@ impl Decoder {
 
     pub fn uses_d3d11(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    pub fn set_zero_copy(&mut self, enabled: bool) {
+        self.zero_copy = enabled;
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        if self.uses_d3d11() {
+            "d3d11va"
+        } else {
+            "software"
+        }
     }
 
     fn open_mode(
@@ -302,6 +317,8 @@ impl Decoder {
                 output: MFT_OUTPUT_STREAM_INFO::default(),
                 pixel,
                 gpu,
+                zero_copy: false,
+                copy_scratch: Vec::new(),
                 #[cfg(test)]
                 hardware_frame: false,
                 _runtime: runtime,
@@ -471,6 +488,22 @@ impl Decoder {
         let area = self.aperture;
         if let Some(gpu) = &mut self.gpu {
             if let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() {
+                if self.zero_copy && !self.pixel.packed444() {
+                    if let Ok(gpu_frame) = gpu.copy_gpu_frame(&surface, area) {
+                        #[cfg(test)]
+                        {
+                            self.hardware_frame = true;
+                        }
+                        return Ok(DecodedFrame {
+                            width: area.width,
+                            height: area.height,
+                            timestamp: sample.GetSampleTime().ok(),
+                            bytes: Vec::new(),
+                            gpu_frame: Some(gpu_frame),
+                            _pixel: PhantomData,
+                        });
+                    }
+                }
                 let bytes = gpu.read_frame(&surface, area)?;
                 #[cfg(test)]
                 {
@@ -481,6 +514,7 @@ impl Decoder {
                     height: area.height,
                     timestamp: sample.GetSampleTime().ok(),
                     bytes,
+                    gpu_frame: None,
                     _pixel: PhantomData,
                 });
             }
@@ -490,12 +524,16 @@ impl Decoder {
         let row_bytes = self.width as usize * bytes_per_sample;
         let rows = self.pixel.rows(self.height) as usize;
         let bytes = if let Ok(surface) = buffer.cast::<IMF2DBuffer>() {
-            let mut bytes = vec![0u8; row_bytes * rows];
-            surface.ContiguousCopyTo(&mut bytes)?;
+            let len = row_bytes * rows;
+            if self.copy_scratch.len() != len {
+                self.copy_scratch.resize(len, 0);
+            }
+            surface.ContiguousCopyTo(&mut self.copy_scratch)?;
             if area == Aperture::full(self.width, self.height) {
-                bytes
+                self.copy_scratch.clone()
             } else {
-                self.pixel.copy_pixels(area, &bytes, row_bytes, self.height)
+                self.pixel
+                    .copy_pixels(area, &self.copy_scratch, row_bytes, self.height)
             }
         } else {
             let mut pointer = ptr::null_mut();
@@ -516,6 +554,7 @@ impl Decoder {
             height: area.height,
             timestamp: sample.GetSampleTime().ok(),
             bytes,
+            gpu_frame: None,
             _pixel: PhantomData,
         })
     }
@@ -538,8 +577,16 @@ impl P010Decoder {
         Decoder::open_mode(codec, width, height, fps, PixelFormat::P010, false).map(Self)
     }
 
-    pub(crate) fn uses_d3d11(&self) -> bool {
+    pub fn uses_d3d11(&self) -> bool {
         self.0.uses_d3d11()
+    }
+
+    pub fn set_zero_copy(&mut self, enabled: bool) {
+        self.0.set_zero_copy(enabled);
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.0.backend_name()
     }
 
     pub fn push(&mut self, access_unit: &[u8], timestamp: i64) -> Result<Vec<P010Frame>> {
@@ -679,6 +726,33 @@ mod tests {
         let mut frames = decoder.push(unit, 12_345).unwrap();
         frames.extend(decoder.finish().unwrap());
         assert_white_frame(&frames, 640, 360);
+        assert!(decoder.hardware_frame);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 H.264 decoder on the active graphics adapter"]
+    fn d3d11_h264_zero_copy_produces_gpu_frame_on_shared_device() {
+        let mut decoder =
+            Decoder::open_mode(Codec::H264, 640, 360, 30, PixelFormat::Nv12, true).unwrap();
+        decoder.set_zero_copy(true);
+        let unit = include_bytes!("../test-data/white-640x360.h264");
+        let mut frames = decoder.push(unit, 12_345).unwrap();
+        frames.extend(decoder.finish().unwrap());
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!((frame.width, frame.height), (640, 360));
+        assert!(frame.bytes.is_empty(), "zero-copy frame must not allocate CPU bytes");
+        let gpu = frame.gpu_frame.as_ref().expect("expected GpuFrame");
+        assert_eq!((gpu.width, gpu.height), (640, 360));
+        assert_eq!(gpu.format(), DXGI_FORMAT_NV12);
+        let (shared_dev, _) =
+            unsafe { crate::d3d_video::hardware_device(windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_BGRA_SUPPORT) }
+                .unwrap();
+        assert_eq!(
+            gpu.device_raw(),
+            shared_dev.as_raw() as usize,
+            "decoder and presenter must share the exact same ID3D11Device"
+        );
         assert!(decoder.hardware_frame);
     }
 

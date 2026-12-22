@@ -298,7 +298,7 @@ mod virtual_sink_tests {
             let original = display_context::read_defaults(&Devices::open()?)?;
             let directory = std::env::temp_dir().join(format!("piulink-audio-test-{}", uuid::Uuid::new_v4()));
             let path = directory.join("route.json");
-            let mut lease = OutputLease::lock_path(path.clone())?;
+            let lease = OutputLease::lock_path(path.clone())?;
             let pending = Pending {
                 generation: Some(uuid::Uuid::new_v4().to_string()), driver_wait_until_ms: None,
                 previous: Default::default(), linked: Default::default(),

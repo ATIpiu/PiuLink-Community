@@ -66,6 +66,7 @@ impl Player {
         pipe: &EnginePipe,
         live: bool,
         auto_reconnect: bool,
+        profile_id: Option<uuid::Uuid>,
     ) -> Result<Session, String> {
         let payload = Zeroizing::new(
             serde_json::to_vec(parameters).map_err(|_| "无法编码串流会话画面参数。")?,
@@ -80,18 +81,14 @@ impl Player {
                 "PIULINK_SESSION_RECONNECT",
                 if auto_reconnect { "1" } else { "0" },
             )
-            .env(
-                "PIULINK_SESSION_MICROPHONE",
-                if parameters.lease_id.is_empty() {
-                    "foundation"
-                } else {
-                    "1"
-                },
-            )
+            .env("PIULINK_SESSION_MICROPHONE", "1")
             .env(
                 "PIULINK_SESSION_DISPLAY_CONTROL",
                 if live { "1" } else { "0" },
             );
+        if let Some(id) = profile_id {
+            command.env("PIULINK_PROFILE_ID", id.to_string());
+        }
         let job = create_job()?;
         let mut child = command.spawn().map_err(|_| "无法启动整合端播放器。")?;
         let last_stderr = spawn_stderr_tail(child.stderr.take());
@@ -104,6 +101,8 @@ impl Player {
             AssignProcessToJobObject(session._job.as_raw_handle(), session.child.as_raw_handle())
         } == 0
         {
+            let _ = session.child.kill();
+            let _ = session.child.wait();
             return Err("无法将播放器加入可清理的串流会话。".into());
         }
         let mut pipe = session
@@ -175,14 +174,110 @@ pub(super) enum StartOutcome {
     Interrupted,
 }
 
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(25);
+const MINIMIZED_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
+const MINIMIZED_HARD_TIMEOUT: Duration = Duration::from_secs(300);
+const PROGRESS_WAITING_FRAME: &str = "正在等待远端画面…";
+const PROGRESS_MINIMIZED_PAUSED: &str = "播放器窗口已最小化，暂停首帧等待（恢复窗口后继续）…";
+
+struct StartupWatchdog {
+    first_frame_timeout: Duration,
+    health_timeout: Duration,
+    hard_timeout: Duration,
+    started_at: Instant,
+    first_frame_deadline: Instant,
+    last_health_at: Instant,
+    minimized: bool,
+}
+
+impl StartupWatchdog {
+    fn new(now: Instant) -> Self {
+        Self::with_timeouts(
+            now,
+            FIRST_FRAME_TIMEOUT,
+            MINIMIZED_HEARTBEAT_TIMEOUT,
+            MINIMIZED_HARD_TIMEOUT,
+        )
+    }
+
+    fn with_timeouts(
+        now: Instant,
+        first_frame_timeout: Duration,
+        health_timeout: Duration,
+        hard_timeout: Duration,
+    ) -> Self {
+        Self {
+            first_frame_timeout,
+            health_timeout,
+            hard_timeout,
+            started_at: now,
+            first_frame_deadline: now + first_frame_timeout,
+            last_health_at: now,
+            minimized: false,
+        }
+    }
+
+    fn on_event(&mut self, event: StartupEvent, now: Instant) -> Option<&'static str> {
+        self.last_health_at = now;
+        match event {
+            StartupEvent::Minimized => {
+                if !self.minimized {
+                    self.minimized = true;
+                    Some(PROGRESS_MINIMIZED_PAUSED)
+                } else {
+                    None
+                }
+            }
+            StartupEvent::Waiting => {
+                if self.minimized {
+                    self.minimized = false;
+                    self.first_frame_deadline = now + self.first_frame_timeout;
+                    Some(PROGRESS_WAITING_FRAME)
+                } else {
+                    None
+                }
+            }
+            StartupEvent::Pending | StartupEvent::Presented => None,
+        }
+    }
+
+    fn check_timeout(&self, now: Instant, disconnected: bool) -> Result<(), String> {
+        if self.minimized {
+            if now >= self.last_health_at + self.health_timeout {
+                return Err(if disconnected {
+                    "播放器在显示远端首帧前关闭了控制通道。"
+                } else {
+                    "播放器最小化期间失去响应，等待首帧超时。"
+                }
+                .into());
+            }
+            if now >= self.started_at + self.hard_timeout {
+                return Err(
+                    "播放器窗口长时间保持最小化，等待首帧已超时，请恢复窗口后重新连接。".into(),
+                );
+            }
+            return Ok(());
+        }
+        if now >= self.first_frame_deadline {
+            return Err(if disconnected {
+                "播放器在显示远端首帧前关闭了控制通道。"
+            } else {
+                "等待播放器显示远端首帧超时。"
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 impl Session {
     pub fn startup(
         &mut self,
         pipe: &mut EnginePipe,
         cancel: &AtomicBool,
+        on_progress: &dyn Fn(&'static str),
     ) -> Result<StartOutcome, String> {
-        const TIMEOUT: Duration = Duration::from_secs(25);
-        let mut deadline = Instant::now() + TIMEOUT;
+        let mut watchdog = StartupWatchdog::new(Instant::now());
         let mut connected = false;
         let mut disconnected = false;
         loop {
@@ -195,6 +290,9 @@ impl Session {
                     return Ok(StartOutcome::Interrupted);
                 }
                 return Err(match self.last_error() {
+                    Some(ref detail) if detail.contains("0xC00D5212") || detail.contains("未找到合适的转换") => {
+                        format!("当前电脑缺少所选视频编码（HEVC/AV1）的系统解码器，请在设置中切换为 H.264 后重试。（{detail}）")
+                    }
                     Some(detail) => format!("播放器在显示远端首帧前退出（状态 {exit}：{detail}）。"),
                     None => format!("播放器在显示远端首帧前退出（状态 {exit}）。"),
                 });
@@ -202,25 +300,23 @@ impl Session {
             if !connected {
                 connected = pipe.poll_connection(self.child.id())?;
             }
+            let now = Instant::now();
             if connected && !disconnected {
                 match pipe.read()? {
-                    ReadStatus::Line(message) => match startup_notice(&message)? {
-                        StartupEvent::Presented => return Ok(StartOutcome::Presented),
-                        StartupEvent::Minimized => deadline = Instant::now() + TIMEOUT,
-                        StartupEvent::Pending => {}
-                    },
+                    ReadStatus::Line(message) => {
+                        let event = startup_notice(&message)?;
+                        if event == StartupEvent::Presented {
+                            return Ok(StartOutcome::Presented);
+                        }
+                        if let Some(status) = watchdog.on_event(event, now) {
+                            on_progress(status);
+                        }
+                    }
                     ReadStatus::Pending => {}
                     ReadStatus::Closed => disconnected = true,
                 }
             }
-            if Instant::now() >= deadline {
-                return Err(if disconnected {
-                    "播放器在显示远端首帧前关闭了控制通道。"
-                } else {
-                    "等待播放器显示远端首帧超时。"
-                }
-                .into());
-            }
+            watchdog.check_timeout(now, disconnected)?;
             wait(cancel, Duration::from_millis(10))?;
         }
     }
@@ -291,6 +387,7 @@ struct StartupNotice {
 enum StartupEvent {
     Presented,
     Minimized,
+    Waiting,
     Pending,
 }
 
@@ -308,6 +405,7 @@ fn startup_notice(message: &[u8]) -> Result<StartupEvent, String> {
         (Some("playing"), true, false) => Ok(StartupEvent::Presented),
         (_, true, _) => Err("播放器返回了无效的首帧事件。".into()),
         (Some("waitingForPresentation"), false, true) => Ok(StartupEvent::Minimized),
+        (Some("waitingForPresentation"), false, false) => Ok(StartupEvent::Waiting),
         _ => Ok(StartupEvent::Pending),
     }
 }
@@ -335,6 +433,11 @@ mod tests {
                 .unwrap(),
             StartupEvent::Minimized
         );
+        assert_eq!(
+            startup_notice(br#"{"protocolVersion":1,"phase":"waitingForPresentation","firstFrame":false,"minimized":false}"#)
+                .unwrap(),
+            StartupEvent::Waiting
+        );
         for invalid in [
             br#"{"protocolVersion":1,"phase":"waiting","firstFrame":true}"#.as_slice(),
             br#"{"protocolVersion":2,"phase":"playing","firstFrame":true}"#,
@@ -342,6 +445,81 @@ mod tests {
         ] {
             assert!(startup_notice(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn minimized_heartbeat_cannot_extend_startup_indefinitely_and_reports_paused_state() {
+        let t0 = Instant::now();
+        let mut watchdog = StartupWatchdog::with_timeouts(
+            t0,
+            Duration::from_secs(25),
+            Duration::from_secs(25),
+            Duration::from_secs(300),
+        );
+
+        // Entering minimized emits explicit paused status only once.
+        let first_status = watchdog.on_event(StartupEvent::Minimized, t0 + Duration::from_secs(1));
+        assert_eq!(first_status, Some(PROGRESS_MINIMIZED_PAUSED));
+        assert_eq!(
+            watchdog.on_event(StartupEvent::Minimized, t0 + Duration::from_secs(2)),
+            None
+        );
+
+        // Continuous 1s minimized heartbeats keep health alive past 25s,
+        // but MUST hit the hard cap at 300s rather than extending forever.
+        for sec in 3..300 {
+            let now = t0 + Duration::from_secs(sec);
+            assert_eq!(watchdog.on_event(StartupEvent::Minimized, now), None);
+            assert!(watchdog.check_timeout(now, false).is_ok());
+        }
+        let at_cap = t0 + Duration::from_secs(300);
+        watchdog.on_event(StartupEvent::Minimized, at_cap);
+        let err = watchdog.check_timeout(at_cap, false).unwrap_err();
+        assert!(err.contains("最小化"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn minimized_player_stalling_fails_on_health_timeout_and_restore_resumes_25s_timeout() {
+        let t0 = Instant::now();
+        // 1. If minimized player stops sending heartbeats, fail on 25s health timeout (not 300s).
+        let mut stalled = StartupWatchdog::with_timeouts(
+            t0,
+            Duration::from_secs(25),
+            Duration::from_secs(25),
+            Duration::from_secs(300),
+        );
+        stalled.on_event(StartupEvent::Minimized, t0 + Duration::from_secs(2));
+        assert!(stalled.check_timeout(t0 + Duration::from_secs(26), false).is_ok());
+        let stall_err = stalled
+            .check_timeout(t0 + Duration::from_secs(27), false)
+            .unwrap_err();
+        assert!(stall_err.contains("失去响应"), "unexpected error: {stall_err}");
+
+        // 2. Restoring window emits waiting-for-frame status again and enforces 25s timeout if no first frame arrives.
+        let mut restored = StartupWatchdog::with_timeouts(
+            t0,
+            Duration::from_secs(25),
+            Duration::from_secs(25),
+            Duration::from_secs(300),
+        );
+        assert_eq!(
+            restored.on_event(StartupEvent::Minimized, t0 + Duration::from_secs(5)),
+            Some(PROGRESS_MINIMIZED_PAUSED)
+        );
+        assert_eq!(
+            restored.on_event(StartupEvent::Waiting, t0 + Duration::from_secs(40)),
+            Some(PROGRESS_WAITING_FRAME)
+        );
+        // Subsequent non-minimized waiting heartbeats must NOT extend the 25s first-frame deadline.
+        assert_eq!(
+            restored.on_event(StartupEvent::Waiting, t0 + Duration::from_secs(60)),
+            None
+        );
+        assert!(restored.check_timeout(t0 + Duration::from_secs(64), false).is_ok());
+        let timeout_err = restored
+            .check_timeout(t0 + Duration::from_secs(65), false)
+            .unwrap_err();
+        assert_eq!(timeout_err, "等待播放器显示远端首帧超时。");
     }
 }
 

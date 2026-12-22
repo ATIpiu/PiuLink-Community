@@ -89,9 +89,20 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
     assembling->unit.fullLength += (int)size;
 
     if (type == BUFFER_TYPE_PICDATA) {
-        if (needsKeyframe && kind != FRAME_TYPE_IDR) goto needKeyframe;
+        if (needsKeyframe && kind != FRAME_TYPE_IDR) {
+            freeFrame(assembling);
+            assembling = NULL;
+            pthread_mutex_unlock(&frameLock);
+            return DR_NEED_IDR;
+        }
         if (frameCount == maxFrames) {
-            if (kind != FRAME_TYPE_IDR) goto needKeyframe;
+            if (kind != FRAME_TYPE_IDR) {
+                freeFrame(assembling);
+                assembling = NULL;
+                needsKeyframe = true;
+                pthread_mutex_unlock(&frameLock);
+                return DR_NEED_IDR;
+            }
             // Preserve the freshly received IDR keyframe while dropping stale queued frames.
             for (size_t i = 0; i < frameCount; i++) freeFrame(frames[i]);
             frameCount = 0;
@@ -270,7 +281,13 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     int tuning = (int)PLBitrateMode(NSUserDefaults.standardUserDefaults) - 1;
     int status = pl_client_engine_register_callbacks(&callbacks)
         ? pl_client_engine_start_with_bitrate(&params, tuning) : -1;
-    if (status) PLStopRustSession();
+    if (status) {
+        CONNECTION_LISTENER_CALLBACKS saved = connectionCallbacks;
+        PLStopRustSession();
+        if (saved.connectionTerminated) {
+            saved.connectionTerminated(status);
+        }
+    }
     return status;
 }
 

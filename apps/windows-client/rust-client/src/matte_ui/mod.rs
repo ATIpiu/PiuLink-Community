@@ -1,4 +1,5 @@
 mod actions;
+mod ai_drawer;
 mod app;
 mod app_events;
 mod home;
@@ -13,6 +14,7 @@ mod settings_host;
 mod settings_host_tabs;
 mod state;
 mod types;
+mod v66_css;
 mod window;
 
 #[cfg(test)]

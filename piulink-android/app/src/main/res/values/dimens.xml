@@ -6,8 +6,8 @@
     <dimen name="piulink_page_margin">20dp</dimen>
     <dimen name="piulink_toolbar_height">64dp</dimen>
     <dimen name="piulink_touch_target">48dp</dimen>
-    <dimen name="piulink_card_radius">20dp</dimen>
-    <dimen name="piulink_drawer_radius">22dp</dimen>
+    <dimen name="piulink_card_radius">16dp</dimen>
+    <dimen name="piulink_drawer_radius">20dp</dimen>
     <dimen name="piulink_pill_radius">999dp</dimen>
     <dimen name="piulink_card_spacing">14dp</dimen>
     <dimen name="tv_channel_logo_width">80dp</dimen>

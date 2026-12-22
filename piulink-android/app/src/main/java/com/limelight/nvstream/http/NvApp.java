@@ -39,10 +39,6 @@ public class NvApp {
         this.initialized = true;
     }
 
-    public void setHdrSupported(boolean hdrSupported) {
-        this.hdrSupported = hdrSupported;
-    }
-    
     public String getAppName() {
         return this.appName;
     }

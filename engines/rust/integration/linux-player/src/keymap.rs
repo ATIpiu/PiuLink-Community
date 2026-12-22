@@ -49,8 +49,11 @@ pub fn x11_state_to_modifiers(state: u32) -> u8 {
     mods
 }
 
-/// Checks for Moonlight/PiuLink chord hotkeys (`Ctrl+Alt+Shift+<key>`).
+/// Checks for Moonlight/PiuLink hotkeys (`F11` for fullscreen, `Ctrl+Alt+Shift+<key>`).
 pub fn detect_hotkey(keysym: u32, modifiers: u8) -> Option<PlayerHotkey> {
+    if keysym == 0xFFC8 && (modifiers & (MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_META)) == 0 {
+        return Some(PlayerHotkey::ToggleFullscreen);
+    }
     let chord = MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SHIFT;
     if modifiers & chord != chord {
         return None;
@@ -208,6 +211,8 @@ mod tests {
             Some(PlayerHotkey::ToggleMouseCapture)
         );
         assert_eq!(detect_hotkey(b'q' as u32, MODIFIER_CTRL), None);
+        assert_eq!(detect_hotkey(0xFFC8, 0), Some(PlayerHotkey::ToggleFullscreen));
+        assert_eq!(detect_hotkey(0xFFC8, MODIFIER_CTRL), None);
     }
 
     #[test]

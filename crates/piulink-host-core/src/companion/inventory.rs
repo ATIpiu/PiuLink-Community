@@ -24,11 +24,12 @@ pub(super) fn curated_virtual_resolutions() -> Vec<CompanionResolution> {
         CompanionResolution { width: 2560, height: 1440 },
         CompanionResolution { width: 2560, height: 1600 },
         CompanionResolution { width: 3840, height: 2160 },
+        CompanionResolution { width: 1440, height: 2160 },
     ]
 }
 
 pub(super) fn curated_virtual_refresh_rates() -> Vec<u32> {
-    vec![30, 60, 90, 120, 144, 165, 240]
+    vec![30, 60, 90, 120, 144, 165, 240, 360, 480]
 }
 
 pub(super) fn curated_virtual_modes() -> Vec<CompanionDisplayMode> {

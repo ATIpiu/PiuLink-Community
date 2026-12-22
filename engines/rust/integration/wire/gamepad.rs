@@ -90,7 +90,7 @@ pub unsafe extern "C" fn pl_pad_read(data: *const u8, len: usize, state: &mut Pa
         return false;
     }
     let b = core::slice::from_raw_parts(data, len);
-    if b[..8] != [0, 0, 0, 30, 12, 0, 0, 0] {
+    if b[..4] != [0, 0, 0, 30] || !matches!(b[4..8], [12 | 13, 0, 0, 0]) {
         return false;
     }
     *state = Pad {
@@ -151,7 +151,7 @@ mod tests {
                     if version == 3 {
                         assert_eq!(&b[28..], &[0xaa; 6]);
                     }
-                    if version >= 5 && sunshine {
+                    if version >= 4 && sunshine {
                         let mut result = Pad::default();
                         assert!(unsafe { pl_pad_read(b.as_ptr(), 34, &mut result) });
                         assert_eq!(
@@ -165,5 +165,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gen4_packet_round_trips_through_pl_pad_read() {
+        let p = Pad {
+            slot: 2,
+            mask: 0x0007,
+            buttons: 0x0012_3456,
+            lt: 42,
+            rt: 210,
+            axes: [-1234, 5678, -9012, 3456],
+        };
+        let mut buf = [0u8; 34];
+        let slot = unsafe { pl_pad_write(buf.as_mut_ptr(), buf.len(), 4, true, &p) };
+        assert_eq!(slot, 2);
+        assert_eq!(&buf[..8], &[0, 0, 0, 30, 13, 0, 0, 0]);
+        let mut decoded = Pad::default();
+        assert!(unsafe { pl_pad_read(buf.as_ptr(), buf.len(), &mut decoded) });
+        assert_eq!(decoded, p);
     }
 }

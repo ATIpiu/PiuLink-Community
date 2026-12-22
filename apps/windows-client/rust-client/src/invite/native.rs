@@ -7,7 +7,24 @@ use std::{net::Ipv4Addr, sync::atomic::AtomicBool};
 
 pub(super) enum Failure {
     Cancelled,
-    Negotiation,
+    LocalPortConflict(String),
+    Negotiation(String),
+}
+
+fn is_local_port_conflict_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if !lower.contains("start forwarders") {
+        return false;
+    }
+    lower.contains("10013")
+        || lower.contains("10048")
+        || lower.contains("permission denied")
+        || lower.contains("address already in use")
+        || lower.contains("addr in use")
+        || lower.contains("eaddrinuse")
+        || lower.contains("eacces")
+        || message.contains("访问权限不允许")
+        || message.contains("通常每个套接字地址")
 }
 
 pub(super) struct Tunnel {
@@ -46,6 +63,7 @@ impl Tunnel {
                 tcp_ports: Vec::new(),
                 udp_ports: Vec::new(),
                 reverse_file_transfer: true,
+                default_gateway_v4: None,
             },
             true,
             DESKTOP_FILE_RECEIVE_PORT,
@@ -54,7 +72,15 @@ impl Tunnel {
             if e == "cancelled" || cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 Failure::Cancelled
             } else {
-                Failure::Negotiation
+                crate::settings::record_event_detail(
+                    "connect.tunnel",
+                    format!("tunnel start failed: {e}"),
+                );
+                if is_local_port_conflict_error(&e) {
+                    Failure::LocalPortConflict(e)
+                } else {
+                    Failure::Negotiation(e)
+                }
             }
         })?;
         Ok(Self { address, session })
@@ -73,5 +99,29 @@ impl Tunnel {
             port: self.session.file_transfer_local_port(),
             can_receive: self.session.supports_reverse_file_transfer(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_local_port_conflict_error;
+
+    #[test]
+    fn classifies_start_forwarders_port_conflicts_only() {
+        assert!(is_local_port_conflict_error(
+            "start forwarders: bind TCP 127.68.12.34:48989 failed: 以一种访问权限不允许的方式做了一个访问套接字的尝试。 (os error 10013)"
+        ));
+        assert!(is_local_port_conflict_error(
+            "start forwarders: 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。 (os error 10048)"
+        ));
+        assert!(is_local_port_conflict_error(
+            "start forwarders: bind UDP 127.0.0.1:49010 failed: Address already in use (os error 98)"
+        ));
+        assert!(!is_local_port_conflict_error(
+            "tunnel establishment timed out"
+        ));
+        assert!(!is_local_port_conflict_error(
+            "ICE handshake failed on port 48989 (os error 10013)"
+        ));
     }
 }

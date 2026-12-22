@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs, io, io::Write, path::PathBuf};
+use std::{collections::BTreeSet, fs, io, path::PathBuf};
 use windows_sys::Win32::Devices::Display::*;
 
 #[derive(Clone)]
@@ -49,17 +49,21 @@ pub(crate) struct ModeRetry(DisplayRetry<DisplayTarget>);
 
 impl ModeRetry {
     /// Returns true when the journal has been resolved or no longer exists.
-    pub fn attempt(&mut self, lease: Option<ModeLease>) -> Result<bool> {
-        let (recovery, before, pending) = if let Some(lease) = lease {
-            (lease.recovery, Some(lease.before), lease.pending)
+    /// Leaves `lease` intact when restoration needs another retry so the
+    /// in-memory `before` topology snapshot is preserved across attempts.
+    pub fn attempt(&mut self, lease: &mut Option<ModeLease>) -> Result<bool> {
+        let owned;
+        let (recovery, before, pending) = if let Some(active) = lease.as_ref() {
+            (&active.recovery, Some(&active.before), &active.pending)
         } else {
-            let Some(recovery) = ModeRecovery::open_pending()? else {
+            let Some(pending_recovery) = ModeRecovery::open_pending()? else {
                 return Ok(true);
             };
-            let Some(pending) = recovery.read()? else {
+            let Some(pending_mode) = pending_recovery.read()? else {
                 return Ok(true);
             };
-            (recovery, None, pending)
+            owned = (pending_recovery, pending_mode);
+            (&owned.0, None, &owned.1)
         };
         let devices = Topology::available_devices()?;
         if !self.0.should_attempt(&devices) {
@@ -68,8 +72,11 @@ impl ModeRetry {
         // A failed validation of Windows' own configuration means that CCD
         // is temporarily unavailable. Retry without waiting for a new device.
         validate_current_database()?;
-        match recovery.restore(&pending, before) {
-            Ok(()) => Ok(true),
+        match recovery.restore(pending, before.cloned()) {
+            Ok(()) => {
+                *lease = None;
+                Ok(true)
+            }
             Err(error) => {
                 if error.is::<MissingDisplay>() {
                     self.0.wait_for_change(devices);
@@ -195,8 +202,10 @@ impl ModeLease {
     }
 
     pub fn recover_pending() -> Result<()> {
-        if let Some(recovery) = ModeRecovery::open_pending()? {
-            recovery.restore_interrupted()?;
+        for path in [ModeRecovery::path()?, ModeRecovery::legacy_path()?] {
+            if path.try_exists()? {
+                ModeRecovery::lock(path)?.restore_interrupted()?;
+            }
         }
         Ok(())
     }
@@ -271,10 +280,11 @@ struct ModeRecovery {
 
 impl ModeRecovery {
     fn path() -> Result<PathBuf> {
-        Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LocalAppData")?)
-            .join("PiuLink")
-            .join("RustDisplayModeRecovery")
-            .join("mode.json"))
+        Ok(crate::display_persistence::recovery_dir()?.join("mode.json"))
+    }
+
+    fn legacy_path() -> Result<PathBuf> {
+        Ok(crate::display_persistence::legacy_recovery_dir()?.join("mode.json"))
     }
 
     fn lock(path: PathBuf) -> Result<Self> {
@@ -291,17 +301,16 @@ impl ModeRecovery {
     }
 
     fn open_pending() -> Result<Option<Self>> {
-        let path = Self::path()?;
-        path.try_exists()?.then(|| Self::lock(path)).transpose()
+        for path in [Self::path()?, Self::legacy_path()?] {
+            if path.try_exists()? {
+                return Ok(Some(Self::lock(path)?));
+            }
+        }
+        Ok(None)
     }
 
     fn record(&self, pending: &PendingMode) -> Result<()> {
-        let mut temporary = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
-        serde_json::to_writer(&mut temporary, pending)?;
-        temporary.flush()?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.path)?;
-        Ok(())
+        crate::display_persistence::write_atomic_json(&self.path, pending)
     }
 
     fn clear(&self) -> Result<()> {
@@ -310,8 +319,11 @@ impl ModeRecovery {
     }
 
     fn archive(&self) -> Result<()> {
-        let leaf = format!("superseded-{}.json", uuid::Uuid::new_v4().simple());
-        fs::rename(&self.path, self.path.with_file_name(leaf))?;
+        crate::display_persistence::archive_superseded(
+            &self.path,
+            "superseded-",
+            crate::display_persistence::MAX_SUPERSEDED_FILES,
+        )?;
         eprintln!("Display remapping left the externally changed desktop in place");
         Ok(())
     }
@@ -340,15 +352,21 @@ impl ModeRecovery {
             return self.clear();
         }
         if !pending.owns(&current) {
-            let available = Topology::available_devices()?;
-            ensure!(
-                pending
-                    .baseline
-                    .iter()
-                    .all(|mode| available.contains(&[mode.route[3], mode.route[4], mode.route[5]])),
-                MissingDisplay
-            );
-            return self.archive();
+            // Align with TopologyLease: live resolution/refresh changes during a stream alter mode
+            // metadata while keeping the same active display routes and positions. Treat those as
+            // still owned by this lease so the pre-stream baseline is restored consistently.
+            let expected = pending.applied.as_deref().unwrap_or(&pending.baseline);
+            if !same_routes_and_positions(expected, &current, pending.primary) {
+                let available = Topology::available_devices()?;
+                ensure!(
+                    pending
+                        .baseline
+                        .iter()
+                        .all(|mode| available.contains(&[mode.route[3], mode.route[4], mode.route[5]])),
+                    MissingDisplay
+                );
+                return self.archive();
+            }
         }
         let proposed = if let Some(before) = before {
             before
@@ -402,6 +420,10 @@ fn routes_match(
 
 fn same_routes(before: &[ActiveMode], after: &[ActiveMode], unordered: bool) -> bool {
     routes_match(before, after, unordered, |_, _, _| true)
+}
+
+fn same_routes_and_positions(before: &[ActiveMode], after: &[ActiveMode], unordered: bool) -> bool {
+    routes_match(before, after, unordered, |_, old, new| old.position == new.position)
 }
 
 fn same_layout(before: &[ActiveMode], after: &[ActiveMode], unordered: bool) -> bool {

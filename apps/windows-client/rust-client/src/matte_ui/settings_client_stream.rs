@@ -1,4 +1,7 @@
 use dioxus::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use uuid::Uuid;
 
 use crate::commands::Action;
 
@@ -8,6 +11,102 @@ use super::state::*;
 use super::types::*;
 
 const AUTO_SELECT_SENTINEL: &str = "__auto__";
+const CUSTOM_RES_SENTINEL: &str = "__custom_res__";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct CustomShortcut {
+    id: String,
+    label: String,
+    vk: u8,
+    modifiers: u8,
+}
+
+const SHORTCUT_KEY_OPTIONS: &[(u8, &str)] = &[
+    (0x41, "A"), (0x42, "B"), (0x43, "C"), (0x44, "D"), (0x45, "E"), (0x46, "F"),
+    (0x47, "G"), (0x48, "H"), (0x49, "I"), (0x4A, "J"), (0x4B, "K"), (0x4C, "L"),
+    (0x4D, "M"), (0x4E, "N"), (0x4F, "O"), (0x50, "P"), (0x51, "Q"), (0x52, "R"),
+    (0x53, "S"), (0x54, "T"), (0x55, "U"), (0x56, "V"), (0x57, "W"), (0x58, "X"),
+    (0x59, "Y"), (0x5A, "Z"),
+    (0x30, "0"), (0x31, "1"), (0x32, "2"), (0x33, "3"), (0x34, "4"),
+    (0x35, "5"), (0x36, "6"), (0x37, "7"), (0x38, "8"), (0x39, "9"),
+    (0x70, "F1"), (0x71, "F2"), (0x72, "F3"), (0x73, "F4"), (0x74, "F5"), (0x75, "F6"),
+    (0x76, "F7"), (0x77, "F8"), (0x78, "F9"), (0x79, "F10"), (0x7A, "F11"), (0x7B, "F12"),
+    (0x09, "Tab"), (0x1B, "Esc"), (0x0D, "Enter"), (0x20, "Space"),
+    (0x08, "Backspace"), (0x2E, "Delete"), (0x2D, "Insert"),
+    (0x24, "Home"), (0x23, "End"), (0x21, "PageUp"), (0x22, "PageDown"),
+    (0x2C, "PrintScreen"), (0x26, "Up"), (0x28, "Down"), (0x25, "Left"), (0x27, "Right"),
+];
+
+fn custom_shortcuts_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        PathBuf::from(base)
+            .join("PiuLink")
+            .join("Client")
+            .join("custom_shortcuts.json")
+    })
+}
+
+fn load_custom_shortcuts() -> Vec<CustomShortcut> {
+    let Some(path) = custom_shortcuts_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<CustomShortcut>>(&text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| !item.label.trim().is_empty() && item.vk != 0)
+        .collect()
+}
+
+fn save_custom_shortcuts(items: &[CustomShortcut]) -> Result<(), String> {
+    let Some(path) = custom_shortcuts_path() else {
+        return Err("无法定位本机配置目录。".into());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("无法创建配置目录（{err}）。"))?;
+    }
+    let body = serde_json::to_string_pretty(items)
+        .map_err(|err| format!("无法编码快捷组合键（{err}）。"))?;
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &body).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&path, &body)
+                .map_err(|err| format!("无法保存快捷组合键（{err}）。"))?;
+        }
+    } else {
+        std::fs::write(&path, &body)
+            .map_err(|err| format!("无法保存快捷组合键（{err}）。"))?;
+    }
+    Ok(())
+}
+
+fn format_shortcut_combo(vk: u8, modifiers: u8) -> String {
+    let mut parts = Vec::new();
+    if modifiers & 0x02 != 0 {
+        parts.push("Ctrl");
+    }
+    if modifiers & 0x04 != 0 {
+        parts.push("Alt");
+    }
+    if modifiers & 0x01 != 0 {
+        parts.push("Shift");
+    }
+    if modifiers & 0x08 != 0 {
+        parts.push("Win");
+    }
+    let key_name = SHORTCUT_KEY_OPTIONS
+        .iter()
+        .find(|(code, _)| *code == vk)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| format!("VK 0x{vk:02X}"));
+    parts.push(&key_name);
+    parts.join("+")
+}
 
 fn select_value(value: &str) -> &str {
     if value.is_empty() {
@@ -25,7 +124,12 @@ fn from_select_value(value: String) -> String {
     }
 }
 
-pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Element {
+#[component]
+pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
+    let mut custom_res_open = use_signal(|| false);
+    let mut custom_res_w = use_signal(|| String::new());
+    let mut custom_res_h = use_signal(|| String::new());
+    let mut custom_res_err = use_signal(|| None::<String>);
     let s = state.read();
     let dev = s.selected_device().cloned();
     let privacy_device = dev.as_ref().map(|d| d.target().to_owned());
@@ -49,32 +153,35 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
     let streaming_selected = s.is_streaming_selected_device();
     let can_reconfigure = s.can_reconfigure_active_stream();
     let reconfiguring = s.pending_reconfigure.is_some();
-    let selected_gamepad = if gamepad_modes.contains(&stgs.extras.host_gamepad.as_str()) { stgs.extras.host_gamepad.clone() } else { String::new() };
-    let custom_port_enabled = s.custom_port_enabled;
-    let custom_port_input = s.custom_port_input.clone();
-    let custom_port_error = s.custom_port_error.clone();
     let busy = s.busy;
     drop(s);
 
     rsx! {
-                        section { class: "p-modal-group",
-                            div { class: "p-modal-group-title", "画面与码率" }
-                        if streaming_selected || reconfiguring {
-                            div { class: "p-banner", style: "margin-bottom: 10px;",
-                                span {
-                                    if reconfiguring {
-                                        "正在保存设置并重连当前串流…"
-                                    } else if can_reconfigure {
-                                        "当前正在串流此设备，调整参数后点击下方「应用并重连」立即生效。"
-                                    } else {
-                                        "正在建立串流连接，首帧就绪后可应用新设置并重连。"
-                                    }
-                                }
-                            }
+        div { class: "sec-list",
+            if streaming_selected || reconfiguring {
+                div { class: "p-banner is-success",
+                    span {
+                        if reconfiguring {
+                            "正在保存设置并重连当前串流…"
+                        } else if can_reconfigure {
+                            "当前正在串流此设备，调整参数后点击下方「应用并重连」立即生效。"
+                        } else {
+                            "正在建立串流连接，首帧就绪后可应用新设置并重连。"
                         }
+                    }
+                }
+            }
+
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "画面与显示器" }
+                    p { "选择要连接的远端屏幕，以及默认分辨率、帧率上限、编码格式与码率策略。" }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
                         if let Some(d) = dev {
-                            div { class: "p-setting-row", style: "margin-top: 0;",
-                                span { class: "p-note", style: "margin: 0;",
+                            div { class: "p-setting-row",
+                                span {
                                     "当前配置设备：{d.name}（同时更新默认设置）"
                                     if let Some(active_disp) = display_caps.active_display.as_ref() {
                                         {
@@ -91,7 +198,7 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                     rsx! {
                                         button {
                                             r#type: "button",
-                                            class: "p-btn p-ghost",
+                                            class: "p-btn p-tint v6-sm",
                                             disabled: busy && !can_open_cached,
                                             onclick: move |_| {
                                                 if can_open_cached {
@@ -106,19 +213,102 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                 }
                             }
                         } else {
-                            p { class: "p-note", style: "margin-top: 0;", "当前保存为全局默认串流参数，新连接或未单独配置的设备将自动生效。" }
+                            div { class: "v6-field-block",
+                                p { class: "p-note", style: "margin: 0;", "当前保存为全局默认串流参数，新连接或未单独配置的设备将自动生效。" }
+                            }
                         }
                         label { class: "p-setting-row",
                             span { "分辨率" }
                             select {
                                 class: "p-field",
-                                value: "{stgs.resolution}",
+                                value: if *custom_res_open.read() { CUSTOM_RES_SENTINEL.to_string() } else { stgs.resolution.clone() },
                                 onchange: move |e| {
-                                    state.write().draft_settings.resolution = e.value();
-                                    persist_draft_settings(state);
+                                    let val = e.value();
+                                    if val == CUSTOM_RES_SENTINEL {
+                                        let cur = state.read().draft_settings.resolution.clone();
+                                        if let Some((w, h)) = cur.split_once('x') {
+                                            custom_res_w.set(w.to_string());
+                                            custom_res_h.set(h.to_string());
+                                        }
+                                        custom_res_err.set(None);
+                                        custom_res_open.set(true);
+                                    } else {
+                                        custom_res_open.set(false);
+                                        custom_res_err.set(None);
+                                        state.write().draft_settings.resolution = val;
+                                        persist_draft_settings(state);
+                                    }
                                 },
+                                option { value: "match_client", selected: !*custom_res_open.read() && stgs.resolution == "match_client", "跟随主控端（填满屏幕）" }
                                 for res_opt in display_caps.resolutions.iter() {
-                                    option { value: "{res_opt}", selected: stgs.resolution == *res_opt, "{res_opt}" }
+                                    option { value: "{res_opt}", selected: !*custom_res_open.read() && stgs.resolution == *res_opt, "{res_opt}" }
+                                }
+                                option { value: CUSTOM_RES_SENTINEL, selected: *custom_res_open.read(), "自定义…" }
+                            }
+                        }
+                        if *custom_res_open.read() {
+                            div { class: "v6-field-block", style: "display: flex; flex-direction: column; gap: 6px; padding-top: 4px;",
+                                div { style: "display: flex; align-items: center; gap: 8px; justify-content: flex-end;",
+                                    input {
+                                        class: "p-field",
+                                        r#type: "number",
+                                        style: "width: 96px;",
+                                        min: "320",
+                                        max: "8192",
+                                        step: "2",
+                                        placeholder: "宽",
+                                        value: "{custom_res_w}",
+                                        oninput: move |e| {
+                                            custom_res_w.set(e.value());
+                                            custom_res_err.set(None);
+                                        },
+                                    }
+                                    span { class: "p-note", "×" }
+                                    input {
+                                        class: "p-field",
+                                        r#type: "number",
+                                        style: "width: 96px;",
+                                        min: "240",
+                                        max: "8192",
+                                        step: "2",
+                                        placeholder: "高",
+                                        value: "{custom_res_h}",
+                                        oninput: move |e| {
+                                            custom_res_h.set(e.value());
+                                            custom_res_err.set(None);
+                                        },
+                                    }
+                                    button {
+                                        class: "p-btn p-btn-secondary",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            let w_raw = custom_res_w.read().trim().to_string();
+                                            let h_raw = custom_res_h.read().trim().to_string();
+                                            let parsed_w = w_raw.parse::<u32>().ok();
+                                            let parsed_h = h_raw.parse::<u32>().ok();
+                                            match (parsed_w, parsed_h) {
+                                                (Some(w), Some(h))
+                                                    if (320..=8192).contains(&w)
+                                                        && (240..=8192).contains(&h)
+                                                        && w % 2 == 0
+                                                        && h % 2 == 0 =>
+                                                {
+                                                    let formatted = format!("{w}x{h}");
+                                                    state.write().draft_settings.resolution = formatted;
+                                                    persist_draft_settings(state);
+                                                    custom_res_err.set(None);
+                                                    custom_res_open.set(false);
+                                                }
+                                                _ => {
+                                                    custom_res_err.set(Some("请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880 × 1800。".to_string()));
+                                                }
+                                            }
+                                        },
+                                        "应用"
+                                    }
+                                }
+                                if let Some(err) = custom_res_err.read().as_ref() {
+                                    p { class: "p-note", style: "margin: 0; color: #ef4444; text-align: right;", "{err}" }
                                 }
                             }
                         }
@@ -138,28 +328,19 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                 }
                             }
                         }
-                        label { class: "p-form-field",
-                            "目标码率 "
-                            strong { "{stgs.bitrate_kbps / 1000} Mbps ({stgs.bitrate_kbps} Kbps)" }
-                        }
-                        input {
-                            class: "p-range",
-                            r#type: "range",
-                            min: "5000",
-                            max: "120000",
-                            step: "1000",
-                            value: "{stgs.bitrate_kbps}",
-                            oninput: move |e| {
-                                if let Ok(v) = e.value().parse::<u32>() {
-                                    state.write().draft_settings.bitrate_kbps = v;
-                                }
-                            },
-                            onchange: move |e| {
-                                if let Ok(v) = e.value().parse::<u32>() {
-                                    state.write().draft_settings.bitrate_kbps = v;
+                        label { class: "p-setting-row",
+                            span { "视频编码" }
+                            select {
+                                class: "p-field",
+                                value: if codec_options.contains(&stgs.video_codec.as_str()) { stgs.video_codec.as_str() } else { "auto" },
+                                onchange: move |e| {
+                                    state.write().draft_settings.video_codec = e.value();
                                     persist_draft_settings(state);
+                                },
+                                for codec in codec_options.iter().copied() {
+                                    option { value: "{codec}", selected: stgs.video_codec == codec, "{codec}" }
                                 }
-                            },
+                            }
                         }
                         label { class: "p-setting-row",
                             span { "自动码率策略" }
@@ -185,22 +366,47 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                 option { value: "fixed", selected: !stgs.auto_bitrate, "固定码率" }
                             }
                         }
-                        label { class: "p-setting-row",
-                            span { "视频编码" }
-                            select {
-                                class: "p-field",
-                                value: if codec_options.contains(&stgs.video_codec.as_str()) { stgs.video_codec.as_str() } else { "auto" },
-                                onchange: move |e| {
-                                    state.write().draft_settings.video_codec = e.value();
-                                    persist_draft_settings(state);
+                        div { class: "v6-field-block",
+                            label { class: "p-form-field",
+                                "目标码率 "
+                                strong { "{stgs.bitrate_kbps / 1000} Mbps ({stgs.bitrate_kbps} Kbps)" }
+                            }
+                            input {
+                                class: "p-range",
+                                r#type: "range",
+                                min: "5000",
+                                max: "120000",
+                                step: "1000",
+                                value: "{stgs.bitrate_kbps}",
+                                oninput: move |e| {
+                                    if let Ok(v) = e.value().parse::<u32>() {
+                                        state.write().draft_settings.bitrate_kbps = v;
+                                    }
                                 },
-                                for codec in codec_options.iter().copied() {
-                                    option { value: "{codec}", selected: stgs.video_codec == codec, "{codec}" }
-                                }
+                                onchange: move |e| {
+                                    if let Ok(v) = e.value().parse::<u32>() {
+                                        state.write().draft_settings.bitrate_kbps = v;
+                                        persist_draft_settings(state);
+                                    }
+                                },
                             }
                         }
+                    }
+                }
+            }
+
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "显示与音频" }
+                    p { "控制串流期间远端实体屏隐私状态、窗口模式、DPI 缩放与多声道声音回传。" }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
                         label { class: "p-setting-row",
-                            span { "隐私屏 · 本次打开客户端期间" }
+                            span {
+                                "隐私屏 · 本次打开客户端期间"
+                                small { "连接时要求主机使用虚拟屏幕并关闭物理屏幕，无法满足时停止连接" }
+                            }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
@@ -212,6 +418,124 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                 },
                             }
                         }
+                        label { class: "p-setting-row",
+                            span {
+                                "窗口模式"
+                                small { "快捷键：Ctrl+Alt+Shift+Q 断开 · X 全屏 · Z 释放鼠标 · S 性能统计" }
+                            }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.display_mode}",
+                                onchange: move |e| {
+                                    state.write().draft_settings.display_mode = e.value();
+                                    persist_draft_settings(state);
+                                },
+                                option { value: "fullscreen", selected: stgs.display_mode == "fullscreen", "全屏" }
+                                option { value: "windowed", selected: stgs.display_mode == "windowed", "窗口" }
+                                option { value: "borderless", selected: stgs.display_mode == "borderless", "无边框全屏" }
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "远程显示缩放"
+                                small {
+                                    if let Some(note) = display_caps.display_scaling_note {
+                                        "{note}"
+                                    } else {
+                                        "高分屏办公可指定远程 DPI 缩放，0 表示沿用被控端默认"
+                                    }
+                                }
+                            }
+                            select {
+                                class: "p-field",
+                                disabled: !display_caps.supports_display_scaling,
+                                value: "{stgs.extras.display_scale_percent}",
+                                onchange: move |e| {
+                                    if let Ok(v) = e.value().parse::<u16>() {
+                                        state.write().draft_settings.extras.display_scale_percent = v;
+                                        persist_draft_settings(state);
+                                    }
+                                },
+                                for scale in display_caps.scale_options.iter().copied() {
+                                    option {
+                                        value: "{scale}",
+                                        selected: stgs.extras.display_scale_percent == scale,
+                                        if scale == 0 { "自动（沿用主机）" } else { "{scale}%" }
+                                    }
+                                }
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "串流时自动归集窗口"
+                                small {
+                                    if let Some(note) = display_caps.window_gathering_note {
+                                        "{note}"
+                                    } else {
+                                        "开始串流时将散落在其他显示器的窗口自动汇集到串流目标屏"
+                                    }
+                                }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                disabled: !display_caps.supports_window_gathering,
+                                checked: stgs.extras.gather_windows,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.gather_windows = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "声道" }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.audio_configuration}",
+                                onchange: move |e| {
+                                    state.write().draft_settings.audio_configuration = e.value();
+                                    persist_draft_settings(state);
+                                },
+                                option { value: "stereo", selected: stgs.audio_configuration == "stereo", "立体声" }
+                                option { value: "5.1-surround", selected: stgs.audio_configuration == "5.1-surround", "5.1 环绕声" }
+                                option { value: "7.1-surround", selected: stgs.audio_configuration == "7.1-surround", "7.1 环绕声" }
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "两端同时播放声音" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.play_audio_on_host,
+                                onchange: move |e| {
+                                    state.write().draft_settings.play_audio_on_host = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "切到其他窗口时静音" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.mute_on_focus_loss,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.mute_on_focus_loss = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "进阶画质与监控" }
+                    p { "HDR 10-bit、4:4:4 色度采样、色彩范围、解码同步策略与实时性能监控浮层。" }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
                         label { class: "p-setting-row",
                             span { "高动态范围画面（HDR）" }
                             input {
@@ -258,36 +582,6 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                         }
                         label { class: "p-setting-row",
                             span {
-                                "远程显示缩放"
-                                small {
-                                    if let Some(note) = display_caps.display_scaling_note {
-                                        "{note}"
-                                    } else {
-                                        "高分屏办公可指定远程 DPI 缩放，0 表示沿用被控端默认"
-                                    }
-                                }
-                            }
-                            select {
-                                class: "p-field",
-                                disabled: !display_caps.supports_display_scaling,
-                                value: "{stgs.extras.display_scale_percent}",
-                                onchange: move |e| {
-                                    if let Ok(v) = e.value().parse::<u16>() {
-                                        state.write().draft_settings.extras.display_scale_percent = v;
-                                        persist_draft_settings(state);
-                                    }
-                                },
-                                for scale in display_caps.scale_options.iter().copied() {
-                                    option {
-                                        value: "{scale}",
-                                        selected: stgs.extras.display_scale_percent == scale,
-                                        if scale == 0 { "自动（沿用主机）" } else { "{scale}%" }
-                                    }
-                                }
-                            }
-                        }
-                        label { class: "p-setting-row",
-                            span {
                                 "内容自适应编码"
                                 small { "根据画面静态文本或动态游戏场景自动调节码率与编码参数" }
                             }
@@ -317,60 +611,6 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                             }
                         }
                         label { class: "p-setting-row",
-                            span {
-                                "串流时自动归集窗口"
-                                small {
-                                    if let Some(note) = display_caps.window_gathering_note {
-                                        "{note}"
-                                    } else {
-                                        "开始串流时将散落在其他显示器的窗口自动汇集到串流目标屏"
-                                    }
-                                }
-                            }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                disabled: !display_caps.supports_window_gathering,
-                                checked: stgs.extras.gather_windows,
-                                onchange: move |e| {
-                                    state.write().draft_settings.extras.gather_windows = e.checked();
-                                    persist_draft_settings(state);
-                                },
-                            }
-                        }
-                    }
-                    section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "音频与输入" }
-                        label { class: "p-setting-row",
-                            span { "窗口模式" }
-                            select {
-                                class: "p-field",
-                                value: "{stgs.display_mode}",
-                                onchange: move |e| {
-                                    state.write().draft_settings.display_mode = e.value();
-                                    persist_draft_settings(state);
-                                },
-                                option { value: "fullscreen", selected: stgs.display_mode == "fullscreen", "全屏" }
-                                option { value: "windowed", selected: stgs.display_mode == "windowed", "窗口" }
-                                option { value: "borderless", selected: stgs.display_mode == "borderless", "无边框全屏" }
-                            }
-                        }
-                        small { class: "p-hint", "全屏/串流快捷键：Ctrl + Alt + Shift + Q 断开 · X 切换全屏 · Z 释放鼠标 · S 性能统计" }
-                        label { class: "p-setting-row",
-                            span { "声道" }
-                            select {
-                                class: "p-field",
-                                value: "{stgs.audio_configuration}",
-                                onchange: move |e| {
-                                    state.write().draft_settings.audio_configuration = e.value();
-                                    persist_draft_settings(state);
-                                },
-                                option { value: "stereo", selected: stgs.audio_configuration == "stereo", "立体声" }
-                                option { value: "5.1-surround", selected: stgs.audio_configuration == "5.1-surround", "5.1 环绕声" }
-                                option { value: "7.1-surround", selected: stgs.audio_configuration == "7.1-surround", "7.1 环绕声" }
-                            }
-                        }
-                        label { class: "p-setting-row",
                             span { "垂直同步 (VSync)" }
                             input {
                                 class: "p-switch",
@@ -395,29 +635,58 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                             }
                         }
                         label { class: "p-setting-row",
-                            span { "两端同时播放声音" }
+                            span { "显示性能浮层" }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
-                                checked: stgs.play_audio_on_host,
+                                checked: stgs.extras.show_performance_overlay,
                                 onchange: move |e| {
-                                    state.write().draft_settings.play_audio_on_host = e.checked();
+                                    state.write().draft_settings.extras.show_performance_overlay = e.checked();
                                     persist_draft_settings(state);
                                 },
                             }
                         }
-                        label { class: "p-setting-row",
-                            span { "切到其他窗口时静音" }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: stgs.extras.mute_on_focus_loss,
-                                onchange: move |e| {
-                                    state.write().draft_settings.extras.mute_on_focus_loss = e.checked();
-                                    persist_draft_settings(state);
-                                },
-                            }
-                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
+    let mut shortcuts = use_signal(load_custom_shortcuts);
+    let mut new_sc_label = use_signal(String::new);
+    let mut new_sc_ctrl = use_signal(|| true);
+    let mut new_sc_alt = use_signal(|| false);
+    let mut new_sc_shift = use_signal(|| false);
+    let mut new_sc_win = use_signal(|| false);
+    let mut new_sc_vk = use_signal(|| 0x53u8);
+    let mut new_sc_err = use_signal(String::new);
+    let s = state.read();
+    let dev = s.selected_device().cloned();
+    let gamepad_modes = dev
+        .as_ref()
+        .and_then(|d| s.host_gamepad_modes.get(d.target()))
+        .cloned()
+        .unwrap_or_default();
+    let stgs = s.draft_settings.clone();
+    let selected_gamepad = if gamepad_modes.contains(&stgs.extras.host_gamepad.as_str()) {
+        stgs.extras.host_gamepad.clone()
+    } else {
+        String::new()
+    };
+    drop(s);
+
+    rsx! {
+        div { class: "sec-list",
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "键盘与鼠标" }
+                    p { "配置跨平台光标定位方式与全屏系统级组合快捷键捕获策略。" }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
                         label { class: "p-setting-row",
                             span { "桌面绝对鼠标" }
                             input {
@@ -447,6 +716,73 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                 option { value: "always", selected: stgs.extras.capture_system_keys == "always", "始终捕获" }
                             }
                         }
+                    }
+                }
+            }
+
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "剪贴板与跨屏文件" }
+                    p { "管理文字剪贴板双向同步、敏感内容过滤与文件拖放直传。" }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
+                        label { class: "p-setting-row",
+                            span {
+                                "文本剪贴板同步"
+                                small { "内置 4 层防回环保护（序列号、内容指纹、感知哈希与空读去抖）" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.share_clipboard,
+                                onchange: move |e| {
+                                    state.write().draft_settings.share_clipboard = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "剪贴板隐私保护"
+                                small { "自动忽略密码管理器标记及受系统保护的敏感剪贴板内容" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.clipboard_privacy_filter,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.clipboard_privacy_filter = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "虚拟文件跨屏延迟拖拽"
+                                small { "通过 OLE / NSPasteboard 按需 8 MiB 滑动窗口流式拉取远程文件" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.virtual_file_drag,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.virtual_file_drag = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "麦克风与手柄" }
+                    p { "将本机麦克风与游戏手柄输入低延迟透传至远端被控主机。" }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
                         label { class: "p-setting-row",
                             span { "主机麦克风接收方式" }
                             select {
@@ -563,96 +899,207 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                 },
                             }
                         }
-                        label { class: "p-setting-row",
-                            span { "显示性能浮层" }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: stgs.extras.show_performance_overlay,
-                                onchange: move |e| {
-                                    state.write().draft_settings.extras.show_performance_overlay = e.checked();
-                                    persist_draft_settings(state);
-                                },
-                            }
-                        }
                     }
-                    section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "办公、剪贴板与虚拟文件传输" }
-                        label { class: "p-setting-row",
-                            span {
-                                "文本剪贴板同步"
-                                small { "内置 4 层防回环保护（序列号、内容指纹、感知哈希与空读去抖）" }
-                            }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: stgs.share_clipboard,
-                                onchange: move |e| {
-                                    state.write().draft_settings.share_clipboard = e.checked();
-                                    persist_draft_settings(state);
-                                },
-                            }
-                        }
-                        label { class: "p-setting-row",
-                            span {
-                                "剪贴板隐私保护"
-                                small { "自动忽略密码管理器标记及受系统保护的敏感剪贴板内容" }
-                            }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: stgs.extras.clipboard_privacy_filter,
-                                onchange: move |e| {
-                                    state.write().draft_settings.extras.clipboard_privacy_filter = e.checked();
-                                    persist_draft_settings(state);
-                                },
-                            }
-                        }
-                        label { class: "p-setting-row",
-                            span {
-                                "虚拟文件跨屏延迟拖拽"
-                                small { "通过 OLE / NSPasteboard 按需 8 MiB 滑动窗口流式拉取远程文件" }
-                            }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: stgs.extras.virtual_file_drag,
-                                onchange: move |e| {
-                                    state.write().draft_settings.extras.virtual_file_drag = e.checked();
-                                    persist_draft_settings(state);
-                                },
-                            }
-                        }
-                    }
-                    section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "高级网络端口（一般无需开启）" }
-                        label { class: "p-setting-row",
-                            span {
-                                "使用自定义连接与扫描端口"
-                                small { "未开启时，扫描和裸 IP 连接默认使用 {crate::devices::DEFAULT_PORT}" }
-                            }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: custom_port_enabled,
-                                onchange: move |e| {
-                                    let on = e.checked();
-                                    let mut st = state.write();
-                                    st.custom_port_enabled = on;
-                                    st.custom_port_error.clear();
-                                    if !on {
-                                        st.custom_port_input = crate::devices::DEFAULT_PORT.to_string();
-                                        drop(st);
-                                        if let Err(err) = crate::devices::set_custom_port(None) {
-                                            state.write().custom_port_error = err;
-                                        } else {
-                                            announce(state, format!("已恢复默认连接端口 {}", crate::devices::DEFAULT_PORT));
+                }
+            }
+
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "自定义快捷组合键" }
+                    p { "添加到串流窗口「快捷组合键」菜单，一键向远端电脑发送常用组合热键。" }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
+                        {
+                            let list = shortcuts.read().clone();
+                            rsx! {
+                                if list.is_empty() {
+                                    div { class: "v6-field-block",
+                                        p { class: "p-note", style: "margin: 0;", "暂未添加自定义快捷组合键（已内置 Ctrl+Alt+Del、Win+L、Alt+Tab 等常用热键）。" }
+                                    }
+                                } else {
+                                    for item in list {
+                                        {
+                                            let id_to_remove = item.id.clone();
+                                            let combo = format_shortcut_combo(item.vk, item.modifiers);
+                                            rsx! {
+                                                div { class: "p-setting-row",
+                                                    span {
+                                                        "{item.label}"
+                                                        small { "{combo}" }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "p-btn p-ghost v6-sm",
+                                                        onclick: move |_| {
+                                                            let mut next = shortcuts.read().clone();
+                                                            next.retain(|sc| sc.id != id_to_remove);
+                                                            match save_custom_shortcuts(&next) {
+                                                                Ok(()) => {
+                                                                    shortcuts.set(next);
+                                                                    announce(state, "已删除快捷组合键");
+                                                                }
+                                                                Err(err) => new_sc_err.set(err),
+                                                            }
+                                                        },
+                                                        "删除"
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                },
+                                }
                             }
                         }
-                        if custom_port_enabled {
+                        div { class: "v6-field-block", style: "display: flex; flex-direction: column; gap: 8px; padding-top: 6px;",
+                            input {
+                                class: "p-field",
+                                placeholder: "快捷键名称（如：截图、切换输入法）",
+                                value: "{new_sc_label}",
+                                oninput: move |e| {
+                                    new_sc_label.set(e.value());
+                                    new_sc_err.set(String::new());
+                                },
+                            }
+                            div { style: "display: flex; align-items: center; gap: 10px; flex-wrap: wrap;",
+                                label { style: "display: inline-flex; align-items: center; gap: 4px; font-size: 13px;",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *new_sc_ctrl.read(),
+                                        onchange: move |e| new_sc_ctrl.set(e.checked()),
+                                    }
+                                    "Ctrl"
+                                }
+                                label { style: "display: inline-flex; align-items: center; gap: 4px; font-size: 13px;",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *new_sc_alt.read(),
+                                        onchange: move |e| new_sc_alt.set(e.checked()),
+                                    }
+                                    "Alt"
+                                }
+                                label { style: "display: inline-flex; align-items: center; gap: 4px; font-size: 13px;",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *new_sc_shift.read(),
+                                        onchange: move |e| new_sc_shift.set(e.checked()),
+                                    }
+                                    "Shift"
+                                }
+                                label { style: "display: inline-flex; align-items: center; gap: 4px; font-size: 13px;",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *new_sc_win.read(),
+                                        onchange: move |e| new_sc_win.set(e.checked()),
+                                    }
+                                    "Win"
+                                }
+                                select {
+                                    class: "p-field",
+                                    style: "width: 120px;",
+                                    value: "{new_sc_vk}",
+                                    onchange: move |e| {
+                                        if let Ok(vk) = e.value().parse::<u8>() {
+                                            new_sc_vk.set(vk);
+                                        }
+                                    },
+                                    for (vk, name) in SHORTCUT_KEY_OPTIONS.iter().copied() {
+                                        option { value: "{vk}", selected: *new_sc_vk.read() == vk, "{name}" }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-tint v6-sm",
+                                    onclick: move |_| {
+                                        let vk = *new_sc_vk.read();
+                                        let modifiers = u8::from(*new_sc_shift.read())
+                                            | (u8::from(*new_sc_ctrl.read()) << 1)
+                                            | (u8::from(*new_sc_alt.read()) << 2)
+                                            | (u8::from(*new_sc_win.read()) << 3);
+                                        let raw_label = new_sc_label.read().trim().to_string();
+                                        let label = if raw_label.is_empty() {
+                                            format_shortcut_combo(vk, modifiers)
+                                        } else {
+                                            raw_label
+                                        };
+                                        let mut next = shortcuts.read().clone();
+                                        if next.len() >= 32 {
+                                            new_sc_err.set("最多支持保存 32 个自定义快捷组合键。".into());
+                                            return;
+                                        }
+                                        next.push(CustomShortcut {
+                                            id: Uuid::new_v4().to_string(),
+                                            label: label.clone(),
+                                            vk,
+                                            modifiers,
+                                        });
+                                        match save_custom_shortcuts(&next) {
+                                            Ok(()) => {
+                                                shortcuts.set(next);
+                                                new_sc_label.set(String::new());
+                                                new_sc_err.set(String::new());
+                                                announce(state, format!("已添加快捷组合键：{label}"));
+                                            }
+                                            Err(err) => new_sc_err.set(err),
+                                        }
+                                    },
+                                    "添加快捷键"
+                                }
+                            }
+                            if !new_sc_err.read().is_empty() {
+                                p { class: "p-form-error", "{new_sc_err}" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn render_client_ports_and_rendezvous(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let custom_port_enabled = s.custom_port_enabled;
+    let custom_port_input = s.custom_port_input.clone();
+    let custom_port_error = s.custom_port_error.clone();
+    drop(s);
+
+    rsx! {
+        section { class: "sec-row",
+            div { class: "sec-meta",
+                h2 { "连接端口与打洞服务" }
+                p { "一般无需修改；自定义扫描端口或配置私有打洞节点列表时使用。" }
+            }
+            div { class: "sec-card",
+                div { class: "v6-card-rows",
+                    label { class: "p-setting-row",
+                        span {
+                            "使用自定义连接与扫描端口"
+                            small { "未开启时，扫描和裸 IP 连接默认使用 {crate::devices::DEFAULT_PORT}" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            checked: custom_port_enabled,
+                            onchange: move |e| {
+                                let on = e.checked();
+                                let mut st = state.write();
+                                st.custom_port_enabled = on;
+                                st.custom_port_error.clear();
+                                if !on {
+                                    st.custom_port_input = crate::devices::DEFAULT_PORT.to_string();
+                                    drop(st);
+                                    if let Err(err) = crate::devices::set_custom_port(None) {
+                                        state.write().custom_port_error = err;
+                                    } else {
+                                        announce(state, format!("已恢复默认连接端口 {}", crate::devices::DEFAULT_PORT));
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    if custom_port_enabled {
+                        div { class: "v6-field-block",
                             div { class: "p-port-row",
                                 input {
                                     class: "p-field",
@@ -666,7 +1113,7 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "p-btn p-secondary",
+                                    class: "p-btn p-tint v6-sm",
                                     onclick: move |_| {
                                         let raw = state.read().custom_port_input.trim().to_string();
                                         match raw.parse::<u16>() {
@@ -690,12 +1137,14 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                     "保存端口"
                                 }
                             }
-                        }
-                        if !custom_port_error.is_empty() {
-                            p { class: "p-form-error", "{custom_port_error}" }
+                            if !custom_port_error.is_empty() {
+                                p { class: "p-form-error", "{custom_port_error}" }
+                            }
                         }
                     }
-                    { render_rendezvous_servers_section(state) }
-
+                }
+                { render_rendezvous_servers_section(state) }
+            }
+        }
     }
 }

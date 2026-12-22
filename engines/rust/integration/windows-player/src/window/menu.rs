@@ -26,6 +26,7 @@ impl State {
                     self.windowed.get().is_some(),
                     !self.playing.get(),
                     self.show_toolbar.get(),
+                    self.show_guide.get(),
                 )
             })
     }
@@ -66,6 +67,13 @@ impl State {
                     SW_MAXIMIZE
                 };
                 ShowWindow(window, command);
+            }
+            Button::ExitFullscreen => {
+                self.toggle_fullscreen(window);
+                super::state::save_display_mode_preference(self.windowed.get().is_some());
+            }
+            Button::DismissGuide => {
+                self.dismiss_guide(window);
             }
             Button::Close | Button::Leave => {
                 PostMessageW(window, WM_CLOSE, 0, 0);
@@ -128,17 +136,52 @@ impl State {
                 .captures(self.windowed.get().is_some()),
         );
         self.menu_open.set(true);
-        let action = stream_bar::native_menu(
-            window,
-            &state,
-            anchor,
-            microphone,
-            compact,
-            view_only,
-            host_screen_off,
-            lock_on_disconnect,
-            capture_system_keys,
-        );
+        let status_summary = {
+            let pic_dims = self
+                .picture
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|p| (p.width, p.height)));
+            let fps_val = controls.fps_milli.load(Ordering::Relaxed) / 1000;
+            match (pic_dims, fps_val) {
+                (Some((w, h)), fps) if fps > 0 => format!("{w}×{h} · {fps} FPS"),
+                (Some((w, h)), _) => format!("{w}×{h}"),
+                _ => if state.fullscreen { "全屏模式" } else { "窗口模式" }.to_string(),
+            }
+        };
+        let panel_snap = crate::stream_panel::PanelSnapshot {
+            fullscreen: state.fullscreen,
+            hud_mode: match controls.hud_mode_value() {
+                piulink_client_app::HudMode::Off => 0,
+                piulink_client_app::HudMode::Simple => 1,
+                piulink_client_app::HudMode::Detailed => 2,
+            },
+            muted: state.muted,
+            desktop_mouse: state.local_cursor_available,
+            compact: compact.unwrap_or(false),
+            view_only: view_only.unwrap_or(false),
+            host_screen_off: host_screen_off.unwrap_or(false),
+            lock_on_disconnect: lock_on_disconnect.unwrap_or(false),
+            capture_system_keys: capture_system_keys.unwrap_or(false),
+            mic_available: microphone.is_some(),
+            mic_enabled: microphone.as_ref().is_some_and(|m| m.enabled),
+            has_quality_submenu: state.live_display || state.ceiling_kbps > 0,
+            status_summary,
+        };
+        let mut action = crate::stream_panel::show_stream_panel(window, anchor, panel_snap);
+        if action.kind == crate::stream_panel::OPEN_LEGACY_QUALITY_MENU {
+            action = stream_bar::native_menu(
+                window,
+                &state,
+                anchor,
+                microphone,
+                compact,
+                view_only,
+                host_screen_off,
+                lock_on_disconnect,
+                capture_system_keys,
+            );
+        }
         self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);
         if self.pending_close.replace(false) {
@@ -147,17 +190,47 @@ impl State {
         }
         self.update_system_keys(window);
         match action.kind {
-            1 => self.toggle_fullscreen(window),
+            1 => {
+                self.toggle_fullscreen(window);
+                super::state::save_display_mode_preference(self.windowed.get().is_some());
+            }
             2 => {
-                controls.stats.fetch_xor(true, Ordering::Relaxed);
+                let next = controls.cycle_hud_mode();
+                let msg = match next {
+                    piulink_client_app::HudMode::Off => "性能浮层 · 已关闭",
+                    piulink_client_app::HudMode::Simple => "性能浮层 · 简洁模式",
+                    piulink_client_app::HudMode::Detailed => "性能浮层 · 详细模式（自动记录诊断日志）",
+                };
+                stream_bar::push_hot_apply_toast(msg);
+            }
+            crate::stream_panel::SET_HUD_MODE => {
+                let next = controls.set_hud_mode(action.value.clamp(0, 2) as u8);
+                let msg = match next {
+                    piulink_client_app::HudMode::Off => "性能浮层 · 已关闭",
+                    piulink_client_app::HudMode::Simple => "性能浮层 · 简洁模式",
+                    piulink_client_app::HudMode::Detailed => "性能浮层 · 详细模式（自动记录诊断日志）",
+                };
+                stream_bar::push_hot_apply_toast(msg);
             }
             3 => {
-                controls.muted.fetch_xor(true, Ordering::Relaxed);
+                let was_muted = controls.muted.fetch_xor(true, Ordering::Relaxed);
+                stream_bar::push_hot_apply_toast(if was_muted {
+                    "串流音频 · 已恢复"
+                } else {
+                    "串流音频 · 已静音"
+                });
             }
             4 => {
                 ShowWindow(window, SW_MINIMIZE);
             }
-            5 => self.toggle_cursor(),
+            5 => {
+                self.toggle_cursor();
+                stream_bar::push_hot_apply_toast(if self.absolute.get() {
+                    "已切换桌面直达鼠标"
+                } else {
+                    "已锁定游戏鼠标 · 按 Ctrl+Alt+Shift+Z 释放"
+                });
+            }
             6 => stream_bar::pl_client_stream_display_queue(action.value),
             7 if action.value == -1 || (500..=controls.bitrate_ceiling).contains(&action.value) => {
                 let rate = if action.value == -1 {
@@ -185,45 +258,65 @@ impl State {
                 self.change_microphone(enable);
             }
             stream_bar::TOGGLE_COMPACT => self.toggle_compact(window),
-            stream_bar::TOGGLE_VIEW_ONLY => self.toggle_view_only(window),
+            stream_bar::TOGGLE_VIEW_ONLY => {
+                self.toggle_view_only(window);
+                stream_bar::push_hot_apply_toast(if self.view_only() {
+                    "只看模式 · 已开启（键鼠已暂停转发）"
+                } else {
+                    "只看模式 · 已关闭"
+                });
+            }
             stream_bar::TOGGLE_HOST_SCREEN_OFF => {
                 let next = !controls.host_screen_off.load(Ordering::Acquire);
-                self.enqueue(Input::Extension {
+                if self.try_enqueue(Input::Extension {
                     operation: 6,
                     value: u32::from(next),
-                });
+                }) {
+                    stream_bar::push_hot_apply_toast(if next {
+                        "隐私屏已开启 · 被控端屏幕已隐藏"
+                    } else {
+                        "隐私屏已关闭 · 已恢复被控端画面"
+                    });
+                } else {
+                    stream_bar::push_hot_apply_toast("隐私屏 · 发送失败");
+                }
             }
             stream_bar::SEND_CTRL_ALT_DEL => {
                 if !self.view_only() {
-                    const VK_CONTROL_U8: u8 = 0x11;
-                    const VK_MENU_U8: u8 = 0x12;
-                    const VK_DELETE_U8: u8 = 0x2E;
-                    const MOD_CTRL: u8 = 0x02;
-                    const MOD_CTRL_ALT: u8 = 0x06;
-                    for (code, released, modifiers) in [
-                        (VK_CONTROL_U8, false, MOD_CTRL),
-                        (VK_MENU_U8, false, MOD_CTRL_ALT),
-                        (VK_DELETE_U8, false, MOD_CTRL_ALT),
-                        (VK_DELETE_U8, true, MOD_CTRL_ALT),
-                        (VK_MENU_U8, true, MOD_CTRL),
-                        (VK_CONTROL_U8, true, 0),
-                    ] {
-                        self.enqueue(Input::Key {
-                            code,
-                            released,
-                            modifiers,
-                            flags: 0,
-                        });
-                    }
-                    stream_bar::push_hot_apply_toast("已发送 Ctrl+Alt+Del");
+                    self.send_key_chord(
+                        0x2E,
+                        stream_bar::MOD_CTRL | stream_bar::MOD_ALT,
+                        "Ctrl+Alt+Del",
+                    );
                 }
+            }
+            stream_bar::SEND_SHORTCUT_PRESET => {
+                if !self.view_only() {
+                    if let Some(preset) = stream_bar::BUILTIN_SHORTCUTS.get(action.value as usize) {
+                        self.send_key_chord(preset.vk, preset.modifiers, preset.zh);
+                    }
+                }
+            }
+            stream_bar::SEND_CUSTOM_SHORTCUT => {
+                if !self.view_only() {
+                    let custom = stream_bar::load_custom_shortcuts();
+                    if let Some(item) = custom.get(action.value as usize) {
+                        self.send_key_chord(item.vk, item.modifiers, &item.label);
+                    }
+                }
+            }
+            stream_bar::OPEN_FILE_TRANSFER => {
+                controls.file_transfer_intent.store(true, Ordering::Release);
+                stream_bar::push_hot_apply_toast("正在打开文件传输窗口…");
             }
             stream_bar::TOGGLE_LOCK_ON_DISCONNECT => {
                 let next = !controls.lock_on_disconnect.load(Ordering::Acquire);
-                self.enqueue(Input::Extension {
+                if !self.try_enqueue(Input::Extension {
                     operation: 7,
                     value: u32::from(next),
-                });
+                }) {
+                    stream_bar::push_hot_apply_toast("断开后锁定主机 · 发送失败");
+                }
             }
             stream_bar::TOGGLE_SYSTEM_KEYS => {
                 use crate::system_keys::Policy as SystemKeyPolicy;
@@ -244,6 +337,55 @@ impl State {
         }
         self.update_pointer_lock(window);
         InvalidateRect(window, null(), 0);
+    }
+
+    fn send_key_chord(&self, vk: u8, modifiers: u8, label: &str) {
+        const VK_SHIFT_U8: u8 = 0x10;
+        const VK_CONTROL_U8: u8 = 0x11;
+        const VK_MENU_U8: u8 = 0x12;
+        const VK_LWIN_U8: u8 = 0x5B;
+        let mod_keys: [(u8, u8); 4] = [
+            (stream_bar::MOD_CTRL, VK_CONTROL_U8),
+            (stream_bar::MOD_ALT, VK_MENU_U8),
+            (stream_bar::MOD_SHIFT, VK_SHIFT_U8),
+            (stream_bar::MOD_META, VK_LWIN_U8),
+        ];
+        let mut active_mods = 0u8;
+        let mut pressed_mods = Vec::with_capacity(4);
+        for (bit, mod_vk) in mod_keys {
+            if modifiers & bit != 0 {
+                active_mods |= bit;
+                pressed_mods.push((bit, mod_vk));
+                self.enqueue(Input::Key {
+                    code: mod_vk,
+                    released: false,
+                    modifiers: active_mods,
+                    flags: 0,
+                });
+            }
+        }
+        self.enqueue(Input::Key {
+            code: vk,
+            released: false,
+            modifiers: active_mods,
+            flags: 0,
+        });
+        self.enqueue(Input::Key {
+            code: vk,
+            released: true,
+            modifiers: active_mods,
+            flags: 0,
+        });
+        for (bit, mod_vk) in pressed_mods.into_iter().rev() {
+            active_mods &= !bit;
+            self.enqueue(Input::Key {
+                code: mod_vk,
+                released: true,
+                modifiers: active_mods,
+                flags: 0,
+            });
+        }
+        stream_bar::push_hot_apply_toast(format!("已发送 {label}"));
     }
 
     pub(super) fn change_microphone(&self, enable: bool) {

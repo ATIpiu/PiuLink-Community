@@ -8,10 +8,12 @@ use serde::Serialize;
 
 use crate::md5::md5_hex;
 use crate::spec::{
-    discover_repo_root, is_forbidden_legacy_name, read_suite_version, render_desktop_entry,
-    render_systemd_unit, verify_elf_binary, DebArch, DEB_DEPENDS, DEB_RECOMMENDS,
-    DESKTOP_ENTRY_NAME, FALLBACK_COPYRIGHT, FALLBACK_README, ICON_FILENAME,
-    OPTIONAL_SUITE_BINARIES, REQUIRED_SUITE_BINARIES, SUITE_PACKAGE_NAME, SYSTEMD_UNIT_NAME,
+    detect_elf_min_glibc, discover_repo_root, format_deb_depends, format_glibc_version,
+    is_forbidden_legacy_name, parse_glibc_version, read_suite_version, render_desktop_entry,
+    render_systemd_unit, validate_deb_control_fields, verify_elf_binary, DebArch,
+    DEB_RECOMMENDS, DEFAULT_MIN_GLIBC_VERSION, DESKTOP_ENTRY_NAME, FALLBACK_COPYRIGHT,
+    FALLBACK_README, ICON_FILENAME, OPTIONAL_SUITE_BINARIES, REQUIRED_SUITE_BINARIES,
+    SUITE_PACKAGE_NAME, SYSTEMD_UNIT_NAME,
 };
 
 #[derive(Debug, Clone)]
@@ -25,6 +27,8 @@ pub struct PackageDebOptions {
     pub readme_path: Option<PathBuf>,
     pub skip_elf_check: bool,
     pub pure_rust_ar: bool,
+    pub min_glibc: Option<String>,
+    pub max_glibc: Option<String>,
     pub json: bool,
 }
 
@@ -206,6 +210,7 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
         .map_err(|e| format!("failed to create '{}': {e}", usr_bin.display()))?;
 
     let mut staged_binaries = Vec::new();
+    let mut detected_glibc: Option<(u32, u32, u32)> = None;
     for bin in REQUIRED_SUITE_BINARIES
         .iter()
         .chain(OPTIONAL_SUITE_BINARIES.iter())
@@ -216,6 +221,13 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
         }
         if !opts.skip_elf_check {
             verify_elf_binary(&src, opts.arch)?;
+            if let Some(ver_str) = detect_elf_min_glibc(&src)? {
+                if let Some(parsed) = parse_glibc_version(&ver_str) {
+                    if detected_glibc.map_or(true, |cur| parsed > cur) {
+                        detected_glibc = Some(parsed);
+                    }
+                }
+            }
         }
         let dst = usr_bin.join(bin);
         fs::copy(&src, &dst)
@@ -302,6 +314,51 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
     set_mode(&debian_dir, 0o755)?;
     write_text(&debian_dir.join("md5sums"), &md5sums, 0o644)?;
 
+    let baseline_glibc = parse_glibc_version(DEFAULT_MIN_GLIBC_VERSION)
+        .ok_or_else(|| "invalid DEFAULT_MIN_GLIBC_VERSION".to_string())?;
+    let effective_glibc = match opts.min_glibc.as_deref() {
+        Some(explicit) => {
+            let parsed = parse_glibc_version(explicit).ok_or_else(|| {
+                format!("invalid --min-glibc version '{explicit}'; expected '<major>.<minor>'")
+            })?;
+            if let Some(detected) = detected_glibc {
+                if parsed < detected {
+                    return Err(format!(
+                        "--min-glibc {} is lower than ELF required GLIBC_{}",
+                        format_glibc_version(parsed),
+                        format_glibc_version(detected)
+                    ));
+                }
+            }
+            parsed
+        }
+        None => detected_glibc
+            .map(|d| d.max(baseline_glibc))
+            .unwrap_or(baseline_glibc),
+    };
+    if let Some(max_raw) = opts.max_glibc.as_deref() {
+        let max_glibc = parse_glibc_version(max_raw).ok_or_else(|| {
+            format!("invalid --max-glibc version '{max_raw}'; expected '<major>.<minor>'")
+        })?;
+        if effective_glibc > max_glibc {
+            return Err(format!(
+                "effective glibc requirement ({}) exceeds --max-glibc ({}); build on an older glibc host/container or use cargo-zigbuild",
+                format_glibc_version(effective_glibc),
+                format_glibc_version(max_glibc),
+            ));
+        }
+    }
+    if effective_glibc > baseline_glibc {
+        eprintln!(
+            "WARNING: effective glibc requirement ({}) exceeds baseline ({}). \
+             This package was built on a newer glibc host (e.g. Ubuntu 24.04) and may fail to install on older distributions (e.g. Ubuntu 22.04).",
+            format_glibc_version(effective_glibc),
+            format_glibc_version(baseline_glibc),
+        );
+    }
+    let depends = format_deb_depends(&format_glibc_version(effective_glibc))?;
+    validate_deb_control_fields(&depends, DEB_RECOMMENDS)?;
+
     let control = format!(
         concat!(
             "Package: {pkg}\n",
@@ -326,7 +383,7 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
         version = version,
         arch = opts.arch.as_str(),
         size = installed_size_kib,
-        depends = DEB_DEPENDS,
+        depends = depends,
         recommends = DEB_RECOMMENDS,
     );
     write_text(&debian_dir.join("control"), &control, 0o644)?;

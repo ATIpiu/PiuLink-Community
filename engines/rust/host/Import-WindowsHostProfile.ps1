@@ -24,7 +24,7 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
 $inputs = @{}
 try {
     $names = [ordered]@{'host.pem'='credentials\cacert.pem'; 'host-key.pem'='credentials\cakey.pem'; 'state.json'='sunshine_state.json'}
-    foreach ($optional in @('apps.json', 'sunshine.conf')) {
+    foreach ($optional in @('apps.json', 'host.conf')) {
         if (Test-Path -LiteralPath (Join-Path $Source $optional) -PathType Leaf) { $names[$optional] = $optional }
     }
     foreach ($name in $names.Keys) {

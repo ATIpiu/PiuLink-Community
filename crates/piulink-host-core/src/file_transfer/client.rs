@@ -150,7 +150,12 @@ impl FileTransferTlsClient {
         source_path: &Path,
     ) -> Result<()> {
         let mut src = open_regular_source_file(source_path)?;
-        let size = src.metadata()?.len() as i64;
+        let raw_size = src.metadata()?.len();
+        const MAX_SINGLE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        if raw_size > MAX_SINGLE_FILE_BYTES {
+            bail!("File exceeds maximum single-file transfer limit (2 GiB).");
+        }
+        let size = raw_size as i64;
         let name = source_path
             .file_name()
             .and_then(|n| n.to_str())

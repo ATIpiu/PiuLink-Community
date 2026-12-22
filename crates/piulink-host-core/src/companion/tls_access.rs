@@ -125,10 +125,18 @@ pub(super) fn handle_device_access_tls(
                             &peer_fp,
                         )
                     };
+                    let deadline = Instant::now() + ctx.approval_wait_timeout;
                     let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
                     let mut probe = [0u8; 1];
                     let mut decision = None;
                     loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let _ = tls
+                            .sock
+                            .set_read_timeout(Some(remaining.min(Duration::from_millis(100))));
                         {
                             let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(decided) = auth.take_approval_decision(req.id) {
@@ -192,8 +200,9 @@ pub(super) fn handle_device_access_tls(
     };
 
     if status == "Authorized" {
+        let (_, live_fp) = ctx.live_tls_and_fingerprint();
         let _ = crate::stream_admin::enroll_stream_client(
-            Some(&ctx.host_fingerprint),
+            Some(&live_fp),
             device_name,
             peer_cert.as_ref(),
             &peer_fp,
@@ -216,5 +225,69 @@ pub(super) fn handle_device_access_tls(
             "launchPermit": launch_permit,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::server::DisplayCompanionServer;
+    use super::super::tests::send_device_access_tls_proof;
+    use super::*;
+    use crate::access_authority::DeviceAccessAuthority;
+    use crate::tls_identity::HostTlsIdentity;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-tls-access-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn approval_wait_loop_times_out_at_deadline_and_clears_pending() {
+        let dir = temp_dir("approval-deadline");
+        let host_id = HostTlsIdentity::generate().unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        let auth = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-deadline.json")).unwrap(),
+        ));
+        let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth.clone())
+            .with_tls_identity(&host_id)
+            .with_approval_wait_timeout(Duration::from_millis(50));
+        let mut srv =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
+                .unwrap();
+
+        let started = Instant::now();
+        let resp = send_device_access_tls_proof(
+            srv.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": "Deadline Phone", "requestApproval": true }),
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp["status"], "ApprovalInterrupted");
+        assert_eq!(resp["method"], "approval");
+        assert!(resp["launchPermit"].is_null());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "approval wait exceeded expected deadline bound: {elapsed:?}"
+        );
+        assert!(
+            auth.lock().unwrap().pending_approval().is_none(),
+            "pending approval should be cancelled after deadline timeout"
+        );
+
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

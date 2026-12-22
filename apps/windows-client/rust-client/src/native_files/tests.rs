@@ -566,6 +566,136 @@ fn upload_requires_a_saved_ack_and_writes_the_android_compatible_frame() {
 }
 
 #[test]
+fn cancel_while_waiting_for_ack_reports_unknown_save_state_instead_of_cancelled() {
+    struct CancelOnAckRead<'a> {
+        stopped: &'a AtomicBool,
+        written: Vec<u8>,
+    }
+    impl Read for CancelOnAckRead<'_> {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.stopped.store(true, Ordering::Release);
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for CancelOnAckRead<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let stopped = AtomicBool::new(false);
+    let timing = TransferTiming::new(&stopped, TRANSFER_IDLE, None);
+    let body = b"complete-payload";
+    let header = encode_header(DEVICE, TOKEN, "已发完待确认.txt", body.len() as u64).unwrap();
+    let stream = CancelOnAckRead {
+        stopped: &stopped,
+        written: Vec::new(),
+    };
+    let mut events = Vec::new();
+    let err = send_file(
+        timing.wrap(stream),
+        &mut body.as_slice(),
+        &header,
+        body.len() as u64,
+        &timing,
+        |sent, saved| events.push((sent, saved)),
+    )
+    .unwrap_err();
+    assert_ne!(err, "文件传输已取消。");
+    assert!(err.contains("保存结果未知"));
+    assert!(err.contains("远端下载目录"));
+    assert_eq!(events.last(), Some(&(body.len() as u64, false)));
+}
+
+#[test]
+fn batch_cancel_during_second_file_ack_wait_preserves_confirmed_count_and_outcome() {
+    let scratch = Scratch::new();
+    let inbox = scratch.0.join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let file1 = scratch.0.join("first.txt");
+    let file2 = scratch.0.join("second.txt");
+    fs::write(&file1, b"first-body").unwrap();
+    fs::write(&file2, b"second-body").unwrap();
+
+    let authorization = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let receiver = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let auth_addr = authorization.local_addr().unwrap();
+    let receiver_port = receiver.local_addr().unwrap().port();
+    let (peer, server) = crate::native_session::paired_fixture(auth_addr, FIXTURE_HOST);
+    let client = FileSession::from_paired(peer, None).unwrap();
+    let expected_id = client.device_id.clone();
+    let destination = inbox.clone();
+    let (second_payload_received_tx, second_payload_received_rx) = std::sync::mpsc::channel();
+    let (release_host_tx, release_host_rx) = std::sync::mpsc::channel();
+
+    let host = thread::spawn(move || {
+        let (bind, _) = read_bind_request(&authorization, server.clone());
+        reply_to_bind(
+            bind,
+            serde_json::json!({"token":TOKEN,"port":receiver_port,"transport":"tls-v2"}),
+        );
+
+        // First file: receive and ACK normally.
+        let file1_stream = accept_tls_fixture(&receiver, server.clone());
+        configure_socket(&file1_stream.sock).unwrap();
+        let stopped = AtomicBool::new(false);
+        let timing = TransferTiming::new(&stopped, Duration::from_secs(4), Some(Duration::from_secs(8)));
+        let mut stream1 = StreamOwned::new(file1_stream.conn, timing.wrap(file1_stream.sock));
+        receive_file(
+            &mut stream1,
+            &destination,
+            &expected_id,
+            |wire| require_token(wire, TOKEN),
+            &timing,
+            |_| {},
+        )
+        .unwrap();
+
+        // Second file: read header + full payload, then hold before sending ACK.
+        let mut stream2 = accept_tls_fixture(&receiver, server);
+        let (name, size, _kind) =
+            read_header(&mut stream2, &expected_id, |wire| require_token(wire, TOKEN)).unwrap();
+        assert_eq!(name, "second.txt");
+        let mut payload = vec![0u8; size as usize];
+        stream2.read_exact(&mut payload).unwrap();
+        assert_eq!(payload, b"second-body");
+        second_payload_received_tx.send(()).unwrap();
+        let _ = release_host_rx.recv_timeout(Duration::from_secs(5));
+        drop(stream2);
+    });
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let sender = thread::spawn(move || {
+        let res = client.send_via(auth_addr.port(), &[file1, file2], &cancel_worker, |_| {});
+        done_tx.send(res).unwrap();
+    });
+
+    second_payload_received_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    cancel.store(true, Ordering::Release);
+    let err = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+    let _ = release_host_tx.send(());
+    sender.join().unwrap();
+    host.join().unwrap();
+
+    assert!(err.contains("已确认保存 1/2 项"), "unexpected err: {err}");
+    assert!(err.contains("first.txt"), "unexpected err: {err}");
+    assert!(err.contains("second.txt"), "unexpected err: {err}");
+    assert!(err.contains("保存结果未知"), "unexpected err: {err}");
+    assert_eq!(fs::read(inbox.join("first.txt")).unwrap(), b"first-body");
+}
+
+#[test]
 fn interrupted_or_malformed_directory_never_leaves_a_visible_or_temporary_tree() {
     let scratch = Scratch::new();
     fs::create_dir_all(&scratch.0).unwrap();

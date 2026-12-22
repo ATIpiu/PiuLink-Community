@@ -8,6 +8,12 @@ use std::time::Duration;
 pub(crate) struct LocalHostSummary {
     pub installed: bool,
     pub ready: bool,
+    pub service_stopped: bool,
+    pub stream_service_running: bool,
+    pub stream_service_state: Option<String>,
+    pub stream_port_listening: bool,
+    pub stream_engine_issue: Option<String>,
+    pub host_daemon_connected: bool,
     pub enabled: bool,
     pub link: Option<zeroize::Zeroizing<String>>,
     pub approval_id: Option<uuid::Uuid>,
@@ -22,10 +28,16 @@ pub(crate) struct LocalHostSummary {
     pub auto_start: bool,
     pub silent_start: bool,
     pub recover_windows: bool,
+    pub exclusive_display: bool,
+    pub smart_display: bool,
+    pub static_low_hz: bool,
     pub session_guardian: bool,
+    pub auto_unlock_enabled: bool,
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,
+    pub has_physical_display: bool,
+    pub display_ready: bool,
     pub mic_ready: bool,
     pub mic_has_package: bool,
     pub mic_status: String,
@@ -52,6 +64,12 @@ impl LocalHostSummary {
         Self {
             installed: true,
             ready: state.ready,
+            service_stopped: state.service_stopped,
+            stream_service_running: state.stream_service_running,
+            stream_service_state: state.stream_service_state,
+            stream_port_listening: state.stream_port_listening,
+            stream_engine_issue: state.stream_engine_issue,
+            host_daemon_connected: state.host_daemon_connected,
             enabled: state.enabled,
             link: state.link,
             approval_id,
@@ -69,10 +87,16 @@ impl LocalHostSummary {
             auto_start: state.auto_start,
             silent_start: state.silent_start,
             recover_windows: state.recover_windows,
+            exclusive_display: state.exclusive_display,
+            smart_display: state.smart_display,
+            static_low_hz: state.static_low_hz,
             session_guardian: state.session_guardian,
+            auto_unlock_enabled: state.auto_unlock_enabled,
             vdd_installed: state.vdd_installed,
             vdd_enabled: state.vdd_enabled,
             vdd_status: state.vdd_status,
+            has_physical_display: state.has_physical_display,
+            display_ready: state.display_ready,
             mic_ready: state.mic_ready,
             mic_has_package: state.mic_has_package,
             mic_status: state.mic_status,
@@ -385,7 +409,20 @@ pub(crate) fn set_local_host_pref(
     let target = access::Target::beside(executable)
         .filter(|t| t.is_installed())
         .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
-    target
+    // Keep the desktop client's own HKCU\...\Run\PiuLink entry & tray-prefs in sync
+    // regardless of whether the request is handled over the PiuLink.Host named pipe
+    // or the direct fallback engine.
+    match name {
+        "autoStart" => {
+            let silent = super::local_direct::current_client_silent_pref();
+            super::local_direct::sync_client_autostart(value, silent)?;
+        }
+        "silentStart" => {
+            super::local_direct::sync_client_silent_pref(value)?;
+        }
+        _ => {}
+    }
+    let mut summary = target
         .request(
             access::Command::SetHostPref {
                 name: name.to_owned(),
@@ -393,7 +430,13 @@ pub(crate) fn set_local_host_pref(
             },
             stop,
         )
-        .map(LocalHostSummary::from_state)
+        .map(LocalHostSummary::from_state)?;
+    if name == "autoStart" {
+        summary.auto_start = value && super::local_direct::is_registry_autostart_enabled();
+    } else if name == "silentStart" {
+        summary.silent_start = value;
+    }
+    Ok(summary)
 }
 
 pub(crate) fn run_local_host_action(

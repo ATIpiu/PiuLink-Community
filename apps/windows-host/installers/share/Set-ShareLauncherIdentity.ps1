@@ -10,7 +10,7 @@ try {
     try { [xml]$packageXml = $reader.ReadToEnd() } finally { $reader.Dispose() }
 } finally { $archive.Dispose() }
 
-[xml]$manifest = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\src\PiuLink.ShareTarget\app.manifest'))
+[xml]$manifest = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ShareTarget.app.manifest'))
 $identity = $manifest.assembly.msix
 $values = @{
     publisher = $packageXml.Package.Identity.Publisher

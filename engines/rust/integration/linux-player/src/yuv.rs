@@ -34,16 +34,16 @@ fn clamp_u8(v: i32) -> u8 {
     }
 }
 
-/// BT.709 / BT.601 limited-range YUV to BGRX (X11 ZPixmap little-endian 32-bit: B, G, R, 0xFF).
+/// BT.709 limited-range YUV to BGRX (X11 ZPixmap little-endian 32-bit: B, G, R, 0xFF).
 #[inline(always)]
 fn yuv_limited_to_bgrx(y: u8, u: u8, v: u8) -> [u8; 4] {
     let c = i32::from(y) - 16;
     let d = i32::from(u) - 128;
     let e = i32::from(v) - 128;
     let c298 = 298 * c + 128;
-    let r = clamp_u8((c298 + 409 * e) >> 8);
-    let g = clamp_u8((c298 - 100 * d - 208 * e) >> 8);
-    let b = clamp_u8((c298 + 516 * d) >> 8);
+    let r = clamp_u8((c298 + 459 * e) >> 8);
+    let g = clamp_u8((c298 - 55 * d - 136 * e) >> 8);
+    let b = clamp_u8((c298 + 541 * d) >> 8);
     [b, g, r, 0xFF]
 }
 
@@ -194,15 +194,25 @@ pub fn scale_bgrx_nearest(
         out.copy_from_slice(src);
         return;
     }
+    out.fill(0);
     out.resize(dst_w * dst_h * 4, 0);
-    for dy in 0..dst_h {
-        let sy = dy * src_h / dst_h;
+    let (fit_w, fit_h) = if src_w * dst_h >= dst_w * src_h {
+        let fh = (dst_w * src_h / src_w).max(1);
+        (dst_w, fh.min(dst_h))
+    } else {
+        let fw = (dst_h * src_w / src_h).max(1);
+        (fw.min(dst_w), dst_h)
+    };
+    let off_x = (dst_w - fit_w) / 2;
+    let off_y = (dst_h - fit_h) / 2;
+    for dy in 0..fit_h {
+        let sy = dy * src_h / fit_h;
         let src_row = &src[sy * src_w * 4..(sy + 1) * src_w * 4];
-        let dst_row = &mut out[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-        for dx in 0..dst_w {
-            let sx = dx * src_w / dst_w;
+        let dst_row = &mut out[(off_y + dy) * dst_w * 4..(off_y + dy + 1) * dst_w * 4];
+        for dx in 0..fit_w {
+            let sx = dx * src_w / fit_w;
             let soff = sx * 4;
-            let doff = dx * 4;
+            let doff = (off_x + dx) * 4;
             dst_row[doff..doff + 4].copy_from_slice(&src_row[soff..soff + 4]);
         }
     }
@@ -284,12 +294,14 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
         'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
         'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
         'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
         'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
         'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
         'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
@@ -298,13 +310,458 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
         'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
         ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04],
         '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
         _ => [0x00; 7],
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FloatingBarAction {
+    ToggleFullscreen,
+    ToggleHud,
+    Disconnect,
+    DismissGuide,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OverlayRect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl OverlayRect {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        if px < 0 || py < 0 {
+            return false;
+        }
+        let x = px as usize;
+        let y = py as usize;
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FloatingBarLayout {
+    pub bar: OverlayRect,
+    pub fullscreen_btn: OverlayRect,
+    pub hud_btn: OverlayRect,
+    pub disconnect_btn: OverlayRect,
+    pub guide: Option<OverlayRect>,
+    pub dismiss_btn: Option<OverlayRect>,
+}
+
+pub fn compute_floating_bar_layout(
+    width: usize,
+    height: usize,
+    fullscreen: bool,
+    show_guide: bool,
+) -> Option<FloatingBarLayout> {
+    if width < 320 || height < 120 {
+        return None;
+    }
+    let bar_w = 340usize.min(width.saturating_sub(16));
+    let bar_h = 34usize;
+    let bar_x = (width - bar_w) / 2;
+    let bar_y = 8usize;
+    let bar = OverlayRect {
+        x: bar_x,
+        y: bar_y,
+        w: bar_w,
+        h: bar_h,
+    };
+
+    let pad = 6usize;
+    let gap = 6usize;
+    let btn_h = bar_h.saturating_sub(pad * 2);
+    let inner_w = bar_w.saturating_sub(pad * 2 + gap * 2);
+    let fs_w = (inner_w * 46) / 100;
+    let hud_w = (inner_w * 20) / 100;
+    let disc_w = inner_w.saturating_sub(fs_w + hud_w);
+
+    let fullscreen_btn = OverlayRect {
+        x: bar_x + pad,
+        y: bar_y + pad,
+        w: fs_w,
+        h: btn_h,
+    };
+    let hud_btn = OverlayRect {
+        x: fullscreen_btn.x + fullscreen_btn.w + gap,
+        y: bar_y + pad,
+        w: hud_w,
+        h: btn_h,
+    };
+    let disconnect_btn = OverlayRect {
+        x: hud_btn.x + hud_btn.w + gap,
+        y: bar_y + pad,
+        w: disc_w,
+        h: btn_h,
+    };
+
+    let (guide, dismiss_btn) = if show_guide {
+        let preferred_w = if fullscreen { 486usize } else { 384usize };
+        let guide_w = preferred_w.min(width.saturating_sub(16));
+        let guide_h = 28usize;
+        let guide_x = (width - guide_w) / 2;
+        let guide_y = bar_y + bar_h + 6;
+        if guide_y + guide_h + 8 <= height {
+            let g = OverlayRect {
+                x: guide_x,
+                y: guide_y,
+                w: guide_w,
+                h: guide_h,
+            };
+            let ok_w = 38usize;
+            let ok_h = 20usize;
+            let d = OverlayRect {
+                x: g.x + g.w - ok_w - 6,
+                y: g.y + (g.h - ok_h) / 2,
+                w: ok_w,
+                h: ok_h,
+            };
+            (Some(g), Some(d))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    Some(FloatingBarLayout {
+        bar,
+        fullscreen_btn,
+        hud_btn,
+        disconnect_btn,
+        guide,
+        dismiss_btn,
+    })
+}
+
+pub fn is_in_floating_bar_hot_zone(
+    width: usize,
+    height: usize,
+    px: i32,
+    py: i32,
+    currently_shown: bool,
+    fullscreen: bool,
+    show_guide: bool,
+) -> bool {
+    let Some(layout) = compute_floating_bar_layout(width, height, fullscreen, show_guide) else {
+        return false;
+    };
+    if px < 0 || py < 0 {
+        return false;
+    }
+    let x = px as usize;
+    let y = py as usize;
+    if currently_shown {
+        let bar_hit = x >= layout.bar.x.saturating_sub(12)
+            && x <= layout.bar.x + layout.bar.w + 12
+            && y <= layout.bar.y + layout.bar.h + 12;
+        let guide_hit = layout.guide.is_some_and(|g| {
+            x >= g.x.saturating_sub(8) && x <= g.x + g.w + 8 && y >= g.y.saturating_sub(8) && y <= g.y + g.h + 8
+        });
+        bar_hit || guide_hit
+    } else {
+        x >= layout.bar.x && x <= layout.bar.x + layout.bar.w && y <= 14
+    }
+}
+
+pub fn hit_test_floating_bar(
+    width: usize,
+    height: usize,
+    px: i32,
+    py: i32,
+    fullscreen: bool,
+    show_bar: bool,
+    show_guide: bool,
+) -> Option<FloatingBarAction> {
+    if !show_bar && !show_guide {
+        return None;
+    }
+    let layout = compute_floating_bar_layout(width, height, fullscreen, show_guide)?;
+    if show_bar {
+        if layout.fullscreen_btn.contains(px, py) {
+            return Some(FloatingBarAction::ToggleFullscreen);
+        }
+        if layout.hud_btn.contains(px, py) {
+            return Some(FloatingBarAction::ToggleHud);
+        }
+        if layout.disconnect_btn.contains(px, py) {
+            return Some(FloatingBarAction::Disconnect);
+        }
+    }
+    if show_guide {
+        if let Some(dismiss) = layout.dismiss_btn {
+            if dismiss.contains(px, py) {
+                return Some(FloatingBarAction::DismissGuide);
+            }
+        }
+    }
+    None
+}
+
+fn blend_rect_bgrx(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    rect: OverlayRect,
+    bgr: [u8; 3],
+    alpha_num: u16,
+    border_bgr: Option<[u8; 3]>,
+) {
+    let x0 = rect.x.min(width);
+    let y0 = rect.y.min(height);
+    let x1 = (rect.x + rect.w).min(width);
+    let y1 = (rect.y + rect.h).min(height);
+    let inv = 256u16.saturating_sub(alpha_num);
+    for y in y0..y1 {
+        let on_y_edge = y == y0 || y + 1 == y1;
+        for x in x0..x1 {
+            let idx = (y * width + x) * 4;
+            if idx + 3 >= buf.len() {
+                continue;
+            }
+            if let Some(edge) = border_bgr {
+                if on_y_edge || x == x0 || x + 1 == x1 {
+                    buf[idx] = edge[0];
+                    buf[idx + 1] = edge[1];
+                    buf[idx + 2] = edge[2];
+                    buf[idx + 3] = 0xFF;
+                    continue;
+                }
+            }
+            buf[idx] = ((u16::from(buf[idx]) * inv + u16::from(bgr[0]) * alpha_num) >> 8) as u8;
+            buf[idx + 1] =
+                ((u16::from(buf[idx + 1]) * inv + u16::from(bgr[1]) * alpha_num) >> 8) as u8;
+            buf[idx + 2] =
+                ((u16::from(buf[idx + 2]) * inv + u16::from(bgr[2]) * alpha_num) >> 8) as u8;
+            buf[idx + 3] = 0xFF;
+        }
+    }
+}
+
+fn draw_ascii_text_centered(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    rect: OverlayRect,
+    text: &str,
+    scale: usize,
+    bgr: [u8; 3],
+) {
+    let char_w = 6 * scale;
+    let char_h = 7 * scale;
+    let max_chars = rect.w.saturating_sub(6) / char_w.max(1);
+    let count = text.chars().count().min(max_chars);
+    if count == 0 || rect.h < char_h {
+        return;
+    }
+    let total_w = count * char_w - scale;
+    let start_x = rect.x + (rect.w.saturating_sub(total_w)) / 2;
+    let start_y = rect.y + (rect.h.saturating_sub(char_h)) / 2;
+    for (i, ch) in text.chars().take(count).enumerate() {
+        let cx = start_x + i * char_w;
+        let glyph = glyph_5x7(ch.to_ascii_uppercase());
+        for (row_idx, &bits) in glyph.iter().enumerate() {
+            for col_idx in 0..5 {
+                if (bits & (1 << (4 - col_idx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = cx + col_idx * scale + sx;
+                            let py = start_y + row_idx * scale + sy;
+                            if px < width && py < height {
+                                let idx = (py * width + px) * 4;
+                                if idx + 3 < buf.len() {
+                                    buf[idx] = bgr[0];
+                                    buf[idx + 1] = bgr[1];
+                                    buf[idx + 2] = bgr[2];
+                                    buf[idx + 3] = 0xFF;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the top-center floating control bar, optional onboarding/exit guide pill,
+/// or subtle top-center grabber handle when collapsed in fullscreen.
+pub fn draw_floating_bar_overlay(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    fullscreen: bool,
+    show_bar: bool,
+    show_guide: bool,
+    hovered: Option<FloatingBarAction>,
+) {
+    if width < 320 || height < 120 {
+        return;
+    }
+    if !show_bar && !show_guide {
+        if fullscreen {
+            let handle = OverlayRect {
+                x: (width.saturating_sub(56)) / 2,
+                y: 4,
+                w: 56,
+                h: 5,
+            };
+            blend_rect_bgrx(buf, width, height, handle, [0xE2, 0xEC, 0xF4], 150, None);
+        }
+        return;
+    }
+    let Some(layout) = compute_floating_bar_layout(width, height, fullscreen, show_guide) else {
+        return;
+    };
+    if show_bar {
+        // Mist-Teal glass bar background (#16222B -> BGR [0x2B, 0x22, 0x16])
+        blend_rect_bgrx(
+            buf,
+            width,
+            height,
+            layout.bar,
+            [0x2B, 0x22, 0x16],
+            232,
+            Some([0x49, 0x41, 0x37]),
+        );
+
+        let fs_hovered = hovered == Some(FloatingBarAction::ToggleFullscreen);
+        let (fs_bg, fs_fg, fs_label) = if fullscreen {
+            let bg = if fs_hovered {
+                [0xE2, 0xD8, 0xA8]
+            } else {
+                [0xD0, 0xC5, 0x8E] // Glacier accent #8EC5D0
+            };
+            (bg, [0x22, 0x1C, 0x0F], "EXIT FULLSCREEN")
+        } else {
+            let bg = if fs_hovered {
+                [0x56, 0x4A, 0x3C]
+            } else {
+                [0x3E, 0x33, 0x27]
+            };
+            (bg, [0xF9, 0xF5, 0xF1], "FULLSCREEN")
+        };
+        blend_rect_bgrx(buf, width, height, layout.fullscreen_btn, fs_bg, 244, None);
+        draw_ascii_text_centered(buf, width, height, layout.fullscreen_btn, fs_label, 1, fs_fg);
+
+        let hud_bg = if hovered == Some(FloatingBarAction::ToggleHud) {
+            [0x56, 0x4A, 0x3C]
+        } else {
+            [0x3E, 0x33, 0x27]
+        };
+        blend_rect_bgrx(buf, width, height, layout.hud_btn, hud_bg, 240, None);
+        draw_ascii_text_centered(
+            buf,
+            width,
+            height,
+            layout.hud_btn,
+            "HUD",
+            1,
+            [0xF9, 0xF5, 0xF1],
+        );
+
+        let disc_hovered = hovered == Some(FloatingBarAction::Disconnect);
+        let (disc_bg, disc_fg) = if disc_hovered {
+            ([0x61, 0x69, 0xFF], [0x14, 0x15, 0x17])
+        } else {
+            ([0x36, 0x2E, 0x39], [0x71, 0x71, 0xF8])
+        };
+        blend_rect_bgrx(
+            buf,
+            width,
+            height,
+            layout.disconnect_btn,
+            disc_bg,
+            242,
+            Some([0x41, 0x3A, 0x5A]),
+        );
+        draw_ascii_text_centered(
+            buf,
+            width,
+            height,
+            layout.disconnect_btn,
+            "DISCONNECT",
+            1,
+            disc_fg,
+        );
+    }
+
+    if show_guide {
+        if let (Some(guide), Some(dismiss)) = (layout.guide, layout.dismiss_btn) {
+            blend_rect_bgrx(
+                buf,
+                width,
+                height,
+                guide,
+                [0x1B, 0x15, 0x0E],
+                234,
+                Some([0x49, 0x41, 0x37]),
+            );
+            let text_rect = OverlayRect {
+                x: guide.x + 8,
+                y: guide.y,
+                w: dismiss.x.saturating_sub(guide.x + 12),
+                h: guide.h,
+            };
+            let hint = if fullscreen {
+                "TOP-CENTER: BAR | F11: EXIT FULLSCREEN | CTRL+ALT+SHIFT+Q: QUIT"
+            } else {
+                "FULLSCREEN: TOP-CENTER BAR OR F11 TO EXIT"
+            };
+            draw_ascii_text_centered(buf, width, height, text_rect, hint, 1, [0xE8, 0xF2, 0xF8]);
+
+            let ok_bg = if hovered == Some(FloatingBarAction::DismissGuide) {
+                [0xD0, 0xC5, 0x8E]
+            } else {
+                [0x46, 0x3A, 0x2E]
+            };
+            let ok_fg = if hovered == Some(FloatingBarAction::DismissGuide) {
+                [0x22, 0x1C, 0x0F]
+            } else {
+                [0xF9, 0xF5, 0xF1]
+            };
+            blend_rect_bgrx(buf, width, height, dismiss, ok_bg, 245, None);
+            draw_ascii_text_centered(buf, width, height, dismiss, "OK", 1, ok_fg);
+        }
+    }
+}
+
+/// Draws a bottom-center Mist-Teal floating toast pill (e.g. HUD / mouse-lock / view-only feedback).
+pub fn draw_toast_pill(buf: &mut [u8], width: usize, height: usize, text: &str) {
+    if width < 240 || height < 120 || text.is_empty() {
+        return;
+    }
+    let text_w = text.chars().count() * 6 + 24;
+    let pill_w = text_w.min(width.saturating_sub(24)).max(120);
+    let pill_h = 28usize;
+    let pill = OverlayRect {
+        x: (width - pill_w) / 2,
+        y: height.saturating_sub(pill_h + 22),
+        w: pill_w,
+        h: pill_h,
+    };
+    blend_rect_bgrx(
+        buf,
+        width,
+        height,
+        pill,
+        [0x2B, 0x22, 0x16],
+        236,
+        Some([0xD0, 0xC5, 0x8E]),
+    );
+    draw_ascii_text_centered(buf, width, height, pill, text, 1, [0xF9, 0xF5, 0xF1]);
 }
 
 #[cfg(test)]
@@ -334,13 +791,57 @@ mod tests {
         let mut scaled = Vec::new();
         scale_bgrx_nearest(&out, 4, 4, 8, 6, &mut scaled);
         assert_eq!(scaled.len(), 8 * 6 * 4);
-        assert_eq!(&scaled[0..4], &[255, 255, 255, 255]);
+        // 4x4 (1:1) inside 8x6 (4:3) produces 1px pillarbox bars on left/right.
+        assert_eq!(&scaled[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&scaled[4..8], &[255, 255, 255, 255]);
     }
 
     #[test]
     fn draws_stats_banner_without_panic() {
         let mut buf = vec![0u8; 320 * 180 * 4];
         draw_stats_banner(&mut buf, 320, 180, "FPS:60 RTT:4MS H264");
+        assert!(buf.iter().any(|&b| b > 0));
+    }
+
+    #[test]
+    fn floating_bar_layout_hit_tests_and_draws_cleanly() {
+        let layout = compute_floating_bar_layout(1280, 720, true, true).unwrap();
+        let center = |r: OverlayRect| ((r.x + r.w / 2) as i32, (r.y + r.h / 2) as i32);
+        let (fx, fy) = center(layout.fullscreen_btn);
+        assert_eq!(
+            hit_test_floating_bar(1280, 720, fx, fy, true, true, true),
+            Some(FloatingBarAction::ToggleFullscreen)
+        );
+        let (hx, hy) = center(layout.hud_btn);
+        assert_eq!(
+            hit_test_floating_bar(1280, 720, hx, hy, true, true, true),
+            Some(FloatingBarAction::ToggleHud)
+        );
+        let (dx, dy) = center(layout.disconnect_btn);
+        assert_eq!(
+            hit_test_floating_bar(1280, 720, dx, dy, true, true, true),
+            Some(FloatingBarAction::Disconnect)
+        );
+        let (ox, oy) = center(layout.dismiss_btn.unwrap());
+        assert_eq!(
+            hit_test_floating_bar(1280, 720, ox, oy, true, true, true),
+            Some(FloatingBarAction::DismissGuide)
+        );
+        assert_eq!(
+            hit_test_floating_bar(1280, 720, ox, oy, true, true, false),
+            None
+        );
+
+        let mut buf = vec![0u8; 1280 * 720 * 4];
+        draw_floating_bar_overlay(
+            &mut buf,
+            1280,
+            720,
+            true,
+            true,
+            true,
+            Some(FloatingBarAction::ToggleFullscreen),
+        );
         assert!(buf.iter().any(|&b| b > 0));
     }
 }

@@ -1,6 +1,16 @@
 use crate::{audio_sender, media_crypto, recovery};
 use opus_decoder::OpusDecoder;
-use std::{array, io, ptr};
+use std::{
+    array,
+    collections::VecDeque,
+    io, ptr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 use windows::{
     core::GUID,
     Win32::{
@@ -15,11 +25,37 @@ use windows::{
 use zeroize::Zeroizing;
 
 const RATE: u32 = 48000;
+const FRAMES_PER_MS: usize = (RATE / 1000) as usize;
 const MAX_PACKET: usize = 2048;
 const SOURCE: usize = 4;
 const REPAIRS: usize = 2;
+const WINDOW_BLOCKS: usize = 4;
+const HOLDOFF_BLOCKS: usize = 2;
+const HOLDOFF_DURATION: Duration = Duration::from_millis(30);
+const MAX_GAP_PLC_FRAMES: usize = 4;
+
+const TARGET_PREFILL_MS: usize = 24;
+const RING_CAPACITY_MS: usize = 120;
+const TARGET_PREFILL_FRAMES: usize = TARGET_PREFILL_MS * FRAMES_PER_MS;
+const RING_CAPACITY_FRAMES: usize = RING_CAPACITY_MS * FRAMES_PER_MS;
+const DRIFT_DEADBAND_FRAMES: f64 = 2.5 * FRAMES_PER_MS as f64;
+const DRIFT_HIGH_FULL_SCALE_FRAMES: f64 = 40.0 * FRAMES_PER_MS as f64;
+const DRIFT_LOW_FULL_SCALE_FRAMES: f64 = 16.0 * FRAMES_PER_MS as f64;
+const MAX_DRIFT_RATIO: f64 = 0.008;
+const RATE_SMOOTH_ALPHA: f64 = 0.08;
+
+const WASAPI_BUFFER_100NS: i64 = 800_000; // 80 ms shared buffer
+const WASAPI_TARGET_PADDING_FRAMES: u32 = (15 * FRAMES_PER_MS) as u32;
+const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(4);
+const WASAPI_WRITE_FAILURE_BACKOFFS: [Duration; 5] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-const DEFAULT_DEVICE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const DEFAULT_DEVICE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// RFC 6716 Appendix B compliant multistream Opus decoder built atop elementary
 /// `OpusDecoder` instances. (`opus-decoder 0.1.1`'s `OpusMultistreamDecoder`
@@ -76,14 +112,24 @@ impl Rfc6716MultistreamDecoder {
         })
     }
 
+    #[cfg(test)]
     fn decode_float(&mut self, packet: &[u8], pcm_out: &mut [f32]) -> Result<usize, ()> {
+        self.decode_float_with_fec(packet, pcm_out, false)
+    }
+
+    fn decode_float_with_fec(
+        &mut self,
+        packet: &[u8],
+        pcm_out: &mut [f32],
+        fec: bool,
+    ) -> Result<usize, ()> {
         let streams = self.decoders.len();
         let fast_passthrough = streams == 1
             && ((self.channels == 2 && self.coupled == 1 && self.mapping == [0, 1])
                 || (self.channels == 1 && self.coupled == 0 && self.mapping == [0]));
         if fast_passthrough {
             return self.decoders[0]
-                .decode_float(packet, pcm_out, false)
+                .decode_float(packet, pcm_out, fec)
                 .map_err(|_| ());
         }
 
@@ -124,7 +170,7 @@ impl Rfc6716MultistreamDecoder {
                 &packet[start..start + len]
             };
             let decoded = self.decoders[stream_idx]
-                .decode_float(sub_packet, &mut self.scratch, false)
+                .decode_float(sub_packet, &mut self.scratch, fec)
                 .map_err(|_| ())?;
             if let Some(expected) = frame_size {
                 if decoded != expected {
@@ -278,16 +324,489 @@ fn parse_self_delimiting_subpacket(data: &[u8], out: &mut Vec<u8>) -> Option<usi
     }
 }
 
-pub(crate) struct Audio {
-    pending: Option<Block>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PullResult {
+    Audio,
+    Silent,
+}
+
+/// Decoupled PCM jitter ring buffer with prefill gating and gentle adaptive
+/// linear resampling to absorb virtual-driver vs. hardware DAC clock drift.
+struct JitterRingBuffer {
+    channels: usize,
+    capacity_frames: usize,
+    target_prefill_frames: usize,
+    buf: Vec<f32>,
+    read_pos: usize,
+    len_frames: usize,
+    primed: bool,
+    frac: f64,
+    rate: f64,
+}
+
+impl JitterRingBuffer {
+    fn new(channels: usize, capacity_frames: usize, target_prefill_frames: usize) -> Self {
+        let capacity_frames = capacity_frames.max(1);
+        let target_prefill_frames = target_prefill_frames.min(capacity_frames);
+        Self {
+            channels: channels.max(1),
+            capacity_frames,
+            target_prefill_frames,
+            buf: vec![0.0; capacity_frames * channels.max(1)],
+            read_pos: 0,
+            len_frames: 0,
+            primed: false,
+            frac: 0.0,
+            rate: 1.0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.read_pos = 0;
+        self.len_frames = 0;
+        self.primed = false;
+        self.frac = 0.0;
+        self.rate = 1.0;
+    }
+
+    #[cfg(test)]
+    fn available_frames(&self) -> usize {
+        self.len_frames
+    }
+
+    #[cfg(test)]
+    fn is_primed(&self) -> bool {
+        self.primed
+    }
+
+    #[cfg(test)]
+    fn current_rate(&self) -> f64 {
+        self.rate
+    }
+
+    fn push_interleaved(&mut self, pcm: &[f32]) {
+        let ch = self.channels;
+        let frames = pcm.len() / ch;
+        if frames == 0 {
+            return;
+        }
+        if frames >= self.capacity_frames {
+            let skip = (frames - self.capacity_frames) * ch;
+            self.buf.copy_from_slice(&pcm[skip..skip + self.capacity_frames * ch]);
+            self.read_pos = 0;
+            self.len_frames = self.capacity_frames;
+            self.frac = 0.0;
+        } else {
+            if self.len_frames + frames > self.capacity_frames {
+                let overflow = self.len_frames + frames - self.capacity_frames;
+                self.read_pos = (self.read_pos + overflow) % self.capacity_frames;
+                self.len_frames -= overflow;
+            }
+            let write_pos = (self.read_pos + self.len_frames) % self.capacity_frames;
+            let first = frames.min(self.capacity_frames - write_pos);
+            self.buf[write_pos * ch..(write_pos + first) * ch]
+                .copy_from_slice(&pcm[..first * ch]);
+            if first < frames {
+                let rem = frames - first;
+                self.buf[..rem * ch].copy_from_slice(&pcm[first * ch..frames * ch]);
+            }
+            self.len_frames += frames;
+        }
+        if !self.primed && self.len_frames >= self.target_prefill_frames {
+            self.primed = true;
+        }
+    }
+
+    fn update_rate(&mut self) {
+        let error = self.len_frames as f64 - self.target_prefill_frames as f64;
+        let target_rate = if error.abs() <= DRIFT_DEADBAND_FRAMES {
+            1.0
+        } else {
+            let adjusted = error - error.signum() * DRIFT_DEADBAND_FRAMES;
+            let full_scale = if error > 0.0 {
+                DRIFT_HIGH_FULL_SCALE_FRAMES
+            } else {
+                DRIFT_LOW_FULL_SCALE_FRAMES
+            };
+            let nudge = (adjusted / full_scale).clamp(-1.0, 1.0) * MAX_DRIFT_RATIO;
+            1.0 + nudge
+        };
+        self.rate += (target_rate - self.rate) * RATE_SMOOTH_ALPHA;
+    }
+
+    fn pull_resampled(&mut self, out: &mut [f32]) -> PullResult {
+        let ch = self.channels;
+        let out_frames = out.len() / ch;
+        if out_frames == 0 {
+            return PullResult::Silent;
+        }
+        if !self.primed {
+            out[..out_frames * ch].fill(0.0);
+            return PullResult::Silent;
+        }
+        self.update_rate();
+
+        let fast_passthrough = (self.rate - 1.0).abs() < 1e-7 && self.frac < 1e-7;
+        for i in 0..out_frames {
+            if self.len_frames == 0 {
+                out[i * ch..out_frames * ch].fill(0.0);
+                self.primed = false;
+                self.frac = 0.0;
+                self.rate = 1.0;
+                return if i == 0 { PullResult::Silent } else { PullResult::Audio };
+            }
+            if fast_passthrough {
+                let src = self.read_pos * ch;
+                out[i * ch..(i + 1) * ch].copy_from_slice(&self.buf[src..src + ch]);
+                self.read_pos = (self.read_pos + 1) % self.capacity_frames;
+                self.len_frames -= 1;
+                continue;
+            }
+            let idx0 = self.read_pos * ch;
+            let idx1 = if self.len_frames > 1 {
+                ((self.read_pos + 1) % self.capacity_frames) * ch
+            } else {
+                idx0
+            };
+            let t = self.frac as f32;
+            let inv_t = 1.0 - t;
+            let dst = i * ch;
+            for c in 0..ch {
+                out[dst + c] = self.buf[idx0 + c] * inv_t + self.buf[idx1 + c] * t;
+            }
+            self.frac += self.rate;
+            let advance = self.frac.floor() as usize;
+            if advance > 0 {
+                self.frac -= advance as f64;
+                let consume = advance.min(self.len_frames);
+                self.read_pos = (self.read_pos + consume) % self.capacity_frames;
+                self.len_frames -= consume;
+            }
+        }
+        PullResult::Audio
+    }
+}
+
+struct AudioDecoder {
+    blocks: VecDeque<Block>,
+    next_emit_base: Option<u16>,
     codec: Rfc6716MultistreamDecoder,
-    output: Option<Output>,
-    next_output_attempt: std::time::Instant,
-    next_device_check: std::time::Instant,
     key: Option<(Zeroizing<[u8; 16]>, u32)>,
     samples: Vec<f32>,
     channels: usize,
     started: bool,
+}
+
+impl AudioDecoder {
+    fn open(channels: u8, description: &str, key: Option<(&[u8; 16], u32)>) -> io::Result<Self> {
+        let (streams, coupled, mapping) = audio_format(channels, description)?;
+        let channels = usize::from(channels);
+        let codec =
+            Rfc6716MultistreamDecoder::new(RATE, channels, streams, coupled, &mapping)?;
+        Ok(Self {
+            blocks: VecDeque::with_capacity(WINDOW_BLOCKS),
+            next_emit_base: None,
+            codec,
+            key: key.map(|(k, id)| (Zeroizing::new(*k), id)),
+            samples: vec![0.0; 5760 * channels],
+            channels,
+            started: false,
+        })
+    }
+
+    fn push_at(&mut self, packet: &[u8], now: Instant, mut on_pcm: impl FnMut(&[f32])) {
+        let Some(shard) = Shard::parse(packet) else {
+            return;
+        };
+        let anchor = match self.next_emit_base {
+            Some(base) => base,
+            None => {
+                self.next_emit_base = Some(shard.base);
+                shard.base
+            }
+        };
+        let dist = shard.base.wrapping_sub(anchor);
+        if dist >= (1 << 15) {
+            return;
+        }
+        let block_offset = usize::from(dist / SOURCE as u16);
+        if block_offset >= WINDOW_BLOCKS {
+            let mut gap_plc_budget = MAX_GAP_PLC_FRAMES;
+            while let Some(mut head) = self.blocks.pop_front() {
+                let expected = self.next_emit_base.unwrap_or(head.base);
+                let pre_gap = usize::from(head.base.wrapping_sub(expected));
+                if pre_gap > 0 && gap_plc_budget > 0 {
+                    let count = pre_gap.min(gap_plc_budget);
+                    self.emit_plc_frames(count, &mut on_pcm);
+                    gap_plc_budget = gap_plc_budget.saturating_sub(count);
+                }
+                head.recover();
+                let next_base = head.base.wrapping_add(SOURCE as u16);
+                let next_first = self
+                    .blocks
+                    .front_mut()
+                    .filter(|b| b.base == next_base)
+                    .and_then(|b| {
+                        b.recover();
+                        b.slots[0].clone()
+                    });
+                self.emit_block(&mut head, true, next_first.as_deref(), &mut on_pcm);
+                self.next_emit_base = Some(next_base);
+            }
+            let expected = self.next_emit_base.unwrap_or(shard.base);
+            let remaining_gap = usize::from(shard.base.wrapping_sub(expected));
+            if remaining_gap > 0 && gap_plc_budget > 0 {
+                self.emit_plc_frames(remaining_gap.min(gap_plc_budget), &mut on_pcm);
+            }
+            self.next_emit_base = Some(shard.base);
+        }
+
+        let anchor = self.next_emit_base.unwrap();
+        let insert_idx = self
+            .blocks
+            .iter()
+            .position(|b| b.base.wrapping_sub(anchor) >= shard.base.wrapping_sub(anchor));
+        let block = match insert_idx {
+            Some(idx) if self.blocks[idx].base == shard.base => &mut self.blocks[idx],
+            Some(idx) => {
+                self.blocks.insert(idx, Block::new(shard.base, now));
+                &mut self.blocks[idx]
+            }
+            None => {
+                self.blocks.push_back(Block::new(shard.base, now));
+                self.blocks.back_mut().unwrap()
+            }
+        };
+        if block.slots[shard.index].is_none() {
+            block.slots[shard.index] = Some(shard.bytes.to_owned());
+        }
+        block.recover();
+
+        self.drain_window(now, &mut on_pcm);
+    }
+
+    fn drain_window(&mut self, now: Instant, on_pcm: &mut impl FnMut(&[f32])) {
+        loop {
+            let Some(anchor) = self.next_emit_base else {
+                break;
+            };
+            let Some(newest_base) = self.blocks.back().map(|b| b.base) else {
+                break;
+            };
+            let head_base = self.blocks[0].base;
+            let blocks_ahead = usize::from(newest_base.wrapping_sub(anchor) / SOURCE as u16);
+            let head_age = now.saturating_duration_since(self.blocks[0].first_seen);
+            let holdoff_expired = blocks_ahead >= HOLDOFF_BLOCKS || head_age >= HOLDOFF_DURATION;
+
+            if head_base != anchor {
+                if !holdoff_expired {
+                    break;
+                }
+                let gap_frames = usize::from(head_base.wrapping_sub(anchor));
+                self.emit_plc_frames(gap_frames.min(MAX_GAP_PLC_FRAMES), on_pcm);
+                self.next_emit_base = Some(head_base);
+                continue;
+            }
+
+            let mut head = self.blocks.pop_front().unwrap();
+            head.recover();
+            self.emit_block(&mut head, false, None, on_pcm);
+
+            if head.next >= SOURCE {
+                self.next_emit_base = Some(anchor.wrapping_add(SOURCE as u16));
+                continue;
+            }
+
+            if holdoff_expired {
+                let next_base = anchor.wrapping_add(SOURCE as u16);
+                let next_first = self
+                    .blocks
+                    .front_mut()
+                    .filter(|b| b.base == next_base)
+                    .and_then(|b| {
+                        b.recover();
+                        b.slots[0].clone()
+                    });
+                self.emit_block(&mut head, true, next_first.as_deref(), on_pcm);
+                self.next_emit_base = Some(next_base);
+                continue;
+            }
+
+            self.blocks.push_front(head);
+            break;
+        }
+    }
+
+    fn decrypt_shard<'a>(
+        &self,
+        packet: Option<&'a [u8]>,
+        seq: u16,
+        clear_buffer: &'a mut [u8; MAX_PACKET],
+    ) -> &'a [u8] {
+        match (packet, &self.key) {
+            (Some(encrypted), Some((key, id))) => {
+                let mut iv = [0u8; 16];
+                audio_sender::pl_audio_iv(&mut iv, *id, seq);
+                let mut try_len = encrypted.len();
+                let mut decrypted = unsafe {
+                    media_crypto::pl_opus_crypt(
+                        key.as_ptr(),
+                        key.len(),
+                        iv.as_ptr(),
+                        false,
+                        encrypted.as_ptr(),
+                        try_len,
+                        clear_buffer.as_mut_ptr(),
+                        clear_buffer.len(),
+                    )
+                };
+                // RS(6,4) FEC recovery pads shorter shards with 0x00 to the block's max_len;
+                // strip trailing 16-byte all-zero padding blocks and retry AES-CBC PKCS7.
+                while decrypted <= 0
+                    && try_len > 16
+                    && try_len % 16 == 0
+                    && encrypted[try_len - 16..try_len].iter().all(|&b| b == 0)
+                {
+                    try_len -= 16;
+                    decrypted = unsafe {
+                        media_crypto::pl_opus_crypt(
+                            key.as_ptr(),
+                            key.len(),
+                            iv.as_ptr(),
+                            false,
+                            encrypted.as_ptr(),
+                            try_len,
+                            clear_buffer.as_mut_ptr(),
+                            clear_buffer.len(),
+                        )
+                    };
+                }
+                if decrypted > 0 {
+                    &clear_buffer[..decrypted as usize]
+                } else {
+                    &[]
+                }
+            }
+            (Some(clear), None) => clear,
+            _ => &[],
+        }
+    }
+
+    fn emit_plc_frames(&mut self, count: usize, on_pcm: &mut impl FnMut(&[f32])) {
+        if !self.started {
+            return;
+        }
+        for _ in 0..count {
+            if let Ok(frames) = self.codec.decode_float_with_fec(&[], &mut self.samples, false) {
+                if frames > 0 {
+                    on_pcm(&self.samples[..frames * self.channels]);
+                }
+            }
+        }
+    }
+
+    fn emit_block(
+        &mut self,
+        block: &mut Block,
+        allow_plc: bool,
+        next_block_first: Option<&[u8]>,
+        on_pcm: &mut impl FnMut(&[f32]),
+    ) {
+        while block.next < SOURCE {
+            let index = block.next;
+            let packet = block.slots[index].as_deref();
+            if packet.is_none() && !allow_plc {
+                break;
+            }
+            block.next += 1;
+            let seq = block.base.wrapping_add(index as u16);
+            let mut clear_buffer = [0u8; MAX_PACKET];
+            let clear = self.decrypt_shard(packet, seq, &mut clear_buffer);
+            if clear.is_empty() && !self.started {
+                continue;
+            }
+
+            let decoded = if clear.is_empty() {
+                let next_packet = if index + 1 < SOURCE {
+                    block.slots[index + 1].as_deref()
+                } else {
+                    next_block_first
+                };
+                let mut next_clear_buf = [0u8; MAX_PACKET];
+                let next_clear =
+                    self.decrypt_shard(next_packet, seq.wrapping_add(1), &mut next_clear_buf);
+                if !next_clear.is_empty() {
+                    self.codec
+                        .decode_float_with_fec(next_clear, &mut self.samples, true)
+                        .or_else(|_| {
+                            self.codec
+                                .decode_float_with_fec(&[], &mut self.samples, false)
+                        })
+                } else {
+                    self.codec
+                        .decode_float_with_fec(&[], &mut self.samples, false)
+                }
+            } else {
+                self.codec
+                    .decode_float_with_fec(clear, &mut self.samples, false)
+            };
+
+            let Ok(frames) = decoded else {
+                continue;
+            };
+            self.started |= !clear.is_empty();
+            if frames > 0 {
+                on_pcm(&self.samples[..frames * self.channels]);
+            }
+        }
+    }
+}
+
+struct StopSignal {
+    stopped: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        if let Ok(mut guard) = self.stopped.lock() {
+            *guard = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.lock().map_or(true, |g| *g)
+    }
+
+    fn wait_timeout(&self, dur: Duration) -> bool {
+        let Ok(guard) = self.stopped.lock() else {
+            return true;
+        };
+        if *guard {
+            return true;
+        }
+        let Ok((guard, _)) = self.cv.wait_timeout(guard, dur) else {
+            return true;
+        };
+        *guard
+    }
+}
+
+pub(crate) struct Audio {
+    decoder: AudioDecoder,
+    ring: Arc<Mutex<JitterRingBuffer>>,
+    muted: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
+    render_thread: Option<JoinHandle<()>>,
+    watcher_thread: Option<JoinHandle<()>>,
 }
 
 impl Audio {
@@ -296,88 +815,232 @@ impl Audio {
         description: &str,
         key: Option<(&[u8; 16], u32)>,
     ) -> io::Result<Self> {
-        let (streams, coupled, mapping) = audio_format(channels, description)?;
-        let codec = Rfc6716MultistreamDecoder::new(RATE, usize::from(channels), streams, coupled, &mapping)?;
-        let channels = usize::from(channels);
-        // Headless sessions and machines with no default render device can still display video.
-        let output = Output::open(channels as u16).ok();
-        let now = std::time::Instant::now();
+        let decoder = AudioDecoder::open(channels, description, key)?;
+        let ch = usize::from(channels);
+        let ring = Arc::new(Mutex::new(JitterRingBuffer::new(
+            ch,
+            RING_CAPACITY_FRAMES,
+            TARGET_PREFILL_FRAMES,
+        )));
+        let muted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(StopSignal::new());
+        let device_changed = Arc::new(AtomicBool::new(false));
+        let active_device_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let render_ring = Arc::clone(&ring);
+        let render_muted = Arc::clone(&muted);
+        let render_stop = Arc::clone(&stop);
+        let render_device_changed = Arc::clone(&device_changed);
+        let render_active_id = Arc::clone(&active_device_id);
+        let render_channels = u16::from(channels);
+        let render_thread = thread::Builder::new()
+            .name("piulink-audio-render".into())
+            .spawn(move || {
+                run_render_loop(
+                    render_channels,
+                    render_ring,
+                    render_muted,
+                    render_stop,
+                    render_device_changed,
+                    render_active_id,
+                );
+            })?;
+
+        let watcher_stop = Arc::clone(&stop);
+        let watcher_device_changed = Arc::clone(&device_changed);
+        let watcher_active_id = Arc::clone(&active_device_id);
+        let watcher_thread = thread::Builder::new()
+            .name("piulink-audio-devwatch".into())
+            .spawn(move || {
+                run_device_watcher(watcher_stop, watcher_device_changed, watcher_active_id);
+            })?;
+
         Ok(Self {
-            next_output_attempt: now + std::time::Duration::from_secs(1),
-            next_device_check: now + DEFAULT_DEVICE_CHECK_INTERVAL,
-            pending: None, codec, output, key: key.map(|(key, id)| (Zeroizing::new(*key), id)),
-            samples: vec![0.0; 5760 * channels], channels, started: false,
+            decoder,
+            ring,
+            muted,
+            stop,
+            render_thread: Some(render_thread),
+            watcher_thread: Some(watcher_thread),
         })
     }
 
     pub(crate) fn push(&mut self, packet: &[u8], muted: bool) {
-        let Some(shard) = Shard::parse(packet) else { return };
-        if let Some(frame) = &self.pending {
-            let distance = shard.base.wrapping_sub(frame.base);
-            if distance >= (1 << 15) { return; }
-            if distance != 0 {
-                let mut old = self.pending.take().unwrap();
-                old.recover();
-                self.emit(&mut old, true, muted);
+        let was_muted = self.muted.swap(muted, Ordering::Relaxed);
+        if muted && !was_muted {
+            if let Ok(mut ring) = self.ring.lock() {
+                ring.clear();
             }
         }
-        let frame = self.pending.get_or_insert_with(|| Block::new(shard.base));
-        if frame.slots[shard.index].is_none() {
-            frame.slots[shard.index] = Some(shard.bytes.to_owned());
+        let ring = &self.ring;
+        self.decoder.push_at(packet, Instant::now(), |pcm| {
+            if muted {
+                return;
+            }
+            if let Ok(mut guard) = ring.lock() {
+                guard.push_interleaved(pcm);
+            }
+        });
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.stop.signal();
+        if let Some(handle) = self.render_thread.take() {
+            let _ = handle.join();
         }
-        let mut current = self.pending.take().unwrap();
-        current.recover();
-        self.emit(&mut current, false, muted);
-        self.pending = Some(current);
+        if let Some(handle) = self.watcher_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct WasapiWriteBackoff {
+    consecutive_failures: u32,
+}
+
+impl WasapiWriteBackoff {
+    fn current_delay(&self) -> Duration {
+        if self.consecutive_failures == 0 {
+            return Duration::ZERO;
+        }
+        let idx = (self.consecutive_failures as usize - 1)
+            .min(WASAPI_WRITE_FAILURE_BACKOFFS.len() - 1);
+        WASAPI_WRITE_FAILURE_BACKOFFS[idx]
     }
 
-    fn emit(&mut self, block: &mut Block, allow_plc: bool, muted: bool) {
-        while block.next < SOURCE {
-            let index = block.next;
-            let packet = block.slots[index].as_deref();
-            if packet.is_none() && !allow_plc { break; }
-            block.next += 1;
-            let seq = block.base.wrapping_add(index as u16);
-            let mut clear_buffer = [0; MAX_PACKET];
-            let clear = match (packet, &self.key) {
-                (Some(encrypted), Some((key, id))) => {
-                    let mut iv = [0; 16];
-                    audio_sender::pl_audio_iv(&mut iv, *id, seq);
-                    let decrypted = unsafe { media_crypto::pl_opus_crypt(
-                        key.as_ptr(), key.len(), iv.as_ptr(), false, encrypted.as_ptr(),
-                        encrypted.len(), clear_buffer.as_mut_ptr(), clear_buffer.len(),
-                    ) };
-                    if decrypted > 0 { &clear_buffer[..decrypted as usize] } else { &[] }
+    fn record_failure(&mut self, now: Instant) -> Instant {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        now + self.current_delay()
+    }
+
+    fn record_frame_written(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    #[cfg(test)]
+    fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+fn run_render_loop(
+    channels: u16,
+    ring: Arc<Mutex<JitterRingBuffer>>,
+    muted: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
+    device_changed: Arc<AtomicBool>,
+    active_device_id: Arc<Mutex<Option<String>>>,
+) {
+    let ch = usize::from(channels);
+    let mut output = Output::open(channels).ok();
+    if let Ok(mut id_guard) = active_device_id.lock() {
+        *id_guard = output.as_ref().map(|o| o.device_id.clone());
+    }
+    let mut next_output_attempt = Instant::now() + Duration::from_secs(1);
+    let mut write_backoff = WasapiWriteBackoff::default();
+    let mut scratch = vec![0.0f32; RING_CAPACITY_FRAMES * ch];
+
+    while !stop.is_stopped() {
+        if device_changed.swap(false, Ordering::AcqRel) {
+            output = None;
+            next_output_attempt = Instant::now();
+            if let Ok(mut id_guard) = active_device_id.lock() {
+                *id_guard = None;
+            }
+        }
+
+        let now = Instant::now();
+        if output.is_none() && now >= next_output_attempt {
+            output = Output::open(channels).ok();
+            let reopen_delay = Duration::from_secs(1).max(write_backoff.current_delay());
+            next_output_attempt = now + reopen_delay;
+            if let Ok(mut id_guard) = active_device_id.lock() {
+                *id_guard = output.as_ref().map(|o| o.device_id.clone());
+            }
+        }
+
+        if let Some(out) = &output {
+            let write_result = (|| -> windows::core::Result<bool> {
+                let padding = out.current_padding()?;
+                let target = WASAPI_TARGET_PADDING_FRAMES.min(out.capacity);
+                let available = out.capacity.saturating_sub(padding);
+                let frames_needed = target.saturating_sub(padding).min(available) as usize;
+                if frames_needed == 0 {
+                    return Ok(false);
                 }
-                (Some(clear), None) => clear,
-                _ => &[],
-            };
-            if clear.is_empty() && !self.started { continue; }
-            let Ok(frames) = self.codec.decode_float(clear, &mut self.samples) else { continue };
-            self.started |= !clear.is_empty();
-            if muted { continue; }
-            let now = std::time::Instant::now();
-            if let Some(output) = &self.output {
-                if should_reopen_for_default_change(
-                    now,
-                    &mut self.next_device_check,
-                    &output.device_id,
-                    || output.current_default_device_id(),
-                ) {
-                    self.output = None;
-                    self.next_output_attempt = now;
+                let max_frames = scratch.len() / ch;
+                let frames = frames_needed.min(max_frames);
+                if muted.load(Ordering::Relaxed) {
+                    out.write_silent(frames as u32)?;
+                    return Ok(true);
+                }
+                let pull = match ring.lock() {
+                    Ok(mut guard) => guard.pull_resampled(&mut scratch[..frames * ch]),
+                    Err(_) => PullResult::Silent,
+                };
+                match pull {
+                    PullResult::Audio => out.write(&scratch[..frames * ch])?,
+                    PullResult::Silent => out.write_silent(frames as u32)?,
+                }
+                Ok(true)
+            })();
+
+            match write_result {
+                Ok(true) => {
+                    write_backoff.record_frame_written();
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    output = None;
+                    next_output_attempt = write_backoff.record_failure(Instant::now());
+                    if let Ok(mut id_guard) = active_device_id.lock() {
+                        *id_guard = None;
+                    }
                 }
             }
-            if self.output.is_none() && now >= self.next_output_attempt {
-                self.output = Output::open(self.channels as u16).ok();
-                self.next_output_attempt = now + std::time::Duration::from_secs(1);
-                self.next_device_check = now + DEFAULT_DEVICE_CHECK_INTERVAL;
-            }
-            if let Some(output) = &self.output {
-                if output.write(&self.samples[..frames * self.channels]).is_err() {
-                    self.output = None;
-                }
-            }
+        }
+
+        if stop.wait_timeout(RENDER_POLL_INTERVAL) {
+            break;
+        }
+    }
+}
+
+fn run_device_watcher(
+    stop: Arc<StopSignal>,
+    device_changed: Arc<AtomicBool>,
+    active_device_id: Arc<Mutex<Option<String>>>,
+) {
+    let Ok(_com) = ComGuard::init() else {
+        return;
+    };
+    let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+        (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+    else {
+        return;
+    };
+
+    let mut next_check = Instant::now() + DEFAULT_DEVICE_CHECK_INTERVAL;
+    while !stop.wait_timeout(DEFAULT_DEVICE_CHECK_INTERVAL) {
+        let current_id = active_device_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Some(current_id) = current_id else {
+            next_check = Instant::now() + DEFAULT_DEVICE_CHECK_INTERVAL;
+            continue;
+        };
+        let now = Instant::now();
+        if should_reopen_for_default_change(now, &mut next_check, &current_id, || unsafe {
+            let endpoint = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .ok()?;
+            endpoint_id(&endpoint).ok()
+        }) {
+            device_changed.store(true, Ordering::Release);
         }
     }
 }
@@ -425,25 +1088,52 @@ impl<'a> Shard<'a> {
     }
 }
 
-struct Block { base: u16, next: usize, slots: [Option<Vec<u8>>; SOURCE + REPAIRS] }
+struct Block {
+    base: u16,
+    next: usize,
+    slots: [Option<Vec<u8>>; SOURCE + REPAIRS],
+    first_seen: Instant,
+}
 
 impl Block {
-    fn new(base: u16) -> Self { Self { base, next: 0, slots: array::from_fn(|_| None) } }
+    fn new(base: u16, first_seen: Instant) -> Self {
+        Self {
+            base,
+            next: 0,
+            slots: array::from_fn(|_| None),
+            first_seen,
+        }
+    }
 
     fn recover(&mut self) {
-        if self.next >= SOURCE || self.slots[..SOURCE].iter().all(Option::is_some)
+        if self.next >= SOURCE
+            || self.slots[..SOURCE].iter().all(Option::is_some)
             || self.slots.iter().flatten().count() < SOURCE
-        { return; }
-        let Some(sample) = self.slots.iter().flatten().next() else { return };
-        let size = sample.len();
-        if self.slots.iter().flatten().any(|slot| slot.len() != size) { return; }
+        {
+            return;
+        }
+        let Some(size) = self.slots.iter().flatten().map(Vec::len).max() else {
+            return;
+        };
+        if size == 0 || size > MAX_PACKET {
+            return;
+        }
         let marks = self.slots.each_ref().map(|slot| u8::from(slot.is_none()));
-        let mut storage = self.slots.each_ref().map(|slot| slot.clone().unwrap_or_else(|| vec![0; size]));
+        let mut storage = self.slots.each_ref().map(|slot| {
+            let mut buf = slot.clone().unwrap_or_default();
+            buf.resize(size, 0);
+            buf
+        });
         let pointers = storage.each_mut().map(Vec::as_mut_ptr);
         // All six buffers are distinct and at least size bytes long.
-        if unsafe { recovery::pl_audio_recover(pointers.as_ptr(), marks.as_ptr(), size as u32) } < 0 { return; }
+        if unsafe { recovery::pl_audio_recover(pointers.as_ptr(), marks.as_ptr(), size as u32) } < 0
+        {
+            return;
+        }
         for (slot, recovered) in self.slots[..SOURCE].iter_mut().zip(storage) {
-            if slot.is_none() { *slot = Some(recovered); }
+            if slot.is_none() {
+                *slot = Some(recovered);
+            }
         }
     }
 }
@@ -493,7 +1183,6 @@ unsafe fn endpoint_id(endpoint: &IMMDevice) -> windows::core::Result<String> {
 
 struct Output {
     _com: ComGuard,
-    enumerator: IMMDeviceEnumerator,
     device_id: String,
     client: IAudioClient,
     render: IAudioRenderClient,
@@ -523,19 +1212,16 @@ impl Output {
             let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                300_000, 0, ptr::addr_of!(format.Format), None)?;
+                WASAPI_BUFFER_100NS, 0, ptr::addr_of!(format.Format), None)?;
             let capacity = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
-            Ok(Self { _com: com, enumerator, device_id, client, render, capacity, channels })
+            Ok(Self { _com: com, device_id, client, render, capacity, channels })
         }
     }
 
-    fn current_default_device_id(&self) -> Option<String> {
-        unsafe {
-            let endpoint = self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-            endpoint_id(&endpoint).ok()
-        }
+    fn current_padding(&self) -> windows::core::Result<u32> {
+        unsafe { self.client.GetCurrentPadding() }
     }
 
     fn write(&self, pcm: &[f32]) -> windows::core::Result<()> {
@@ -547,6 +1233,15 @@ impl Output {
             let output = self.render.GetBuffer(frames)?;
             ptr::copy_nonoverlapping(pcm.as_ptr().cast::<u8>(), output, frames as usize * channels * std::mem::size_of::<f32>());
             self.render.ReleaseBuffer(frames, 0)
+        }
+    }
+
+    fn write_silent(&self, frames: u32) -> windows::core::Result<()> {
+        unsafe {
+            let frames = frames.min(self.capacity.saturating_sub(self.client.GetCurrentPadding()?));
+            if frames == 0 { return Ok(()); }
+            let _output = self.render.GetBuffer(frames)?;
+            self.render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
         }
     }
 }
@@ -665,5 +1360,348 @@ mod tests {
         let c3 = [0xEF, 0xC2, 2, 2, 1, 7, 8, 9, 0, 0, 0xCC];
         assert_eq!(parse_self_delimiting_subpacket(&c3, &mut out), Some(10));
         assert_eq!(out, &[0xEF, 0xC2, 2, 2, 7, 8, 9, 0, 0]);
+    }
+
+    fn make_data_packet(seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; 12];
+        let mut s = seq;
+        let mut pts = u32::from(seq) * 5;
+        audio_sender::pl_audio_data(&mut hdr, &mut s, &mut pts, 5);
+        let mut pkt = Vec::with_capacity(12 + payload.len());
+        pkt.extend_from_slice(&hdr);
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    fn make_parity_packets(base: u16, payloads: &[&[u8]; SOURCE]) -> [Vec<u8>; REPAIRS] {
+        let max_len = payloads.iter().map(|p| p.len()).max().unwrap_or(0);
+        let mut shards: [Vec<u8>; SOURCE + REPAIRS] = array::from_fn(|i| {
+            let mut v = if i < SOURCE {
+                payloads[i].to_vec()
+            } else {
+                Vec::new()
+            };
+            v.resize(max_len, 0);
+            v
+        });
+        let ptrs = shards.each_mut().map(Vec::as_mut_ptr);
+        assert_eq!(
+            unsafe { recovery::pl_audio_encode(ptrs.as_ptr(), max_len as u32) },
+            0
+        );
+        array::from_fn(|j| {
+            let mut hdr = [0u8; 24];
+            let last = base.wrapping_add(3);
+            audio_sender::pl_audio_parity(&mut hdr, last, u32::from(last) * 5, 5, j as u8);
+            let mut pkt = Vec::with_capacity(24 + max_len);
+            pkt.extend_from_slice(&hdr);
+            pkt.extend_from_slice(&shards[SOURCE + j]);
+            pkt
+        })
+    }
+
+    #[test]
+    fn sliding_window_recovers_cross_block_reordered_fec() {
+        let mut dec = AudioDecoder::open(2, "", None).expect("open stereo decoder");
+        let t0 = Instant::now();
+        let valid_opus = [0xECu8, 0xFF, 0xFE];
+        let b0_parity =
+            make_parity_packets(0, &[&valid_opus, &valid_opus, &valid_opus, &valid_opus]);
+
+        let mut emitted_frames = 0usize;
+        for seq in 0..3u16 {
+            dec.push_at(&make_data_packet(seq, &valid_opus), t0, |pcm| {
+                emitted_frames += pcm.len() / 2;
+            });
+        }
+        assert_eq!(emitted_frames, 3 * 240);
+
+        // Cross-block reorder: seq 4 (block 4) arrives before block 0's parity.
+        dec.push_at(
+            &make_data_packet(4, &valid_opus),
+            t0 + Duration::from_millis(2),
+            |pcm| emitted_frames += pcm.len() / 2,
+        );
+        assert_eq!(emitted_frames, 3 * 240);
+        assert_eq!(dec.blocks.len(), 2);
+
+        // Late parity 0 for block 0 arrives -> recovers shard 3 and drains shard 3 + shard 4.
+        dec.push_at(&b0_parity[0], t0 + Duration::from_millis(3), |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        assert_eq!(emitted_frames, 5 * 240);
+        assert_eq!(dec.next_emit_base, Some(4));
+        assert_eq!(dec.blocks.len(), 1);
+        assert_eq!(dec.blocks[0].base, 4);
+        assert_eq!(dec.blocks[0].next, 1);
+    }
+
+    #[test]
+    fn variable_shard_length_rs64_recovery_pads_to_max() {
+        let p0: &[u8] = &[0xEC, 0x11, 0x22];
+        let p1: &[u8] = &[0xEC, 0x33, 0x44, 0x55, 0x66];
+        let p2: &[u8] = &[0xEC, 0x77];
+        let p3: &[u8] = &[0xEC, 0x88, 0x99, 0xAA];
+        let parity = make_parity_packets(0, &[p0, p1, p2, p3]);
+
+        let mut block = Block::new(0, Instant::now());
+        block.slots[0] = Some(p0.to_vec());
+        block.slots[3] = Some(p3.to_vec());
+        block.slots[4] = Some(parity[0][24..].to_vec());
+        block.slots[5] = Some(parity[1][24..].to_vec());
+
+        block.recover();
+        let rec1 = block.slots[1].as_deref().expect("shard 1 recovered");
+        let rec2 = block.slots[2].as_deref().expect("shard 2 recovered");
+        assert_eq!(rec1, p1);
+        assert_eq!(&rec2[..p2.len()], p2);
+        assert!(rec2[p2.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn encrypted_rs64_fec_recovers_mixed_size_opus_packet_with_trailing_zero_blocks() {
+        let key = [0x5Au8; 16];
+        let key_id = 0x1357_2468u32;
+        let mut dec =
+            AudioDecoder::open(2, "", Some((&key, key_id))).expect("open encrypted stereo decoder");
+
+        let make_celt_opus = |len: usize, fill: u8| -> Vec<u8> {
+            let mut v = vec![fill; len];
+            v[0] = 0xEC; // 5ms stereo FB CELT code-0 frame
+            v
+        };
+        let encrypt_opus = |seq: u16, plain: &[u8]| -> Vec<u8> {
+            let mut iv = [0u8; 16];
+            audio_sender::pl_audio_iv(&mut iv, key_id, seq);
+            let mut out = [0u8; 128];
+            let n = unsafe {
+                media_crypto::pl_opus_crypt(
+                    key.as_ptr(),
+                    key.len(),
+                    iv.as_ptr(),
+                    true,
+                    plain.as_ptr(),
+                    plain.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            };
+            assert!(n > 0);
+            out[..n as usize].to_vec()
+        };
+
+        // Plaintext sizes 19, 35, 51, 35 -> PKCS#7 encrypted sizes 32, 48, 64, 48 bytes.
+        let plain0 = make_celt_opus(19, 0xFE);
+        let plain1 = make_celt_opus(35, 0xFD);
+        let plain2 = make_celt_opus(51, 0xFC);
+        let plain3 = make_celt_opus(35, 0xFB);
+
+        let ct0 = encrypt_opus(0, &plain0);
+        let ct1 = encrypt_opus(1, &plain1);
+        let ct2 = encrypt_opus(2, &plain2);
+        let ct3 = encrypt_opus(3, &plain3);
+        assert_eq!(
+            [ct0.len(), ct1.len(), ct2.len(), ct3.len()],
+            [32, 48, 64, 48]
+        );
+
+        let parity = make_parity_packets(0, &[&ct0, &ct1, &ct2, &ct3]);
+
+        // Verify raw RS(6,4) recovery pads the lost 32-byte shard to 64 bytes with two 0x00 blocks,
+        // and decrypt_shard strips those trailing zero blocks to recover plain0.
+        let mut test_block = Block::new(0, Instant::now());
+        test_block.slots[1] = Some(ct1.clone());
+        test_block.slots[2] = Some(ct2.clone());
+        test_block.slots[3] = Some(ct3.clone());
+        test_block.slots[4] = Some(parity[0][24..].to_vec());
+        test_block.recover();
+        let rec0 = test_block.slots[0].as_deref().expect("recovered slot 0");
+        assert_eq!(rec0.len(), 64);
+        assert!(rec0[32..].iter().all(|&b| b == 0));
+        let mut clear_buf = [0u8; MAX_PACKET];
+        assert_eq!(dec.decrypt_shard(Some(rec0), 0, &mut clear_buf), plain0.as_slice());
+
+        // End-to-end: push seq 1, 2, 3 (dropping 32-byte seq 0) + parity[0] -> all 4 frames decode!
+        let t0 = Instant::now();
+        let mut emitted_frames = 0usize;
+        dec.push_at(&make_data_packet(1, &ct1), t0, |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        dec.push_at(&make_data_packet(2, &ct2), t0, |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        dec.push_at(&make_data_packet(3, &ct3), t0, |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        assert_eq!(emitted_frames, 0);
+        dec.push_at(&parity[0], t0 + Duration::from_millis(1), |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        assert_eq!(emitted_frames, 4 * 240);
+    }
+
+    #[test]
+    fn multi_block_gap_emits_bounded_plc_and_resumes() {
+        let mut dec = AudioDecoder::open(2, "", None).expect("open stereo decoder");
+        let t0 = Instant::now();
+        let valid_opus = [0xECu8, 0xFF, 0xFE];
+
+        let mut chunks = 0usize;
+        for seq in 0..4u16 {
+            dec.push_at(&make_data_packet(seq, &valid_opus), t0, |_| chunks += 1);
+        }
+        assert_eq!(chunks, 4);
+
+        let mut gap_chunks = 0usize;
+        dec.push_at(
+            &make_data_packet(24, &valid_opus),
+            t0 + Duration::from_millis(100),
+            |_| gap_chunks += 1,
+        );
+        assert_eq!(gap_chunks, MAX_GAP_PLC_FRAMES + 1);
+        assert_eq!(dec.next_emit_base, Some(24));
+    }
+
+    #[test]
+    fn holdoff_expiry_flushes_incomplete_head_with_single_frame_loss() {
+        let mut dec = AudioDecoder::open(2, "", None).expect("open stereo decoder");
+        let t0 = Instant::now();
+        let valid_opus = [0xECu8, 0xFF, 0xFE];
+
+        let mut chunks = 0usize;
+        dec.push_at(&make_data_packet(0, &valid_opus), t0, |_| chunks += 1);
+        dec.push_at(&make_data_packet(2, &valid_opus), t0, |_| chunks += 1);
+        assert_eq!(chunks, 1);
+
+        dec.push_at(
+            &make_data_packet(4, &valid_opus),
+            t0 + Duration::from_millis(35),
+            |_| chunks += 1,
+        );
+        assert_eq!(chunks, 5);
+    }
+
+    #[test]
+    fn jitter_ring_buffer_prefill_gating_overflow_and_underrun() {
+        let mut ring = JitterRingBuffer::new(2, RING_CAPACITY_FRAMES, TARGET_PREFILL_FRAMES);
+        let mut out = vec![1.0f32; 240 * 2];
+
+        // Below target prefill (20ms < 24ms): outputs silence and stays unprimed.
+        let chunk_5ms = vec![0.5f32; 240 * 2];
+        for _ in 0..4 {
+            ring.push_interleaved(&chunk_5ms);
+        }
+        assert!(!ring.is_primed());
+        assert_eq!(ring.pull_resampled(&mut out), PullResult::Silent);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // 5th 5ms frame reaches 25ms >= 24ms target -> primed!
+        ring.push_interleaved(&chunk_5ms);
+        assert!(ring.is_primed());
+        assert_eq!(ring.pull_resampled(&mut out), PullResult::Audio);
+        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+
+        // Overflow: push > 120ms with distinct tag value; oldest frames dropped cleanly.
+        let tagged: Vec<f32> = (0..(RING_CAPACITY_FRAMES + 500) * 2)
+            .map(|i| (i / 2) as f32)
+            .collect();
+        ring.push_interleaved(&tagged);
+        assert_eq!(ring.available_frames(), RING_CAPACITY_FRAMES);
+        let mut first_out = vec![0.0f32; 2];
+        assert_eq!(ring.pull_resampled(&mut first_out), PullResult::Audio);
+        assert!((first_out[0] - 500.0).abs() < 1e-3);
+        assert!((first_out[1] - 500.0).abs() < 1e-3);
+
+        // Drain to underrun -> re-enters unprimed state.
+        let mut drain = vec![0.0f32; (RING_CAPACITY_FRAMES + 100) * 2];
+        let _ = ring.pull_resampled(&mut drain);
+        assert!(!ring.is_primed());
+        assert_eq!(ring.available_frames(), 0);
+        assert_eq!(ring.pull_resampled(&mut out), PullResult::Silent);
+    }
+
+    #[test]
+    fn jitter_ring_buffer_adaptive_drift_resampling_converges_smoothly() {
+        // Test fast producer (+0.3% clock drift): ring fill rises above target,
+        // adaptive rate nudges gently above 1.0 (<= 1.0 + MAX_DRIFT_RATIO) and
+        // stabilizes without overflowing.
+        let mut ring = JitterRingBuffer::new(2, RING_CAPACITY_FRAMES, TARGET_PREFILL_FRAMES);
+        let prefill = vec![0.25f32; TARGET_PREFILL_FRAMES * 2];
+        ring.push_interleaved(&prefill);
+        assert!(ring.is_primed());
+
+        // Simulate 400 x 5ms ticks where producer produces 241 frames/tick (+0.42%)
+        // while consumer pulls 240 frames/tick.
+        let mut out = vec![0.0f32; 240 * 2];
+        let mut phase = 0u64;
+        for _ in 0..400 {
+            let mut produced = Vec::with_capacity(241 * 2);
+            for _ in 0..241 {
+                let s = (phase as f32 * 0.01).sin();
+                produced.push(s);
+                produced.push(-s);
+                phase += 1;
+            }
+            ring.push_interleaved(&produced);
+            assert_eq!(ring.pull_resampled(&mut out), PullResult::Audio);
+            assert!(ring.current_rate() >= 1.0 - MAX_DRIFT_RATIO - 1e-6);
+            assert!(ring.current_rate() <= 1.0 + MAX_DRIFT_RATIO + 1e-6);
+        }
+        assert!(ring.current_rate() > 1.001, "expected positive rate nudge");
+        assert!(
+            ring.available_frames() < RING_CAPACITY_FRAMES - 1000,
+            "drift compensation should prevent overflow (fill={})",
+            ring.available_frames()
+        );
+
+        // Now test slow producer (-0.42% clock drift): producer emits 239 frames/tick,
+        // consumer pulls 240 frames/tick -> rate nudges below 1.0 and prevents underrun.
+        let mut ring_slow = JitterRingBuffer::new(2, RING_CAPACITY_FRAMES, TARGET_PREFILL_FRAMES);
+        ring_slow.push_interleaved(&vec![0.1f32; TARGET_PREFILL_FRAMES * 2]);
+        for _ in 0..1200 {
+            let produced = vec![0.1f32; 239 * 2];
+            ring_slow.push_interleaved(&produced);
+            assert_eq!(ring_slow.pull_resampled(&mut out), PullResult::Audio);
+        }
+        assert!(ring_slow.is_primed(), "drift compensation should prevent underrun");
+        assert!(
+            ring_slow.current_rate() < 0.997,
+            "expected negative rate nudge, got {}",
+            ring_slow.current_rate()
+        );
+        assert!(ring_slow.available_frames() > 0);
+    }
+
+    #[test]
+    fn wasapi_write_backoff_escalates_to_5s_cap_and_resets_only_after_frame_write() {
+        let mut backoff = WasapiWriteBackoff::default();
+        let t0 = Instant::now();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(backoff.current_delay(), Duration::ZERO);
+
+        let expected = [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ];
+        for (i, &delay) in expected.iter().enumerate() {
+            let next = backoff.record_failure(t0);
+            assert_eq!(next.duration_since(t0), delay, "failure #{}", i + 1);
+            assert_eq!(backoff.consecutive_failures(), (i + 1) as u32);
+            assert_eq!(backoff.current_delay(), delay);
+        }
+
+        // Only a successful frame write resets consecutive failure count back to 0.
+        backoff.record_frame_written();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(backoff.current_delay(), Duration::ZERO);
+        assert_eq!(
+            backoff.record_failure(t0).duration_since(t0),
+            Duration::from_millis(250)
+        );
     }
 }

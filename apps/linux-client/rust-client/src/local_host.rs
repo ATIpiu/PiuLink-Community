@@ -27,6 +27,8 @@ pub struct LocalHostStatus {
     pub pending_approvals: Vec<serde_json::Value>,
     pub peers: Vec<serde_json::Value>,
     pub ssh_pending: Vec<serde_json::Value>,
+    pub virtual_display: Option<serde_json::Value>,
+    pub displays: Vec<serde_json::Value>,
     pub error: Option<String>,
 }
 
@@ -197,6 +199,26 @@ pub fn inspect_local_host() -> LocalHostStatus {
         Vec::new()
     };
 
+    let virtual_display = if host_binary_found {
+        run_host_cli(&["virtual-display", "status"]).ok()
+    } else {
+        None
+    };
+
+    let displays = if host_binary_found {
+        run_host_cli(&["displays"])
+            .ok()
+            .and_then(|v| {
+                v.get("displays")
+                    .and_then(|d| d.as_array())
+                    .cloned()
+                    .or_else(|| v.as_array().cloned())
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     LocalHostStatus {
         host_binary_found,
         host_binary_path,
@@ -209,6 +231,8 @@ pub fn inspect_local_host() -> LocalHostStatus {
         pending_approvals,
         peers,
         ssh_pending,
+        virtual_display,
+        displays,
         error,
     }
 }
@@ -323,6 +347,24 @@ pub fn local_host_decide_approval(id: &str, decision: &str) -> Result<serde_json
 pub fn local_host_set_peer_trust(fingerprint: &str, trusted: bool) -> Result<serde_json::Value> {
     let verb = if trusted { "trust" } else { "untrust" };
     run_host_cli(&["peers", verb, fingerprint])
+}
+
+pub fn local_host_virtual_display(
+    action: &str,
+    resolution: Option<&str>,
+) -> Result<serde_json::Value> {
+    match action {
+        "status" => run_host_cli(&["virtual-display", "status"]),
+        "create" => {
+            if let Some(spec) = resolution.filter(|s| !s.trim().is_empty()) {
+                run_host_cli(&["virtual-display", "create", spec.trim()])
+            } else {
+                run_host_cli(&["virtual-display", "create"])
+            }
+        }
+        "remove" => run_host_cli(&["virtual-display", "remove"]),
+        other => bail!("unsupported virtual-display action: {other}"),
+    }
 }
 
 /// Returns `true` if `raw_target` points to this Linux machine itself (localhost,

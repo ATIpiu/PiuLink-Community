@@ -1,4 +1,4 @@
-//! Core host diagnostic and status models (ported from `PiuLink.Host.Core/Models/`).
+//! Core host diagnostic and status models.
 
 use serde::{Deserialize, Serialize};
 
@@ -93,6 +93,8 @@ pub struct HostSnapshot {
     pub tailscale_ip: Option<String>,
     pub sunshine_endpoint: Option<ComponentHealth>,
     pub firewall: Option<ComponentHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<ComponentHealth>,
     pub lan_addresses: Vec<String>,
 }
 
@@ -109,6 +111,10 @@ impl HostSnapshot {
         self.sunshine.is_ready()
             && self
                 .sunshine_endpoint
+                .as_ref()
+                .map_or(true, ComponentHealth::is_ready)
+            && self
+                .display
                 .as_ref()
                 .map_or(true, ComponentHealth::is_ready)
             && (!self.lan_addresses.is_empty() || self.overlay_ready())
@@ -130,5 +136,47 @@ impl HostSnapshot {
             "Status: Not ready — run diagnostics".to_string()
         });
         lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_snapshot_is_ready_requires_display_when_present() {
+        let mut snap = HostSnapshot {
+            checked_at: "2026-12-18T00:00:00Z".into(),
+            device_name: "TestHost".into(),
+            windows_version: "windows".into(),
+            architecture: "x86_64".into(),
+            gpus: vec![],
+            tailscale: ComponentHealth::new("Tailscale", ComponentState::Ready, "ok", None),
+            sunshine: ComponentHealth::new("Streaming Engine", ComponentState::Ready, "ok", None),
+            tailscale_ip: Some("100.64.0.1".into()),
+            sunshine_endpoint: Some(ComponentHealth::new(
+                "HTTP Discovery",
+                ComponentState::Ready,
+                "ok",
+                None,
+            )),
+            firewall: None,
+            display: Some(ComponentHealth::new(
+                "Display",
+                ComponentState::NeedsAttention,
+                "No display",
+                None,
+            )),
+            lan_addresses: vec!["192.168.1.10".into()],
+        };
+        assert!(!snap.is_ready());
+
+        snap.display = Some(ComponentHealth::new(
+            "Display",
+            ComponentState::Ready,
+            "PiuLink virtual display installed",
+            None,
+        ));
+        assert!(snap.is_ready());
     }
 }

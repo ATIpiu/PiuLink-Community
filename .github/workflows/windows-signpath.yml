@@ -1,0 +1,89 @@
+name: Sign Windows artifacts with SignPath
+
+on:
+  workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: SignPath signing policy slug
+        required: true
+        default: test-signing
+        type: choice
+        options:
+          - test-signing
+          - release-signing
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-and-sign:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Build Windows Rust CLI binary from source
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p piulink-windows-client --bin piulink
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path unsigned-artifacts | Out-Null
+          Copy-Item -LiteralPath target/release/piulink.exe -Destination unsigned-artifacts/piulink.exe -Force
+
+      - name: Upload unsigned artifact
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-artifacts
+          path: unsigned-artifacts/
+          retention-days: 3
+
+      - name: Submit signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: '00b1e54c-391d-4ac8-9198-348629de71a2'
+          project-slug: 'PiuLink-Community'
+          signing-policy-slug: ${{ inputs.signing_policy }}
+          artifact-configuration-slug: 'initial'
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: 'signed-artifacts'
+
+      - name: Verify Authenticode signature
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path signed-artifacts -Include *.exe,*.msi,*.msix -Recurse)
+          if ($files.Count -eq 0) { throw 'No signed binaries found in signed-artifacts' }
+          $requireTrustedValid = '${{ inputs.signing_policy }}' -eq 'release-signing'
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            Write-Host "File: $($file.FullName)"
+            Write-Host "Status: $($sig.Status)"
+            Write-Host "StatusMessage: $($sig.StatusMessage)"
+            Write-Host "Signer: $($sig.SignerCertificate.Subject)"
+            Write-Host "Issuer: $($sig.SignerCertificate.Issuer)"
+            Write-Host "Timestamp: $($sig.TimeStamperCertificate.Subject)"
+            if (-not $sig.SignerCertificate -or $sig.Status -in @('NotSigned', 'HashMismatch', 'NotSupportedFileFormat')) {
+              throw "Invalid signature on $($file.Name): $($sig.Status)"
+            }
+            if ($requireTrustedValid) {
+              if ($sig.Status -ne 'Valid') {
+                throw "Release signing requires Status=Valid on $($file.Name), got $($sig.Status)"
+              }
+              if (-not $sig.TimeStamperCertificate) {
+                throw "Release signing requires a timestamp certificate on $($file.Name)"
+              }
+            }
+          }
+
+      - name: Upload signed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows-artifacts
+          path: signed-artifacts/
+          retention-days: 7

@@ -21,7 +21,7 @@
 | --- | --- |
 | `piulink-linux-host run` | 启动 `piulink-stream-host` + Companion TCP 48011 + 直连邀请轮询（`piulink-host.service` 入口） |
 | `piulink-linux-host serve` | 仅启动 Companion TCP 48011 与直连邀请服务 |
-| `piulink-linux-host setup [desktop\|niri\|headless]` | 持久化会话模式并初始化默认 `sunshine.conf` 与 `apps.json` |
+| `piulink-linux-host setup [desktop\|niri\|headless]` | 持久化会话模式并初始化默认 `host.conf` 与 `apps.json` |
 | `piulink-linux-host status --json` | 输出主机身份、指纹、端口、会话模式、邀请与已配对设备数 |
 | `piulink-linux-host doctor --json` | 诊断 X11/Wayland、PipeWire、VA-API、GStreamer/FFmpeg、输入权限与引擎可用性 |
 | `piulink-linux-host displays --json` | 检测 X11/Niri/DRM 显示器并输出 Companion 清单 |

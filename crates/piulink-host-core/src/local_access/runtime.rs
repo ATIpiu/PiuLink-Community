@@ -22,6 +22,7 @@ pub struct HostRuntimeState {
     pub file_transfer: FileTransferManager,
     pub invite_bridge: Option<PreloginInviteBridge>,
     pub cached_vdev: VirtualDeviceStatus,
+    pub cached_has_physical_display: bool,
     pub cached_ssh: SshServerStatus,
     pub cached_tailscale_ready: bool,
     pub cached_tailscale_ip: Option<String>,
@@ -95,6 +96,7 @@ impl HostRuntimeState {
             file_transfer,
             invite_bridge: None,
             cached_vdev,
+            cached_has_physical_display: crate::companion::has_active_physical_display(),
             cached_ssh,
             cached_tailscale_ready,
             cached_tailscale_ip,
@@ -116,6 +118,7 @@ impl HostRuntimeState {
 
     pub fn refresh_probes(&mut self) {
         self.cached_vdev = self.virtual_devices.probe();
+        self.cached_has_physical_display = crate::companion::has_active_physical_display();
         self.cached_ssh = self.ssh.probe_status();
         let (ts_health, ts_ip) = probe_tailscale();
         self.cached_tailscale_ready = ts_health.state == ComponentState::Ready;
@@ -264,8 +267,56 @@ impl HostRuntimeState {
         let ssh_running = self.cached_ssh.running;
         let ssh_status = self.cached_ssh.status.clone();
 
+        let display_ready = crate::companion::is_host_display_ready(
+            self.cached_has_physical_display,
+            self.cached_vdev.vdd_installed,
+        );
+
+        let host_port = self.config.get_configured_http_port();
+        let (stream_service_running, stream_service_state, stream_port_listening, stream_engine_issue) =
+            if self.allow_shell_launch {
+                let snap = crate::service_control::guardian_check();
+                let expected_host_id = self.config.read_host_unique_id();
+                let probe = crate::service_control::probe_local_stream_engine(
+                    host_port,
+                    expected_host_id.as_deref(),
+                );
+                let issue = probe.conflict_detail.or_else(|| {
+                    if snap.installed
+                        && snap.state == crate::service_control::ServiceRunState::Running
+                        && !probe.verified
+                        && !probe.worker_process_running
+                    {
+                        Some("串流引擎进程 piulink-stream-host.exe 未启动".to_string())
+                    } else {
+                        None
+                    }
+                });
+                if snap.installed {
+                    let running = snap.state == crate::service_control::ServiceRunState::Running;
+                    let label = format!("{:?}", snap.state);
+                    (running, Some(label), probe.verified, issue)
+                } else {
+                    (false, Some("NotInstalled".to_string()), probe.verified, issue)
+                }
+            } else {
+                (true, None, true, None)
+            };
+        let service_stopped = !stream_service_running
+            && stream_service_state.as_deref() == Some("Stopped");
+
+        let effective_auto_start = if self.allow_registry_autostart {
+            self.preferences.auto_start
+                && (super::shell::query_windows_autostart(super::shell::CLIENT_AUTOSTART_VALUE_NAME)
+                    .unwrap_or(false)
+                    || super::shell::query_windows_autostart(super::shell::AUTOSTART_VALUE_NAME)
+                        .unwrap_or(false))
+        } else {
+            self.preferences.auto_start
+        };
+
         WireState {
-            ready: true,
+            ready: display_ready && stream_service_running && stream_port_listening,
             enabled,
             link,
             approval,
@@ -276,17 +327,23 @@ impl HostRuntimeState {
             has_password,
             current_password,
             public_enabled: self.preferences.public_enabled,
-            host_port: self.config.get_configured_http_port(),
+            host_port,
             addresses: detect_lan_ipv4(),
             host_fingerprint,
             authorized_device_count,
-            auto_start: self.preferences.auto_start,
+            auto_start: effective_auto_start,
             silent_start: self.preferences.silent_start,
             recover_windows: self.preferences.recover_windows,
+            exclusive_display: self.preferences.exclusive_display,
+            smart_display: self.preferences.smart_display,
+            static_low_hz: self.preferences.static_low_hz,
             session_guardian: self.preferences.session_guardian,
+            auto_unlock_enabled: self.preferences.auto_unlock_enabled,
             vdd_installed: self.cached_vdev.vdd_installed,
             vdd_enabled,
             vdd_status,
+            has_physical_display: self.cached_has_physical_display,
+            display_ready,
             mic_ready,
             mic_has_package: self.cached_vdev.mic_has_package,
             mic_status,
@@ -296,6 +353,11 @@ impl HostRuntimeState {
             ssh_status,
             ssh_username: self.cached_ssh.username.clone(),
             ssh_port: self.cached_ssh.port,
+            stream_service_running,
+            stream_service_state,
+            stream_port_listening,
+            stream_engine_issue,
+            service_stopped,
             active_stream_count: self.active_stream_count,
             companion_listening: self.companion_listening,
             file_transfer_listening: self.file_transfer_listening,

@@ -39,6 +39,8 @@ pub enum Button {
     Close,
     Leave,
     Controls,
+    ExitFullscreen,
+    DismissGuide,
 }
 
 pub struct Chrome {
@@ -126,6 +128,7 @@ impl Chrome {
         fullscreen: bool,
         loading: bool,
         show_toolbar: bool,
+        show_guide: bool,
     ) -> Button {
         if !fullscreen && (0..self.s(TITLE_HEIGHT)).contains(&y) {
             for button in [Button::Close, Button::Maximize, Button::Minimize] {
@@ -137,8 +140,13 @@ impl Chrome {
                 return Button::Controls;
             }
         }
+        let viewport = self.viewport(area, fullscreen);
+        let toolbar = (fullscreen && !loading && show_toolbar).then(|| self.fullscreen_panel(viewport));
         if fullscreen && !loading && show_toolbar {
-            let (controls, disconnect) = self.fullscreen_buttons(area);
+            let (exit_fullscreen, controls, disconnect) = self.fullscreen_buttons(viewport);
+            if inside(exit_fullscreen, x, y) {
+                return Button::ExitFullscreen;
+            }
             if inside(controls, x, y) {
                 return Button::Controls;
             }
@@ -146,7 +154,14 @@ impl Chrome {
                 return Button::Close;
             }
         }
-        if loading && loading::leave_contains(self.viewport(area, fullscreen), self.dpi, x, y) {
+        if !loading && show_guide {
+            if let Some(panel) = self.guide_panel(viewport, fullscreen, toolbar) {
+                if inside(self.guide_dismiss_button(panel), x, y) {
+                    return Button::DismissGuide;
+                }
+            }
+        }
+        if loading && loading::leave_contains(viewport, self.dpi, x, y) {
             return Button::Leave;
         }
         Button::None
@@ -192,7 +207,7 @@ impl Chrome {
                 _ => {}
             }
         }
-        match self.button(area, (x, y), false, !playing, false) {
+        match self.button(area, (x, y), false, !playing, false, false) {
             Button::Maximize => HTMAXBUTTON as i32,
             Button::None if y < self.s(TITLE_HEIGHT) => HTCAPTION as i32,
             _ => HTCLIENT as i32,
@@ -307,9 +322,9 @@ impl Chrome {
     pub fn fullscreen_hover(&self, area: RECT, (x, y): (i32, i32), shown: bool) -> bool {
         let panel = self.fullscreen_panel(area);
         let bottom = if shown {
-            panel.bottom + self.s(4)
+            panel.bottom + self.s(8)
         } else {
-            self.s(8)
+            self.s(12)
         };
         inside(
             RECT {
@@ -326,7 +341,15 @@ impl Chrome {
         let panel = self.fullscreen_panel(area);
         let pill = (panel.bottom - panel.top).max(2);
         rounded(dc, panel, pill, CARD, Some(BORDER));
-        let (controls, disconnect) = self.fullscreen_buttons(area);
+        let (exit_fullscreen, controls, disconnect) = self.fullscreen_buttons(area);
+        self.action(
+            dc,
+            exit_fullscreen,
+            "退出全屏",
+            hovered == Button::ExitFullscreen,
+            false,
+            false,
+        );
         self.action(
             dc,
             controls,
@@ -388,7 +411,7 @@ impl Chrome {
 
     pub fn menu_anchor(&self, area: RECT, fullscreen: bool) -> (i32, i32) {
         let control = if fullscreen {
-            self.fullscreen_buttons(area).0
+            self.fullscreen_buttons(area).1
         } else {
             self.title_controls(area)
         };
@@ -396,13 +419,72 @@ impl Chrome {
     }
 
     pub fn fullscreen_panel(&self, area: RECT) -> RECT {
-        let width = self.s(222);
+        let width = self.s(324).min((area.right - area.left - self.s(16)).max(self.s(220)));
         rect(
             (area.left + area.right - width) / 2,
             self.s(6),
             width,
             self.s(42),
         )
+    }
+
+    pub fn guide_panel(
+        &self,
+        viewport: RECT,
+        fullscreen: bool,
+        toolbar: Option<RECT>,
+    ) -> Option<RECT> {
+        let margin = self.s(12);
+        let avail_w = viewport.right - viewport.left - margin * 2;
+        let preferred_w = if fullscreen { self.s(504) } else { self.s(446) };
+        let width = preferred_w.min(avail_w);
+        let height = self.s(36);
+        let top = match toolbar {
+            Some(bar) => bar.bottom + self.s(8),
+            None => viewport.top + self.s(10),
+        };
+        (width >= self.s(240) && top + height + margin <= viewport.bottom)
+            .then(|| rect((viewport.left + viewport.right - width) / 2, top, width, height))
+    }
+
+    pub fn guide_dismiss_button(&self, panel: RECT) -> RECT {
+        let btn_w = self.s(64);
+        let btn_h = self.s(24);
+        let pad_x = self.s(8);
+        let pad_y = ((panel.bottom - panel.top) - btn_h) / 2;
+        rect(panel.right - pad_x - btn_w, panel.top + pad_y, btn_w, btn_h)
+    }
+
+    pub unsafe fn paint_guide(
+        &self,
+        dc: HDC,
+        panel: RECT,
+        fullscreen: bool,
+        hovered: Button,
+    ) {
+        let pill = (panel.bottom - panel.top).max(2);
+        rounded(dc, panel, pill, CARD, Some(BORDER));
+        let dismiss = self.guide_dismiss_button(panel);
+        let text_area = RECT {
+            left: panel.left + self.s(14),
+            top: panel.top,
+            right: dismiss.left - self.s(8),
+            bottom: panel.bottom,
+        };
+        let hint = if fullscreen {
+            "全屏模式 · 移至顶部居中呼出控制栏 · F11 退出全屏 · Ctrl+Alt+Esc 断开"
+        } else {
+            "全屏后移至顶部居中可呼出退出按钮，或按 F11 快速退出全屏"
+        };
+        text(dc, text_area, self.body, hint, FG, DT_LEFT);
+        self.action(
+            dc,
+            dismiss,
+            "知道了",
+            hovered == Button::DismissGuide,
+            false,
+            false,
+        );
     }
 
     pub fn performance_panel(&self, area: RECT, toolbar: Option<RECT>) -> Option<RECT> {
@@ -469,14 +551,34 @@ impl Chrome {
         text(dc, panel, self.body, label, EMERALD, DT_CENTER);
     }
 
-    fn fullscreen_buttons(&self, area: RECT) -> (RECT, RECT) {
+    pub fn toast_panel(&self, viewport: RECT) -> Option<RECT> {
+        let margin = self.s(16);
+        let avail_w = viewport.right - viewport.left - margin * 2;
+        let width = self.s(360).min(avail_w);
+        let height = self.s(34);
+        let top = viewport.bottom - height - self.s(22);
+        (width >= self.s(180) && top >= viewport.top + margin)
+            .then(|| rect((viewport.left + viewport.right - width) / 2, top, width, height))
+    }
+
+    pub unsafe fn paint_toast(&self, dc: HDC, panel: RECT, message: &str) {
+        let pill = (panel.bottom - panel.top).max(2);
+        rounded(dc, panel, pill, rgb(20, 31, 40), Some(rgb(142, 197, 208)));
+        text(dc, panel, self.body, message, FG, DT_CENTER);
+    }
+
+    fn fullscreen_buttons(&self, area: RECT) -> (RECT, RECT, RECT) {
         let panel = self.fullscreen_panel(area);
-        let width = self.s(96);
+        let pad = self.s(8);
+        let gap = self.s(8);
+        let inner_w = (panel.right - panel.left - pad * 2 - gap * 2).max(self.s(180));
+        let width = inner_w / 3;
         let top = panel.top + self.s(6);
-        (
-            rect(panel.left + self.s(8), top, width, self.s(29)),
-            rect(panel.right - self.s(8) - width, top, width, self.s(29)),
-        )
+        let height = self.s(29);
+        let first = rect(panel.left + pad, top, width, height);
+        let second = rect(first.right + gap, top, width, height);
+        let third = rect(panel.right - pad - width, top, width, height);
+        (first, second, third)
     }
 
     pub unsafe fn paint_wait(
@@ -947,5 +1049,52 @@ mod tests {
             );
             assert_eq!(hit((0, 0), true, false, true), HTCLIENT);
         }
+    }
+
+    #[test]
+    fn fullscreen_toolbar_and_entry_guide_hit_testing() {
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        let area = rect(0, 0, 1280, 720);
+        let center = |b: RECT| ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+
+        let (exit_fs, controls, disconnect) = chrome.fullscreen_buttons(area);
+        assert_eq!(
+            chrome.button(area, center(exit_fs), true, false, true, true),
+            Button::ExitFullscreen
+        );
+        assert_eq!(
+            chrome.button(area, center(controls), true, false, true, true),
+            Button::Controls
+        );
+        assert_eq!(
+            chrome.button(area, center(disconnect), true, false, true, true),
+            Button::Close
+        );
+
+        let fs_toolbar = Some(chrome.fullscreen_panel(area));
+        let fs_guide = chrome.guide_panel(area, true, fs_toolbar).unwrap();
+        let fs_dismiss = chrome.guide_dismiss_button(fs_guide);
+        assert_eq!(
+            chrome.button(area, center(fs_dismiss), true, false, true, true),
+            Button::DismissGuide
+        );
+        assert_eq!(
+            chrome.button(area, center(fs_dismiss), true, false, true, false),
+            Button::None
+        );
+
+        let viewport = chrome.viewport(area, false);
+        let win_guide = chrome.guide_panel(viewport, false, None).unwrap();
+        let win_dismiss = chrome.guide_dismiss_button(win_guide);
+        assert_eq!(
+            chrome.button(area, center(win_dismiss), false, false, false, true),
+            Button::DismissGuide
+        );
     }
 }

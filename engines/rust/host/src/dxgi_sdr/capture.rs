@@ -47,12 +47,10 @@ impl std::fmt::Display for GeometryChanged {
 }
 impl std::error::Error for GeometryChanged {}
 
-#[allow(dead_code)]
 pub(super) fn is_duplication_lost(error: &anyhow::Error) -> bool {
     error.is::<DuplicationLost>()
 }
 
-#[allow(dead_code)]
 pub(super) fn is_geometry_changed(error: &anyhow::Error) -> bool {
     error.is::<GeometryChanged>()
 }
@@ -136,6 +134,7 @@ pub struct Desktop {
     format: Option<DXGI_FORMAT>,
     rotation: u32,
     hdr: bool,
+    sdr_white_scale: Option<f32>,
     desktop: Option<ID3D11Texture2D>,
     cursor: Option<Cursor>,
     cursor_visible: bool,
@@ -253,7 +252,6 @@ impl Desktop {
         Self::open_with_device(device, output, scrgb, hdr, None)
     }
 
-    #[allow(dead_code)]
     pub fn reopen_on_device(
         device: &ID3D11Device,
         output: &IDXGIOutput,
@@ -271,12 +269,10 @@ impl Desktop {
         )
     }
 
-    #[allow(dead_code)]
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
 
-    #[allow(dead_code)]
     pub fn rotation(&self) -> u32 {
         self.rotation
     }
@@ -326,6 +322,11 @@ impl Desktop {
         };
         let dup = unsafe { duplication.GetDesc() };
         let output = unsafe { output.GetDesc()? };
+        let sdr_white_scale = if hdr {
+            super::white::sdr_white_multiplier(&output.DeviceName)
+        } else {
+            None
+        };
         let rotation = output.Rotation.0.saturating_sub(1) as u32;
         // The DXGI output can cache logical coordinates from the factory's DPI context.
         let monitor = monitor_rect(output.Monitor)?;
@@ -353,6 +354,7 @@ impl Desktop {
             format: None,
             rotation,
             hdr,
+            sdr_white_scale,
             desktop: None,
             cursor: None,
             cursor_visible: true,
@@ -416,9 +418,12 @@ impl Desktop {
                 let shape = self.pointer_shape(info.PointerShapeBufferSize)?;
                 let cursor = match &mut self.cursor {
                     Some(cursor) => cursor,
-                    None => self
-                        .cursor
-                        .insert(Cursor::new(&self.device, self.rotation, self.hdr)?),
+                    None => self.cursor.insert(Cursor::new(
+                        &self.device,
+                        self.rotation,
+                        self.hdr,
+                        self.sdr_white_scale,
+                    )?),
                 };
                 cursor.set_shape(&self.device, shape)?;
             }

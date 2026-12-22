@@ -1,8 +1,9 @@
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use piulink_tunnel::updates::{self, Release};
 use sha2::{Digest, Sha256};
 use std::{
     env,
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Write},
     path::Path,
     process,
@@ -39,14 +40,107 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 5 {
-        eprintln!("usage: piulink-update-map INSTALLER MAP_DIR VERSION RELEASE_TAG");
-        process::exit(2);
-    }
-    if let Err(err) = run(&args[1], &args[2], &args[3], &args[4]) {
+    let result = match args.get(1).map(String::as_str) {
+        Some("keygen") => {
+            if args.len() != 3 {
+                eprintln!("usage: piulink-update-map keygen KEY_OUT_PATH");
+                process::exit(2);
+            }
+            run_keygen(&args[2])
+        }
+        Some("sign") => {
+            if args.len() != 4 && args.len() != 5 {
+                eprintln!("usage: piulink-update-map sign CATALOG_PATH KEY_PATH_OR_DASH [SIG_OUT_PATH]");
+                process::exit(2);
+            }
+            let out = args
+                .get(4)
+                .cloned()
+                .unwrap_or_else(|| format!("{}.sig", args[2]));
+            run_sign(&args[2], &args[3], &out)
+        }
+        Some("verify") => {
+            if args.len() != 3 && args.len() != 4 {
+                eprintln!("usage: piulink-update-map verify CATALOG_PATH [SIG_PATH]");
+                process::exit(2);
+            }
+            let sig = args
+                .get(3)
+                .cloned()
+                .unwrap_or_else(|| format!("{}.sig", args[2]));
+            run_verify(&args[2], &sig)
+        }
+        _ => {
+            if args.len() != 5 {
+                eprintln!(
+                    "usage:\n  piulink-update-map INSTALLER MAP_DIR VERSION RELEASE_TAG\n  piulink-update-map keygen KEY_OUT_PATH\n  piulink-update-map sign CATALOG_PATH KEY_PATH_OR_DASH [SIG_OUT_PATH]\n  piulink-update-map verify CATALOG_PATH [SIG_PATH]"
+                );
+                process::exit(2);
+            }
+            run(&args[1], &args[2], &args[3], &args[4])
+        }
+    };
+    if let Err(err) = result {
         eprintln!("{err}");
         process::exit(1);
     }
+}
+
+fn run_keygen(out_path: &str) -> Result<(), String> {
+    let path = Path::new(out_path);
+    if path.exists() {
+        return Err(format!(
+            "refusing to overwrite existing key file: {}",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let (pkcs8, pub_key) = updates::generate_signing_keypair()?;
+    let encoded = format!("{}\n", BASE64_STANDARD.encode(&pkcs8));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(encoded.as_bytes())
+        .map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    println!("{}", hex_lower(&pub_key));
+    Ok(())
+}
+
+fn run_sign(catalog_path: &str, key_source: &str, sig_out_path: &str) -> Result<(), String> {
+    let catalog = fs::read(catalog_path).map_err(|e| format!("read catalog: {e}"))?;
+    let key_bytes = if key_source == "-" {
+        env::var("PIULINK_UPDATE_SIGNING_KEY")
+            .map_err(|_| "PIULINK_UPDATE_SIGNING_KEY is not set".to_string())?
+            .into_bytes()
+    } else {
+        fs::read(key_source).map_err(|e| format!("read signing key: {e}"))?
+    };
+    let sig_hex = updates::sign_catalog_bytes(&catalog, &key_bytes)?;
+    let sig_path = Path::new(sig_out_path);
+    let tmp = sig_path.with_extension("sig.tmp");
+    fs::write(&tmp, format!("{sig_hex}\n")).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, sig_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn run_verify(catalog_path: &str, sig_path: &str) -> Result<(), String> {
+    let catalog = fs::read(catalog_path).map_err(|e| format!("read catalog: {e}"))?;
+    let sig = fs::read(sig_path).map_err(|e| format!("read signature: {e}"))?;
+    updates::verify_catalog_signature(&catalog, &sig)?;
+    println!("OK");
+    Ok(())
 }
 
 fn run(installer: &str, map_dir: &str, version: &str, tag: &str) -> Result<(), String> {

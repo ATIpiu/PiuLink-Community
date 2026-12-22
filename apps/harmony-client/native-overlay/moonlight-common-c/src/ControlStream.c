@@ -2746,10 +2746,14 @@ int LiSendPiuLinkControl(uint8_t op, uint8_t value) {
     if (!IS_SUNSHINE()) {
         return -1;
     }
+    if (op > PIULINK_CONTROL_MAX_OP) {
+        return -1;
+    }
     if (!atomic_load_explicit(&piulinkControlActive, memory_order_acquire) ||
         stopping || !encryptedControlStream || peer == NULL || client == NULL) {
         return -1;
     }
+    atomic_store_explicit(&piulinkControlAcks[op], -1, memory_order_release);
     uint32_t payload[2] = { LE32((uint32_t)op), LE32((uint32_t)value) };
     return sendMessageAndForget((short)PIULINK_CONTROL_PACKET_TYPE,
                                 sizeof(payload),

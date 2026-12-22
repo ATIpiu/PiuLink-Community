@@ -3,7 +3,7 @@
  * 远程终端 / SSH 页面 — 查询主机 Companion /v1/ssh 状态、一键复制 SSH 命令与快捷连接
  */
 
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { AppNav } from '../common/AppNav';
 import { Logger } from '../common/Logger';
@@ -65,9 +65,16 @@ struct TerminalPage {
   @State sshAddress: string = '';
   @State sshPlatform: string = '';
   @State statusMessage: string = '正在查询主机 SSH 服务状态...';
+  @State private isDarkMode: boolean = false;
   private disposed: boolean = false;
 
   aboutToAppear(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch (_e) {
+      this.isDarkMode = false;
+    }
     try {
       const params = AppNav.topParams<TerminalPageParams>();
       if (params) {
@@ -234,11 +241,34 @@ struct TerminalPage {
     return '连接失败';
   }
 
-  private getStatusBadgeColor(): Resource {
-    if (this.loadState === 'ready') return AppColors.Success;
-    if (this.loadState === 'disabled') return AppColors.Warning;
-    if (this.loadState === 'loading') return AppColors.Info;
-    return AppColors.Error;
+  private cBg(): string { return this.isDarkMode ? '#0E1420' : '#F5F7FB'; }
+  private cPaper(): string { return this.isDarkMode ? '#181F2E' : '#FFFFFF'; }
+  private cSoft(): string { return this.isDarkMode ? '#222C3E' : '#F1F4F9'; }
+  private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
+  private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
+  private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
+  private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
+  private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
+  private cMint(): string { return this.isDarkMode ? '#13392F' : '#E2F6ED'; }
+  private cWarn(): string { return this.isDarkMode ? '#FFC97E' : '#AB600C'; }
+  private cSand(): string { return this.isDarkMode ? '#46331F' : '#FFF3DF'; }
+  private cRed(): string { return this.isDarkMode ? '#FF949A' : '#C7424B'; }
+  private cRose(): string { return this.isDarkMode ? '#47212C' : '#FFF0EF'; }
+
+  private getStatusBadgeColor(): string {
+    if (this.loadState === 'ready') return this.cLive();
+    if (this.loadState === 'disabled') return this.cWarn();
+    if (this.loadState === 'loading') return this.cBlue();
+    return this.cRed();
+  }
+
+  private getStatusBadgeBg(): string {
+    if (this.loadState === 'ready') return this.cMint();
+    if (this.loadState === 'disabled') return this.cSand();
+    if (this.loadState === 'loading') return this.cTint();
+    return this.cRose();
   }
 
   build() {
@@ -247,13 +277,13 @@ struct TerminalPage {
         this.NavBar()
 
         Scroll() {
-          Column({ space: AppSpacing.Large }) {
+          Column({ space: 14 }) {
             this.SshStatusCard()
             this.SshCommandCard()
             Blank().height(32)
           }
           .width('100%')
-          .padding({ left: AppSpacing.Large, right: AppSpacing.Large, top: AppSpacing.Small })
+          .padding({ left: 16, right: 16, top: 14 })
         }
         .layoutWeight(1)
         .scrollBar(BarState.Off)
@@ -261,7 +291,7 @@ struct TerminalPage {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(AppColors.Background)
+      .backgroundColor(this.cBg())
     }
     .hideTitleBar(true)
   }
@@ -269,59 +299,59 @@ struct TerminalPage {
   @Builder
   NavBar() {
     Row() {
-      Button({ type: ButtonType.Circle }) {
+      Button({ type: ButtonType.Normal }) {
         Image($r('app.media.ic_back'))
           .width(20)
           .height(20)
-          .fillColor(AppColors.TextPrimary)
+          .fillColor(this.cText())
       }
-      .width(36)
-      .height(36)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .width(38)
+      .height(38)
+      .borderRadius(10)
+      .backgroundColor(this.cSoft())
       .onClick(() => AppNav.pop())
 
       Column({ space: 2 }) {
         Text('远程终端 / SSH')
-          .fontSize(AppSizes.FontTitle)
+          .fontSize(19)
           .fontWeight(FontWeight.Bold)
-          .fontColor(AppColors.TextPrimary)
+          .fontColor(this.cText())
         Text(this.computerName)
-          .fontSize(AppSizes.FontCaption)
-          .fontColor(AppColors.TextSecondary)
+          .fontSize(12)
+          .fontColor(this.cSub())
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .alignItems(HorizontalAlign.Start)
-      .margin({ left: AppSpacing.Medium })
+      .margin({ left: 10 })
       .layoutWeight(1)
 
-      Button({ type: ButtonType.Circle }) {
+      Button({ type: ButtonType.Normal }) {
         if (this.isBusy) {
           LoadingProgress()
             .width(18)
             .height(18)
-            .color(AppColors.Primary)
+            .color(this.cBlue())
         } else {
           Image($r('app.media.ic_refresh'))
             .width(18)
             .height(18)
-            .fillColor(AppColors.TextPrimary)
+            .fillColor(this.cText())
         }
       }
-      .width(36)
-      .height(36)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .width(38)
+      .height(38)
+      .borderRadius(10)
+      .backgroundColor(this.cSoft())
       .enabled(!this.isBusy)
       .onClick(() => {
         this.querySshStatus();
       })
     }
     .width('100%')
-    .height(56)
-    .padding({ left: AppSpacing.Large, right: AppSpacing.Large })
-    .margin({ top: this.topSafeHeight - 12 })
+    .backgroundColor(this.cPaper())
+    .border({ width: { bottom: 1 }, color: this.cLine() })
+    .padding({ left: 16, right: 16, top: this.topSafeHeight + 2, bottom: 12 })
   }
 
   @Builder
@@ -334,9 +364,9 @@ struct TerminalPage {
             .height(18)
             .fillColor(this.getStatusBadgeColor())
           Text('主机 SSH 状态')
-            .fontSize(AppSizes.FontSubtitle)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextPrimary)
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.cText())
         }
 
         Blank()
@@ -349,16 +379,15 @@ struct TerminalPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(this.getStatusBadgeColor())
         }
-        .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-        .backgroundColor(AppColors.Background)
-        .borderRadius(AppSizes.RadiusFull)
-        .border({ width: 1, color: AppColors.CardBorder })
+        .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+        .backgroundColor(this.getStatusBadgeBg())
+        .borderRadius(7)
       }
       .width('100%')
 
       Text(this.statusMessage)
-        .fontSize(AppSizes.FontBody)
-        .fontColor(AppColors.TextSecondary)
+        .fontSize(13.5)
+        .fontColor(this.cSub())
         .width('100%')
 
       Column({ space: 8 }) {
@@ -371,30 +400,29 @@ struct TerminalPage {
         }
       }
       .width('100%')
-      .padding(AppSpacing.Medium)
-      .backgroundColor(AppColors.Background)
-      .borderRadius(AppSizes.RadiusLarge)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .padding(12)
+      .backgroundColor(this.cSoft())
+      .borderRadius(12)
+      .border({ width: 1, color: this.cLine() })
     }
     .width('100%')
-    .padding(AppSpacing.Large)
-    .backgroundColor(AppColors.CardBackground)
-    .borderRadius(AppSizes.RadiusXLarge)
-    .border({ width: 1, color: AppColors.CardBorder })
-    .shadow(AppShadows.Small)
+    .padding(16)
+    .backgroundColor(this.cPaper())
+    .borderRadius(16)
+    .border({ width: 1, color: this.cLine() })
   }
 
   @Builder
   InfoRow(label: string, value: string) {
     Row() {
       Text(label)
-        .fontSize(AppSizes.FontCaption)
-        .fontColor(AppColors.TextTertiary)
+        .fontSize(12.5)
+        .fontColor(this.cMute())
       Blank()
       Text(value)
-        .fontSize(AppSizes.FontBody)
+        .fontSize(13.5)
         .fontWeight(FontWeight.Medium)
-        .fontColor(AppColors.TextPrimary)
+        .fontColor(this.cText())
     }
     .width('100%')
   }
@@ -406,27 +434,27 @@ struct TerminalPage {
         Image($r('app.media.ic_plug'))
           .width(18)
           .height(18)
-          .fillColor(AppColors.Primary)
+          .fillColor(this.cBlue())
         Text('SSH 连接命令')
-          .fontSize(AppSizes.FontSubtitle)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColors.TextPrimary)
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.cText())
       }
       .width('100%')
 
       Row() {
         Text(this.getSshCommand())
-          .fontSize(AppSizes.FontBody)
-          .fontColor(AppColors.Primary)
+          .fontSize(13.5)
+          .fontColor(this.cBlue())
           .fontFamily('monospace')
           .copyOption(CopyOptions.LocalDevice)
           .layoutWeight(1)
       }
       .width('100%')
-      .padding(AppSpacing.Medium)
-      .backgroundColor(AppColors.Background)
-      .borderRadius(AppSizes.RadiusLarge)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .padding(12)
+      .backgroundColor(this.cSoft())
+      .borderRadius(10)
+      .border({ width: 1, color: this.cLine() })
 
       Row({ space: 10 }) {
         Button({ type: ButtonType.Normal }) {
@@ -434,19 +462,19 @@ struct TerminalPage {
             Image($r('app.media.ic_copy'))
               .width(16)
               .height(16)
-              .fillColor(AppColors.TextPrimary)
+              .fillColor(this.cText())
             Text('复制命令')
-              .fontSize(AppSizes.FontBody)
+              .fontSize(14)
               .fontWeight(FontWeight.Medium)
-              .fontColor(AppColors.TextPrimary)
+              .fontColor(this.cText())
           }
           .justifyContent(FlexAlign.Center)
         }
         .layoutWeight(1)
-        .height(44)
-        .borderRadius(AppSizes.RadiusLarge)
-        .backgroundColor(AppColors.Background)
-        .border({ width: 1, color: AppColors.CardBorder })
+        .height(42)
+        .borderRadius(10)
+        .backgroundColor(this.cSoft())
+        .border({ width: 1, color: this.cLine() })
         .onClick(() => {
           this.copySshCommand();
         })
@@ -456,19 +484,19 @@ struct TerminalPage {
             Image($r('app.media.ic_play'))
               .width(16)
               .height(16)
-              .fillColor(AppColors.TextOnPrimary)
+              .fillColor('#FFFFFF')
             Text('快速连接')
-              .fontSize(AppSizes.FontBody)
+              .fontSize(14)
               .fontWeight(FontWeight.Medium)
-              .fontColor(AppColors.TextOnPrimary)
+              .fontColor('#FFFFFF')
           }
           .justifyContent(FlexAlign.Center)
         }
         .layoutWeight(1)
-        .height(44)
-        .borderRadius(AppSizes.RadiusLarge)
-        .backgroundColor(AppColors.Primary)
-        .opacity(this.sshEnabled ? 1.0 : 0.55)
+        .height(42)
+        .borderRadius(10)
+        .backgroundColor('#3261E7')
+        .opacity(this.sshEnabled ? 1.0 : 0.43)
         .onClick(() => {
           this.quickConnectSsh();
         })
@@ -481,35 +509,34 @@ struct TerminalPage {
             LoadingProgress()
               .width(16)
               .height(16)
-              .color(AppColors.TextSecondary)
+              .color(this.cSub())
           } else {
             Image($r('app.media.ic_refresh'))
               .width(16)
               .height(16)
-              .fillColor(AppColors.TextSecondary)
+              .fillColor(this.cSub())
           }
           Text(this.isBusy ? '正在刷新状态...' : '刷新 SSH 状态')
-            .fontSize(AppSizes.FontBody)
-            .fontColor(AppColors.TextSecondary)
+            .fontSize(13.5)
+            .fontColor(this.cSub())
         }
         .justifyContent(FlexAlign.Center)
       }
       .width('100%')
-      .height(42)
-      .borderRadius(AppSizes.RadiusLarge)
+      .height(40)
+      .borderRadius(10)
       .backgroundColor(Color.Transparent)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .border({ width: 1, color: this.cLine() })
       .enabled(!this.isBusy)
       .onClick(() => {
         this.querySshStatus();
       })
     }
     .width('100%')
-    .padding(AppSpacing.Large)
-    .backgroundColor(AppColors.CardBackground)
-    .borderRadius(AppSizes.RadiusXLarge)
-    .border({ width: 1, color: AppColors.CardBorder })
-    .shadow(AppShadows.Small)
+    .padding(16)
+    .backgroundColor(this.cPaper())
+    .borderRadius(16)
+    .border({ width: 1, color: this.cLine() })
   }
 }
 

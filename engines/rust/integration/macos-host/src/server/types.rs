@@ -195,7 +195,17 @@ impl DisplayLease {
     }
 
     pub(super) fn matches_channel(&self, channel: Channel) -> bool {
-        self.route == channel.route && self.same_peer(channel.owner, channel.remote, channel.local)
+        if self.route != channel.route {
+            return false;
+        }
+        if self.route == ChannelRoute::Tunnel {
+            return self.owner == channel.owner
+                && self.address.ip().is_loopback()
+                && self.local.ip().is_loopback()
+                && channel.remote.ip().is_loopback()
+                && channel.local.ip().is_loopback();
+        }
+        self.same_peer(channel.owner, channel.remote, channel.local)
     }
 }
 
@@ -240,7 +250,11 @@ impl AccessState {
         self.pending_display.as_ref().is_some_and(|lease| {
             lease.route == ChannelRoute::Tunnel
                 && lease.request == request
-                && lease.same_peer(channel.owner, channel.remote, channel.local)
+                && lease.owner == channel.owner
+                && lease.address.ip().is_loopback()
+                && lease.local.ip().is_loopback()
+                && channel.remote.ip().is_loopback()
+                && channel.local.ip().is_loopback()
         })
     }
 
@@ -329,9 +343,7 @@ pub(super) fn observed_channel(
     protocol: Protocol,
 ) -> Channel {
     let route = if protocol == Protocol::TunnelCompanion {
-        if matches!(local.ip(), IpAddr::V4(ip) if ip.is_loopback())
-            && matches!(remote.ip(), IpAddr::V4(ip) if ip.is_loopback())
-        {
+        if local.ip().is_loopback() && remote.ip().is_loopback() {
             ChannelRoute::Tunnel
         } else {
             ChannelRoute::Unavailable

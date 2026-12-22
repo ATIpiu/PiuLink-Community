@@ -100,38 +100,55 @@ pub(crate) fn local_route(local: HostAddress, remote: HostAddress) -> bool {
         (SocketAddr::V4(local), SocketAddr::V4(remote)) => {
             let (local, remote) = (*local.ip(), *remote.ip());
             (local.is_loopback() && remote.is_loopback())
-                || (local.is_private()
-                    && remote.is_private()
-                    && private_ipv4_interfaces()
-                        .into_iter()
-                        .any(|(address, mask)| {
-                            address == local && same_subnet(local, remote, mask)
-                        }))
-                || (is_tailscale_ipv4(local)
-                    && is_tailscale_ipv4(remote)
-                    && tailscale_ipv4_interfaces().contains(&local))
+                || (is_local_ipv4(local)
+                    && is_local_ipv4(remote)
+                    && local_ipv4_interfaces().contains(&local))
         }
         (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
             (local.ip().is_loopback() && remote.ip().is_loopback())
-                || (private_ipv6(*local.ip())
-                    && private_ipv6(*remote.ip())
-                    && InterfaceList::open().is_some_and(|interfaces| {
-                        interfaces.iter().any(|interface| {
-                            ipv6_interface(interface).is_some_and(|(address, mask, index)| {
-                                address == *local.ip()
-                                    && (!address.is_unicast_link_local()
-                                        || (local.scope_id() == index
-                                            && remote.scope_id() == index))
-                                    && same_ipv6_subnet(address, *remote.ip(), mask)
-                            })
+                || InterfaceList::open().is_some_and(|interfaces| {
+                    interfaces.iter().any(|interface| {
+                        local_ipv6_interface(interface).is_some_and(|(address, mask, index)| {
+                            address == *local.ip()
+                                && ipv6_route_allowed(
+                                    address,
+                                    local.scope_id(),
+                                    *remote.ip(),
+                                    remote.scope_id(),
+                                    mask,
+                                    index,
+                                )
                         })
-                    }))
-                || (is_tailscale_ipv6(*local.ip())
-                    && is_tailscale_ipv6(*remote.ip())
-                    && tailscale_ipv6_interfaces().contains(local.ip()))
+                    })
+                })
         }
         _ => false,
     }
+}
+
+fn is_local_ipv4(address: Ipv4Addr) -> bool {
+    address.is_private() || address.is_link_local() || is_tailscale_ipv4(address)
+}
+
+fn ipv6_route_allowed(
+    local: Ipv6Addr,
+    local_scope: u32,
+    remote: Ipv6Addr,
+    remote_scope: u32,
+    mask: u128,
+    index: u32,
+) -> bool {
+    if local.is_unicast_link_local() {
+        return remote.is_unicast_link_local()
+            && local_scope == index
+            && remote_scope == index
+            && same_ipv6_subnet(local, remote, mask);
+    }
+    if same_ipv6_subnet(local, remote, mask) {
+        return true;
+    }
+    (local.is_unique_local() || is_tailscale_ipv6(local))
+        && (remote.is_unique_local() || is_tailscale_ipv6(remote))
 }
 
 pub(crate) fn invitation_addresses(bind: IpAddr) -> Vec<Ipv4Addr> {
@@ -156,6 +173,41 @@ fn is_tailscale_ipv6(address: Ipv6Addr) -> bool {
     segments[0] == 0xfd7a && segments[1] == 0x115c && segments[2] == 0xa1e0
 }
 
+fn local_ipv4_interfaces() -> Vec<Ipv4Addr> {
+    let Some(list) = InterfaceList::open() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|interface| {
+            let flags = interface.ifa_flags;
+            if flags & libc::IFF_UP as u32 == 0 || flags & libc::IFF_LOOPBACK as u32 != 0 {
+                return None;
+            }
+            let address = unsafe { ipv4_address(interface.ifa_addr) }?;
+            is_local_ipv4(address).then_some(address)
+        })
+        .collect()
+}
+
+fn local_ipv6_interface(interface: &libc::ifaddrs) -> Option<(Ipv6Addr, u128, u32)> {
+    let flags = interface.ifa_flags;
+    if flags & libc::IFF_UP as u32 == 0
+        || flags & libc::IFF_LOOPBACK as u32 != 0
+        || interface.ifa_name.is_null()
+    {
+        return None;
+    }
+    let index = unsafe { libc::if_nametoindex(interface.ifa_name) };
+    let mut address = unsafe { ipv6_bytes(interface.ifa_addr, false) }?;
+    let mask = u128::from_be_bytes(unsafe { ipv6_bytes(interface.ifa_netmask, true) }?);
+    if Ipv6Addr::from(address).is_unicast_link_local()
+        && u16::from_be_bytes([address[2], address[3]]) as u32 == index
+    {
+        address[2..4].fill(0);
+    }
+    (index != 0).then_some((Ipv6Addr::from(address), mask, index))
+}
+
 fn tailscale_ipv4_interfaces() -> Vec<Ipv4Addr> {
     let Some(list) = InterfaceList::open() else {
         return Vec::new();
@@ -168,22 +220,6 @@ fn tailscale_ipv4_interfaces() -> Vec<Ipv4Addr> {
             }
             let address = unsafe { ipv4_address(interface.ifa_addr) }?;
             is_tailscale_ipv4(address).then_some(address)
-        })
-        .collect()
-}
-
-fn tailscale_ipv6_interfaces() -> Vec<Ipv6Addr> {
-    let Some(list) = InterfaceList::open() else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter_map(|interface| {
-            let flags = interface.ifa_flags;
-            if flags & libc::IFF_UP as u32 == 0 || flags & libc::IFF_LOOPBACK as u32 != 0 {
-                return None;
-            }
-            let address = Ipv6Addr::from(unsafe { ipv6_bytes(interface.ifa_addr, false) }?);
-            is_tailscale_ipv6(address).then_some(address)
         })
         .collect()
 }
@@ -412,6 +448,30 @@ mod tests {
             Ipv4Addr::new(10, 17, 18, 35),
             Ipv4Addr::UNSPECIFIED
         ));
+        assert!(is_local_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(is_local_ipv4(Ipv4Addr::new(169, 254, 10, 2)));
+        assert!(is_local_ipv4(Ipv4Addr::new(100, 64, 0, 5)));
+        assert!(!is_local_ipv4(Ipv4Addr::new(198, 51, 100, 4)));
+    }
+
+    #[test]
+    fn ipv6_route_allows_same_lan_prefix_and_private_ula_but_rejects_unrelated_global() {
+        let mask = u128::from(u64::MAX) << 64;
+        let lan_global_a: Ipv6Addr = "240e:3b0:1234:5600::1".parse().unwrap();
+        let lan_global_b: Ipv6Addr = "240e:3b0:1234:5600::2".parse().unwrap();
+        let wan_global: Ipv6Addr = "240e:3b0:9999:1100::2".parse().unwrap();
+        assert!(ipv6_route_allowed(lan_global_a, 0, lan_global_b, 0, mask, 4));
+        assert!(!ipv6_route_allowed(lan_global_a, 0, wan_global, 0, mask, 4));
+
+        let ula_a: Ipv6Addr = "fd12:3456:789a:1::1".parse().unwrap();
+        let ula_b: Ipv6Addr = "fd12:3456:789a:2::2".parse().unwrap();
+        assert!(ipv6_route_allowed(ula_a, 0, ula_b, 0, mask, 4));
+        assert!(!ipv6_route_allowed(ula_a, 0, wan_global, 0, mask, 4));
+
+        let ll_a: Ipv6Addr = "fe80::1".parse().unwrap();
+        let ll_b: Ipv6Addr = "fe80::2".parse().unwrap();
+        assert!(ipv6_route_allowed(ll_a, 4, ll_b, 4, mask, 4));
+        assert!(!ipv6_route_allowed(ll_a, 4, ll_b, 5, mask, 4));
     }
 
     #[test]

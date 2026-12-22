@@ -33,14 +33,41 @@ const CM_PROB_DISABLED: u32 = 22;
 const CM_DISABLE_UI_NOT_OK: u32 = 0x0000_0004;
 const CM_DISABLE_PERSIST: u32 = 0x0000_0008;
 const ERROR_NO_SUCH_DEVINST: i32 = 0xe000020bu32 as i32;
+const ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED: i32 = 0xe0000242u32 as i32;
+const ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED: i32 = 0xe0000243u32 as i32;
+const ERROR_DRIVER_NONNATIVE: i32 = 0xe0000247u32 as i32;
+
+pub(super) fn format_setup_api_code(code: Option<i32>) -> Option<&'static str> {
+    match code? {
+        ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED => Some(
+            "驱动签名发布者未被系统信任（0xE0000242 / ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED），\
+             后台非交互安装无法弹出信任提示；请以管理员身份交互运行驱动安装器或在“信任的发布者”中导入证书后重试",
+        ),
+        ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED => Some(
+            "驱动签名信任链未建立（0xE0000243 / ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED）；\
+             请检查系统根证书更新或手动以管理员身份安装签名版驱动",
+        ),
+        ERROR_DRIVER_NONNATIVE => Some(
+            "驱动架构与当前 Windows 系统不匹配（0xE0000247 / ERROR_DRIVER_NONNATIVE）",
+        ),
+        _ => None,
+    }
+}
+
+pub(super) fn format_setup_api_error(context: &str, err: &std::io::Error) -> String {
+    match format_setup_api_code(err.raw_os_error()) {
+        Some(hint) => format!("{context} failed: {hint} ({err})"),
+        None => format!("{context} failed: {err}"),
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct SpDevinfoData {
-    cb_size: u32,
-    class_guid: GUID,
-    dev_inst: u32,
-    reserved: usize,
+    pub(super) cb_size: u32,
+    pub(super) class_guid: GUID,
+    pub(super) dev_inst: u32,
+    pub(super) reserved: usize,
 }
 
 #[repr(C)]
@@ -328,7 +355,6 @@ pub(super) fn commit_piulink_virtual_display() {
     }
 }
 
-/// 1:1 port of C# `VirtualDisplaySetup.Install`:
 /// Creates `ROOT\DISPLAY\PIULINK` (`ROOT\MttVDD`), installs `MttVDD.inf` via `DiInstallDevice`,
 /// sets `SPDRP_FRIENDLYNAME = "PiuLink Virtual Display"`, provisions `vdd_settings.xml`,
 /// and disables the adapter persistently until streaming/Super Screen enables it.
@@ -392,8 +418,8 @@ pub(super) fn install_piulink_virtual_display(inf_path: &Path) -> Result<()> {
         ) == 0
         {
             bail!(
-                "SetupCopyOEMInfW failed: {}",
-                std::io::Error::last_os_error()
+                "{}",
+                format_setup_api_error("SetupCopyOEMInfW", &std::io::Error::last_os_error())
             );
         }
     }
@@ -475,8 +501,8 @@ pub(super) fn install_piulink_virtual_display(inf_path: &Path) -> Result<()> {
     let mut reboot: i32 = 0;
     if unsafe { DiInstallDevice(0, set.0, &mut device, &mut drv, 0, &mut reboot) } == 0 {
         bail!(
-            "DiInstallDevice failed: {}",
-            std::io::Error::last_os_error()
+            "{}",
+            format_setup_api_error("DiInstallDevice", &std::io::Error::last_os_error())
         );
     }
 

@@ -13,6 +13,8 @@ jobs:
           persist-credentials: false
       - name: Prepare pinned PiuLink sources
         run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
           python3 apps/ios-client/prepare.py "$RUNNER_TEMP/iphone"
       - name: Build device application

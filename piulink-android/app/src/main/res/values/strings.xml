@@ -47,6 +47,7 @@
     <string name="pcview_menu_header_unknown">Refreshing</string>
     <string name="pcview_menu_app_list">View All Apps</string>
     <string name="pcview_menu_pair_pc">Pair with PC</string>
+    <string name="re_pair_computer">Re-pair</string>
     <string name="pcview_menu_unpair_pc">Unpair</string>
     <string name="pcview_menu_send_wol">Send Wake-On-LAN request</string>
     <string name="pcview_menu_delete_pc">Delete PC</string>
@@ -73,6 +74,8 @@
     <string name="pair_pairing_help">On the PC, open PiuLink, choose Manage access on the home page and expand the four-digit pairing section. Enter this code and select Pair. For standalone Sunshine, use its pairing page.</string>
     <string name="pair_incorrect_pin">Incorrect PIN</string>
     <string name="pair_fail">Pairing failed</string>
+    <string name="pair_cert_rejected">Host rejected this device certificate. Please pair again.</string>
+    <string name="pair_cert_rejected_repairing">Host rejected this device certificate. Re-pairing…</string>
     <string name="pair_already_in_progress">Pairing already in progress</string>
 
     <!-- WOL messages -->
@@ -137,10 +140,6 @@
     <string name="auto_bitrate_poor_network">Network frame loss · automatic bitrate enabled</string>
     <string name="poor_connection_msg">Poor connection to PC</string>
     <string name="perf_overlay_streamdetails">Video stream: %1$s %2$.2f FPS</string>
-    <string name="perf_overlay_network_path_ipv4">Connection path: IPv4 direct</string>
-    <string name="perf_overlay_network_path_ipv6">Connection path: IPv6 direct</string>
-    <string name="perf_overlay_network_path_tailscale">Connection path: Tailscale (underlay direct/relay unavailable)</string>
-    <string name="perf_overlay_network_path_unknown">Connection path: hostname (IP version unavailable)</string>
     <string name="perf_overlay_decoder">Decoder: %1$s</string>
     <string name="perf_overlay_incomingfps">Incoming frame rate from network: %1$.2f FPS</string>
     <string name="perf_overlay_renderingfps">Rendering frame rate: %1$.2f FPS</string>
@@ -612,6 +611,10 @@
     <string name="pair_host_rejected">The PC rejected pairing (code %1$d). Open PiuLink Host and check whether this device is allowed, then try again.</string>
     <string name="stream_launch_rejected">The PC rejected this session. Check device authorization on the PC.</string>
     <string name="stream_launch_rejected_403">The PC rejected this stream request (HTTP 403). The PC may be locked, just rebooted, or this device needs authorization. Unlock the PC or confirm this device in PiuLink Host, then retry or re-pair.</string>
+    <string name="stream_launch_rejected_403_unauthenticated">The PC did not recognize this device\'s pairing certificate (HTTP 403). Check paired devices in PiuLink Host, and re-pair if the pairing was removed or reset.</string>
+    <string name="stream_launch_rejected_403_permit_missing">The PC\'s launch approval is missing or expired (HTTP 403). This usually happens right after reboot or at the lock/PIN screen. You do not need to delete pairing—wait a moment or unlock the PC and retry.</string>
+    <string name="stream_launch_rejected_403_display_not_prepared">The PC\'s display preparation did not complete (HTTP 403). You do not need to delete pairing—check the PC display/virtual display status and retry.</string>
+    <string name="stream_launch_rejected_403_gate_not_ready">The PC\'s launch approval and display preparation are not ready yet (HTTP 403), which can happen at the lock/PIN screen or right after startup. You do not need to delete pairing—unlock the PC, verify PiuLink Host is running, and retry.</string>
     <string name="stream_launch_disconnected">The network connection was interrupted while opening the desktop. Reconnect and try again.</string>
     <string name="stream_launch_timeout">The PC did not respond to the launch request in time.</string>
     <string name="stream_launch_tls">The secure connection to the PC could not be verified. Check pairing and the identity of the PC.</string>
@@ -638,6 +641,7 @@
     <string name="gamepad_mode_host">Use host settings</string>
     <string name="gamepad_mode_auto">Match connected controller</string>
     <string name="gamepad_mode_unavailable">The host did not offer the requested gamepad mode. Using host settings.</string>
+    <string name="gamepad_host_driver_missing">Host PC has no virtual gamepad driver (ViGEmBus) or gamepad input is disabled. Install ViGEmBus in PiuLink Host on your PC and reconnect.</string>
     <string name="mic_checking_host">Checking host microphone availability…</string>
     <string name="microphone_backend_title">Host microphone backend</string>
     <string name="microphone_backend_summary">Use the host default or require a specific virtual microphone backend.</string>
@@ -651,5 +655,21 @@
     <string name="toast_rendezvous_servers_saved">Saved %1$d rendezvous server(s).</string>
     <string name="toast_rendezvous_servers_reset">Restored default rendezvous servers.</string>
     <string name="toast_rendezvous_servers_invalid">No valid HTTPS server URLs found. Use https://host[:port]/piulink/</string>
+    <string name="stream_osc_reset_done">On-screen controller layout reset to default.</string>
+    <string name="stream_gesture_drag_hint">Drag</string>
+    <string name="stream_gesture_scroll_hint">Scroll</string>
+    <string name="perf_row_video">Video</string>
+    <string name="perf_row_transport">Link</string>
+    <string name="perf_row_decode">Decode</string>
+    <string name="perf_row_rate">Bitrate</string>
+    <string name="perf_row_mode">Mode</string>
+    <string name="perf_video_detail">req %1$d · rx %2$.0f · render %3$.0f FPS</string>
+    <string name="perf_transport_value">%1$.1f Mbps</string>
+    <string name="perf_transport_detail">loss %1$.1f%% · RTT %2$d±%3$d ms</string>
+    <string name="perf_rate_value">P25 %1$s</string>
+    <string name="perf_rate_detail">budget %1$.1f Mbps · target %2$s</string>
+    <string name="perf_rate_unsupported_value">budget %1$.1f Mbps</string>
+    <string name="perf_rate_unsupported_detail">Host target unavailable</string>
+    <string name="perf_mode_detail">content adaptive %1$s</string>
 </resources>
 

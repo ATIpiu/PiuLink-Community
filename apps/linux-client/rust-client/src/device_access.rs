@@ -131,7 +131,10 @@ pub fn exchange_device_access(
     tcp.write_all(&[MARKER_DEVICE_ACCESS])?;
     tcp.flush()?;
 
-    let tls_cfg = identity.rustls_config(None)?;
+    let pinned_fp = crate::gamestream::parse_hex_fingerprint(host_fingerprint).ok_or_else(|| {
+        anyhow::anyhow!("invalid 64-hex host fingerprint for Marker 0x01 TLS pinning")
+    })?;
+    let tls_cfg = identity.rustls_config(Some(pinned_fp))?;
     let server_name =
         ServerName::try_from("piulink-device-access").context("invalid device-access SNI")?;
     let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)

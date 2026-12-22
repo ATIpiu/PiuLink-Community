@@ -11,6 +11,7 @@ mod enumeration;
 mod http;
 mod http_aux;
 mod http_display_session;
+mod http_files;
 mod inventory;
 mod server;
 mod tls_access;
@@ -20,7 +21,7 @@ mod types;
 mod tests;
 
 pub use context::CompanionContext;
-pub use enumeration::enumerate_displays;
+pub use enumeration::{enumerate_displays, has_active_physical_display, is_host_display_ready};
 pub use server::DisplayCompanionServer;
 #[allow(unused_imports)]
 pub(crate) use types::{PeerConnectionLimiter, PeerSlotGuard};

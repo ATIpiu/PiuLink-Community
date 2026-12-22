@@ -20,8 +20,8 @@ public final class LimeLog {
 
     public static final Level MINIMUM_LEVEL = Level.INFO;
     public static final int RETENTION_DAYS = 7;
-    public static final long MAX_FILE_BYTES = 4L * 1024L * 1024L;
-    public static final long MAX_TOTAL_BYTES = 32L * 1024L * 1024L;
+    public static final long MAX_FILE_BYTES = 1L * 1024L * 1024L;
+    public static final long MAX_TOTAL_BYTES = 4L * 1024L * 1024L;
     public static final int QUEUE_CAPACITY = 4096;
     private static final long CLEANUP_INTERVAL_MS = 15L * 60L * 1000L;
 
@@ -153,6 +153,8 @@ public final class LimeLog {
             if (!day.equals(currentDay)) { currentDay = day; currentSegment = 0; }
             do { currentFile = new File(logDirectory, String.format(Locale.US, "piulink-android-%s-%02d.jsonl", day, currentSegment++)); }
             while (currentFile.exists() && currentFile.length() >= MAX_FILE_BYTES);
+            // Enforce global size cap immediately on rollover so oldest logs are overwritten/deleted.
+            cleanup();
         }
         return currentFile;
     }
@@ -236,7 +238,4 @@ public final class LimeLog {
         }
         return b.append('"').toString();
     }
-
-    /** Kept for source compatibility with older diagnostics code. */
-    public static void setFileHandler(String ignored) throws IOException { throw new IOException("External log handlers are no longer supported"); }
 }

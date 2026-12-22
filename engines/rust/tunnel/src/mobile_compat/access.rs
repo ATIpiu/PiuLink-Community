@@ -29,7 +29,7 @@ pub fn read_access_pin_at(host: &str, companion_port: u16) -> Result<String, Str
     } else {
         companion_port
     };
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let sock = connect_tcp(host, port, deadline.saturating_duration_since(Instant::now()))?;
     let mut stream = DeadlineStream::new(sock, deadline);
     stream.write_all(&[2]).map_err(|e| e.to_string())?;

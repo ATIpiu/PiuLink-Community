@@ -1,4 +1,9 @@
-use std::{array, io};
+use std::{
+    array,
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
 
 use opus_decoder::OpusDecoder;
 use piulink_wire::{audio_sender, media_crypto, recovery};
@@ -9,6 +14,11 @@ use crate::rtsp::NegotiatedOpus;
 const MAX_PACKET: usize = 2048;
 const SOURCE: usize = 4;
 const REPAIRS: usize = 2;
+const WINDOW_BLOCKS: usize = 8;
+const HOLDOFF_BLOCKS: usize = 4;
+const HOLDOFF_DURATION: Duration = Duration::from_millis(60);
+const MAX_GAP_PLC_FRAMES: usize = 4;
+const DECRYPT_FAILURE_WARN_THRESHOLD: u32 = 20;
 
 /// RFC 6716 Appendix B compliant multistream Opus decoder built atop elementary
 /// `OpusDecoder` instances. (`opus-decoder 0.1.1`'s `OpusMultistreamDecoder`
@@ -65,14 +75,24 @@ impl Rfc6716MultistreamDecoder {
         })
     }
 
+    #[cfg(test)]
     fn decode(&mut self, packet: &[u8], pcm_out: &mut [i16]) -> Result<usize, ()> {
+        self.decode_with_fec(packet, pcm_out, false)
+    }
+
+    fn decode_with_fec(
+        &mut self,
+        packet: &[u8],
+        pcm_out: &mut [i16],
+        fec: bool,
+    ) -> Result<usize, ()> {
         let streams = self.decoders.len();
         let fast_passthrough = streams == 1
             && ((self.channels == 2 && self.coupled == 1 && self.mapping == [0, 1])
                 || (self.channels == 1 && self.coupled == 0 && self.mapping == [0]));
         if fast_passthrough {
             return self.decoders[0]
-                .decode(packet, pcm_out, false)
+                .decode(packet, pcm_out, fec)
                 .map_err(|_| ());
         }
 
@@ -113,7 +133,7 @@ impl Rfc6716MultistreamDecoder {
                 &packet[start..start + len]
             };
             let decoded = self.decoders[stream_idx]
-                .decode(sub_packet, &mut self.scratch, false)
+                .decode(sub_packet, &mut self.scratch, fec)
                 .map_err(|_| ())?;
             if let Some(expected) = frame_size {
                 if decoded != expected {
@@ -268,12 +288,15 @@ fn parse_self_delimiting_subpacket(data: &[u8], out: &mut Vec<u8>) -> Option<usi
 }
 
 pub struct AudioReceiver {
-    pending: Option<Block>,
+    blocks: VecDeque<Block>,
+    next_emit_base: Option<u16>,
     codec: Rfc6716MultistreamDecoder,
     key: Option<(Zeroizing<[u8; 16]>, u32)>,
     pcm_buf: Vec<i16>,
     channels: usize,
     started: bool,
+    consecutive_decrypt_failures: u32,
+    decrypt_failure_warned: bool,
 }
 
 impl AudioReceiver {
@@ -292,41 +315,236 @@ impl AudioReceiver {
             &opus.mapping[..opus.channels],
         )?;
         Ok(Self {
-            pending: None,
+            blocks: VecDeque::with_capacity(WINDOW_BLOCKS),
+            next_emit_base: None,
             codec,
             key: key.map(|(k, id)| (Zeroizing::new(*k), id)),
             pcm_buf: vec![0i16; 5760 * opus.channels],
             channels: opus.channels,
             started: false,
+            consecutive_decrypt_failures: 0,
+            decrypt_failure_warned: false,
         })
     }
 
-    pub fn push(&mut self, packet: &[u8], mut on_pcm: impl FnMut(&[i16])) {
+    pub fn push(&mut self, packet: &[u8], on_pcm: impl FnMut(&[i16])) {
+        self.push_at(packet, Instant::now(), on_pcm);
+    }
+
+    fn push_at(&mut self, packet: &[u8], now: Instant, mut on_pcm: impl FnMut(&[i16])) {
         let Some(shard) = Shard::parse(packet) else {
             return;
         };
-        if let Some(frame) = &self.pending {
-            let distance = shard.base.wrapping_sub(frame.base);
-            if distance >= (1 << 15) {
-                return;
+        let anchor = match self.next_emit_base {
+            Some(base) => base,
+            None => {
+                self.next_emit_base = Some(shard.base);
+                shard.base
             }
-            if distance != 0 {
-                let mut old = self.pending.take().unwrap();
-                old.recover();
-                self.emit(&mut old, true, &mut on_pcm);
+        };
+        let dist = shard.base.wrapping_sub(anchor);
+        if dist >= (1 << 15) {
+            // Belongs to an already-emitted block.
+            return;
+        }
+        let block_offset = usize::from(dist / SOURCE as u16);
+        if block_offset >= WINDOW_BLOCKS {
+            // Multi-block jump beyond sliding window: flush buffered blocks and emit bounded PLC.
+            let mut gap_plc_budget = MAX_GAP_PLC_FRAMES;
+            while let Some(mut head) = self.blocks.pop_front() {
+                let expected = self.next_emit_base.unwrap_or(head.base);
+                let pre_gap = usize::from(head.base.wrapping_sub(expected));
+                if pre_gap > 0 && gap_plc_budget > 0 {
+                    let count = pre_gap.min(gap_plc_budget);
+                    self.emit_plc_frames(count, &mut on_pcm);
+                    gap_plc_budget = gap_plc_budget.saturating_sub(count);
+                }
+                head.recover();
+                let next_base = head.base.wrapping_add(SOURCE as u16);
+                let next_first = self
+                    .blocks
+                    .front_mut()
+                    .filter(|b| b.base == next_base)
+                    .and_then(|b| {
+                        b.recover();
+                        b.slots[0].clone()
+                    });
+                self.emit_block(&mut head, true, next_first.as_deref(), &mut on_pcm);
+                self.next_emit_base = Some(next_base);
             }
+            let expected = self.next_emit_base.unwrap_or(shard.base);
+            let remaining_gap = usize::from(shard.base.wrapping_sub(expected));
+            if remaining_gap > 0 && gap_plc_budget > 0 {
+                self.emit_plc_frames(remaining_gap.min(gap_plc_budget), &mut on_pcm);
+            }
+            self.next_emit_base = Some(shard.base);
         }
-        let frame = self.pending.get_or_insert_with(|| Block::new(shard.base));
-        if frame.slots[shard.index].is_none() {
-            frame.slots[shard.index] = Some(shard.bytes.to_owned());
+
+        let anchor = self.next_emit_base.unwrap();
+        let insert_idx = self
+            .blocks
+            .iter()
+            .position(|b| b.base.wrapping_sub(anchor) >= shard.base.wrapping_sub(anchor));
+        let block = match insert_idx {
+            Some(idx) if self.blocks[idx].base == shard.base => &mut self.blocks[idx],
+            Some(idx) => {
+                self.blocks.insert(idx, Block::new(shard.base, now));
+                &mut self.blocks[idx]
+            }
+            None => {
+                self.blocks.push_back(Block::new(shard.base, now));
+                self.blocks.back_mut().unwrap()
+            }
+        };
+        if block.slots[shard.index].is_none() {
+            block.slots[shard.index] = Some(shard.bytes.to_owned());
         }
-        let mut current = self.pending.take().unwrap();
-        current.recover();
-        self.emit(&mut current, false, &mut on_pcm);
-        self.pending = Some(current);
+        block.recover();
+
+        self.drain_window(now, &mut on_pcm);
     }
 
-    fn emit(&mut self, block: &mut Block, allow_plc: bool, on_pcm: &mut impl FnMut(&[i16])) {
+    fn drain_window(&mut self, now: Instant, on_pcm: &mut impl FnMut(&[i16])) {
+        loop {
+            let Some(anchor) = self.next_emit_base else {
+                break;
+            };
+            let Some(newest_base) = self.blocks.back().map(|b| b.base) else {
+                break;
+            };
+            let head_base = self.blocks[0].base;
+            let blocks_ahead = usize::from(newest_base.wrapping_sub(anchor) / SOURCE as u16);
+            let head_age = now.saturating_duration_since(self.blocks[0].first_seen);
+            let holdoff_expired = blocks_ahead >= HOLDOFF_BLOCKS || head_age >= HOLDOFF_DURATION;
+
+            if head_base != anchor {
+                if !holdoff_expired {
+                    break;
+                }
+                let gap_frames = usize::from(head_base.wrapping_sub(anchor));
+                self.emit_plc_frames(gap_frames.min(MAX_GAP_PLC_FRAMES), on_pcm);
+                self.next_emit_base = Some(head_base);
+                continue;
+            }
+
+            // Head block matches expected anchor: emit contiguous ready source shards first.
+            let mut head = self.blocks.pop_front().unwrap();
+            head.recover();
+            self.emit_block(&mut head, false, None, on_pcm);
+
+            if head.next >= SOURCE {
+                self.next_emit_base = Some(anchor.wrapping_add(SOURCE as u16));
+                continue;
+            }
+
+            if holdoff_expired {
+                let next_base = anchor.wrapping_add(SOURCE as u16);
+                let next_first = self
+                    .blocks
+                    .front_mut()
+                    .filter(|b| b.base == next_base)
+                    .and_then(|b| {
+                        b.recover();
+                        b.slots[0].clone()
+                    });
+                self.emit_block(&mut head, true, next_first.as_deref(), on_pcm);
+                self.next_emit_base = Some(next_base);
+                continue;
+            }
+
+            // Still within holdoff window; keep head block buffered for late shards/parity.
+            self.blocks.push_front(head);
+            break;
+        }
+    }
+
+    fn decrypt_shard<'a>(
+        &mut self,
+        packet: Option<&'a [u8]>,
+        seq: u16,
+        clear_buffer: &'a mut [u8; MAX_PACKET],
+    ) -> &'a [u8] {
+        match (packet, &self.key) {
+            (Some(encrypted), Some((key, id))) => {
+                let mut iv = [0u8; 16];
+                audio_sender::pl_audio_iv(&mut iv, *id, seq);
+                let mut try_len = encrypted.len();
+                let mut decrypted = unsafe {
+                    media_crypto::pl_opus_crypt(
+                        key.as_ptr(),
+                        key.len(),
+                        iv.as_ptr(),
+                        false,
+                        encrypted.as_ptr(),
+                        try_len,
+                        clear_buffer.as_mut_ptr(),
+                        clear_buffer.len(),
+                    )
+                };
+                // RS(6,4) FEC recovery pads shorter shards with 0x00 to the block's max_len;
+                // strip trailing 16-byte all-zero padding blocks and retry AES-CBC PKCS7.
+                while decrypted <= 0
+                    && try_len > 16
+                    && try_len % 16 == 0
+                    && encrypted[try_len - 16..try_len].iter().all(|&b| b == 0)
+                {
+                    try_len -= 16;
+                    decrypted = unsafe {
+                        media_crypto::pl_opus_crypt(
+                            key.as_ptr(),
+                            key.len(),
+                            iv.as_ptr(),
+                            false,
+                            encrypted.as_ptr(),
+                            try_len,
+                            clear_buffer.as_mut_ptr(),
+                            clear_buffer.len(),
+                        )
+                    };
+                }
+                if decrypted > 0 {
+                    self.consecutive_decrypt_failures = 0;
+                    &clear_buffer[..decrypted as usize]
+                } else {
+                    self.consecutive_decrypt_failures =
+                        self.consecutive_decrypt_failures.saturating_add(1);
+                    if self.consecutive_decrypt_failures >= DECRYPT_FAILURE_WARN_THRESHOLD
+                        && !self.decrypt_failure_warned
+                    {
+                        self.decrypt_failure_warned = true;
+                        eprintln!(
+                            "PiuLink audio receiver: {} consecutive packet decrypt failures (possible audio key mismatch)",
+                            self.consecutive_decrypt_failures
+                        );
+                    }
+                    &[]
+                }
+            }
+            (Some(clear), None) => clear,
+            _ => &[],
+        }
+    }
+
+    fn emit_plc_frames(&mut self, count: usize, on_pcm: &mut impl FnMut(&[i16])) {
+        if !self.started {
+            return;
+        }
+        for _ in 0..count {
+            if let Ok(frames) = self.codec.decode_with_fec(&[], &mut self.pcm_buf, false) {
+                if frames > 0 {
+                    on_pcm(&self.pcm_buf[..frames * self.channels]);
+                }
+            }
+        }
+    }
+
+    fn emit_block(
+        &mut self,
+        block: &mut Block,
+        allow_plc: bool,
+        next_block_first: Option<&[u8]>,
+        on_pcm: &mut impl FnMut(&[i16]),
+    ) {
         while block.next < SOURCE {
             let index = block.next;
             let packet = block.slots[index].as_deref();
@@ -336,35 +554,33 @@ impl AudioReceiver {
             block.next += 1;
             let seq = block.base.wrapping_add(index as u16);
             let mut clear_buffer = [0u8; MAX_PACKET];
-            let clear = match (packet, &self.key) {
-                (Some(encrypted), Some((key, id))) => {
-                    let mut iv = [0u8; 16];
-                    audio_sender::pl_audio_iv(&mut iv, *id, seq);
-                    let decrypted = unsafe {
-                        media_crypto::pl_opus_crypt(
-                            key.as_ptr(),
-                            key.len(),
-                            iv.as_ptr(),
-                            false,
-                            encrypted.as_ptr(),
-                            encrypted.len(),
-                            clear_buffer.as_mut_ptr(),
-                            clear_buffer.len(),
-                        )
-                    };
-                    if decrypted > 0 {
-                        &clear_buffer[..decrypted as usize]
-                    } else {
-                        &[]
-                    }
-                }
-                (Some(clear), None) => clear,
-                _ => &[],
-            };
+            let clear = self.decrypt_shard(packet, seq, &mut clear_buffer);
             if clear.is_empty() && !self.started {
                 continue;
             }
-            let Ok(frames) = self.codec.decode(clear, &mut self.pcm_buf) else {
+
+            let decoded = if clear.is_empty() {
+                // Single-frame loss: try Opus in-band FEC using the buffered next packet if available.
+                let next_packet = if index + 1 < SOURCE {
+                    block.slots[index + 1].as_deref()
+                } else {
+                    next_block_first
+                };
+                let mut next_clear_buf = [0u8; MAX_PACKET];
+                let next_clear =
+                    self.decrypt_shard(next_packet, seq.wrapping_add(1), &mut next_clear_buf);
+                if !next_clear.is_empty() {
+                    self.codec
+                        .decode_with_fec(next_clear, &mut self.pcm_buf, true)
+                        .or_else(|_| self.codec.decode_with_fec(&[], &mut self.pcm_buf, false))
+                } else {
+                    self.codec.decode_with_fec(&[], &mut self.pcm_buf, false)
+                }
+            } else {
+                self.codec.decode_with_fec(clear, &mut self.pcm_buf, false)
+            };
+
+            let Ok(frames) = decoded else {
                 continue;
             };
             self.started |= !clear.is_empty();
@@ -422,6 +638,213 @@ mod tests {
         assert_eq!(parse_self_delimiting_subpacket(&c3, &mut out), Some(10));
         assert_eq!(out, &[0xEF, 0xC2, 2, 2, 7, 8, 9, 0, 0]);
     }
+
+    fn make_data_packet(seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; 12];
+        let mut s = seq;
+        let mut pts = u32::from(seq) * 5;
+        audio_sender::pl_audio_data(&mut hdr, &mut s, &mut pts, 5);
+        let mut pkt = Vec::with_capacity(12 + payload.len());
+        pkt.extend_from_slice(&hdr);
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    fn make_parity_packets(base: u16, payloads: &[&[u8]; SOURCE]) -> [Vec<u8>; REPAIRS] {
+        let max_len = payloads.iter().map(|p| p.len()).max().unwrap_or(0);
+        let mut shards: [Vec<u8>; SOURCE + REPAIRS] = array::from_fn(|i| {
+            let mut v = if i < SOURCE {
+                payloads[i].to_vec()
+            } else {
+                Vec::new()
+            };
+            v.resize(max_len, 0);
+            v
+        });
+        let ptrs = shards.each_mut().map(Vec::as_mut_ptr);
+        assert_eq!(unsafe { recovery::pl_audio_encode(ptrs.as_ptr(), max_len as u32) }, 0);
+        array::from_fn(|j| {
+            let mut hdr = [0u8; 24];
+            let last = base.wrapping_add(3);
+            audio_sender::pl_audio_parity(&mut hdr, last, u32::from(last) * 5, 5, j as u8);
+            let mut pkt = Vec::with_capacity(24 + max_len);
+            pkt.extend_from_slice(&hdr);
+            pkt.extend_from_slice(&shards[SOURCE + j]);
+            pkt
+        })
+    }
+
+    fn test_stereo_opus() -> NegotiatedOpus {
+        NegotiatedOpus {
+            sample_rate: 48_000,
+            channels: 2,
+            streams: 1,
+            coupled: 1,
+            mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+            samples_per_frame: 240,
+        }
+    }
+
+    #[test]
+    fn sliding_window_recovers_cross_block_reordered_fec() {
+        let mut rx = AudioReceiver::open(&test_stereo_opus(), None).expect("open stereo");
+        let t0 = Instant::now();
+        let valid_opus = [0xECu8, 0xFF, 0xFE];
+        let b0_payloads: [&[u8]; SOURCE] = [&valid_opus, &valid_opus, &valid_opus, &valid_opus];
+        let b0_parity = make_parity_packets(0, &b0_payloads);
+
+        let mut emitted_frames = 0usize;
+        // Receive block 0 shards 0, 1, 2 (shard 3 is missing/delayed).
+        for seq in 0..3u16 {
+            let pkt = make_data_packet(seq, &valid_opus);
+            rx.push_at(&pkt, t0, |pcm| emitted_frames += pcm.len() / 2);
+        }
+        assert_eq!(emitted_frames, 3 * 240);
+
+        // Block 4 shard 0 arrives BEFORE block 0's parity (cross-block UDP reorder).
+        let b4_s0 = make_data_packet(4, &valid_opus);
+        rx.push_at(&b4_s0, t0 + Duration::from_millis(2), |pcm| {
+            emitted_frames += pcm.len() / 2
+        });
+        // Holdoff must NOT have flushed block 0 yet.
+        assert_eq!(emitted_frames, 3 * 240);
+        assert_eq!(rx.blocks.len(), 2);
+
+        // Late parity 0 for block 0 arrives -> RS(6,4) recovers shard 3 and drains shard 3 + shard 4!
+        rx.push_at(&b0_parity[0], t0 + Duration::from_millis(3), |pcm| {
+            emitted_frames += pcm.len() / 2
+        });
+        assert_eq!(emitted_frames, 5 * 240);
+        assert_eq!(rx.next_emit_base, Some(4));
+        assert_eq!(rx.blocks.len(), 1);
+        assert_eq!(rx.blocks[0].base, 4);
+        assert_eq!(rx.blocks[0].next, 1);
+    }
+
+    #[test]
+    fn variable_shard_length_rs64_recovery_pads_to_max() {
+        let p0: &[u8] = &[0xEC, 0x11, 0x22];
+        let p1: &[u8] = &[0xEC, 0x33, 0x44, 0x55, 0x66];
+        let p2: &[u8] = &[0xEC, 0x77];
+        let p3: &[u8] = &[0xEC, 0x88, 0x99, 0xAA];
+        let parity = make_parity_packets(0, &[p0, p1, p2, p3]);
+
+        let mut block = Block::new(0, Instant::now());
+        block.slots[0] = Some(p0.to_vec());
+        // Drop shard 1 (longest) and shard 2 (shortest); provide both parity shards.
+        block.slots[3] = Some(p3.to_vec());
+        block.slots[4] = Some(parity[0][24..].to_vec());
+        block.slots[5] = Some(parity[1][24..].to_vec());
+
+        block.recover();
+        let rec1 = block.slots[1].as_deref().expect("shard 1 recovered");
+        let rec2 = block.slots[2].as_deref().expect("shard 2 recovered");
+        assert_eq!(rec1, p1);
+        assert_eq!(&rec2[..p2.len()], p2);
+        assert!(rec2[p2.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn multi_block_gap_emits_bounded_plc_and_resumes() {
+        let mut rx = AudioReceiver::open(&test_stereo_opus(), None).expect("open stereo");
+        let t0 = Instant::now();
+        let valid_opus = [0xECu8, 0xFF, 0xFE];
+
+        let mut chunks = 0usize;
+        for seq in 0..4u16 {
+            let pkt = make_data_packet(seq, &valid_opus);
+            rx.push_at(&pkt, t0, |_| chunks += 1);
+        }
+        assert_eq!(chunks, 4);
+
+        // Jump ahead by 9 blocks (36 frames missing: seqs 4..39 -> seq 40 arrives).
+        let mut gap_chunks = 0usize;
+        let jump_pkt = make_data_packet(40, &valid_opus);
+        rx.push_at(&jump_pkt, t0 + Duration::from_millis(200), |_| {
+            gap_chunks += 1;
+        });
+        // Bounded PLC (<= MAX_GAP_PLC_FRAMES = 4) + the 1 decoded frame at seq 40 = 5 chunks.
+        assert_eq!(gap_chunks, MAX_GAP_PLC_FRAMES + 1);
+        assert_eq!(rx.next_emit_base, Some(40));
+    }
+
+    #[test]
+    fn holdoff_expiry_flushes_incomplete_head_with_single_frame_loss() {
+        let mut rx = AudioReceiver::open(&test_stereo_opus(), None).expect("open stereo");
+        let t0 = Instant::now();
+        let valid_opus = [0xECu8, 0xFF, 0xFE];
+
+        let mut chunks = 0usize;
+        // Receive seq 0 and seq 2 (seq 1 is lost, seq 2 is already buffered for in-band FEC / PLC).
+        rx.push_at(&make_data_packet(0, &valid_opus), t0, |_| chunks += 1);
+        rx.push_at(&make_data_packet(2, &valid_opus), t0, |_| chunks += 1);
+        assert_eq!(chunks, 1); // Only seq 0 emitted; waiting for seq 1.
+
+        // At 15ms (within a single 4x5ms block span), holdoff must NOT expire yet so RS(6,4) can arrive.
+        rx.push_at(
+            &make_data_packet(4, &valid_opus),
+            t0 + Duration::from_millis(15),
+            |_| chunks += 1,
+        );
+        assert_eq!(chunks, 1);
+
+        // After holdoff expires (65ms > 60ms), a new packet forces flush of block 0.
+        rx.push_at(
+            &make_data_packet(5, &valid_opus),
+            t0 + Duration::from_millis(65),
+            |_| chunks += 1,
+        );
+        // Emitted: seq 0 (before) + seq 1 (FEC/PLC) + seq 2 (real) + seq 3 (FEC/PLC) + seq 4 (real) + seq 5 (real) = 6.
+        assert_eq!(chunks, 6);
+    }
+
+    #[test]
+    fn decrypt_failure_counter_warns_once_and_resets_on_valid_packet() {
+        let wrong_key = [0x22u8; 16];
+        let key_id = 0x1234_5678u32;
+        let mut rx =
+            AudioReceiver::open(&test_stereo_opus(), Some((&wrong_key, key_id))).expect("open");
+        let valid_opus = [0xECu8, 0xFF, 0xFE];
+
+        let encrypt_with = |key: &[u8; 16], seq: u16| -> Vec<u8> {
+            let mut iv = [0u8; 16];
+            audio_sender::pl_audio_iv(&mut iv, key_id, seq);
+            let mut out = [0u8; 64];
+            let n = unsafe {
+                media_crypto::pl_opus_crypt(
+                    key.as_ptr(),
+                    key.len(),
+                    iv.as_ptr(),
+                    true,
+                    valid_opus.as_ptr(),
+                    valid_opus.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            };
+            assert!(n > 0);
+            out[..n as usize].to_vec()
+        };
+
+        let mut clear_buf = [0u8; MAX_PACKET];
+        let bad_ct = [0xAAu8; 15];
+        for seq in 0..DECRYPT_FAILURE_WARN_THRESHOLD {
+            assert!(rx
+                .decrypt_shard(Some(&bad_ct), seq as u16, &mut clear_buf)
+                .is_empty());
+        }
+        assert_eq!(
+            rx.consecutive_decrypt_failures,
+            DECRYPT_FAILURE_WARN_THRESHOLD
+        );
+        assert!(rx.decrypt_failure_warned);
+
+        // A valid packet with the matching key resets the consecutive failure counter.
+        let ct_ok = encrypt_with(&wrong_key, 100);
+        let clear = rx.decrypt_shard(Some(&ct_ok), 100, &mut clear_buf);
+        assert_eq!(clear, &valid_opus);
+        assert_eq!(rx.consecutive_decrypt_failures, 0);
+    }
 }
 
 struct Shard<'a> {
@@ -461,14 +884,16 @@ struct Block {
     base: u16,
     next: usize,
     slots: [Option<Vec<u8>>; SOURCE + REPAIRS],
+    first_seen: Instant,
 }
 
 impl Block {
-    fn new(base: u16) -> Self {
+    fn new(base: u16, first_seen: Instant) -> Self {
         Self {
             base,
             next: 0,
             slots: array::from_fn(|_| None),
+            first_seen,
         }
     }
 

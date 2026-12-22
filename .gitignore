@@ -21,6 +21,7 @@ dist/
 *.msixbundle
 *.exe
 *.msi
+*.obj
 
 # Secrets and environment configuration
 .env
@@ -59,6 +60,8 @@ CLAUDE.md
 CLAUDE.local.md
 .mcp.json
 .android-home/
+.hvigor/
+.ruff_cache/
 .gradle-user/
 .vs/
 node_modules/

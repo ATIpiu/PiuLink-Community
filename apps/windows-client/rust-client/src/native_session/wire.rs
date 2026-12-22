@@ -254,6 +254,19 @@ pub(super) fn request(
     body: &[u8],
     max_body: usize,
 ) -> Result<HttpResponse, String> {
+    request_staged(stream, host, method, path, headers, body, max_body, None)
+}
+
+pub(super) fn request_staged(
+    stream: &mut (impl Read + Write),
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    max_body: usize,
+    mut stage: Option<&mut &'static str>,
+) -> Result<HttpResponse, String> {
     if !matches!(method, "GET" | "POST" | "PUT" | "DELETE")
         || !path.starts_with('/')
         || path.starts_with("//")
@@ -288,13 +301,28 @@ pub(super) fn request(
         request.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     request.push_str("\r\n");
+    if let Some(s) = stage.as_deref_mut() {
+        *s = "http_write";
+    }
     stream.write_all(request.as_bytes()).map_err(io_error)?;
     stream.write_all(body).map_err(io_error)?;
     stream.flush().map_err(io_error)?;
-    response(&mut BufReader::new(stream), max_body)
+    response_staged(&mut BufReader::new(stream), max_body, stage)
 }
 
+#[cfg(test)]
 fn response(reader: &mut impl BufRead, max_body: usize) -> Result<HttpResponse, String> {
+    response_staged(reader, max_body, None)
+}
+
+fn response_staged(
+    reader: &mut impl BufRead,
+    max_body: usize,
+    mut stage: Option<&mut &'static str>,
+) -> Result<HttpResponse, String> {
+    if let Some(s) = stage.as_deref_mut() {
+        *s = "http_headers";
+    }
     let mut header_bytes = Vec::new();
     loop {
         let start = header_bytes.len();
@@ -330,6 +358,9 @@ fn response(reader: &mut impl BufRead, max_body: usize) -> Result<HttpResponse, 
             }
             chunked = true;
         }
+    }
+    if let Some(s) = stage.as_deref_mut() {
+        *s = "http_body";
     }
     let body = match (chunked, length) {
         (true, Some(_)) => return Err("Host 返回了冲突的 HTTP 长度。".into()),

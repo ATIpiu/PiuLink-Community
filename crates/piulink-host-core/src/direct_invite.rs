@@ -1,7 +1,4 @@
 //! Pure-Rust P2P Direct Invite rendezvous poller and `piulink-direct.exe` spawner.
-//!
-//! Protocol parity with `apps/windows-host/src/PiuLink.Host/Services/DirectInviteHost.cs`
-//! and `packages/rendezvous/HostInvite.cs`.
 
 use crate::access_authority::{compute_invite_room, DeviceAccessAuthority};
 use crate::config::HostConfig;
@@ -29,6 +26,8 @@ use zeroize::Zeroizing;
 
 const MAX_CONCURRENT_PUNCHES: usize = 4;
 const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
+const PUBLISH_BACKOFF_SECS: &[u64] = &[5, 15, 30, 60];
+const ERROR_LOG_THROTTLE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -209,6 +208,54 @@ pub fn load_host_rsa_identity(root_dir: &Path) -> Result<(String, RsaPrivateKey)
     Ok((cert_b64, private_key))
 }
 
+/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Fri, 18 Dec 2026 16:37:42 GMT`)
+/// into Unix epoch seconds so offer freshness checks stay accurate even if the Host's
+/// local Windows clock has drifted.
+pub(crate) fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil algorithm (1970-01-01 = 0).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
 /// Validates offer ID (32 ASCII hex chars), timestamp window (`now - 65..=now + 45`),
 /// and deduplicates against `seen` keyed by `(service_base, offer.id)` (pruning entries older than `now - 120`).
 pub fn accept_offer_metadata(
@@ -238,7 +285,7 @@ fn try_offer_fingerprint(cert_b64: &str) -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02X}")).collect())
 }
 
-/// Verifies the client's RSA-PKCS1v15-SHA256 signature on `offer` (matching `DirectInviteHost.cs`)
+/// Verifies the client's RSA-PKCS1v15-SHA256 signature on `offer`
 /// and decrypts `offer.wrapped` via RSA-OAEP-SHA256 using the Host's private key.
 pub fn verify_and_unwrap_offer(
     offer: &Offer,
@@ -359,10 +406,10 @@ struct ServerWorker {
     handle: Option<JoinHandle<()>>,
 }
 
-fn reconcile_server_list(
+fn reconcile_server_list_named(
     current: &mut HashMap<String, ServerWorker>,
     desired: &[String],
-) -> (Vec<String>, Vec<ServerWorker>) {
+) -> (Vec<String>, Vec<(String, ServerWorker)>) {
     let desired_set: HashSet<&str> = desired.iter().map(String::as_str).collect();
     let removed_keys: Vec<String> = current
         .keys()
@@ -373,7 +420,7 @@ fn reconcile_server_list(
     for key in removed_keys {
         if let Some(worker) = current.remove(&key) {
             worker.stop.store(true, Ordering::SeqCst);
-            stopped.push(worker);
+            stopped.push((key, worker));
         }
     }
     let to_spawn: Vec<String> = desired
@@ -382,6 +429,32 @@ fn reconcile_server_list(
         .cloned()
         .collect();
     (to_spawn, stopped)
+}
+
+#[cfg(test)]
+fn reconcile_server_list(
+    current: &mut HashMap<String, ServerWorker>,
+    desired: &[String],
+) -> (Vec<String>, Vec<ServerWorker>) {
+    let (to_spawn, stopped) = reconcile_server_list_named(current, desired);
+    (to_spawn, stopped.into_iter().map(|(_, w)| w).collect())
+}
+
+fn reap_finished_workers(stopping: &mut Vec<(String, ServerWorker)>) {
+    let mut remaining = Vec::with_capacity(stopping.len());
+    for (base, mut worker) in stopping.drain(..) {
+        match worker.handle.take() {
+            Some(handle) if handle.is_finished() => {
+                let _ = handle.join();
+            }
+            Some(handle) => {
+                worker.handle = Some(handle);
+                remaining.push((base, worker));
+            }
+            None => {}
+        }
+    }
+    *stopping = remaining;
 }
 
 fn run_supervisor_loop(
@@ -393,6 +466,7 @@ fn run_supervisor_loop(
     let running: Arc<Mutex<Vec<ActivePunch>>> = Arc::new(Mutex::new(Vec::new()));
     let seen: Arc<Mutex<HashMap<(String, String), i64>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut workers: HashMap<String, ServerWorker> = HashMap::new();
+    let mut stopping_workers: Vec<(String, ServerWorker)> = Vec::new();
 
     while !global_stop.load(Ordering::Relaxed) {
         let (desired_servers, invite_active) = {
@@ -415,8 +489,23 @@ fn run_supervisor_loop(
             slots.retain(|slot| !slot.is_done());
         }
 
-        let (to_spawn, _stopped) = reconcile_server_list(&mut workers, &desired_servers);
+        reap_finished_workers(&mut stopping_workers);
+        let (to_spawn, stopped) = reconcile_server_list_named(&mut workers, &desired_servers);
+        stopping_workers.extend(stopped);
         for service_base in to_spawn {
+            // Join any previously stopped worker for the same URL before spawning its replacement.
+            let mut still_stopping = Vec::with_capacity(stopping_workers.len());
+            for (stopped_base, mut stopped_worker) in stopping_workers.drain(..) {
+                if stopped_base == service_base {
+                    if let Some(handle) = stopped_worker.handle.take() {
+                        let _ = handle.join();
+                    }
+                } else {
+                    still_stopping.push((stopped_base, stopped_worker));
+                }
+            }
+            stopping_workers = still_stopping;
+
             let worker_stop = Arc::new(AtomicBool::new(false));
             let worker_stop_bg = worker_stop.clone();
             let global_stop_bg = global_stop.clone();
@@ -469,6 +558,11 @@ fn run_supervisor_loop(
             let _ = handle.join();
         }
     }
+    for (_, mut worker) in stopping_workers {
+        if let Some(handle) = worker.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +585,11 @@ fn run_server_worker(
 
     let host_config = HostConfig::new(root_dir.clone());
     let mut last_publish: Option<(Instant, String, uuid::Uuid, Vec<String>)> = None;
+    let mut publish_failures: u32 = 0;
+    let mut next_publish_retry: Option<Instant> = None;
+    let mut last_publish_log: Option<Instant> = None;
+    let mut poll_failures: u32 = 0;
+    let mut last_poll_log: Option<Instant> = None;
 
     while !global_stop.load(Ordering::Relaxed) && !worker_stop.load(Ordering::Relaxed) {
         let (invite_enabled, has_password, owner_opt, host_id) = {
@@ -505,6 +604,8 @@ fn run_server_worker(
 
         let Some(owner) = owner_opt.filter(|_| invite_enabled && has_password) else {
             last_publish = None;
+            publish_failures = 0;
+            next_publish_retry = None;
             sleep_interruptible_dual(Duration::from_secs(1), &global_stop, &worker_stop);
             continue;
         };
@@ -520,10 +621,29 @@ fn run_server_worker(
                     || prev_addrs != &addresses
             }
         };
-        if need_publish
-            && publish_presence(&agent, &service_base, &owner, host_id, &addresses).is_ok()
-        {
-            last_publish = Some((Instant::now(), owner.clone(), host_id, addresses));
+        if need_publish && next_publish_retry.is_none_or(|deadline| Instant::now() >= deadline) {
+            match publish_presence(&agent, &service_base, &owner, host_id, &addresses) {
+                Ok(()) => {
+                    last_publish = Some((Instant::now(), owner.clone(), host_id, addresses));
+                    publish_failures = 0;
+                    next_publish_retry = None;
+                    last_publish_log = None;
+                }
+                Err(err) => {
+                    let idx = (publish_failures as usize).min(PUBLISH_BACKOFF_SECS.len() - 1);
+                    let delay = Duration::from_secs(PUBLISH_BACKOFF_SECS[idx]);
+                    publish_failures = publish_failures.saturating_add(1);
+                    let now = Instant::now();
+                    next_publish_retry = Some(now + delay);
+                    if last_publish_log.is_none_or(|prev| now.duration_since(prev) >= ERROR_LOG_THROTTLE) {
+                        last_publish_log = Some(now);
+                        eprintln!(
+                            "[piulink-host] direct invite publish_presence failed for {service_base} (streak={publish_failures}, retry in {}s): {err}",
+                            delay.as_secs()
+                        );
+                    }
+                }
+            }
         }
 
         let public_enabled = host_config.load_preferences().public_enabled;
@@ -578,6 +698,16 @@ fn run_server_worker(
                         .is_some_and(|v| v.contains("wait="))
                     && poll_started.elapsed() >= Duration::from_secs(2);
 
+                let server_now = response
+                    .headers()
+                    .get("Date")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_http_date_unix);
+
+                if is_success {
+                    poll_failures = 0;
+                    last_poll_log = None;
+                }
                 if status == 200 && !at_capacity {
                     if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
                         if global_stop.load(Ordering::Relaxed)
@@ -585,7 +715,7 @@ fn run_server_worker(
                         {
                             break;
                         }
-                        let now = unix_now_secs();
+                        let now = server_now.unwrap_or_else(unix_now_secs);
                         let accepted = {
                             let mut seen_guard = seen.lock().unwrap_or_else(|e| e.into_inner());
                             accept_offer_metadata(
@@ -649,6 +779,14 @@ fn run_server_worker(
                         }
                     }
                 } else if !is_success {
+                    poll_failures = poll_failures.saturating_add(1);
+                    let now = Instant::now();
+                    if last_poll_log.is_none_or(|prev| now.duration_since(prev) >= ERROR_LOG_THROTTLE) {
+                        last_poll_log = Some(now);
+                        eprintln!(
+                            "[piulink-host] direct invite poll {url} returned HTTP {status} (streak={poll_failures})"
+                        );
+                    }
                     sleep_interruptible_dual(
                         Duration::from_millis(2500),
                         &global_stop,
@@ -656,7 +794,15 @@ fn run_server_worker(
                     );
                 }
             }
-            Err(_) => {
+            Err(err) => {
+                poll_failures = poll_failures.saturating_add(1);
+                let now = Instant::now();
+                if last_poll_log.is_none_or(|prev| now.duration_since(prev) >= ERROR_LOG_THROTTLE) {
+                    last_poll_log = Some(now);
+                    eprintln!(
+                        "[piulink-host] direct invite poll {url} failed (streak={poll_failures}): {err}"
+                    );
+                }
                 sleep_interruptible_dual(Duration::from_millis(2500), &global_stop, &worker_stop);
             }
         }
@@ -965,5 +1111,15 @@ mod tests {
         assert!(!stop_b.load(Ordering::SeqCst));
         assert!(workers.contains_key("https://b.example:8443/piulink/"));
         assert!(!workers.contains_key("https://a.example:8443/piulink/"));
+    }
+
+    #[test]
+    fn parse_http_date_unix_anchors_offer_window_against_clock_drift() {
+        assert_eq!(parse_http_date_unix("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date_unix("Fri, 18 Dec 2026 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(parse_http_date_unix("invalid"), None);
     }
 }

@@ -14,6 +14,7 @@ use std::{
 };
 use ureq::{http::Uri, Agent, Body};
 
+const OFFICIAL_IP: &str = "https://47.93.41.226:8443/updates/";
 const OFFICIAL: &str = "https://piulink.atipiu.org:8443/updates/";
 const RAW: &str = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/";
 const RELEASE: &str = "https://github.com/ATIpiu/PiuLink-Community/releases/download/";
@@ -61,9 +62,12 @@ pub(super) fn check(
     cancelled: &AtomicBool,
 ) -> Result<Option<Release>, String> {
     let installed = version(&installation.version).ok_or("整合版版本记录无效，请检查安装。")?;
-    let cdn_raw = format!("{CDN}{RAW}");
-    fallback_chain(&[OFFICIAL, &cdn_raw, RAW], |origin| {
+    // Never fetch update metadata (`channels.json` / `.sig`) through third-party proxies.
+    fallback_chain(&[OFFICIAL, OFFICIAL_IP, RAW], |origin| {
         let data = metadata(&format!("{origin}channels.json"), 256 << 10, cancelled)?;
+        let sig = metadata(&format!("{origin}channels.json.sig"), 256, cancelled)?;
+        piulink_tunnel::updates::verify_catalog_signature(&data, &sig)
+            .map_err(|err| format!("更新清单签名校验失败（{err}），已拒绝本次更新。"))?;
         parse_catalog(&data, installed)
     })
 }
@@ -91,8 +95,7 @@ pub(super) fn prepare(
             release,
         });
     }
-    let cdn_raw = format!("{CDN}{RAW}");
-    let blocks = fallback_chain(&[OFFICIAL, &cdn_raw, RAW], |origin| {
+    let blocks = fallback_chain(&[OFFICIAL_IP, OFFICIAL, RAW], |origin| {
         let data = metadata(
             &format!("{origin}maps/{}.gz", release.map_sha256),
             2 << 20,
@@ -104,11 +107,7 @@ pub(super) fn prepare(
     let mut source = open_seed_source(seed.as_deref());
     let local = source
         .as_mut()
-        .and_then(|file| match scan(file, cancelled) {
-            Ok(local) => Some(local),
-            Err(_) if !cancelled.load(Ordering::Acquire) => None,
-            Err(_) => None,
-        })
+        .and_then(|file| scan(file, cancelled).ok())
         .unwrap_or_default();
     if cancelled.load(Ordering::Acquire) {
         return Err("操作已取消。".into());
@@ -205,7 +204,7 @@ fn parse_catalog(data: &[u8], installed: [u32; 3]) -> Result<Option<Release>, St
     let next = version(&release.version).ok_or("更新目录中的版本无效。")?;
     if !safe_name(&release.tag)
         || !safe_name(&release.name)
-        || !release.name.starts_with("PiuLink-Windows-")
+        || !(release.name.starts_with("PiuLink-Windows-") || release.name.starts_with("PiuLink-v"))
         || !release.name.ends_with("-win-x64.exe")
         || !is_hash(&release.sha256)
         || !is_hash(&release.map_sha256)
@@ -373,10 +372,11 @@ fn assemble(
     let mut downloaded = 0;
     for span in missing(blocks, local) {
         let (bytes, full) = fetch(&mut output, span)?;
-        downloaded += bytes;
         if full {
+            downloaded = bytes;
             break;
         }
+        downloaded += bytes;
     }
     output.sync_all().map_err(io_error)?;
     drop(output);
@@ -434,23 +434,24 @@ fn fetch_range(
     let bounds = format!("bytes={}-{}", span.start, span.end - 1);
     let expected = format!("bytes {}-{}/{total}", span.start, span.end - 1);
     let mut response = request(address, Some(&bounds), Duration::from_secs(600), cancelled)?;
-    let full = response.status().as_u16() == 200;
+    let status = response.status().as_u16();
+    let full = status == 200;
     if full {
         span = 0..total;
-    } else if response.status().as_u16() != 206
+    } else if status != 206
         || response
             .headers()
             .get("content-range")
             .and_then(|value| value.to_str().ok())
             != Some(expected.as_str())
     {
-        return Err("服务器返回了无效的安装包区间。".into());
+        return Err(format!("服务器返回了无效的安装包区间（HTTP {status}）。"));
     }
-    if response
-        .headers()
-        .get("content-encoding")
-        .is_some_and(|value| value.as_bytes() != b"identity")
-    {
+    if response.headers().get("content-encoding").is_some_and(|value| {
+        !value
+            .to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))
+    }) {
         return Err("安装包响应未按原始字节返回。".into());
     }
     output.seek(SeekFrom::Start(span.start)).map_err(io_error)?;
@@ -460,11 +461,11 @@ fn fetch_range(
     while remaining > 0 {
         ensure_active(cancelled)?;
         let length = remaining.min(buffer.len() as u64) as usize;
-        reader.read_exact(&mut buffer[..length]).map_err(io_error)?;
+        reader.read_exact(&mut buffer[..length]).map_err(net_error)?;
         output.write_all(&buffer[..length]).map_err(io_error)?;
         remaining -= length as u64;
     }
-    if reader.read(&mut buffer[..1]).map_err(io_error)? != 0 {
+    if reader.read(&mut buffer[..1]).map_err(net_error)? != 0 {
         return Err("安装包响应超过确认的大小。".into());
     }
     Ok((span.end - span.start, full))
@@ -472,8 +473,9 @@ fn fetch_range(
 
 fn metadata(address: &str, limit: u64, cancelled: &AtomicBool) -> Result<Vec<u8>, String> {
     let mut response = request(address, None, Duration::from_secs(10), cancelled)?;
-    if response.status().as_u16() != 200 {
-        return Err("更新服务器未返回有效记录。".into());
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(format!("更新服务器未返回有效记录（HTTP {status}）。"));
     }
     let mut bytes = Vec::new();
     response
@@ -481,7 +483,7 @@ fn metadata(address: &str, limit: u64, cancelled: &AtomicBool) -> Result<Vec<u8>
         .as_reader()
         .take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(io_error)?;
+        .map_err(net_error)?;
     if bytes.len() as u64 > limit {
         return Err("更新元数据超过限制。".into());
     }
@@ -503,15 +505,23 @@ fn allowed(uri: &Uri, origin: Origin) -> bool {
         .authority()
         .map(|authority| authority.as_str())
         .unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
     match origin {
-        Origin::Official => authority == "piulink.atipiu.org:8443",
+        Origin::Official => {
+            authority == "piulink.atipiu.org:8443" || authority == "47.93.41.226:8443"
+        }
         Origin::Cdn => authority == "gh-proxy.org" || github(authority),
         Origin::Github => github(authority),
     }
 }
 
 fn github(authority: &str) -> bool {
-    authority == "github.com" || authority.ends_with(".githubusercontent.com")
+    authority == "github.com"
+        || (authority.ends_with(".githubusercontent.com")
+            && authority.len() > ".githubusercontent.com".len()
+            && !authority.contains(':'))
 }
 
 fn request(
@@ -520,7 +530,7 @@ fn request(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<ureq::http::Response<Body>, String> {
-    let origin = if address.starts_with(OFFICIAL) {
+    let origin = if address.starts_with(OFFICIAL_IP) || address.starts_with(OFFICIAL) {
         Origin::Official
     } else if address.starts_with(CDN) {
         Origin::Cdn
@@ -528,12 +538,14 @@ fn request(
         Origin::Github
     };
     let configuration = Agent::config_builder()
+        .https_only(true)
         .max_redirects(0)
         .max_redirects_will_error(false)
         .http_status_as_error(false)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .timeout_global(Some(timeout))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(15).min(timeout)))
+        .timeout_recv_body(Some(Duration::from_secs(30).min(timeout)))
         .build();
     let client: Agent = configuration.into();
     let mut uri: Uri = address.parse().map_err(|_| "更新地址无效。")?;
@@ -548,7 +560,9 @@ fn request(
         if let Some(value) = range {
             request = request.header("Range", value);
         }
-        let response = request.call().map_err(|_| "无法连接更新服务器。")?;
+        let response = request
+            .call()
+            .map_err(|err| format!("无法连接更新服务器（{err}）。"))?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok(response);
         }
@@ -575,15 +589,23 @@ fn fallback_chain<T>(
     origins: &[&str],
     mut work: impl FnMut(&str) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut last_error = Err("无法连接更新服务器。".into());
+    let mut errors: Vec<String> = Vec::new();
     for &origin in origins {
         match work(origin) {
             Ok(value) => return Ok(value),
             Err(err) if err == "操作已取消。" => return Err(err),
-            Err(err) => last_error = Err(err),
+            Err(err) => {
+                if !errors.contains(&err) {
+                    errors.push(err);
+                }
+            }
         }
     }
-    last_error
+    if errors.is_empty() {
+        Err("无法连接更新服务器。".into())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn fallback<T>(
@@ -591,13 +613,17 @@ fn fallback<T>(
     backup: &str,
     mut work: impl FnMut(&str) -> Result<T, String>,
 ) -> Result<T, String> {
-    work(primary).or_else(|first| {
-        if first == "操作已取消。" {
+    match work(primary) {
+        Ok(value) => Ok(value),
+        Err(first) if first == "操作已取消。" || first.starts_with("无法读写更新文件（") => {
             Err(first)
-        } else {
-            work(backup)
         }
-    })
+        Err(first) => match work(backup) {
+            Ok(value) => Ok(value),
+            Err(second) if second == first => Err(first),
+            Err(second) => Err(format!("{first}; {second}")),
+        },
+    }
 }
 
 fn ensure_active(cancelled: &AtomicBool) -> Result<(), String> {
@@ -612,6 +638,10 @@ fn io_error(error: io::Error) -> String {
     format!("无法读写更新文件（{error}）。")
 }
 
+fn net_error(error: io::Error) -> String {
+    format!("读取更新响应失败（{error}）。")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,11 +649,15 @@ mod tests {
     #[test]
     fn accepts_existing_manifest_and_refuses_changed_or_unsafe_output_fields() {
         let data = include_bytes!("../../../../../updates/channels.json");
+        let sig = include_bytes!("../../../../../updates/channels.json.sig");
+        piulink_tunnel::updates::verify_catalog_signature(data, sig).unwrap();
         let accept = parse_catalog(data, [0, 0, 0]).unwrap().unwrap();
         assert!(parse_catalog(data, [999, 0, 0]).unwrap().is_none());
         let mut unsafe_catalog: serde_json::Value = serde_json::from_slice(data).unwrap();
         unsafe_catalog["win-suite"]["name"] = "../PiuLink-Windows-fake-win-x64.exe".into();
-        assert!(parse_catalog(&serde_json::to_vec(&unsafe_catalog).unwrap(), [0, 0, 0]).is_err());
+        let tampered = serde_json::to_vec(&unsafe_catalog).unwrap();
+        assert!(piulink_tunnel::updates::verify_catalog_signature(&tampered, sig).is_err());
+        assert!(parse_catalog(&tampered, [0, 0, 0]).is_err());
         assert!(version("0.2.01").is_none());
         assert!(version(&accept.version).is_some());
     }
@@ -668,9 +702,29 @@ mod tests {
             &"https://github.com.attacker.test/a".parse().unwrap(),
             Origin::Github
         ));
+        assert!(allowed(
+            &"https://47.93.41.226:8443/updates/channels.json"
+                .parse()
+                .unwrap(),
+            Origin::Official
+        ));
         assert!(!allowed(
             &"https://piulink.atipiu.org:8444/a".parse().unwrap(),
             Origin::Official
+        ));
+        assert!(!allowed(
+            &"https://user@github.com/a".parse().unwrap(),
+            Origin::Github
+        ));
+        assert!(!allowed(
+            &"https://.githubusercontent.com/a".parse().unwrap(),
+            Origin::Github
+        ));
+        assert!(!allowed(
+            &"https://release-assets.githubusercontent.com:8443/a"
+                .parse()
+                .unwrap(),
+            Origin::Github
         ));
     }
 
@@ -807,21 +861,20 @@ mod tests {
     }
 
     #[test]
-    fn delta_map_fallback_tries_official_before_cdn_and_raw_and_stops_on_cancel() {
-        let cdn_raw = format!("{CDN}{RAW}");
-        let origins = [OFFICIAL, cdn_raw.as_str(), RAW];
+    fn delta_map_fallback_tries_official_before_raw_without_third_party_proxy() {
+        let origins = [OFFICIAL_IP, OFFICIAL, RAW];
         let mut tried = Vec::new();
         let value = fallback_chain(&origins, |origin| {
             tried.push(origin.to_owned());
-            if origin == OFFICIAL {
-                Ok("from-official")
+            if origin == OFFICIAL_IP {
+                Ok("from-official-ip")
             } else {
                 Err("unexpected".into())
             }
         })
         .unwrap();
-        assert_eq!(value, "from-official");
-        assert_eq!(tried, vec![OFFICIAL.to_owned()]);
+        assert_eq!(value, "from-official-ip");
+        assert_eq!(tried, vec![OFFICIAL_IP.to_owned()]);
 
         tried.clear();
         let value = fallback_chain(&origins, |origin| {
@@ -829,12 +882,24 @@ mod tests {
             if origin == RAW {
                 Ok("from-raw")
             } else {
-                Err("mirror down".into())
+                Err(format!("{origin} down"))
             }
         })
         .unwrap();
         assert_eq!(value, "from-raw");
-        assert_eq!(tried, vec![OFFICIAL.to_owned(), cdn_raw.clone(), RAW.to_owned()]);
+        assert_eq!(
+            tried,
+            vec![OFFICIAL_IP.to_owned(), OFFICIAL.to_owned(), RAW.to_owned()]
+        );
+
+        tried.clear();
+        let err = fallback_chain(&origins, |origin| {
+            tried.push(origin.to_owned());
+            Err::<(), _>(format!("fail:{origin}"))
+        })
+        .unwrap_err();
+        assert!(err.contains(OFFICIAL_IP) && err.contains(OFFICIAL) && err.contains(RAW));
+        assert!(err.contains("; "));
 
         tried.clear();
         let err = fallback_chain(&origins, |origin| {
@@ -843,7 +908,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, "操作已取消。");
-        assert_eq!(tried, vec![OFFICIAL.to_owned()]);
+        assert_eq!(tried, vec![OFFICIAL_IP.to_owned()]);
     }
 
     #[test]

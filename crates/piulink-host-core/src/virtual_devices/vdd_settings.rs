@@ -6,8 +6,19 @@ use anyhow::{bail, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Returns the MttVDD settings directory (`VDDPATH` registry value or `C:\VirtualDisplayDriver`).
+// An older installation can leave VDDPATH pointing at a removed package.
+// Keep a valid custom location (including a new installation being provisioned).
+#[cfg(any(windows, test))]
+pub(super) fn settings_location(configured: &Path, fallback: &Path) -> PathBuf {
+    if matches!(configured.try_exists(), Ok(false)) && fallback.join("vdd_settings.xml").is_file() {
+        return fallback.to_path_buf();
+    }
+    configured.to_path_buf()
+}
+
+/// Returns the MttVDD settings directory used by the installed driver.
 pub fn get_vdd_settings_dir() -> PathBuf {
+    let fallback = Path::new(r"C:\VirtualDisplayDriver");
     #[cfg(windows)]
     {
         for subkey in [
@@ -16,12 +27,12 @@ pub fn get_vdd_settings_dir() -> PathBuf {
         ] {
             if let Some(val) = read_hklm_sz(subkey, "VDDPATH") {
                 if !val.trim().is_empty() {
-                    return PathBuf::from(val.trim());
+                    return settings_location(Path::new(val.trim()), fallback);
                 }
             }
         }
     }
-    PathBuf::from(r"C:\VirtualDisplayDriver")
+    fallback.to_path_buf()
 }
 
 /// Parses `<monitors><count>N</count></monitors>` from `vdd_settings.xml`.
@@ -140,9 +151,10 @@ pub fn ensure_vdd_resolution_in_xml(
         let res_slice = &xml[res_start..res_end];
         let w_tag = format!("<width>{width}</width>");
         let h_tag = format!("<height>{height}</height>");
+        let fps_tag = format!("<refresh_rate>{target_fps}</refresh_rate>");
         let already_present = res_slice
             .split("</resolution>")
-            .any(|block| block.contains(&w_tag) && block.contains(&h_tag));
+            .any(|block| block.contains(&w_tag) && block.contains(&h_tag) && block.contains(&fps_tag));
         if !already_present {
             let entry = format!(
                 "  <resolution>\n      <width>{width}</width>\n      <height>{height}</height>\n      <refresh_rate>{target_fps}</refresh_rate>\n    </resolution>\n  "
@@ -169,23 +181,31 @@ pub fn ensure_vdd_custom_mode(width: u32, height: u32, fps: Option<u32>) -> Resu
 /// Ensures curated streaming resolutions and refresh rates (60/90/120/144 Hz) exist in `vdd_settings.xml`.
 pub fn ensure_vdd_curated_settings() -> Result<bool> {
     let xml_path = get_vdd_settings_dir().join("vdd_settings.xml");
+    ensure_curated_modes(&xml_path)
+}
+
+fn ensure_curated_modes(xml_path: &Path) -> Result<bool> {
     if !xml_path.is_file() {
         return Ok(false);
     }
     let mut any_changed = false;
     for (w, h) in [
         (1920, 1080),
+        (1920, 1200),
         (2560, 1440),
         (2560, 1600),
+        (2880, 1800),
+        (3440, 1440),
         (3840, 2160),
+        (1440, 2160),
         (1280, 720),
     ] {
-        if ensure_vdd_resolution_in_xml(&xml_path, w, h, Some(60))? {
+        if ensure_vdd_resolution_in_xml(xml_path, w, h, Some(60))? {
             any_changed = true;
         }
     }
     for hz in [60, 90, 120, 144] {
-        if ensure_vdd_resolution_in_xml(&xml_path, 1920, 1080, Some(hz))? {
+        if ensure_vdd_resolution_in_xml(xml_path, 1920, 1080, Some(hz))? {
             any_changed = true;
         }
     }
@@ -205,25 +225,5 @@ pub fn provision_vdd_settings_from_dir(inf_path: &Path, target_dir: &Path) -> Re
             }
         }
     }
-    if !target_xml.is_file() {
-        return Ok(false);
-    }
-    let mut changed = false;
-    for (w, h) in [
-        (1920, 1080),
-        (2560, 1440),
-        (2560, 1600),
-        (3840, 2160),
-        (1280, 720),
-    ] {
-        if ensure_vdd_resolution_in_xml(&target_xml, w, h, Some(60))? {
-            changed = true;
-        }
-    }
-    for hz in [60, 90, 120, 144] {
-        if ensure_vdd_resolution_in_xml(&target_xml, 1920, 1080, Some(hz))? {
-            changed = true;
-        }
-    }
-    Ok(changed)
+    ensure_curated_modes(&target_xml)
 }

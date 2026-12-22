@@ -13,7 +13,7 @@ use super::{
 };
 use crate::auto_unlock::AutoUnlockController;
 use crate::display::{build_companion_inventory, LinuxDisplay};
-use crate::host_state::generate_host_tls_identity;
+use crate::host_state::{generate_host_tls_identity, HostTlsIdentity};
 use anyhow::{Context, Result};
 use rustls::{ServerConfig, ServerConnection};
 use std::collections::HashMap;
@@ -170,6 +170,7 @@ pub struct CompanionServer {
     alive: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
     state: Arc<RwLock<CompanionServerConfig>>,
+    tls_config: Arc<RwLock<Arc<ServerConfig>>>,
     approvals: PendingApprovalQueue,
     display_refresher: DisplayRefresherCell,
     lock_state_probe: LockStateProbeCell,
@@ -333,7 +334,8 @@ impl CompanionServer {
                 (id.cert_pem, id.key_pem)
             }
         };
-        let tls_config = build_tls_server_config(&cert_pem, &key_pem)?;
+        let tls_config = Arc::new(RwLock::new(build_tls_server_config(&cert_pem, &key_pem)?));
+        let tls_config_ref = tls_config.clone();
 
         let listener = bind_companion_listener(bind_addr)?;
         let addr = listener.local_addr()?;
@@ -360,9 +362,18 @@ impl CompanionServer {
 
         let thread = thread::spawn(move || {
             let _alive_guard = AliveGuard { alive: alive_flag };
+            const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
+            const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+            const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(5);
+            let mut accept_backoff = ACCEPT_BACKOFF_MIN;
+            let mut last_accept_log: Option<Instant> = None;
+            let mut suppressed_accept_errors: u64 = 0;
+
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        accept_backoff = ACCEPT_BACKOFF_MIN;
+                        suppressed_accept_errors = 0;
                         let Some(peer_guard) = peer_limiter.try_acquire(peer.ip()) else {
                             drop(stream);
                             continue;
@@ -375,7 +386,10 @@ impl CompanionServer {
                             continue;
                         };
                         let st = state_ref.clone();
-                        let tls = tls_config.clone();
+                        let tls = match tls_config_ref.read() {
+                            Ok(guard) => guard.clone(),
+                            Err(_) => continue,
+                        };
                         let leases = lease_cell.clone();
                         let app_q = approvals_ref.clone();
                         let stop_conn = stop_flag.clone();
@@ -409,8 +423,25 @@ impl CompanionServer {
                         thread::sleep(Duration::from_millis(20));
                     }
                     Err(err) if is_transient_accept_error(&err) => {
-                        eprintln!("Companion accept transient error (retrying): {err}");
-                        thread::sleep(Duration::from_millis(50));
+                        if last_accept_log.is_none_or(|t| t.elapsed() >= ACCEPT_LOG_INTERVAL) {
+                            if suppressed_accept_errors > 0 {
+                                eprintln!(
+                                    "Companion accept transient error (retrying in {:?}, suppressed {}): {err}",
+                                    accept_backoff, suppressed_accept_errors
+                                );
+                            } else {
+                                eprintln!(
+                                    "Companion accept transient error (retrying in {:?}): {err}",
+                                    accept_backoff
+                                );
+                            }
+                            last_accept_log = Some(Instant::now());
+                            suppressed_accept_errors = 0;
+                        } else {
+                            suppressed_accept_errors = suppressed_accept_errors.saturating_add(1);
+                        }
+                        thread::sleep(accept_backoff);
+                        accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_MAX);
                     }
                     Err(err) => {
                         eprintln!("Companion accept fatal error: {err}");
@@ -426,6 +457,7 @@ impl CompanionServer {
             alive,
             active_connections,
             state,
+            tls_config,
             approvals,
             display_refresher,
             lock_state_probe,
@@ -487,6 +519,19 @@ impl CompanionServer {
             .read()
             .ok()
             .and_then(|guard| guard.host_cert_pem.clone())
+    }
+
+    pub fn set_tls_identity(&self, identity: &HostTlsIdentity) -> Result<()> {
+        let next_tls = build_tls_server_config(&identity.cert_pem, &identity.key_pem)?;
+        if let Ok(mut guard) = self.tls_config.write() {
+            *guard = next_tls;
+        }
+        if let Ok(mut guard) = self.state.write() {
+            guard.host_fingerprint = identity.fingerprint.clone();
+            guard.host_cert_pem = Some(identity.cert_pem.clone());
+            guard.host_key_pem = Some(identity.key_pem.clone());
+        }
+        Ok(())
     }
 
     pub fn pending_approvals(&self) -> Vec<PendingApprovalSummary> {

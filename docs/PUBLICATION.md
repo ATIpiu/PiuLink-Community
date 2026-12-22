@@ -12,7 +12,7 @@ PiuLink 由主工程、Android 工程和原生依赖组成。公开仓库的同�
 | Android | Android 源码、Gradle wrapper、原生子模块固定版本、JNI 构建输入、签名配置样例。主工程 `engines/rust/tunnel` 提供跨平台直连传输。已有的第三方二进制编译输入须核对来源和分发许可。 |
 | 文档与品牌 | 项目 README、平台使用说明、构建和协议文档、许可原文、上游署名、产品所需品牌资源。文档按内容审阅，扩展名为 Markdown 本身不是排除理由。 |
 
-历史激活服务已退出运行链路，但当前根解决方案还引用其项目和测试。复现该解决方案时保留所需源码、测试与锁文件；生产数据、售码工具和实际部署记录单独保管。混有机器路径或真实设备信息的文档先整理成可复用示例。
+历史激活服务已退出主线运行链路；生产数据、售码工具和实际部署记录单独保管。混有机器路径或真实设备信息的文档先整理成可复用示例。
 
 ## 留在本机或私有维护仓库的内容
 
@@ -26,9 +26,9 @@ PiuLink 由主工程、Android 工程和原生依赖组成。公开仓库的同�
 
 | 附件 | 对应信息 |
 | --- | --- |
-| Windows Host / Client MSI、受支持的便携 ZIP | 组件版本、架构、签名状态、引擎版本和环境依赖。面向指定机器的安装与回滚套件留作本地备份。 |
+| Windows 一体化整合包（EXE） | 统一由 `Build-Client.ps1`（含 `PiuLink.Client.Rust.exe`、`PiuLink-Stream-Rust.exe`、`piulink.exe`）与 `Build-WindowsSuite.ps1` 打包为包含 Host MSI、Client MSI 的 WiX Burn 整合安装程序，并保持包内版本与 Release 标签同步递增。 |
 | Android APK | 同一版本提供正式签名的通用版（默认）和 ARM64 专用版。分别核对包名、版本号、签名证书、实际 ABI 和 Gradle 原始产物摘要。 |
-| macOS ZIP、Linux TAR.GZ、iOS 源码套件 | 分别说明架构、平台、签名或实机验证情况。iOS 源码套件应标明需要自行编译。 |
+| macOS ZIP、Linux DEB、iOS 未签名 IPA、HarmonyOS 未签名 HAP | 分别说明架构、平台、签名或实机验证情况。iOS / HarmonyOS 未签名包须标明真机安装前需自行签名。 |
 | 对应源码、第三方声明、`SHA256SUMS` | 精确对应每一份分发的 GPL 二进制，提供应用修改、引擎补丁、子模块、必要的构建输入和构建脚本。GitHub 自动生成的仓库 ZIP 不展开子模块。 |
 
 同名附件随其原标签保留。新版建立独立的版本记录。整份工作目录、现场诊断 ZIP、配置备份、签名材料和带私有邀请的启动脚本都不作为 Release 附件。附件的 SHA-256 用于核对下载内容，签名状态另行说明。每次发布新版本后，必须同步更新官网下载页（`sites/downloads/` → `blog.atipiu.org/piulink/` 与 GitHub Pages）和仓库 `README.md`（执行 `pwsh ./tools/Publish-PublicSurfaces.ps1`）。各端安装包体积瘦身规范、预算检查及官网/VPS 同步标准流程见 [安装包瘦身与发布标准](PACKAGE_SLIMMING.md)。

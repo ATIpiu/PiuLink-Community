@@ -1,8 +1,9 @@
 /*
  * PiuLink for HarmonyOS
- * PC 列表页面标题栏组件
+ * PC 列表页面标题栏组件 (V6.6 Mobile Design Language)
  */
-import { AppColors, AppSizes, AppSpacing } from '../common/Theme';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { AppSpacing } from '../common/Theme';
 import { AppNav } from '../common/AppNav';
 
 /**
@@ -41,10 +42,29 @@ export struct PcListTitleBar {
     onAddComputer: () => {},
     onSettings: () => {}
   };
+  @State private isDarkMode: boolean = false;
+
+  aboutToAppear(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch (_e) {
+      this.isDarkMode = false;
+    }
+  }
+
+  private cPaper(): string { return this.isDarkMode ? '#181F2E' : '#FFFFFF'; }
+  private cSoft(): string { return this.isDarkMode ? '#222C3E' : '#F1F4F9'; }
+  private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
+  private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
+  private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
+  private cMint(): string { return this.isDarkMode ? '#13392F' : '#E2F6ED'; }
 
   build() {
     Row() {
-      // 左侧：品牌图标 + PiuLink 标题 + 在线统计
+      // 左侧：品牌图标 + PiuLink 标题 + 在线统计胶囊
       Row({ space: 10 }) {
         Stack({ alignContent: Alignment.Center }) {
           Image($r('app.media.app_icon'))
@@ -56,32 +76,35 @@ export struct PcListTitleBar {
         .width(34)
         .height(34)
         .borderRadius(10)
-        .backgroundColor(AppColors.Surface)
-        .border({ width: 1, color: AppColors.CardBorder })
+        .backgroundColor(this.cPaper())
+        .border({ width: 1, color: this.cLine() })
         .flexShrink(0)
 
-        Column() {
+        Column({ space: 2 }) {
           Text('PiuLink')
-            .fontSize(AppSizes.FontHeadline)
+            .fontSize(21)
             .fontWeight(FontWeight.Bold)
-            .fontColor(AppColors.TextPrimary)
+            .fontColor(this.cText())
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           if (this.config.totalCount > 0) {
-            Row({ space: 4 }) {
+            Row({ space: 5 }) {
               Ellipse()
                 .width(6)
                 .height(6)
-                .fill(AppColors.Online)
+                .fill('#16BB87')
               Text(`${this.config.onlineCount} 在线`)
                 .fontSize(11)
-                .fontColor(AppColors.Online)
-              Text(`/ ${this.config.totalCount} 台`)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.cLive())
+              Text(`· 共 ${this.config.totalCount} 台`)
                 .fontSize(11)
-                .fontColor(AppColors.TextSecondary)
+                .fontColor(this.cSub())
             }
-            .margin({ top: 2 })
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .borderRadius(7)
+            .backgroundColor(this.cMint())
           }
         }
         .alignItems(HorizontalAlign.Start)
@@ -96,19 +119,20 @@ export struct PcListTitleBar {
         }
       })
 
-      // 右侧操作区：扫码 + 「+ 新连接」胶囊 + 设置
+      // 右侧操作区：扫码 + 「+ 新连接」主按钮 + 设置
       Row({ space: 8 }) {
         if (this.config.showScanImport !== false) {
-          Button({ type: ButtonType.Circle }) {
+          Button({ type: ButtonType.Normal }) {
             Image($r('app.media.ic_scan'))
               .width(18)
               .height(18)
-              .fillColor(AppColors.Primary)
+              .fillColor(this.cBlue())
           }
-          .width(36)
-          .height(36)
-          .backgroundColor(AppColors.Surface)
-          .border({ width: 1, color: AppColors.CardBorder })
+          .width(38)
+          .height(38)
+          .borderRadius(10)
+          .backgroundColor(this.cPaper())
+          .border({ width: 1, color: this.cLine() })
           .flexShrink(0)
           .onClick(() => {
             this.config.onScanImport();
@@ -119,18 +143,24 @@ export struct PcListTitleBar {
           Text('+')
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
-            .fontColor(AppColors.TextOnPrimary)
+            .fontColor('#FFFFFF')
           Text('新连接')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextOnPrimary)
+            .fontColor('#FFFFFF')
         }
-        .height(36)
-        .padding({ left: 12, right: 12 })
+        .height(38)
+        .padding({ left: 13, right: 13 })
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .borderRadius(18)
-        .backgroundColor(AppColors.Primary)
+        .borderRadius(10)
+        .backgroundColor('#3261E7')
+        .shadow(this.isDarkMode ? undefined : {
+          radius: 6,
+          color: '#221B45B5',
+          offsetX: 0,
+          offsetY: 2
+        })
         .flexShrink(0)
         .onClick(() => {
           if (this.config.onAddComputer) {
@@ -140,16 +170,17 @@ export struct PcListTitleBar {
           }
         })
 
-        Button({ type: ButtonType.Circle }) {
+        Button({ type: ButtonType.Normal }) {
           Image($r('app.media.ic_settings'))
             .width(18)
             .height(18)
-            .fillColor(AppColors.TextPrimary)
+            .fillColor(this.cText())
         }
-        .width(36)
-        .height(36)
-        .backgroundColor(AppColors.Surface)
-        .border({ width: 1, color: AppColors.CardBorder })
+        .width(38)
+        .height(38)
+        .borderRadius(10)
+        .backgroundColor(this.cSoft())
+        .border({ width: 1, color: this.cLine() })
         .flexShrink(0)
         .onClick(() => {
           if (this.config.onSettings) {
@@ -163,10 +194,10 @@ export struct PcListTitleBar {
     }
     .width('100%')
     .padding({
-      left: AppSpacing.Large,
-      right: AppSpacing.Large,
+      left: 19,
+      right: 16,
       top: this.topSafeHeight + 4,
-      bottom: AppSpacing.Medium
+      bottom: 12
     })
   }
 }

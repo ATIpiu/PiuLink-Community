@@ -11,6 +11,7 @@ fn main() {
         .file("src/cursor_shape.m")
         .flag("-fobjc-arc")
         .flag("-fblocks")
+        .flag("-mmacosx-version-min=12.0")
         .compile("piulink_gamepad_bridge");
     for framework in ["AppKit", "Foundation", "CoreFoundation", "IOKit", "Security", "CoreGraphics"] {
         println!("cargo:rustc-link-lib=framework={framework}");

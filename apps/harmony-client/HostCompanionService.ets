@@ -5,10 +5,15 @@
  * and /v1/transfer/pair.
  */
 
+import socket from '@ohos.net.socket';
+import { fileIo } from '@kit.CoreFileKit';
 import { HttpClient, HttpClientConfig, HttpResponse } from '../utils/HttpClient';
+import { CryptoUtil } from '../utils/CryptoUtil';
 import { formatAddressForUrl } from '../utils/NetHelper';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
+import { StringUtil } from '../utils/StringUtil';
 import { Logger } from '../common/Logger';
+import { connectTcp } from './DeviceAccess';
 
 const TAG = 'HostCompanionService';
 export const DEFAULT_COMPANION_PORT = 48011;
@@ -72,6 +77,45 @@ export interface TransferPairResponse {
   token?: string;
   status?: string;
   error?: string;
+}
+
+export interface TransferRootEntry {
+  label: string;
+  path: string;
+  kind: string;
+}
+
+export interface TransferFileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  modifiedMs: number;
+}
+
+export interface TransferListResponse {
+  path: string;
+  parent?: string | null;
+  entries: TransferFileEntry[];
+  truncated: boolean;
+  error?: string;
+}
+
+export interface TransferDownloadResult {
+  ok: boolean;
+  fileName?: string;
+  destPath?: string;
+  bytesWritten?: number;
+  error?: string;
+}
+
+interface TransferRootsWireReply {
+  roots?: TransferRootEntry[];
+  error?: string;
+}
+
+interface TransferPathPayload {
+  path: string;
 }
 
 export interface SelectDisplayPayload {
@@ -432,6 +476,324 @@ export class HostCompanionService {
         status: 'error',
         error: (err as Error).message
       };
+    }
+  }
+
+  static async listTransferRoots(
+    host: string,
+    companionPort: number,
+    serverCert?: string
+  ): Promise<TransferRootEntry[]> {
+    const url = HostCompanionService.buildUrl(host, companionPort, '/v1/transfer/roots');
+    try {
+      const response: HttpResponse = await HttpClient.requestRaw(
+        url,
+        'GET',
+        undefined,
+        HostCompanionService.buildMtlsConfig(serverCert, 4000, 10000)
+      );
+      if (response.statusCode !== 200 || !response.body) {
+        Logger.warn(TAG, `listTransferRoots HTTP ${response.statusCode}`);
+        return [];
+      }
+      const parsed = JSON.parse(response.body) as TransferRootsWireReply;
+      return Array.isArray(parsed?.roots) ? parsed.roots : [];
+    } catch (err) {
+      Logger.warn(TAG, `listTransferRoots failed: ${(err as Error).message}`);
+      return [];
+    }
+  }
+
+  static async listTransferDirectory(
+    host: string,
+    companionPort: number,
+    remotePath: string,
+    serverCert?: string
+  ): Promise<TransferListResponse | null> {
+    const url = HostCompanionService.buildUrl(host, companionPort, '/v1/transfer/list');
+    const body: TransferPathPayload = { path: remotePath };
+    try {
+      const response: HttpResponse = await HttpClient.requestRaw(
+        url,
+        'POST',
+        JSON.stringify(body),
+        HostCompanionService.buildMtlsConfig(serverCert, 4000, 12000)
+      );
+      if (response.statusCode !== 200 || !response.body) {
+        let errorMsg = `HTTP ${response.statusCode}`;
+        if (response.body) {
+          try {
+            const errObj = JSON.parse(response.body) as TransferListResponse;
+            if (errObj?.error) {
+              errorMsg = errObj.error;
+            }
+          } catch (_e) {
+            // ignore
+          }
+        }
+        return {
+          path: remotePath,
+          parent: null,
+          entries: [],
+          truncated: false,
+          error: errorMsg
+        };
+      }
+      const parsed = JSON.parse(response.body) as TransferListResponse;
+      if (!parsed || !Array.isArray(parsed.entries)) {
+        return null;
+      }
+      return parsed;
+    } catch (err) {
+      Logger.warn(TAG, `listTransferDirectory failed: ${(err as Error).message}`);
+      return {
+        path: remotePath,
+        parent: null,
+        entries: [],
+        truncated: false,
+        error: (err as Error).message
+      };
+    }
+  }
+
+  static async downloadTransferFile(
+    host: string,
+    companionPort: number,
+    remotePath: string,
+    destPath: string,
+    serverCert?: string,
+    onProgress?: (received: number, total: number) => void
+  ): Promise<TransferDownloadResult> {
+    const port = companionPort > 0 ? companionPort : DEFAULT_COMPANION_PORT;
+    const filesDir = PreferencesUtil.getFilesDir();
+    if (!filesDir) {
+      return { ok: false, error: '未找到客户端证书目录' };
+    }
+    const certPath = `${filesDir}/client_cert.pem`;
+    const keyPath = `${filesDir}/client_key.pem`;
+    const pinnedCert = HostCompanionService.normalizePinnedCert(serverCert);
+
+    let tcp: socket.TCPSocket | undefined = undefined;
+    let tls: socket.TLSSocket | undefined = undefined;
+    let outFile: fileIo.File | undefined = undefined;
+
+    try {
+      tcp = await connectTcp(host, port);
+      tls = socket.constructTLSSocketInstance(tcp);
+
+      let headerParsed = false;
+      let headerBuf = new Uint8Array(0);
+      let statusCode = 0;
+      let expectedLength = -1;
+      let fileName = '';
+      let bytesWritten = 0;
+      let streamError: string = '';
+      let finished = false;
+      let resolveDone: (() => void) | undefined = undefined;
+
+      const donePromise = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+
+      const finish = (errMsg?: string): void => {
+        if (errMsg && !streamError) {
+          streamError = errMsg;
+        }
+        if (!finished) {
+          finished = true;
+          resolveDone?.();
+        }
+      };
+
+      const findHeaderEnd = (buf: Uint8Array): number => {
+        for (let i = 0; i <= buf.length - 4; i++) {
+          if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
+            return i;
+          }
+        }
+        return -1;
+      };
+
+      const writeChunk = (data: Uint8Array): void => {
+        if (data.length === 0 || !outFile) {
+          return;
+        }
+        const slice = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+          ? data.buffer
+          : data.slice(0).buffer;
+        fileIo.writeSync(outFile.fd, slice);
+        bytesWritten += data.length;
+        onProgress?.(bytesWritten, expectedLength);
+        if (expectedLength >= 0 && bytesWritten >= expectedLength) {
+          finish();
+        }
+      };
+
+      tls.on('message', (info: socket.SocketMessageInfo) => {
+        if (finished) {
+          return;
+        }
+        try {
+          const incoming = new Uint8Array(info.message);
+          if (!headerParsed) {
+            const combined = new Uint8Array(headerBuf.length + incoming.length);
+            combined.set(headerBuf, 0);
+            combined.set(incoming, headerBuf.length);
+            headerBuf = combined;
+
+            const sepIdx = findHeaderEnd(headerBuf);
+            if (sepIdx < 0) {
+              if (headerBuf.length > 16384) {
+                finish('响应头过大');
+              }
+              return;
+            }
+
+            const headerText = StringUtil.uint8ArrayToString(headerBuf.slice(0, sepIdx));
+            const remainder = headerBuf.slice(sepIdx + 4);
+            headerBuf = new Uint8Array(0);
+            headerParsed = true;
+
+            const lines = headerText.split('\r\n');
+            const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})/.exec(lines[0] || '');
+            statusCode = statusMatch ? parseInt(statusMatch[1], 10) : 0;
+            for (let i = 1; i < lines.length; i++) {
+              const colon = lines[i].indexOf(':');
+              if (colon < 1) continue;
+              const k = lines[i].slice(0, colon).trim().toLowerCase();
+              const v = lines[i].slice(colon + 1).trim();
+              if (k === 'content-length') {
+                const parsedLen = parseInt(v, 10);
+                if (!isNaN(parsedLen) && parsedLen >= 0) {
+                  expectedLength = parsedLen;
+                }
+              } else if (k === 'x-file-name') {
+                try {
+                  fileName = decodeURIComponent(v);
+                } catch (_e) {
+                  fileName = v;
+                }
+              }
+            }
+
+            if (statusCode !== 200) {
+              let errDetail = `HTTP ${statusCode}`;
+              if (remainder.length > 0) {
+                try {
+                  const errText = StringUtil.uint8ArrayToString(remainder);
+                  const errJson = JSON.parse(errText) as TransferPairResponse;
+                  if (errJson?.error) {
+                    errDetail = errJson.error;
+                  }
+                } catch (_e) {
+                  // ignore
+                }
+              }
+              finish(errDetail);
+              return;
+            }
+
+            outFile = fileIo.openSync(
+              destPath,
+              fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
+            );
+            if (expectedLength === 0) {
+              onProgress?.(0, 0);
+              finish();
+              return;
+            }
+            if (remainder.length > 0) {
+              writeChunk(remainder);
+            }
+          } else {
+            writeChunk(incoming);
+          }
+        } catch (err) {
+          finish((err as Error).message || '写入文件失败');
+        }
+      });
+
+      tls.on('close', () => {
+        if (!finished) {
+          if (!headerParsed) {
+            finish('连接在收到响应头前关闭');
+          } else if (expectedLength >= 0 && bytesWritten < expectedLength) {
+            finish(`下载未完成 (${bytesWritten}/${expectedLength})`);
+          } else {
+            finish();
+          }
+        }
+      });
+
+      tls.on('error', () => {
+        finish('TLS 下载连接异常');
+      });
+
+      await tls.connect({
+        address: { address: host, port: port, family: host.includes(':') ? 2 : 1 },
+        secureOptions: {
+          cert: fileIo.readTextSync(certPath),
+          key: fileIo.readTextSync(keyPath)
+        },
+        skipRemoteValidation: true,
+        timeout: 8000
+      });
+
+      if (pinnedCert) {
+        const remote = await tls.getRemoteCertificate();
+        const der = remote.encodingFormat === 1
+          ? CryptoUtil.pemToDer(StringUtil.uint8ArrayToString(remote.data))
+          : remote.data;
+        if (CryptoUtil.base64Encode(der) !== pinnedCert) {
+          throw new Error('主机证书与配对记录不符');
+        }
+      }
+
+      const payload: TransferPathPayload = { path: remotePath };
+      const bodyStr = JSON.stringify(payload);
+      const bodyBytes = StringUtil.stringToUint8Array(bodyStr);
+      const authority = `${formatAddressForUrl(host)}:${port}`;
+      const reqHead =
+        `POST /v1/transfer/download HTTP/1.1\r\n` +
+        `Host: ${authority}\r\n` +
+        `Content-Type: application/json\r\n` +
+        `Content-Length: ${bodyBytes.byteLength}\r\n` +
+        `Connection: close\r\n\r\n`;
+      const headBytes = StringUtil.stringToUint8Array(reqHead);
+      const fullReq = new Uint8Array(headBytes.byteLength + bodyBytes.byteLength);
+      fullReq.set(headBytes, 0);
+      fullReq.set(bodyBytes, headBytes.byteLength);
+      await tls.send(fullReq.buffer);
+
+      await donePromise;
+
+      if (streamError) {
+        return { ok: false, error: streamError };
+      }
+      return {
+        ok: true,
+        fileName: fileName || remotePath.split(/[\\/]/).pop() || 'download.bin',
+        destPath: destPath,
+        bytesWritten: bytesWritten
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: (err as Error).message || '下载失败'
+      };
+    } finally {
+      if (outFile) {
+        try {
+          fileIo.closeSync(outFile);
+        } catch (_e) {
+          // ignore
+        }
+      }
+      if (tls) {
+        tls.close().catch(() => {});
+      } else if (tcp) {
+        tcp.close().catch(() => {});
+      }
     }
   }
 }

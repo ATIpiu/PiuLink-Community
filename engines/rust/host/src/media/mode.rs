@@ -30,6 +30,37 @@ pub(crate) fn announce_failure_code(error: &anyhow::Error) -> u16 {
     }
 }
 
+pub(crate) fn announce_failure_reason(error: &anyhow::Error) -> &'static str {
+    if let Some(failure) = error.downcast_ref::<AnnounceFailure>() {
+        return match failure {
+            AnnounceFailure::BadRequest => "bad_request",
+            AnnounceFailure::Forbidden => "encryption_required",
+        };
+    }
+    let msg = format!("{error:#}");
+    if msg.contains("announced mode differs from launch") {
+        "launch_mode_mismatch"
+    } else if msg.contains("unsupported video frame rate") {
+        "unsupported_fps"
+    } else if msg.contains("unsupported video codec") {
+        "unsupported_codec"
+    } else if msg.contains("unsupported 10-bit video mode") {
+        "unsupported_hdr_10bit"
+    } else if msg.contains("unsupported chroma sampling mode") {
+        "unsupported_chroma_444"
+    } else if msg.contains("invalid FEC percentage") {
+        "invalid_fec"
+    } else if msg.contains("unsupported audio channel count") {
+        "unsupported_audio_channels"
+    } else if msg.contains("unsupported video dimensions or packet size") {
+        "unsupported_dimensions_or_packet"
+    } else if msg.contains("packet duration") || msg.contains("audio packet") {
+        "unsupported_audio_duration"
+    } else {
+        "unsupported_stream_config"
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Mode {
     pub(super) control_v13: bool,
@@ -80,7 +111,7 @@ impl Mode {
                             let fps_matches = self.fps > 0
                                 && self.fps <= f
                                 && f.saturating_sub(self.fps) <= 1;
-                            w == self.width && (h & !1) == self.height && fps_matches
+                            (w & !1) == self.width && (h & !1) == self.height && fps_matches
                         }
                         _ => false,
                     },
@@ -89,7 +120,7 @@ impl Mode {
             };
             ensure!(
                 mode == exact || aligned_matches,
-                "announced mode differs from launch"
+                "announced mode differs from launch (announced={exact}, requested={mode})"
             );
         }
         Ok(self)
@@ -104,14 +135,20 @@ impl Mode {
         let offer = crate::announce::parse(s.as_bytes())
             .context(AnnounceFailure::BadRequest)?;
         ensure!(
-            (1..=240).contains(&offer.fps),
-            "unsupported video frame rate"
+            (1..=480).contains(&offer.fps),
+            "unsupported video frame rate (fps={})",
+            offer.fps
         );
         let codec = match offer.codec {
             0 => Codec::Avc,
             1 if encoder.support.hevc >= 2 => Codec::Hevc,
             2 if encoder.support.av1 >= 2 => Codec::Av1,
-            _ => anyhow::bail!("unsupported video codec"),
+            _ => anyhow::bail!(
+                "unsupported video codec (offer={}, hevc_support={}, av1_support={})",
+                offer.codec,
+                encoder.support.hevc,
+                encoder.support.av1
+            ),
         };
         let main10 = match codec {
             Codec::Avc => false,
@@ -120,7 +157,10 @@ impl Mode {
         };
         ensure!(
             offer.hdr == 0 || (offer.hdr == 1 && offer.control == 13 && main10),
-            "unsupported 10-bit video mode"
+            "unsupported 10-bit video mode (hdr={}, control={}, codec={}, main10_support={main10})",
+            offer.hdr,
+            offer.control,
+            codec.format()
         );
         let yuv444 = if offer.hdr == 1 {
             encoder.support.yuv444_10[codec.index()]
@@ -129,21 +169,27 @@ impl Mode {
         };
         ensure!(
             offer.chroma == 0 || (offer.chroma == 1 && yuv444),
-            "unsupported chroma sampling mode"
+            "unsupported chroma sampling mode (chroma={}, hdr={}, codec={}, yuv444_support={yuv444})",
+            offer.chroma,
+            offer.hdr,
+            codec.format()
         );
         let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
         if encryption & 7 != 7 {
             return Err(anyhow::Error::new(AnnounceFailure::Forbidden)
                 .context("encrypted control, video and audio required"));
         }
-        ensure!((1..=255).contains(&fec_percentage), "invalid FEC percentage");
+        ensure!(
+            (1..=255).contains(&fec_percentage),
+            "invalid FEC percentage (fec={fec_percentage})"
+        );
         let budget = crate::stream_budget::StreamBudget::from_offer(
             &offer,
             host,
             custom,
             fec_percentage,
         )
-        .context("unsupported audio channel count")?;
+        .with_context(|| format!("unsupported audio channel count (channels={})", offer.channels))?;
         let m = Self {
             control_v13: offer.control == 13,
             adaptive: false,
@@ -180,14 +226,20 @@ impl Mode {
         };
         crate::audio::packet_duration_samples(m.audio_ms)?;
         ensure!(
-            (64..=3840).contains(&m.width)
-                && (64..=2160).contains(&m.height)
+            (64..=8192).contains(&m.width)
+                && (64..=8192).contains(&m.height)
                 && (100..=500_000).contains(&m.bitrate_kbps)
                 && m.csc <= if m.main10 { 5 } else { 3 }
                 && m.width % 2 == 0
                 && m.height % 2 == 0
                 && (256..=1472).contains(&m.packet),
-            "unsupported video dimensions or packet size"
+            "unsupported video dimensions or packet size (w={}, h={}, bitrate_kbps={}, csc={}, main10={}, packet={})",
+            m.width,
+            m.height,
+            m.bitrate_kbps,
+            m.csc,
+            m.main10,
+            m.packet
         );
         Ok(m)
     }
@@ -231,4 +283,20 @@ pub fn encoder_path() -> Result<PathBuf> {
         "missing Windows FFmpeg executable in codecs"
     );
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_launch_accepts_odd_width_and_height_aligned_to_even_announce() {
+        let mode = Mode::from_sdp(super::super::TEST_STEREO_SDP, None, None).unwrap();
+        assert!(mode.check_launch(Some("1280x720x30")).is_ok());
+        assert!(mode.check_launch(Some("1281x720x30")).is_ok());
+        assert!(mode.check_launch(Some("1280x721x30")).is_ok());
+        assert!(mode.check_launch(Some("1281x721x30")).is_ok());
+        assert!(mode.check_launch(Some("1282x720x30")).is_err());
+        assert!(mode.check_launch(Some("1279x720x30")).is_err());
+    }
 }

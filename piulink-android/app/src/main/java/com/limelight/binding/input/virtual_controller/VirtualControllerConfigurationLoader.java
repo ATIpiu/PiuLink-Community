@@ -7,7 +7,6 @@ package com.limelight.binding.input.virtual_controller;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.util.DisplayMetrics;
 
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -186,18 +185,27 @@ public class VirtualControllerConfigurationLoader {
     private static final int START_BACK_HEIGHT = 7;
 
     // Make the Guide Menu be in the center of START and BACK menu
-    private static final int GUIDE_X = START_X-BACK_X;
+    private static final int GUIDE_X = (START_X + BACK_X) / 2;
     private static final int GUIDE_Y = START_BACK_Y;
 
     public static void createDefaultLayout(final VirtualController controller, final Context context) {
 
-        DisplayMetrics screen = context.getResources().getDisplayMetrics();
         PreferenceConfiguration config = PreferenceConfiguration.readPreferences(context);
 
-        // Displace controls on the right by this amount of pixels to account for different aspect ratios
-        int rightDisplacement = screen.widthPixels - screen.heightPixels * 16 / 9;
+        int containerWidth = controller.getContainerWidth();
+        int containerHeight = controller.getContainerHeight();
+        int safeLeft = controller.getSafeInsetLeft();
+        int safeRight = controller.getSafeInsetRight();
+        int bottomClearance = controller.getEffectiveBottomClearance();
 
-        int height = screen.heightPixels;
+        int usableWidth = Math.max(1, containerWidth - safeLeft - safeRight);
+        int usableHeight = Math.max(1, containerHeight - bottomClearance);
+
+        // Scale the 128x72 (16:9) grid to fit within usableWidth x usableHeight without pulling
+        // right-side controls over left-side controls on portrait, 4:3, 3:2, or tablet screens.
+        int height = Math.max(1, Math.min(usableHeight, usableWidth * 9 / 16));
+        int rightDisplacement = Math.max(0, usableWidth - height * 16 / 9);
+        int verticalOffset = Math.max(0, usableHeight - height);
 
         // NOTE: Some of these getPercent() expressions seem like they can be combined
         // into a single call. Due to floating point rounding, this isn't actually possible.
@@ -205,8 +213,8 @@ public class VirtualControllerConfigurationLoader {
         if (!config.onlyL3R3)
         {
             controller.addElement(createDigitalPad(controller, context),
-                    screenScale(DPAD_BASE_X, height),
-                    screenScale(DPAD_BASE_Y, height),
+                    safeLeft + screenScale(DPAD_BASE_X, height),
+                    verticalOffset + screenScale(DPAD_BASE_Y, height),
                     screenScale(DPAD_SIZE, height),
                     screenScale(DPAD_SIZE, height)
             );
@@ -215,8 +223,8 @@ public class VirtualControllerConfigurationLoader {
                     VirtualControllerElement.EID_A,
                     !config.flipFaceButtons ? ControllerPacket.A_FLAG : ControllerPacket.B_FLAG, 0, 1,
                     !config.flipFaceButtons ? "A" : "B", -1, controller, context),
-                    screenScale(BUTTON_BASE_X, height) + rightDisplacement,
-                    screenScale(BUTTON_BASE_Y + 2 * BUTTON_SIZE, height),
+                    safeLeft + screenScale(BUTTON_BASE_X, height) + rightDisplacement,
+                    verticalOffset + screenScale(BUTTON_BASE_Y + 2 * BUTTON_SIZE, height),
                     screenScale(BUTTON_SIZE, height),
                     screenScale(BUTTON_SIZE, height)
             );
@@ -225,8 +233,8 @@ public class VirtualControllerConfigurationLoader {
                     VirtualControllerElement.EID_B,
                     config.flipFaceButtons ? ControllerPacket.A_FLAG : ControllerPacket.B_FLAG, 0, 1,
                     config.flipFaceButtons ? "A" : "B", -1, controller, context),
-                    screenScale(BUTTON_BASE_X + BUTTON_SIZE, height) + rightDisplacement,
-                    screenScale(BUTTON_BASE_Y + BUTTON_SIZE, height),
+                    safeLeft + screenScale(BUTTON_BASE_X + BUTTON_SIZE, height) + rightDisplacement,
+                    verticalOffset + screenScale(BUTTON_BASE_Y + BUTTON_SIZE, height),
                     screenScale(BUTTON_SIZE, height),
                     screenScale(BUTTON_SIZE, height)
             );
@@ -235,8 +243,8 @@ public class VirtualControllerConfigurationLoader {
                     VirtualControllerElement.EID_X,
                     !config.flipFaceButtons ? ControllerPacket.X_FLAG : ControllerPacket.Y_FLAG, 0, 1,
                     !config.flipFaceButtons ? "X" : "Y", -1, controller, context),
-                    screenScale(BUTTON_BASE_X - BUTTON_SIZE, height) + rightDisplacement,
-                    screenScale(BUTTON_BASE_Y + BUTTON_SIZE, height),
+                    safeLeft + screenScale(BUTTON_BASE_X - BUTTON_SIZE, height) + rightDisplacement,
+                    verticalOffset + screenScale(BUTTON_BASE_Y + BUTTON_SIZE, height),
                     screenScale(BUTTON_SIZE, height),
                     screenScale(BUTTON_SIZE, height)
             );
@@ -245,24 +253,24 @@ public class VirtualControllerConfigurationLoader {
                     VirtualControllerElement.EID_Y,
                     config.flipFaceButtons ? ControllerPacket.X_FLAG : ControllerPacket.Y_FLAG, 0, 1,
                     config.flipFaceButtons ? "X" : "Y", -1, controller, context),
-                    screenScale(BUTTON_BASE_X, height) + rightDisplacement,
-                    screenScale(BUTTON_BASE_Y, height),
+                    safeLeft + screenScale(BUTTON_BASE_X, height) + rightDisplacement,
+                    verticalOffset + screenScale(BUTTON_BASE_Y, height),
                     screenScale(BUTTON_SIZE, height),
                     screenScale(BUTTON_SIZE, height)
             );
 
             controller.addElement(createLeftTrigger(
                     1, "LT", -1, controller, context),
-                    screenScale(TRIGGER_L_BASE_X, height),
-                    screenScale(TRIGGER_BASE_Y, height),
+                    safeLeft + screenScale(TRIGGER_L_BASE_X, height),
+                    verticalOffset + screenScale(TRIGGER_BASE_Y, height),
                     screenScale(TRIGGER_WIDTH, height),
                     screenScale(TRIGGER_HEIGHT, height)
             );
 
             controller.addElement(createRightTrigger(
                     1, "RT", -1, controller, context),
-                    screenScale(TRIGGER_R_BASE_X + TRIGGER_DISTANCE, height) + rightDisplacement,
-                    screenScale(TRIGGER_BASE_Y, height),
+                    safeLeft + screenScale(TRIGGER_R_BASE_X + TRIGGER_DISTANCE, height) + rightDisplacement,
+                    verticalOffset + screenScale(TRIGGER_BASE_Y, height),
                     screenScale(TRIGGER_WIDTH, height),
                     screenScale(TRIGGER_HEIGHT, height)
             );
@@ -270,8 +278,8 @@ public class VirtualControllerConfigurationLoader {
             controller.addElement(createDigitalButton(
                     VirtualControllerElement.EID_LB,
                     ControllerPacket.LB_FLAG, 0, 1, "LB", -1, controller, context),
-                    screenScale(TRIGGER_L_BASE_X + TRIGGER_DISTANCE, height),
-                    screenScale(TRIGGER_BASE_Y, height),
+                    safeLeft + screenScale(TRIGGER_L_BASE_X + TRIGGER_DISTANCE, height),
+                    verticalOffset + screenScale(TRIGGER_BASE_Y, height),
                     screenScale(TRIGGER_WIDTH, height),
                     screenScale(TRIGGER_HEIGHT, height)
             );
@@ -279,22 +287,22 @@ public class VirtualControllerConfigurationLoader {
             controller.addElement(createDigitalButton(
                     VirtualControllerElement.EID_RB,
                     ControllerPacket.RB_FLAG, 0, 1, "RB", -1, controller, context),
-                    screenScale(TRIGGER_R_BASE_X, height) + rightDisplacement,
-                    screenScale(TRIGGER_BASE_Y, height),
+                    safeLeft + screenScale(TRIGGER_R_BASE_X, height) + rightDisplacement,
+                    verticalOffset + screenScale(TRIGGER_BASE_Y, height),
                     screenScale(TRIGGER_WIDTH, height),
                     screenScale(TRIGGER_HEIGHT, height)
             );
 
             controller.addElement(createLeftStick(controller, context),
-                    screenScale(ANALOG_L_BASE_X, height),
-                    screenScale(ANALOG_L_BASE_Y, height),
+                    safeLeft + screenScale(ANALOG_L_BASE_X, height),
+                    verticalOffset + screenScale(ANALOG_L_BASE_Y, height),
                     screenScale(ANALOG_SIZE, height),
                     screenScale(ANALOG_SIZE, height)
             );
 
             controller.addElement(createRightStick(controller, context),
-                    screenScale(ANALOG_R_BASE_X, height) + rightDisplacement,
-                    screenScale(ANALOG_R_BASE_Y, height),
+                    safeLeft + screenScale(ANALOG_R_BASE_X, height) + rightDisplacement,
+                    verticalOffset + screenScale(ANALOG_R_BASE_Y, height),
                     screenScale(ANALOG_SIZE, height),
                     screenScale(ANALOG_SIZE, height)
             );
@@ -302,8 +310,8 @@ public class VirtualControllerConfigurationLoader {
             controller.addElement(createDigitalButton(
                     VirtualControllerElement.EID_BACK,
                     ControllerPacket.BACK_FLAG, 0, 2, "BACK", -1, controller, context),
-                    screenScale(BACK_X, height),
-                    screenScale(START_BACK_Y, height),
+                    safeLeft + screenScale(BACK_X, height),
+                    verticalOffset + screenScale(START_BACK_Y, height),
                     screenScale(START_BACK_WIDTH, height),
                     screenScale(START_BACK_HEIGHT, height)
             );
@@ -311,8 +319,8 @@ public class VirtualControllerConfigurationLoader {
             controller.addElement(createDigitalButton(
                     VirtualControllerElement.EID_START,
                     ControllerPacket.PLAY_FLAG, 0, 3, "START", -1, controller, context),
-                    screenScale(START_X, height) + rightDisplacement,
-                    screenScale(START_BACK_Y, height),
+                    safeLeft + screenScale(START_X, height) + rightDisplacement,
+                    verticalOffset + screenScale(START_BACK_Y, height),
                     screenScale(START_BACK_WIDTH, height),
                     screenScale(START_BACK_HEIGHT, height)
             );
@@ -321,8 +329,8 @@ public class VirtualControllerConfigurationLoader {
             controller.addElement(createDigitalButton(
                     VirtualControllerElement.EID_LSB,
                     ControllerPacket.LS_CLK_FLAG, 0, 1, "L3", -1, controller, context),
-                    screenScale(TRIGGER_L_BASE_X, height),
-                    screenScale(L3_R3_BASE_Y, height),
+                    safeLeft + screenScale(TRIGGER_L_BASE_X, height),
+                    verticalOffset + screenScale(L3_R3_BASE_Y, height),
                     screenScale(TRIGGER_WIDTH, height),
                     screenScale(TRIGGER_HEIGHT, height)
             );
@@ -330,8 +338,8 @@ public class VirtualControllerConfigurationLoader {
             controller.addElement(createDigitalButton(
                     VirtualControllerElement.EID_RSB,
                     ControllerPacket.RS_CLK_FLAG, 0, 1, "R3", -1, controller, context),
-                    screenScale(TRIGGER_R_BASE_X + TRIGGER_DISTANCE, height) + rightDisplacement,
-                    screenScale(L3_R3_BASE_Y, height),
+                    safeLeft + screenScale(TRIGGER_R_BASE_X + TRIGGER_DISTANCE, height) + rightDisplacement,
+                    verticalOffset + screenScale(L3_R3_BASE_Y, height),
                     screenScale(TRIGGER_WIDTH, height),
                     screenScale(TRIGGER_HEIGHT, height)
             );
@@ -340,14 +348,18 @@ public class VirtualControllerConfigurationLoader {
         if(config.showGuideButton){
             controller.addElement(createDigitalButton(VirtualControllerElement.EID_GDB,
                             ControllerPacket.SPECIAL_BUTTON_FLAG, 0, 1, "GUIDE", -1, controller, context),
-                    screenScale(GUIDE_X, height)+ rightDisplacement,
-                    screenScale(GUIDE_Y, height),
+                    safeLeft + screenScale(GUIDE_X, height) + rightDisplacement / 2,
+                    verticalOffset + screenScale(GUIDE_Y, height),
                     screenScale(START_BACK_WIDTH, height),
                     screenScale(START_BACK_HEIGHT, height)
             );
         }
 
         controller.setOpacity(config.oscOpacity);
+    }
+
+    public static void resetProfile(final Context context) {
+        context.getSharedPreferences(OSC_PREFERENCE, Activity.MODE_PRIVATE).edit().clear().apply();
     }
 
     public static void saveProfile(final VirtualController controller,

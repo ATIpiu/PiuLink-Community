@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+mod ai_assist;
 mod auth_dialog;
 mod cli;
 mod clipboard;

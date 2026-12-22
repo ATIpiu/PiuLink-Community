@@ -171,10 +171,12 @@ impl Window {
                     return;
                 };
                 match self.stream_settings() {
-                    Ok((settings, display)) => self.start(
-                        Action::Configure(id, settings, display),
-                        "正在保存该设备的连接设置…",
-                    ),
+                    Ok((settings, display)) => {
+                        self.start(
+                            Action::Configure(id, settings, display),
+                            "正在保存该设备的连接设置…",
+                        );
+                    }
                     Err(message) => self.status(&message),
                 }
             }
@@ -332,9 +334,36 @@ impl Window {
             .map(|device| safe_address(&device.address))
             .unwrap_or("通过局域网发现电脑，或粘贴对方发来的连接码");
         set_text(self.controls.selected_detail, details);
-        let settings = device
+        let profile_id = device
+            .as_ref()
+            .and_then(|device| device.id.as_deref())
+            .and_then(|id| id.parse::<Uuid>().ok());
+        let mut settings = device
             .and_then(|device| device.stream_settings)
-            .unwrap_or_default();
+            .unwrap_or_else(crate::devices::load_default_stream_settings);
+        if let Some(profile_id) = profile_id {
+            if let Some(player_mode) = crate::devices::sync_player_display_mode(profile_id) {
+                settings.display_mode = player_mode.clone();
+                if let Some(saved) = self
+                    .saved
+                    .iter_mut()
+                    .find(|d| d.id.as_deref() == Some(&profile_id.to_string()))
+                {
+                    if let Some(ref mut stgs) = saved.stream_settings {
+                        stgs.display_mode = player_mode.clone();
+                    }
+                }
+                if let Some(visible) = self
+                    .visible
+                    .iter_mut()
+                    .find(|d| d.id.as_deref() == Some(&profile_id.to_string()))
+                {
+                    if let Some(ref mut stgs) = visible.stream_settings {
+                        stgs.display_mode = player_mode;
+                    }
+                }
+            }
+        }
         self.populate_settings(&settings);
         self.layout();
         InvalidateRect(self.controls.devices, null(), 0);

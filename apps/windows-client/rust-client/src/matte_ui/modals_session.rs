@@ -2,12 +2,14 @@ use dioxus::prelude::*;
 use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
 
-use crate::native_files::FileSession;
+use crate::native_files::{
+    download_remote_file_on, list_remote_dir_on, list_remote_roots_on, FileSession,
+};
 use crate::commands::{Application, Action};
 use crate::matte_icons::{Icon, IconKind};
 use crate::ssh::{self, Profile as SshProfile, Session as SshSession};
@@ -725,6 +727,7 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
             return;
         }
     };
+    let cancel = Arc::new(AtomicBool::new(false));
     let (id, tx) = {
         let mut st = state.write();
         st.transfer_serial += 1;
@@ -735,11 +738,12 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
             detail: "正在连接文件传输服务…".to_string(),
             progress: 0.0,
             status: TransferStatus::Sending,
+            cancel: Arc::clone(&cancel),
         });
         (id, st.tx.clone())
     };
     std::thread::spawn(move || {
-        let cancel = AtomicBool::new(false);
+        let mut last_progress = 0.0_f64;
         let res = (|| -> Result<(), String> {
             let resolved = crate::devices::routes::resolve_for_stream(&target, &cancel)?;
             let route = resolved.tunnel;
@@ -749,15 +753,26 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
                 None => FileSession::open(&resolved.address, tunnel, &cancel)?,
             };
             session.send(&paths, &cancel, |p| {
-                let pct = if p.size == 0 {
-                    100.0
+                let item_ratio = if p.saved {
+                    1.0
+                } else if p.size == 0 {
+                    if p.is_directory { 0.0 } else { 1.0 }
                 } else {
-                    (p.bytes_sent as f64 / p.size as f64) * 100.0
+                    (p.bytes_sent as f64 / p.size as f64).clamp(0.0, 1.0)
                 };
+                let pct = if p.total_files <= 1 {
+                    item_ratio * 100.0
+                } else {
+                    (((p.number.saturating_sub(1)) as f64 + item_ratio) / p.total_files as f64)
+                        * 100.0
+                };
+                last_progress = pct;
                 let phase = if p.saved {
                     "远端已保存"
                 } else if p.is_directory && p.size == 0 {
                     "正在打包目录"
+                } else if p.size > 0 && p.bytes_sent >= p.size {
+                    "等待远端确认"
                 } else {
                     "正在发送"
                 };
@@ -781,13 +796,348 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
             Err(err) => {
                 let _ = tx.send(UiEvent::FileProgress {
                     id,
-                    progress: 0.0,
+                    progress: last_progress,
                     detail: err,
                     status: TransferStatus::Failed,
                 });
             }
         }
     });
+}
+
+fn resolve_companion_host(
+    target: &str,
+    cancel: &AtomicBool,
+) -> Result<(crate::native_session::PairedHost, u16, Option<crate::invite::Route>), String> {
+    let resolved = crate::devices::routes::resolve_for_stream(target, cancel)?;
+    let route = resolved.tunnel;
+    let forwarded_companion = route
+        .as_ref()
+        .and_then(crate::invite::Route::forwarded_companion_port);
+    let host = match resolved.paired_peer {
+        Some(host) => host,
+        None => crate::native_session::PairedHost::discover_cancellable(
+            &resolved.address,
+            Some(cancel),
+        )?,
+    };
+    let port = forwarded_companion.unwrap_or_else(|| host.companion_port());
+    Ok((host, port, route))
+}
+
+pub(super) fn spawn_load_remote_roots(mut state: Signal<MatteUiState>, target: String) {
+    if target.trim().is_empty() {
+        return;
+    }
+    let (serial, tx) = {
+        let mut s = state.write();
+        s.remote_files_serial = s.remote_files_serial.wrapping_add(1);
+        let serial = s.remote_files_serial;
+        s.remote_files_target = target.clone();
+        s.remote_files_loading = true;
+        s.remote_files_error.clear();
+        (serial, s.tx.clone())
+    };
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let result = (|| {
+            let (host, port, _route) = resolve_companion_host(&target, &cancel)?;
+            list_remote_roots_on(&host, port, &cancel)
+        })();
+        let _ = tx.send(UiEvent::RemoteRootsLoaded {
+            serial,
+            target,
+            result,
+        });
+    });
+}
+
+pub(super) fn spawn_load_remote_dir(mut state: Signal<MatteUiState>, target: String, path: String) {
+    if target.trim().is_empty() || path.trim().is_empty() {
+        return;
+    }
+    let (serial, tx) = {
+        let mut s = state.write();
+        s.remote_files_serial = s.remote_files_serial.wrapping_add(1);
+        let serial = s.remote_files_serial;
+        s.remote_files_target = target.clone();
+        s.remote_files_loading = true;
+        s.remote_files_error.clear();
+        (serial, s.tx.clone())
+    };
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let result = (|| {
+            let (host, port, _route) = resolve_companion_host(&target, &cancel)?;
+            list_remote_dir_on(&host, port, &path, &cancel)
+        })();
+        let _ = tx.send(UiEvent::RemoteDirLoaded {
+            serial,
+            target,
+            result,
+        });
+    });
+}
+
+pub(super) fn start_download_remote_file(
+    mut state: Signal<MatteUiState>,
+    target: String,
+    remote_path: String,
+    file_name: String,
+    file_size: u64,
+) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (id, tx) = {
+        let mut st = state.write();
+        st.transfer_serial += 1;
+        let id = st.transfer_serial;
+        st.transfers.push(TransferItem {
+            id,
+            name: format!("下载 · {file_name}"),
+            detail: "正在连接远端主机…".to_string(),
+            progress: 0.0,
+            status: TransferStatus::Sending,
+            cancel: Arc::clone(&cancel),
+        });
+        (id, st.tx.clone())
+    };
+    std::thread::spawn(move || {
+        let mut last_progress = 0.0_f64;
+        let res = (|| -> Result<PathBuf, String> {
+            let inbox = files::inbox()?;
+            let (host, port, _route) = resolve_companion_host(&target, &cancel)?;
+            let mut last_sent_pct = -1i32;
+            download_remote_file_on(&host, port, &remote_path, &inbox, &cancel, |done, total| {
+                let effective_total = if total > 0 { total } else { file_size };
+                let pct = if effective_total == 0 {
+                    100.0
+                } else {
+                    ((done as f64 / effective_total as f64) * 100.0).clamp(0.0, 100.0)
+                };
+                last_progress = pct;
+                let rounded = pct.round() as i32;
+                if rounded != last_sent_pct {
+                    last_sent_pct = rounded;
+                    let _ = tx.send(UiEvent::FileProgress {
+                        id,
+                        progress: pct,
+                        detail: format!(
+                            "正在下载 · {} / {}",
+                            format_file_size(done),
+                            format_file_size(effective_total)
+                        ),
+                        status: TransferStatus::Sending,
+                    });
+                }
+            })
+        })();
+        match res {
+            Ok(saved_path) => {
+                let saved_name = saved_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&file_name);
+                let _ = tx.send(UiEvent::FileProgress {
+                    id,
+                    progress: 100.0,
+                    detail: format!("已保存到收件目录：{saved_name}"),
+                    status: TransferStatus::Done,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::FileProgress {
+                    id,
+                    progress: last_progress,
+                    detail: err,
+                    status: TransferStatus::Failed,
+                });
+            }
+        }
+    });
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_remote_browser_section(state: Signal<MatteUiState>, target: String) -> Element {
+    let s = state.read();
+    let matches_target = s.remote_files_target == target;
+    let roots = if matches_target {
+        s.remote_files_roots.clone()
+    } else {
+        Vec::new()
+    };
+    let listing = if matches_target {
+        s.remote_files_listing.clone()
+    } else {
+        None
+    };
+    let loading = matches_target && s.remote_files_loading;
+    let error = if matches_target {
+        s.remote_files_error.clone()
+    } else {
+        String::new()
+    };
+    drop(s);
+
+    let t_refresh = target.clone();
+    let t_up = target.clone();
+    let current_path = listing.as_ref().map(|l| l.path.clone()).unwrap_or_default();
+    let parent_path = listing.as_ref().and_then(|l| l.parent.clone());
+    let refresh_path = current_path.clone();
+
+    rsx! {
+        section {
+            class: "v6-surface",
+            style: "margin-top: 14px; padding: 14px; display: flex; flex-direction: column; gap: 10px;",
+            div { style: "display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;",
+                strong { style: "font-size: 14px;", "浏览远程电脑文件 / 下载" }
+                div { style: "display: flex; align-items: center; gap: 6px;",
+                    if let Some(parent) = parent_path {
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-ghost v6-sm",
+                            disabled: target.is_empty() || loading,
+                            onclick: move |_| {
+                                spawn_load_remote_dir(state, t_up.clone(), parent.clone());
+                            },
+                            "返回上级"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-secondary v6-sm",
+                        disabled: target.is_empty() || loading,
+                        onclick: move |_| {
+                            if refresh_path.is_empty() {
+                                spawn_load_remote_roots(state, t_refresh.clone());
+                            } else {
+                                spawn_load_remote_dir(state, t_refresh.clone(), refresh_path.clone());
+                            }
+                        },
+                        Icon { kind: IconKind::RefreshCw, size: 14 }
+                        span { if roots.is_empty() && listing.is_none() { "连接并浏览" } else { "刷新" } }
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                div { style: "display: flex; flex-wrap: wrap; gap: 6px;",
+                    for root in roots {
+                        {
+                            let t_root = target.clone();
+                            let r_path = root.path.clone();
+                            let is_active = current_path.eq_ignore_ascii_case(&r_path);
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: if is_active { "p-btn p-tint v6-sm" } else { "p-btn p-ghost v6-sm" },
+                                    disabled: loading,
+                                    onclick: move |_| {
+                                        spawn_load_remote_dir(state, t_root.clone(), r_path.clone());
+                                    },
+                                    "{root.label}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !current_path.is_empty() {
+                div {
+                    class: "p-note",
+                    style: "margin: 0; font-size: 12px; word-break: break-all; padding: 6px 8px; border-radius: 8px; background: var(--piu-input-bg);",
+                    "{current_path}"
+                }
+            }
+            if !error.is_empty() {
+                div { class: "p-banner",
+                    Icon { kind: IconKind::CircleAlert, size: 15 }
+                    span { "{error}" }
+                }
+            } else if loading {
+                p { class: "p-note", style: "margin: 4px 0;", "正在读取远程目录…" }
+            } else if let Some(dir) = listing {
+                if dir.entries.is_empty() {
+                    p { class: "p-note", style: "margin: 4px 0;", "该目录为空。" }
+                } else {
+                    div { style: "display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto;",
+                        for entry in dir.entries {
+                            {
+                                let t_entry = target.clone();
+                                let e_path = entry.path.clone();
+                                let e_name = entry.name.clone();
+                                let e_size = entry.size;
+                                if entry.is_dir {
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "p-list-item",
+                                            style: "padding: 8px 10px;",
+                                            onclick: move |_| {
+                                                spawn_load_remote_dir(state, t_entry.clone(), e_path.clone());
+                                            },
+                                            Icon { kind: IconKind::Folder, size: 16 }
+                                            span {
+                                                strong { "{e_name}" }
+                                                small { "文件夹" }
+                                            }
+                                            Icon { kind: IconKind::ChevronRight, size: 15 }
+                                        }
+                                    }
+                                } else {
+                                    let size_text = format_file_size(e_size);
+                                    rsx! {
+                                        div {
+                                            class: "p-queue-item",
+                                            style: "padding: 8px 10px;",
+                                            Icon { kind: IconKind::File, size: 16 }
+                                            div { class: "p-queue-body",
+                                                strong { "{e_name}" }
+                                                small { "{size_text}" }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-tint v6-sm",
+                                                onclick: move |_| {
+                                                    start_download_remote_file(
+                                                        state,
+                                                        t_entry.clone(),
+                                                        e_path.clone(),
+                                                        e_name.clone(),
+                                                        e_size,
+                                                    );
+                                                    announce(state, format!("开始下载：{e_name}"));
+                                                },
+                                                "下载"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if dir.truncated {
+                            p { class: "p-note", style: "margin: 4px 0; text-align: center;", "目录项超过 1000 条，仅展示前 1000 项。" }
+                        }
+                    }
+                }
+            } else {
+                p { class: "p-note", style: "margin: 4px 0;", "点击「连接并浏览」可查看对方电脑的桌面、下载、文档和磁盘目录，直接下载文件到本机收件目录。" }
+            }
+        }
+    }
 }
 
 pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element {
@@ -854,6 +1204,7 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                         {
                             let pct = item.progress.round() as i32;
                             let bar_style = format!("width: {:.0}%;", item.progress);
+                            let cancel_flag = Arc::clone(&item.cancel);
                             rsx! {
                                 div { class: "p-queue-item",
                                     Icon { kind: IconKind::File, size: 17 }
@@ -864,7 +1215,17 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                                             span { style: "{bar_style}" }
                                         }
                                     }
-                                    if item.status == TransferStatus::Done {
+                                    if item.status == TransferStatus::Sending {
+                                        button {
+                                            r#type: "button",
+                                            class: "p-text-button",
+                                            onclick: move |_| {
+                                                cancel_flag.store(true, Ordering::Release);
+                                                announce(state, "正在取消文件传输…");
+                                            },
+                                            "取消"
+                                        }
+                                    } else if item.status == TransferStatus::Done {
                                         Icon { kind: IconKind::CircleCheck, size: 18 }
                                     } else if item.status == TransferStatus::Failed {
                                         Icon { kind: IconKind::CircleAlert, size: 18 }
@@ -875,6 +1236,7 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                     }
                 }
             }
+            { render_remote_browser_section(state, target.clone()) }
         }
         div { class: "p-modal-foot",
             button {
@@ -932,6 +1294,270 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                 },
                 Icon { kind: IconKind::Plus, size: 15 }
                 span { "发送文件…" }
+            }
+        }
+    }
+}
+
+#[component]
+pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let devices = s.devices.clone();
+    let dev = s.selected_device().cloned();
+    let target = dev.as_ref().map(|d| d.target().to_owned()).unwrap_or_default();
+    let dev_name = dev
+        .as_ref()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "选择设备".to_string());
+    let transfers = s.transfers.clone();
+    let recv_port = s.receiver_port;
+    let recv_requested = s.receiver_request.is_some();
+    let recv_dev = s.receiver_device.clone();
+    let picker_busy = s.file_picker_busy;
+    drop(s);
+
+    let t_file = target.clone();
+    let t_dir = target.clone();
+    let t_recv = target.clone();
+
+    rsx! {
+        div { class: "v6-files-page pl-page-forward",
+            div { class: "v6-title-row",
+                h1 { "文件传输" }
+                div { class: "v6-title-actions",
+                    button {
+                        r#type: "button",
+                        class: "p-btn v6-sm",
+                        onclick: move |_| match files::inbox() {
+                            Ok(folder) => {
+                                let _ = std::fs::create_dir_all(&folder);
+                                let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+                            }
+                            Err(e) => announce(state, e),
+                        },
+                        Icon { kind: IconKind::Folder, size: 15 }
+                        span { "收件目录" }
+                    }
+                }
+            }
+
+            div { class: "v6-files-grid",
+                div { class: "v6-files-main",
+                    section { class: "v6-surface v6-drop-card",
+                        div { class: "v6-drop-icon",
+                            Icon { kind: IconKind::Upload, size: 22 }
+                        }
+                        h2 { "将文件发送到配对设备" }
+                        p { class: "v6-drop-sub", "选择目标设备与本地文件，通过加密 TLS 通道发送到对方收件目录。" }
+                        div { class: "v6-drop-controls",
+                            if !devices.is_empty() {
+                                select {
+                                    class: "p-field v6-drop-select",
+                                    "aria-label": "目标设备",
+                                    value: "{target}",
+                                    onchange: move |e| {
+                                        let next = e.value();
+                                        let mut st = state.write();
+                                        st.selected_id = next;
+                                        st.sync_draft_from_selected();
+                                    },
+                                    for d in devices.iter() {
+                                        option {
+                                            value: "{d.target()}",
+                                            selected: d.target() == target,
+                                            "{d.name}"
+                                        }
+                                    }
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: target.is_empty() || picker_busy,
+                                onclick: move |_| {
+                                    let target = t_file.clone();
+                                    let tx = {
+                                        let mut st = state.write();
+                                        if st.file_picker_busy {
+                                            return;
+                                        }
+                                        st.file_picker_busy = true;
+                                        st.tx.clone()
+                                    };
+                                    std::thread::spawn(move || {
+                                        let paths = unsafe { files::pick_files(std::ptr::null_mut()) };
+                                        let _ = tx.send(UiEvent::TransferFilesPicked { target, paths });
+                                    });
+                                },
+                                Icon { kind: IconKind::Plus, size: 15 }
+                                span { "选择文件" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                disabled: target.is_empty() || picker_busy,
+                                onclick: move |_| {
+                                    let target = t_dir.clone();
+                                    let tx = {
+                                        let mut st = state.write();
+                                        if st.file_picker_busy {
+                                            return;
+                                        }
+                                        st.file_picker_busy = true;
+                                        st.tx.clone()
+                                    };
+                                    std::thread::spawn(move || {
+                                        let paths = unsafe { files::pick_folders(std::ptr::null_mut()) };
+                                        let _ = tx.send(UiEvent::TransferFilesPicked { target, paths });
+                                    });
+                                },
+                                "发送文件夹"
+                            }
+                        }
+                        div { class: "v6-recv-strip",
+                            span { class: if recv_port.is_some() { "p-dot online" } else { "p-dot" } }
+                            span { class: "v6-recv-text",
+                                if let Some(port) = recv_port {
+                                    "本机接收监听中 · 端口 {port} ({recv_dev})"
+                                } else if recv_requested {
+                                    "正在开启本机文件接收 ({recv_dev})"
+                                } else {
+                                    "本机文件接收未启动"
+                                }
+                            }
+                            if recv_requested {
+                                button {
+                                    r#type: "button",
+                                    class: "p-text-button",
+                                    onclick: move |_| {
+                                        state.write().stop_receiver();
+                                        announce(state, "已停止接收服务");
+                                    },
+                                    "停止接收"
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    class: "p-text-button",
+                                    disabled: target.is_empty(),
+                                    onclick: move |_| {
+                                        spawn_background_receiver(state, t_recv.clone(), dev_name.clone());
+                                        announce(state, "正在开启本机文件接收…");
+                                    },
+                                    "开启接收"
+                                }
+                            }
+                        }
+                    }
+
+                    { render_remote_browser_section(state, target.clone()) }
+
+                    section { class: "v6-history-section",
+                        div { class: "p-section-head",
+                            span { "传输记录" }
+                        }
+                        div { class: "v6-surface v6-history-list",
+                            if transfers.is_empty() {
+                                div { class: "v6-history-empty",
+                                    span { "暂无传输记录 · 发送的文件将显示在这里" }
+                                }
+                            } else {
+                                for item in transfers {
+                                    {
+                                        let pct = item.progress.round() as i32;
+                                        let bar_style = format!("width: {:.0}%;", item.progress);
+                                        let cancel_flag = Arc::clone(&item.cancel);
+                                        rsx! {
+                                            div { class: "v6-history-row",
+                                                div { class: "v6-history-info",
+                                                    strong { "{item.name}" }
+                                                    small { "{item.detail}" }
+                                                    if item.status == TransferStatus::Sending {
+                                                        div { class: "p-mini-progress",
+                                                            span { style: "{bar_style}" }
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "v6-history-meta",
+                                                    if item.status == TransferStatus::Sending {
+                                                        span { class: "v6-xfer-pill is-sending", "发送中 {pct}%" }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "p-text-button",
+                                                            onclick: move |_| {
+                                                                cancel_flag.store(true, Ordering::Release);
+                                                                announce(state, "正在取消文件传输…");
+                                                            },
+                                                            "取消"
+                                                        }
+                                                    } else if item.status == TransferStatus::Done {
+                                                        span { class: "v6-xfer-pill is-done", "已发送" }
+                                                    } else {
+                                                        span { class: "v6-xfer-pill is-failed", "失败" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                aside { class: "v6-surface v6-files-side",
+                    h3 { "可用设备" }
+                    if devices.is_empty() {
+                        p { class: "p-note", style: "margin: 8px 0 0;", "暂无已配对设备，请先在「我的设备」新建连接。" }
+                    } else {
+                        div { class: "v6-side-devs",
+                            for d in devices {
+                                {
+                                    let t = d.target().to_owned();
+                                    let is_sel = t == target;
+                                    let sub = if d.address.trim().is_empty() {
+                                        "已配对设备".to_string()
+                                    } else {
+                                        d.address.clone()
+                                    };
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: if is_sel { "v6-side-dev-row is-selected" } else { "v6-side-dev-row" },
+                                            onclick: move |_| {
+                                                let mut st = state.write();
+                                                st.selected_id = t.clone();
+                                                st.sync_draft_from_selected();
+                                            },
+                                            span { class: "v6-dev-thumb v6-dev-thumb-sm",
+                                                Icon { kind: IconKind::Monitor, size: 16 }
+                                            }
+                                            div { class: "v6-side-dev-info",
+                                                strong { "{d.name}" }
+                                                small { "{sub}" }
+                                            }
+                                            if is_sel {
+                                                span { class: "v6-side-check", "✓" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "v6-side-foot-btn",
+                        onclick: move |_| {
+                            let mut st = state.write();
+                            st.set_settings_scope(SettingsScope::Client);
+                            st.set_settings_tab(SettingsTab::Appearance);
+                            st.navigate_to_modal(ModalKind::Settings);
+                        },
+                        span { "收件目录与服务设置" }
+                        Icon { kind: IconKind::ChevronRight, size: 15 }
+                    }
+                }
             }
         }
     }

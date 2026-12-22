@@ -7,10 +7,11 @@ use crate::{
     VideoReceiver,
 };
 use std::{
+    collections::VecDeque,
     io,
     net::UdpSocket,
     sync::{
-        atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -24,10 +25,256 @@ const MEDIA_PING: Duration = Duration::from_millis(500);
 const RETRY_IDR: Duration = Duration::from_millis(250);
 const IDR_DEBOUNCE: Duration = Duration::from_millis(120);
 const PENDING_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
+const PENDING_HDR_TIMEOUT: Duration = Duration::from_millis(1500);
+const PENDING_HDR_MAX_FRAMES: usize = 90;
 const RATE_SAMPLE: Duration = Duration::from_secs(1);
 const HDR_STATUS: u16 = 0x010e;
-const DECODE_QUEUE_CAPACITY: usize = 2;
+// Hold short P2P network bursts (3-6 frames arriving together) without dropping
+// an interframe and triggering a full 1s GOP stall waiting for the next IDR.
+const DECODE_QUEUE_CAPACITY: usize = 8;
 const NO_DECODED_FRAME_MS: u64 = u64::MAX;
+const OVERLOAD_DROP_WINDOW: Duration = Duration::from_secs(5);
+const OVERLOAD_DROP_THRESHOLD: usize = 2;
+const OVERLOAD_CONSECUTIVE_SAMPLES: u32 = 2;
+const DECODE_BOTTLENECK_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const OVERLOAD_LOW_LOSS_PERCENT: f32 = 1.0;
+const OVERLOAD_IDR_COOLDOWN_STEPS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+
+#[derive(Debug)]
+struct DecodeOverloadState {
+    frame_budget_ms: f32,
+    recent_drops: VecDeque<Instant>,
+    over_budget_samples: u32,
+    last_decode_ms: Option<f32>,
+    last_network_loss_percent: Option<f32>,
+    last_bottleneck_log: Option<Instant>,
+    backoff_level: usize,
+}
+
+impl DecodeOverloadState {
+    fn new(fps: u16) -> Self {
+        Self {
+            frame_budget_ms: 1000.0 / f32::from(fps.max(1)),
+            recent_drops: VecDeque::new(),
+            over_budget_samples: 0,
+            last_decode_ms: None,
+            last_network_loss_percent: None,
+            last_bottleneck_log: None,
+            backoff_level: 0,
+        }
+    }
+
+    fn prune_drops(&mut self, now: Instant) {
+        while let Some(&front) = self.recent_drops.front() {
+            if now.saturating_duration_since(front) > OVERLOAD_DROP_WINDOW {
+                self.recent_drops.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn low_network_loss(&self) -> bool {
+        self.last_network_loss_percent
+            .is_none_or(|loss| loss < OVERLOAD_LOW_LOSS_PERCENT)
+    }
+
+    fn record_queue_drop(&mut self, now: Instant) {
+        self.prune_drops(now);
+        self.recent_drops.push_back(now);
+        if self.recent_drops.len() > OVERLOAD_DROP_THRESHOLD && self.low_network_loss() {
+            self.backoff_level = (self.backoff_level + 1).min(OVERLOAD_IDR_COOLDOWN_STEPS.len() - 1);
+        }
+    }
+
+    fn record_sample(
+        &mut self,
+        decode_ms: Option<f32>,
+        network_loss_percent: Option<f32>,
+        now: Instant,
+    ) -> bool {
+        self.prune_drops(now);
+        self.last_decode_ms = decode_ms;
+        self.last_network_loss_percent = network_loss_percent;
+
+        let measured_low_loss =
+            network_loss_percent.is_some_and(|loss| loss < OVERLOAD_LOW_LOSS_PERCENT);
+        let over_budget = decode_ms.is_some_and(|ms| ms > self.frame_budget_ms);
+
+        if measured_low_loss && over_budget {
+            self.over_budget_samples = self.over_budget_samples.saturating_add(1);
+        } else {
+            self.over_budget_samples = 0;
+            if self.recent_drops.is_empty() {
+                self.backoff_level = 0;
+            }
+        }
+
+        if self.over_budget_samples >= OVERLOAD_CONSECUTIVE_SAMPLES
+            && self.last_bottleneck_log.is_none_or(|last| {
+                now.saturating_duration_since(last) >= DECODE_BOTTLENECK_LOG_INTERVAL
+            })
+        {
+            self.last_bottleneck_log = Some(now);
+            return true;
+        }
+        false
+    }
+
+    fn is_overloaded(&mut self, now: Instant) -> bool {
+        self.prune_drops(now);
+        let drop_overload = self.recent_drops.len() >= OVERLOAD_DROP_THRESHOLD;
+        let latency_overload = self.over_budget_samples >= OVERLOAD_CONSECUTIVE_SAMPLES;
+        (drop_overload || latency_overload) && self.low_network_loss()
+    }
+
+    fn idr_cooldown(&mut self, now: Instant) -> Duration {
+        if self.is_overloaded(now) {
+            OVERLOAD_IDR_COOLDOWN_STEPS[self.backoff_level.min(OVERLOAD_IDR_COOLDOWN_STEPS.len() - 1)]
+        } else {
+            IDR_DEBOUNCE
+        }
+    }
+
+    fn retry_idr_interval(&mut self, now: Instant) -> Duration {
+        if self.is_overloaded(now) {
+            self.idr_cooldown(now).max(RETRY_IDR)
+        } else {
+            RETRY_IDR
+        }
+    }
+}
+
+fn codec_name(codec: crate::Codec) -> &'static str {
+    match codec {
+        crate::Codec::H264 => "h264",
+        crate::Codec::Hevc => "hevc",
+        crate::Codec::Av1 => "av1",
+    }
+}
+
+fn trace_playback_event(event: &str, detail: &str) {
+    trace_playback_record(event, detail, None);
+}
+
+fn trace_stream_open(
+    profile: VideoProfile,
+    request: &SetupRequest<'_>,
+    backend: &'static str,
+    reason: &str,
+) {
+    let codec = codec_name(profile.codec());
+    let detail = format!(
+        "codec={codec} {}x{}@{} backend={backend} reason={reason}",
+        request.width, request.height, request.fps
+    );
+    let mut extra = serde_json::Map::new();
+    extra.insert("codec".into(), serde_json::json!(codec));
+    extra.insert("width".into(), serde_json::json!(request.width));
+    extra.insert("height".into(), serde_json::json!(request.height));
+    extra.insert("fps".into(), serde_json::json!(request.fps));
+    extra.insert("decoderBackend".into(), serde_json::json!(backend));
+    extra.insert("reason".into(), serde_json::json!(reason));
+    trace_playback_record("stream.open", &detail, Some(extra));
+}
+
+fn trace_decode_bottleneck(
+    decode_ms: f32,
+    frame_budget_ms: f32,
+    network_loss_percent: f32,
+    recent_drops: usize,
+    backoff_ms: u64,
+) {
+    let detail = format!(
+        "decodeMs={decode_ms:.1} budgetMs={frame_budget_ms:.1} networkLoss={network_loss_percent:.2}% recentDrops={recent_drops} backoffMs={backoff_ms}"
+    );
+    let mut extra = serde_json::Map::new();
+    extra.insert("decodeMs".into(), serde_json::json!(decode_ms));
+    extra.insert("frameBudgetMs".into(), serde_json::json!(frame_budget_ms));
+    extra.insert("networkLoss".into(), serde_json::json!(network_loss_percent));
+    extra.insert("recentDrops".into(), serde_json::json!(recent_drops));
+    extra.insert("idrBackoffMs".into(), serde_json::json!(backoff_ms));
+    trace_playback_record("decode.bottleneck", &detail, Some(extra));
+}
+
+fn trace_playback_record(
+    event: &str,
+    detail: &str,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    const RECHECK_MS: u64 = 2000;
+    const MAX_TRACE_BYTES: u64 = 10 * 1024 * 1024;
+
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_CHECK_MS.load(Ordering::Relaxed);
+    let enabled = if last == 0 || ts_ms.saturating_sub(last) >= RECHECK_MS {
+        LAST_CHECK_MS.store(ts_ms, Ordering::Relaxed);
+        let now_enabled = std::env::var("PIULINK_STREAM_TRACE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+            || std::env::var_os("LOCALAPPDATA")
+                .map(|base| {
+                    std::path::PathBuf::from(base)
+                        .join("ATIPiu Labs")
+                        .join("PiuLink Client")
+                        .join("debug-trace.flag")
+                        .exists()
+                })
+                .unwrap_or(false);
+        ENABLED.store(now_enabled, Ordering::Relaxed);
+        now_enabled
+    } else {
+        ENABLED.load(Ordering::Relaxed)
+    };
+    if !enabled {
+        return;
+    }
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(base)
+        .join("ATIPiu Labs")
+        .join("PiuLink Client")
+        .join("logs")
+        .join("stream-trace.jsonl");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= MAX_TRACE_BYTES {
+            let rotated = path.with_extension("jsonl.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(&path, &rotated);
+        }
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("tsMs".into(), serde_json::json!(ts_ms));
+    obj.insert("event".into(), serde_json::json!(event));
+    obj.insert("detail".into(), serde_json::json!(detail));
+    if let Some(extra) = extra {
+        obj.extend(extra);
+    }
+    let line = serde_json::Value::Object(obj);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum StartupPhase {
@@ -50,6 +297,10 @@ pub trait PlaybackHooks {
     }
 
     fn hdr_supported(&self) -> bool {
+        false
+    }
+
+    fn gpu_frames_ready(&self) -> bool {
         false
     }
 
@@ -130,7 +381,7 @@ pub fn play(
 
     let host_hdr_state = Arc::new(AtomicI8::new(-1));
     let mut host_hdr = None;
-    let mut pending_hdr: Option<DecodedFrames> = None;
+    let mut pending_hdr = PendingHdrGate::default();
     let mut text = None::<TextTransfer>;
     struct HdrMetadataGuard;
     impl Drop for HdrMetadataGuard {
@@ -211,10 +462,11 @@ pub fn play(
         });
 
         let session_started = Instant::now();
-        let decode_needs_idr = Arc::new(AtomicBool::new(false));
+        let decode_needs_idr = Arc::new(AtomicU8::new(0));
         let decode_us_total = Arc::new(AtomicU64::new(0));
         let decode_frame_count = Arc::new(AtomicU32::new(0));
         let last_decoded_ms = Arc::new(AtomicU64::new(NO_DECODED_FRAME_MS));
+        let gpu_zero_copy = Arc::new(AtomicBool::new(hooks.gpu_frames_ready()));
         let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeUnit>(DECODE_QUEUE_CAPACITY);
 
         // Dedicated video decoder thread so synchronous D3D11 Map(READ) never stalls
@@ -226,6 +478,7 @@ pub fn play(
         let dec_us_total = Arc::clone(&decode_us_total);
         let dec_frame_count = Arc::clone(&decode_frame_count);
         let dec_last_ms = Arc::clone(&last_decoded_ms);
+        let dec_gpu_zero_copy = Arc::clone(&gpu_zero_copy);
         scope.spawn(move || {
             let run = || -> io::Result<()> {
                 let mut decoder = SessionDecoder::open(profile, request, true).map_err(|error| {
@@ -238,7 +491,10 @@ pub fn play(
                         io::Error::other(error)
                     }
                 })?;
+                trace_stream_open(profile, request, decoder.backend_name(), "initial");
                 let mut consecutive_decode_errors = 0u32;
+                let mut dxgi_recovery = DxgiRecoveryState::default();
+                let mut last_dec_idr: Option<Instant> = None;
                 let mut wait_idr = false;
                 while let Ok(unit) = decode_rx.recv() {
                     if worker_stopped.load(Ordering::Acquire)
@@ -251,6 +507,7 @@ pub fn play(
                     } else if wait_idr {
                         continue;
                     }
+                    decoder.set_zero_copy(dec_gpu_zero_copy.load(Ordering::Acquire));
                     let decode_started = Instant::now();
                     let decoded = match decoder.push(&unit.bytes, unit.timestamp) {
                         Ok(decoded) => {
@@ -274,45 +531,113 @@ pub fn play(
                             if decoder.is_native_d3d11va()
                                 && is_dxgi_device_lost_hresult(error.code()) =>
                         {
-                            wait_idr = true;
-                            dec_needs_idr.store(true, Ordering::Release);
-                            let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
-                            DecodedFrames::None
+                            consecutive_decode_errors += 1;
+                            let now = Instant::now();
+                            if dxgi_recovery.record_native_device_lost(now)
+                                && consecutive_decode_errors < MAX_CONSECUTIVE_DECODE_ERRORS
+                            {
+                                wait_idr = true;
+                                request_decoder_keyframe(
+                                    &dec_needs_idr,
+                                    &dec_video_tx,
+                                    &mut last_dec_idr,
+                                    now,
+                                );
+                                DecodedFrames::None
+                            } else {
+                                let replacement = recover_mf_d3d11_decoder(
+                                    false,
+                                    &mut dxgi_recovery,
+                                    now,
+                                    || SessionDecoder::open(profile, request, true),
+                                    || SessionDecoder::open(profile, request, false),
+                                )?;
+                                trace_stream_open(
+                                    profile,
+                                    request,
+                                    replacement.backend_name(),
+                                    "dxgi_device_lost_native",
+                                );
+                                decoder = replacement;
+                                consecutive_decode_errors = 0;
+                                wait_idr = true;
+                                request_decoder_keyframe(
+                                    &dec_needs_idr,
+                                    &dec_video_tx,
+                                    &mut last_dec_idr,
+                                    now,
+                                );
+                                DecodedFrames::None
+                            }
                         }
                         Err(error)
                             if decoder.uses_d3d11()
                                 && is_dxgi_device_lost_hresult(error.code()) =>
                         {
+                            let now = Instant::now();
                             let replacement = recover_mf_d3d11_decoder(
                                 true,
+                                &mut dxgi_recovery,
+                                now,
                                 || SessionDecoder::open(profile, request, true),
                                 || SessionDecoder::open(profile, request, false),
                             )?;
+                            trace_stream_open(
+                                profile,
+                                request,
+                                replacement.backend_name(),
+                                "dxgi_device_lost",
+                            );
                             decoder = replacement;
                             consecutive_decode_errors = 0;
                             wait_idr = true;
-                            dec_needs_idr.store(true, Ordering::Release);
-                            let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                            request_decoder_keyframe(
+                                &dec_needs_idr,
+                                &dec_video_tx,
+                                &mut last_dec_idr,
+                                now,
+                            );
                             DecodedFrames::None
                         }
                         Err(error) => {
                             consecutive_decode_errors += 1;
+                            trace_playback_event(
+                                "decode.error",
+                                &format!("consecutive={consecutive_decode_errors} hresult={:#010x} err={error}", error.code().0 as u32),
+                            );
+                            let now = Instant::now();
                             if consecutive_decode_errors < MAX_CONSECUTIVE_DECODE_ERRORS {
                                 wait_idr = true;
-                                dec_needs_idr.store(true, Ordering::Release);
-                                let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                                request_decoder_keyframe(
+                                    &dec_needs_idr,
+                                    &dec_video_tx,
+                                    &mut last_dec_idr,
+                                    now,
+                                );
                                 DecodedFrames::None
                             } else if decoder.uses_d3d11() {
                                 let replacement = recover_mf_d3d11_decoder(
                                     false,
+                                    &mut dxgi_recovery,
+                                    now,
                                     || SessionDecoder::open(profile, request, true),
                                     || SessionDecoder::open(profile, request, false),
                                 )?;
+                                trace_stream_open(
+                                    profile,
+                                    request,
+                                    replacement.backend_name(),
+                                    "decode_errors",
+                                );
                                 decoder = replacement;
                                 consecutive_decode_errors = 0;
                                 wait_idr = true;
-                                dec_needs_idr.store(true, Ordering::Release);
-                                let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                                request_decoder_keyframe(
+                                    &dec_needs_idr,
+                                    &dec_video_tx,
+                                    &mut last_dec_idr,
+                                    now,
+                                );
                                 DecodedFrames::None
                             } else {
                                 return Err(io::Error::new(
@@ -360,13 +685,16 @@ pub fn play(
                 let mut needs_idr = true;
                 let mut pending_frame: Option<(u32, Instant)> = None;
                 let mut clock = Timeline::default();
+                let mut overload = DecodeOverloadState::new(request.fps);
                 let mut video_data = [0; 4096];
                 while !worker_stopped.load(Ordering::Acquire) && !local_stop.load(Ordering::Acquire)
                 {
-                    if rx_needs_idr.swap(false, Ordering::AcqRel) {
-                        needs_idr = true;
-                        last_idr = Instant::now();
-                    }
+                    consume_decoder_idr_signal(
+                        &rx_needs_idr,
+                        &mut needs_idr,
+                        &mut last_idr,
+                        Instant::now(),
+                    );
                     let now = Instant::now();
                     let elapsed = now.duration_since(rate_sample);
                     if elapsed >= RATE_SAMPLE {
@@ -375,6 +703,16 @@ pub fn play(
                         let decode_us = rx_us_total.swap(0, Ordering::AcqRel);
                         sample.decode_ms = (decode_count > 0)
                             .then(|| decode_us as f32 / (decode_count as f32 * 1000.0));
+                        if overload.record_sample(sample.decode_ms, sample.network_loss_percent, now) {
+                            let backoff_ms = overload.idr_cooldown(now).as_millis() as u64;
+                            trace_decode_bottleneck(
+                                sample.decode_ms.unwrap_or(0.0),
+                                overload.frame_budget_ms,
+                                sample.network_loss_percent.unwrap_or(0.0),
+                                overload.recent_drops.len(),
+                                backoff_ms,
+                            );
+                        }
                         rate_sample = now;
                         let _ = video_tx.send(VideoEvent::Sample { sample });
                     }
@@ -382,7 +720,8 @@ pub fn play(
                         video.ping()?;
                         last_ping = Instant::now();
                     }
-                    if needs_idr && last_idr.elapsed() >= RETRY_IDR {
+                    let retry_interval = overload.retry_idr_interval(now);
+                    if needs_idr && last_idr.elapsed() >= retry_interval {
                         let _ = video_tx.send(VideoEvent::NeedKeyframe);
                         last_idr = Instant::now();
                     }
@@ -399,6 +738,7 @@ pub fn play(
                                     &video_tx,
                                     &mut clock,
                                     &decode_tx,
+                                    &mut overload,
                                     worker_stopped,
                                     local_stop,
                                 ) {
@@ -436,6 +776,7 @@ pub fn play(
                                 &video_tx,
                                 &mut clock,
                                 &decode_tx,
+                                &mut overload,
                                 worker_stopped,
                                 local_stop,
                             ) {
@@ -481,6 +822,7 @@ pub fn play(
         let mut pending_video_event: Option<VideoEvent> = None;
         while !stopped.load(Ordering::Acquire) {
             hooks.service_presentation()?;
+            gpu_zero_copy.store(hooks.gpu_frames_ready(), Ordering::Release);
             audio_muted.store(hooks.muted(), Ordering::Relaxed);
             if !control.service(|kind, payload| {
                 if hdr && kind == HDR_STATUS {
@@ -509,11 +851,14 @@ pub fn play(
                     "The host capture display is not in HDR mode",
                 ));
             }
-            if host_hdr == Some(true) {
-                if let Some(pending) = pending_hdr.take() {
-                    if pending.present(hooks, true)? {
-                        control.mark_video_decoded();
-                    }
+            let (released_hdr, hdr_timed_out) =
+                pending_hdr.poll_release(host_hdr, Instant::now());
+            if hdr_timed_out {
+                log_pending_hdr_timeout(&pending_hdr);
+            }
+            if let Some(pending) = released_hdr {
+                if pending.present(hooks, true)? {
+                    control.mark_video_decoded();
                 }
             }
 
@@ -542,9 +887,22 @@ pub fn play(
                         hdr_pending,
                     }) => {
                         handled_video_event = true;
-                        if hdr && host_hdr.is_none() && hdr_pending {
-                            pending_hdr = Some(frames);
-                        } else if frames.present(hooks, host_hdr == Some(true))? {
+                        if hdr
+                            && host_hdr.is_none()
+                            && hdr_pending
+                            && !pending_hdr.is_fallback_released()
+                        {
+                            let (released, timed_out) =
+                                pending_hdr.push(frames, Instant::now());
+                            if timed_out {
+                                log_pending_hdr_timeout(&pending_hdr);
+                            }
+                            if let Some(pending) = released {
+                                if pending.present(hooks, true)? {
+                                    control.mark_video_decoded();
+                                }
+                            }
+                        } else if frames.present(hooks, pending_hdr.is_released(host_hdr))? {
                             control.mark_video_decoded();
                         }
                     }
@@ -643,21 +1001,19 @@ enum VideoEvent {
 fn drain_receive_events(
     initial: ReceiveEvent,
     receiver: &mut VideoReceiver,
-    rx_needs_idr: &AtomicBool,
+    rx_needs_idr: &AtomicU8,
     needs_idr: &mut bool,
     last_idr: &mut Instant,
     video_tx: &mpsc::Sender<VideoEvent>,
     clock: &mut Timeline,
     decode_tx: &mpsc::SyncSender<DecodeUnit>,
+    overload: &mut DecodeOverloadState,
     worker_stopped: &AtomicBool,
     local_stop: &AtomicBool,
 ) -> bool {
     let mut next_event = Some(initial);
     while let Some(event) = next_event.take() {
-        if rx_needs_idr.swap(false, Ordering::AcqRel) {
-            *needs_idr = true;
-            *last_idr = Instant::now();
-        }
+        consume_decoder_idr_signal(rx_needs_idr, needs_idr, last_idr, Instant::now());
         let complete = match &event {
             ReceiveEvent::Frame(unit) => Some(unit.number),
             _ => None,
@@ -687,14 +1043,26 @@ fn drain_receive_events(
                     }
                     EnqueueDecode::DroppedNeedKeyframe => {
                         *needs_idr = true;
+                        let now = Instant::now();
+                        overload.record_queue_drop(now);
+                        let cooldown = overload.idr_cooldown(now);
+                        trace_playback_event(
+                            "decode.queue_dropped",
+                            &format!(
+                                "decode_queue_full recentDrops={} cooldownMs={}",
+                                overload.recent_drops.len(),
+                                cooldown.as_millis()
+                            ),
+                        );
                         let promoted = receiver.pop_ready();
                         let promoted_is_idr = matches!(
                             &promoted,
                             Some(ReceiveEvent::Frame(u)) if u.keyframe
                         );
-                        if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                        if !promoted_is_idr && last_idr.elapsed() >= cooldown {
+                            trace_playback_event("decode.need_keyframe", "decode_queue_full");
                             let _ = video_tx.send(VideoEvent::NeedKeyframe);
-                            *last_idr = Instant::now();
+                            *last_idr = now;
                         }
                         next_event = promoted;
                     }
@@ -709,6 +1077,7 @@ fn drain_receive_events(
                     Some(ReceiveEvent::Frame(u)) if u.keyframe
                 );
                 if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                    trace_playback_event("decode.need_keyframe", "receiver_gap");
                     let _ = video_tx.send(VideoEvent::NeedKeyframe);
                     *last_idr = Instant::now();
                 }
@@ -742,7 +1111,9 @@ fn enqueue_decode_unit(
     stopped: &AtomicBool,
     local_stop: &AtomicBool,
 ) -> EnqueueDecode {
-    let retry_limit = if unit.keyframe { 20 } else { 0 };
+    // Give interframes a brief 5 ms grace window when the queue is full so a
+    // 1 ms hardware decoder can drain a slot before we discard the entire GOP.
+    let retry_limit = if unit.keyframe { 20 } else { 5 };
     for attempt in 0..=retry_limit {
         match decode_tx.try_send(unit) {
             Ok(()) => return EnqueueDecode::Queued,
@@ -849,6 +1220,22 @@ impl SessionDecoder {
         }
     }
 
+    fn backend_name(&self) -> &'static str {
+        if self.uses_d3d11() {
+            "d3d11"
+        } else {
+            "software"
+        }
+    }
+
+    fn set_zero_copy(&mut self, enabled: bool) {
+        match self {
+            Self::Sdr(decoder) => decoder.set_zero_copy(enabled),
+            Self::Hdr(decoder) => decoder.set_zero_copy(enabled),
+            Self::Yuv444(_) => {}
+        }
+    }
+
     fn is_native_d3d11va(&self) -> bool {
         matches!(self, Self::Yuv444(decoder) if decoder.is_native_d3d11va())
     }
@@ -870,13 +1257,17 @@ enum DecodedFrames {
 }
 
 impl DecodedFrames {
-    fn has_frames(&self) -> bool {
+    fn frame_count(&self) -> usize {
         match self {
-            Self::None => false,
-            Self::Sdr(frames) => !frames.is_empty(),
-            Self::Hdr(frames) => !frames.is_empty(),
-            Self::Yuv444(frames) => !frames.is_empty(),
+            Self::None => 0,
+            Self::Sdr(frames) => frames.len(),
+            Self::Hdr(frames) => frames.len(),
+            Self::Yuv444(frames) => frames.len(),
         }
+    }
+
+    fn has_frames(&self) -> bool {
+        self.frame_count() > 0
     }
 
     fn is_hdr_pending(&self) -> bool {
@@ -906,6 +1297,76 @@ impl DecodedFrames {
     }
 }
 
+#[derive(Default)]
+struct PendingHdrGate {
+    buffered: Option<DecodedFrames>,
+    first_buffered_at: Option<Instant>,
+    buffered_frames: usize,
+    fallback_released: bool,
+}
+
+impl PendingHdrGate {
+    fn is_fallback_released(&self) -> bool {
+        self.fallback_released
+    }
+
+    fn is_released(&self, host_hdr: Option<bool>) -> bool {
+        host_hdr == Some(true) || self.fallback_released
+    }
+
+    fn should_fallback(&self, now: Instant) -> bool {
+        self.buffered.is_some()
+            && (self.buffered_frames >= PENDING_HDR_MAX_FRAMES
+                || self
+                    .first_buffered_at
+                    .is_some_and(|since| now.saturating_duration_since(since) >= PENDING_HDR_TIMEOUT))
+    }
+
+    fn push(&mut self, frames: DecodedFrames, now: Instant) -> (Option<DecodedFrames>, bool) {
+        if self.fallback_released {
+            return (Some(frames), false);
+        }
+        self.first_buffered_at.get_or_insert(now);
+        self.buffered_frames = self
+            .buffered_frames
+            .saturating_add(frames.frame_count().max(1));
+        self.buffered = Some(frames);
+        if self.should_fallback(now) {
+            self.fallback_released = true;
+            return (self.buffered.take(), true);
+        }
+        (None, false)
+    }
+
+    fn poll_release(
+        &mut self,
+        host_hdr: Option<bool>,
+        now: Instant,
+    ) -> (Option<DecodedFrames>, bool) {
+        if host_hdr == Some(true) {
+            return (self.buffered.take(), false);
+        }
+        if host_hdr.is_none() && !self.fallback_released && self.should_fallback(now) {
+            self.fallback_released = true;
+            return (self.buffered.take(), true);
+        }
+        (None, false)
+    }
+}
+
+fn log_pending_hdr_timeout(gate: &PendingHdrGate) {
+    let elapsed_ms = gate
+        .first_buffered_at
+        .map(|since| since.elapsed().as_millis())
+        .unwrap_or(0);
+    let detail = format!(
+        "elapsed_ms={elapsed_ms} buffered_frames={} fallback=present_default_without_hdr_status",
+        gate.buffered_frames
+    );
+    eprintln!("[piulink-player] WARNING: host did not send HDR_STATUS before timeout; releasing pending HDR frames ({detail})");
+    trace_playback_event("hdr.status_timeout", &detail);
+}
+
 fn record_decoded_frame(
     decoded: &DecodedFrames,
     last_ms: &AtomicU64,
@@ -932,19 +1393,93 @@ fn is_video_timed_out(last_ms: u64, elapsed: Duration) -> bool {
 }
 
 const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
+const MAX_DXGI_HW_REBUILDS: u32 = 3;
+const DXGI_HW_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct DxgiRecoveryState {
+    hw_rebuilds: u32,
+    last_hw_rebuild: Option<Instant>,
+    software_latched: bool,
+}
+
+impl DxgiRecoveryState {
+    fn can_attempt_hw_rebuild(&self, now: Instant) -> bool {
+        if self.software_latched || self.hw_rebuilds >= MAX_DXGI_HW_REBUILDS {
+            return false;
+        }
+        if let Some(last) = self.last_hw_rebuild {
+            if now.saturating_duration_since(last) < DXGI_HW_REBUILD_COOLDOWN {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_native_device_lost(&mut self, now: Instant) -> bool {
+        if !self.can_attempt_hw_rebuild(now) {
+            self.software_latched = true;
+            return false;
+        }
+        self.hw_rebuilds += 1;
+        self.last_hw_rebuild = Some(now);
+        true
+    }
+}
+
+const DEC_IDR_NEEDED: u8 = 0b01;
+const DEC_IDR_SENT: u8 = 0b10;
+
+fn request_decoder_keyframe(
+    dec_needs_idr: &AtomicU8,
+    dec_video_tx: &mpsc::Sender<VideoEvent>,
+    last_idr: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    let allowed = match *last_idr {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= IDR_DEBOUNCE,
+    };
+    let mut flags = DEC_IDR_NEEDED;
+    if allowed {
+        *last_idr = Some(now);
+        let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+        flags |= DEC_IDR_SENT;
+    }
+    dec_needs_idr.fetch_or(flags, Ordering::Release);
+    allowed
+}
+
+fn consume_decoder_idr_signal(
+    rx_needs_idr: &AtomicU8,
+    needs_idr: &mut bool,
+    last_idr: &mut Instant,
+    now: Instant,
+) {
+    let flags = rx_needs_idr.swap(0, Ordering::AcqRel);
+    if (flags & DEC_IDR_NEEDED) != 0 {
+        *needs_idr = true;
+        if (flags & DEC_IDR_SENT) != 0 {
+            *last_idr = now;
+        }
+    }
+}
 
 fn recover_mf_d3d11_decoder<D, E: std::fmt::Display>(
     device_lost: bool,
+    state: &mut DxgiRecoveryState,
+    now: Instant,
     open_hw: impl FnOnce() -> Result<D, E>,
     open_sw: impl FnOnce() -> Result<D, E>,
 ) -> io::Result<D> {
-    if device_lost {
+    if device_lost && state.can_attempt_hw_rebuild(now) {
+        state.hw_rebuilds += 1;
+        state.last_hw_rebuild = Some(now);
         if let Ok(hw) = open_hw() {
             return Ok(hw);
         }
-        return open_sw()
-            .map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
     }
+    state.software_latched = true;
     open_sw().map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()))
 }
 
@@ -1234,9 +1769,13 @@ mod tests {
 
     #[test]
     fn mf_d3d11_device_lost_retries_hardware_before_software_and_marks_unrecoverable_retryable() {
+        let t0 = Instant::now();
+        let mut state = DxgiRecoveryState::default();
         let mut sw_called = false;
         let recovered = recover_mf_d3d11_decoder(
             true,
+            &mut state,
+            t0,
             || Ok::<_, &str>("hw-rebuilt"),
             || {
                 sw_called = true;
@@ -1246,25 +1785,38 @@ mod tests {
         .unwrap();
         assert_eq!(recovered, "hw-rebuilt");
         assert!(!sw_called);
+        assert_eq!(state.hw_rebuilds, 1);
+        assert!(!state.software_latched);
 
+        let mut fallback_state = DxgiRecoveryState::default();
         let fallback = recover_mf_d3d11_decoder(
             true,
+            &mut fallback_state,
+            t0,
             || Err::<&str, _>("adapter still resetting"),
             || Ok("sw-fallback"),
         )
         .unwrap();
         assert_eq!(fallback, "sw-fallback");
+        assert!(fallback_state.software_latched);
 
+        let mut unrecoverable_state = DxgiRecoveryState::default();
         let unrecoverable = recover_mf_d3d11_decoder(
             true,
+            &mut unrecoverable_state,
+            t0,
             || Err::<&str, _>("hw unavailable"),
             || Err("no software HEVC MFT"),
         )
         .unwrap_err();
         assert_eq!(unrecoverable.kind(), io::ErrorKind::ConnectionReset);
+        assert!(unrecoverable_state.software_latched);
 
+        let mut non_device_lost_state = DxgiRecoveryState::default();
         let non_device_lost_unrecoverable = recover_mf_d3d11_decoder(
             false,
+            &mut non_device_lost_state,
+            t0,
             || Ok::<&str, _>("unused"),
             || Err("no software HEVC MFT"),
         )
@@ -1273,6 +1825,158 @@ mod tests {
             non_device_lost_unrecoverable.kind(),
             io::ErrorKind::ConnectionReset
         );
+        assert!(non_device_lost_state.software_latched);
+    }
+
+    #[test]
+    fn dxgi_device_lost_enforces_rebuild_limit_cooldown_and_latches_software_fallback() {
+        let t0 = Instant::now();
+        let mut state = DxgiRecoveryState::default();
+
+        // Allow up to MAX_DXGI_HW_REBUILDS (3) hardware rebuilds separated by cooldown.
+        for i in 0..MAX_DXGI_HW_REBUILDS {
+            let now = t0 + DXGI_HW_REBUILD_COOLDOWN * i;
+            let mut sw_called = false;
+            let res = recover_mf_d3d11_decoder(
+                true,
+                &mut state,
+                now,
+                || Ok::<_, &str>("hw"),
+                || {
+                    sw_called = true;
+                    Ok("sw")
+                },
+            )
+            .unwrap();
+            assert_eq!(res, "hw");
+            assert!(!sw_called);
+        }
+        assert_eq!(state.hw_rebuilds, MAX_DXGI_HW_REBUILDS);
+        assert!(!state.software_latched);
+
+        // 4th device-lost exceeds cap -> skips open_hw and latches software fallback.
+        let mut hw_called = false;
+        let downgraded = recover_mf_d3d11_decoder(
+            true,
+            &mut state,
+            t0 + DXGI_HW_REBUILD_COOLDOWN * 10,
+            || {
+                hw_called = true;
+                Ok::<_, &str>("hw")
+            },
+            || Ok("sw-latched"),
+        )
+        .unwrap();
+        assert!(!hw_called);
+        assert_eq!(downgraded, "sw-latched");
+        assert!(state.software_latched);
+
+        // Second failure within cooldown latches software immediately without calling open_hw.
+        let mut cooldown_state = DxgiRecoveryState::default();
+        assert_eq!(
+            recover_mf_d3d11_decoder(
+                true,
+                &mut cooldown_state,
+                t0,
+                || Ok::<_, &str>("hw-1"),
+                || Ok("sw"),
+            )
+            .unwrap(),
+            "hw-1"
+        );
+        let mut hw_called_during_cooldown = false;
+        let res = recover_mf_d3d11_decoder(
+            true,
+            &mut cooldown_state,
+            t0 + Duration::from_millis(500),
+            || {
+                hw_called_during_cooldown = true;
+                Ok::<_, &str>("hw-2")
+            },
+            || Err("no software decoder"),
+        )
+        .unwrap_err();
+        assert!(!hw_called_during_cooldown);
+        assert_eq!(res.kind(), io::ErrorKind::ConnectionReset);
+        assert!(cooldown_state.software_latched);
+
+        // Native D3D11VA path also honors cooldown and rebuild cap.
+        let mut native_state = DxgiRecoveryState::default();
+        assert!(native_state.record_native_device_lost(t0));
+        assert!(!native_state.record_native_device_lost(t0 + Duration::from_millis(100)));
+        assert!(native_state.software_latched);
+        assert!(!native_state.record_native_device_lost(t0 + DXGI_HW_REBUILD_COOLDOWN * 5));
+    }
+
+    #[test]
+    fn decoder_keyframe_requests_are_throttled_by_idr_debounce() {
+        let dec_needs_idr = AtomicU8::new(0);
+        let (tx, rx) = mpsc::channel();
+        let mut last_idr = None;
+        let t0 = Instant::now();
+        let mut rx_needs_flag = false;
+        let mut rx_last_idr = t0 - Duration::from_secs(1);
+
+        assert!(request_decoder_keyframe(&dec_needs_idr, &tx, &mut last_idr, t0));
+        assert_eq!(
+            dec_needs_idr.load(Ordering::Acquire),
+            DEC_IDR_NEEDED | DEC_IDR_SENT
+        );
+        consume_decoder_idr_signal(&dec_needs_idr, &mut rx_needs_flag, &mut rx_last_idr, t0);
+        assert!(rx_needs_flag);
+        assert_eq!(rx_last_idr, t0);
+
+        // Burst within IDR_DEBOUNCE must not emit additional NeedKeyframe events AND must not
+        // advance rx_last_idr (which would otherwise delay RETRY_IDR by another 250ms).
+        rx_needs_flag = false;
+        let t_debounced = t0 + Duration::from_millis(80);
+        assert!(!request_decoder_keyframe(
+            &dec_needs_idr,
+            &tx,
+            &mut last_idr,
+            t_debounced,
+        ));
+        assert_eq!(dec_needs_idr.load(Ordering::Acquire), DEC_IDR_NEEDED);
+        consume_decoder_idr_signal(
+            &dec_needs_idr,
+            &mut rx_needs_flag,
+            &mut rx_last_idr,
+            t_debounced,
+        );
+        assert!(rx_needs_flag);
+        assert_eq!(rx_last_idr, t0);
+
+        assert!(!request_decoder_keyframe(
+            &dec_needs_idr,
+            &tx,
+            &mut last_idr,
+            t0 + IDR_DEBOUNCE - Duration::from_millis(1),
+        ));
+
+        // Once IDR_DEBOUNCE elapses, the next request is allowed and preserves DEC_IDR_SENT.
+        let t1 = t0 + IDR_DEBOUNCE;
+        assert!(request_decoder_keyframe(
+            &dec_needs_idr,
+            &tx,
+            &mut last_idr,
+            t1,
+        ));
+        assert!(!request_decoder_keyframe(
+            &dec_needs_idr,
+            &tx,
+            &mut last_idr,
+            t1 + Duration::from_millis(5),
+        ));
+        consume_decoder_idr_signal(&dec_needs_idr, &mut rx_needs_flag, &mut rx_last_idr, t1);
+        assert_eq!(rx_last_idr, t1);
+
+        let mut count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, VideoEvent::NeedKeyframe) {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
     }
 
     #[test]
@@ -1352,7 +2056,7 @@ mod tests {
             );
         }
 
-        // Full queue: non-IDR drops immediately without blocking.
+        // Full queue: non-IDR waits at most the brief 5ms grace window before dropping.
         let started = Instant::now();
         assert_eq!(
             enqueue_decode_unit(
@@ -1367,7 +2071,35 @@ mod tests {
             ),
             EnqueueDecode::DroppedNeedKeyframe
         );
-        assert!(started.elapsed() < Duration::from_millis(5));
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // Slot freed during grace window: non-IDR frame is preserved instead of dropped.
+        // Avoid sleep(2ms) here because default Windows timer granularity (15.6ms)
+        // exceeds the 5ms non-IDR grace window on CI runners.
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let ready_consumer = Arc::clone(&ready);
+        let consumer = std::thread::spawn(move || {
+            ready_consumer.wait();
+            std::thread::yield_now();
+            let popped = rx.recv().unwrap();
+            (rx, popped)
+        });
+        ready.wait();
+        assert_eq!(
+            enqueue_decode_unit(
+                &tx,
+                DecodeUnit {
+                    bytes: vec![98],
+                    timestamp: 98,
+                    keyframe: false,
+                },
+                &stopped,
+                &local_stop,
+            ),
+            EnqueueDecode::Queued
+        );
+        let (rx, popped) = consumer.join().unwrap();
+        assert_eq!(popped.timestamp, 0);
 
         // Full queue + stop flag: IDR returns promptly instead of sleeping 20ms.
         local_stop.store(true, Ordering::Release);
@@ -1431,12 +2163,13 @@ mod tests {
 
         let (video_tx, video_rx) = mpsc::channel();
         let (decode_tx, decode_rx) = mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
-        let rx_needs_idr = AtomicBool::new(false);
+        let rx_needs_idr = AtomicU8::new(0);
         let stopped = AtomicBool::new(false);
         let local_stop = AtomicBool::new(false);
         let mut needs_idr = false;
         let mut last_idr = Instant::now() - IDR_DEBOUNCE - Duration::from_millis(10);
         let mut clock = Timeline::default();
+        let mut overload = DecodeOverloadState::new(60);
 
         let disconnected = drain_receive_events(
             ReceiveEvent::NeedKeyframe,
@@ -1447,6 +2180,7 @@ mod tests {
             &video_tx,
             &mut clock,
             &decode_tx,
+            &mut overload,
             &stopped,
             &local_stop,
         );
@@ -1488,6 +2222,7 @@ mod tests {
             &video_tx,
             &mut clock,
             &decode_tx,
+            &mut overload,
             &stopped,
             &local_stop,
         );
@@ -1545,5 +2280,85 @@ mod tests {
             last_ms.load(Ordering::Acquire),
             Duration::from_millis(recorded) + VIDEO_TIMEOUT
         ));
+    }
+
+    #[test]
+    fn pending_hdr_gate_releases_after_timeout_when_host_never_sends_hdr_status() {
+        let mut gate = PendingHdrGate::default();
+        let t0 = Instant::now();
+        let make_hdr_batch = || {
+            DecodedFrames::Yuv444(vec![Packed444Frame {
+                width: 64,
+                height: 32,
+                timestamp: Some(1),
+                bytes: vec![0; 64 * 32 * 4],
+                format: Packed444Format::Y410,
+            }])
+        };
+
+        // First frame buffered while host_hdr is None.
+        let (released, timed_out) = gate.push(make_hdr_batch(), t0);
+        assert!(released.is_none());
+        assert!(!timed_out);
+        assert!(!gate.is_released(None));
+
+        // Before PENDING_HDR_TIMEOUT elapses, poll_release still withholds.
+        let (released, timed_out) =
+            gate.poll_release(None, t0 + PENDING_HDR_TIMEOUT - Duration::from_millis(1));
+        assert!(released.is_none());
+        assert!(!timed_out);
+
+        // Once PENDING_HDR_TIMEOUT elapses (even with only 1 static frame), it releases with fallback.
+        let (released, timed_out) = gate.poll_release(None, t0 + PENDING_HDR_TIMEOUT);
+        assert!(released.is_some());
+        assert!(timed_out);
+        assert!(gate.is_fallback_released());
+        assert!(gate.is_released(None));
+
+        // Subsequent frames pass through immediately without triggering another timeout warning.
+        let (released, timed_out) =
+            gate.push(make_hdr_batch(), t0 + PENDING_HDR_TIMEOUT + Duration::from_millis(16));
+        assert!(released.is_some());
+        assert!(!timed_out);
+    }
+
+    #[test]
+    fn pending_hdr_gate_releases_at_frame_cap_and_honors_early_host_confirmation() {
+        let make_hdr_batch = || {
+            DecodedFrames::Yuv444(vec![Packed444Frame {
+                width: 64,
+                height: 32,
+                timestamp: Some(2),
+                bytes: vec![0; 64 * 32 * 4],
+                format: Packed444Format::Y410,
+            }])
+        };
+
+        // Frame-cap path: high-fps burst without HDR_STATUS releases at PENDING_HDR_MAX_FRAMES.
+        let mut cap_gate = PendingHdrGate::default();
+        let t0 = Instant::now();
+        for i in 1..PENDING_HDR_MAX_FRAMES {
+            let (released, timed_out) =
+                cap_gate.push(make_hdr_batch(), t0 + Duration::from_millis(i as u64));
+            assert!(released.is_none());
+            assert!(!timed_out);
+        }
+        let (released, timed_out) = cap_gate.push(
+            make_hdr_batch(),
+            t0 + Duration::from_millis(PENDING_HDR_MAX_FRAMES as u64),
+        );
+        assert!(released.is_some());
+        assert!(timed_out);
+        assert!(cap_gate.is_fallback_released());
+
+        // Normal confirmation path: host_hdr == Some(true) releases immediately with timed_out == false.
+        let mut confirmed_gate = PendingHdrGate::default();
+        assert!(confirmed_gate.push(make_hdr_batch(), t0).0.is_none());
+        let (released, timed_out) =
+            confirmed_gate.poll_release(Some(true), t0 + Duration::from_millis(50));
+        assert!(released.is_some());
+        assert!(!timed_out);
+        assert!(!confirmed_gate.is_fallback_released());
+        assert!(confirmed_gate.is_released(Some(true)));
     }
 }

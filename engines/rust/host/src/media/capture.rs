@@ -128,6 +128,7 @@ impl Capture {
     pub(super) fn presentation_time(&mut self, pts: Option<Duration>) -> Option<Instant> {
         let pts = pts?;
         let now = Instant::now();
+        let native = self.native_rate();
         let (first, origin) = self.clock.get_or_insert((pts, now));
         if pts < *first {
             *first = pts;
@@ -135,10 +136,18 @@ impl Capture {
             return Some(now);
         }
         let delta = pts - *first;
+        // Native NVENC/AMF timestamps track real capture time (150 ms tolerance),
+        // whereas FFmpeg raw-pipe inputs synthesize fixed-rate PTS that drifts
+        // whenever WGC runs slightly below target FPS (e.g. 58 vs 60 FPS).
+        let max_drift = if native {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(35)
+        };
         if let Some(candidate_origin) = now.checked_sub(delta) {
             if candidate_origin < *origin {
                 *origin = candidate_origin;
-            } else if now.saturating_duration_since(*origin + delta) > Duration::from_millis(150) {
+            } else if now.saturating_duration_since(*origin + delta) > max_drift {
                 // Re-anchor when the upstream source produces fewer frames per second than requested.
                 *origin = candidate_origin;
             }
@@ -305,16 +314,21 @@ impl Capture {
         let vendor = crate::codec::hardware_frames(
             m.encoder, m.codec, m.main10, m.chroma444, m.encoder_options,
         );
+        let has_native = sources
+            .iter()
+            .any(|s| matches!(s, DesktopSource::Native { .. }));
         for (source_idx, &capture_source) in sources.iter().enumerate() {
             // A live display change must preserve the client's confirmed encoder mode,
-            // except when falling back to GDI on a protected/secure desktop.
+            // except when falling back to GDI on a protected/secure desktop or when no
+            // Native source is available for the active encoder/chroma combination.
             if m.adaptive
+                && has_native
                 && !matches!(capture_source, DesktopSource::Native { .. })
                 && !(secure_desktop && matches!(capture_source, DesktopSource::Gdi { .. }))
             {
                 continue;
             }
-            let spawn_mode = if matches!(capture_source, DesktopSource::Gdi { .. }) && m.adaptive {
+            let spawn_mode = if !matches!(capture_source, DesktopSource::Native { .. }) && m.adaptive {
                 let mut non_adaptive = m;
                 non_adaptive.adaptive = false;
                 non_adaptive
@@ -358,55 +372,80 @@ impl Capture {
                         deadline.is_none_or(|end| Instant::now() < end),
                         "capture request expired"
                     );
-                    let mut capture = match Self::spawn(
-                        spawn_mode, executable, capture_source, wake_idle_desktop, secure_desktop, input, deadline,
-                    ) {
-                        Ok(capture) => capture,
-                        Err(error) => {
-                            eprintln!("Starting desktop encoder: {error}");
-                            continue;
-                        }
-                    };
-                    let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
-                        let remaining = end.saturating_duration_since(Instant::now());
-                        let per_source = if secure_desktop && has_later_source {
-                            remaining
-                                .saturating_sub(Duration::from_millis(1200))
-                                .max(Duration::from_millis(800))
-                                .min(Duration::from_millis(2200))
-                        } else {
-                            CAPTURE_START_TIMEOUT
-                        };
-                        // Leave time to open the same source with legacy input if
-                        // this resolution fails despite a successful hardware probe.
-                        per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
-                            remaining / 2
-                        } else {
-                            remaining
-                        })
-                    });
-                    if let Ok(frame) = capture.frames.recv_timeout(timeout) {
-                        capture.first = Some(frame);
-                        eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
-                        let color = capture_source.color(m);
-                        eprintln!(
-                            "Video capture route: {} ({}) / {:?}, {}-bit, {} range",
-                            capture_source.route(),
-                            if matches!(input, EncoderInput::Shared(_)) {
-                                "shared GPU"
-                            } else if matches!(capture_source, DesktopSource::Native { .. }) {
-                                "local GPU"
-                            } else {
-                                "raw capture"
-                            },
-                            color.standard,
-                            color.bit_depth,
-                            if color.full_range { "full" } else { "limited" },
+                    let mut mode_variants = vec![spawn_mode];
+                    // Mirror probe_ffmpeg's AMF #410 fallback: if h264_amf fails with
+                    // default ultralowlatency, retry once with lowlatency.
+                    if spawn_mode.encoder == Backend::AmdVce
+                        && spawn_mode.codec == Codec::Avc
+                        && !matches!(capture_source, DesktopSource::Native { .. })
+                        && spawn_mode.encoder_options.amf.usage.unwrap_or("ultralowlatency")
+                            == "ultralowlatency"
+                    {
+                        let mut fallback_mode = spawn_mode;
+                        fallback_mode.encoder_options.amf.usage = Some("lowlatency");
+                        mode_variants.push(fallback_mode);
+                    }
+                    for variant_mode in mode_variants {
+                        ensure!(
+                            deadline.is_none_or(|end| Instant::now() < end),
+                            "capture request expired"
                         );
-                        if let Some(hardware) = capture.hardware {
-                            eprintln!("FFmpeg hardware frame input: {hardware:?}");
+                        let mut capture = match Self::spawn(
+                            variant_mode,
+                            executable,
+                            capture_source,
+                            wake_idle_desktop,
+                            secure_desktop,
+                            input,
+                            deadline,
+                        ) {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                eprintln!("Starting desktop encoder: {error}");
+                                continue;
+                            }
+                        };
+                        let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
+                            let remaining = end.saturating_duration_since(Instant::now());
+                            let per_source = if has_later_source {
+                                remaining
+                                    .saturating_sub(Duration::from_millis(1200))
+                                    .max(Duration::from_millis(800))
+                                    .min(Duration::from_millis(2200))
+                            } else {
+                                CAPTURE_START_TIMEOUT
+                            };
+                            // Leave time to open the same source with legacy input if
+                            // this resolution fails despite a successful hardware probe.
+                            per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
+                                remaining / 2
+                            } else {
+                                remaining
+                            })
+                        });
+                        if let Ok(frame) = capture.frames.recv_timeout(timeout) {
+                            capture.first = Some(frame);
+                            eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                            let color = capture_source.color(m);
+                            eprintln!(
+                                "Video capture route: {} ({}) / {:?}, {}-bit, {} range",
+                                capture_source.route(),
+                                if matches!(input, EncoderInput::Shared(_)) {
+                                    "shared GPU"
+                                } else if matches!(capture_source, DesktopSource::Native { .. }) {
+                                    "local GPU"
+                                } else {
+                                    "raw capture"
+                                },
+                                color.standard,
+                                color.bit_depth,
+                                if color.full_range { "full" } else { "limited" },
+                            );
+                            if let Some(hardware) = capture.hardware {
+                                eprintln!("FFmpeg hardware frame input: {hardware:?}");
+                            }
+                            return Ok(capture);
                         }
-                        return Ok(capture);
                     }
                 }
             }
@@ -503,11 +542,7 @@ impl Capture {
         let color = source.color(m);
         let metadata = color.codec();
         let range = if color.full_range { "pc" } else { "tv" };
-        let matrix = if metadata.swscale == 1 {
-            "bt709"
-        } else {
-            "smpte170m"
-        };
+        let matrix = swscale_color_matrix(metadata.swscale);
         let mut command = Command::new(crate::codec::ffmpeg_for_backend(executable, m.encoder));
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         if let EncoderInput::Hardware(vendor) = input {
@@ -533,15 +568,16 @@ impl Capture {
             vendor.upload(&mut command);
         } else if matches!(source, DesktopSource::Gdi { .. }) {
             let pix_fmt = crate::codec::pixel_format(m.main10, m.chroma444);
-            let filter = format!(
-                "scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format={pix_fmt},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-                w=m.width, h=m.height
-            );
+            let filter = gdi_filter_chain(m.width, m.height, range, matrix, pix_fmt);
             command.args(["-vf", &filter, "-pix_fmt", pix_fmt]);
         } else if m.encoder == Backend::Software && m.codec == Codec::Av1 {
-            let format = if m.main10 { "yuv420p10le" } else { "yuv420p" };
+            let format = crate::codec::pixel_format(m.main10, m.chroma444);
             command.args(["-pix_fmt", format]);
         }
+        // Non-native FFmpeg encoders cannot insert on-demand IDRs without a full
+        // process restart; use a 0.5s GOP (min 15 frames, capped at 1s for low fps)
+        // to halve packet-loss recovery stalls without lengthening low-fps recovery.
+        let ffmpeg_gop = (m.fps / 2).max(15).min(m.fps.max(1));
         command.args([
             "-color_range",
             &metadata.range.to_string(),
@@ -552,7 +588,7 @@ impl Capture {
             "-color_trc",
             &metadata.transfer.to_string(),
             "-g",
-            &m.fps.to_string(),
+            &ffmpeg_gop.to_string(),
             "-b:v",
             &format!("{}k", m.bitrate_kbps),
             "-maxrate",
@@ -622,7 +658,7 @@ impl Capture {
                 .take_stderr()
                 .context("capture metadata unavailable")?,
         );
-        let queue_capacity = (m.fps as usize).div_ceil(8).clamp(6, 24);
+        let queue_capacity = (m.fps as usize).div_ceil(16).clamp(2, 12);
         let (tx, frames) = crate::capture_queue::channel(queue_capacity);
         thread::spawn(move || {
             let max = 4092 * (m.packet - 16) - 8;
@@ -660,15 +696,30 @@ impl Capture {
     }
 }
 
+const NATIVE_IDR_COOLDOWN: Duration = Duration::from_millis(300);
+const RFI_COOLDOWN: Duration = Duration::from_millis(100);
+const MAX_PROCESS_RESTART_ATTEMPTS: u32 = 5;
+
+fn encoder_supports_rfi(mode: Mode) -> bool {
+    mode.encoder == Backend::Nvenc
+}
+
 // The FFmpeg subprocess cannot invalidate references or force a picture type
 // on a queued frame. Race a fresh encoder's IDR against the active GOP. Keep
 // sending the active stream until an independently decodable picture is ready.
 #[derive(Default)]
 pub(super) struct Refresh {
     pub(super) pending: Option<Capture>,
+    pub(super) spawning: Option<mpsc::Receiver<Result<Capture>>>,
+    pub(super) last_native_idr: Option<Instant>,
+    pub(super) last_process_restart: Option<Instant>,
+    pub(super) pending_started: Option<Instant>,
+    #[cfg(test)]
     pub(super) attempted: Option<Instant>,
+    pub(super) restart_attempts: u32,
     pub(super) range: Option<(i64, i64)>,
     pub(super) last_invalidation: Option<u32>,
+    pub(super) last_rfi: Option<Instant>,
 }
 impl Refresh {
     pub(super) fn invalidate(&mut self, first: i64, last: i64) {
@@ -683,17 +734,27 @@ impl Refresh {
         let Some((first, last)) = self.range else {
             return;
         };
-        if active.native_rate()
-            && active.last_sent.is_some()
-            && self.last_invalidation == active.last_sent.map(|p| p.wire)
-        {
+        if !encoder_supports_rfi(mode) {
+            self.range = None;
+            self.client_request(mode, active);
             return;
+        }
+        if active.native_rate() {
+            if active.last_sent.is_some()
+                && self.last_invalidation == active.last_sent.map(|p| p.wire)
+            {
+                return;
+            }
+            if self.last_rfi.is_some_and(|t| t.elapsed() < RFI_COOLDOWN) {
+                return;
+            }
         }
         self.range = None;
         if let Some((f, l)) = active.last_sent.and_then(|p| p.encoder_range(first, last)) {
             if let Some(pipe) = active.child.stdin_mut() {
                 if writeln!(pipe, "invalidate {f} {l}").is_ok() {
                     self.last_invalidation = active.last_sent.map(|p| p.wire);
+                    self.last_rfi = Some(Instant::now());
                     return;
                 }
             }
@@ -702,7 +763,12 @@ impl Refresh {
     }
     pub(super) fn client_request(&mut self, mode: Mode, active: &mut Capture) {
         if !matches!(active.source, DesktopSource::Native { .. }) {
-            self.request(mode, active);
+            // Non-native FFmpeg encoders already emit a natural IDR every 0.5s (-g).
+            // Avoid respawning the capture+encoder process pair more than once per 5s
+            // so transient packet loss or handoff jitter cannot trigger a respawn loop.
+            if self.can_request_process_restart() {
+                self.request(mode, active);
+            }
         } else if self.can_request() {
             if let Some(pipe) = active.child.stdin_mut() {
                 self.request_native_idr(pipe);
@@ -710,7 +776,7 @@ impl Refresh {
         }
     }
     pub(super) fn request_native_idr(&mut self, pipe: &mut (impl Write + ?Sized)) {
-        self.attempted = Some(Instant::now());
+        self.last_native_idr = Some(Instant::now());
         let _ = writeln!(pipe, "idr");
     }
     pub(super) fn recover_native_queue(
@@ -726,48 +792,395 @@ impl Refresh {
     }
     pub(super) fn can_request(&self) -> bool {
         self.pending.is_none()
-            && self.attempted.is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+            && self.spawning.is_none()
+            && self
+                .last_native_idr
+                .is_none_or(|t| t.elapsed() >= NATIVE_IDR_COOLDOWN)
     }
+    pub(super) fn process_restart_cooldown(&self) -> Duration {
+        match self.restart_attempts {
+            0 | 1 => Duration::from_secs(5),
+            2 => Duration::from_secs(10),
+            3 => Duration::from_secs(20),
+            _ => Duration::from_secs(30),
+        }
+    }
+    pub(super) fn reset_restart_backoff(&mut self) {
+        self.restart_attempts = 0;
+    }
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
+        self.pending_started = None;
+        self.spawning = None;
+    }
+    pub(super) fn can_request_process_restart(&self) -> bool {
+        self.pending.is_none()
+            && self.spawning.is_none()
+            && self.restart_attempts < MAX_PROCESS_RESTART_ATTEMPTS
+            && self
+                .last_process_restart
+                .is_none_or(|t| t.elapsed() >= self.process_restart_cooldown())
+    }
+    pub(super) fn install_pending(&mut self, next: Capture) {
+        next.frames.set_retain_keyframe(!next.native_rate());
+        self.pending = Some(next);
+        self.pending_started = Some(Instant::now());
+    }
+
     pub(super) fn request(&mut self, mode: Mode, active: &Capture) {
-        if !self.can_request() {
+        if !self.can_request_process_restart() {
             return;
         }
-        self.attempted = Some(Instant::now());
-        match encoder_path()
-            .and_then(|exe| {
-                let input = active.shared.as_ref().map(|feed| EncoderInput::Shared(&feed.registry))
-                    .or_else(|| active.hardware.map(EncoderInput::Hardware))
-                    .unwrap_or_default();
-                Capture::spawn(mode, &exe, &active.source, false, active.secure_desktop, input, None)
-            })
-        {
+        self.last_process_restart = Some(Instant::now());
+        self.restart_attempts = self.restart_attempts.saturating_add(1);
+        let result = encoder_path().and_then(|exe| {
+            let input = active
+                .shared
+                .as_ref()
+                .map(|feed| EncoderInput::Shared(&feed.registry))
+                .or_else(|| active.hardware.map(EncoderInput::Hardware))
+                .unwrap_or_default();
+            Capture::spawn(
+                mode,
+                &exe,
+                &active.source,
+                false,
+                active.secure_desktop,
+                input,
+                None,
+            )
+        });
+        // Update after Capture::spawn returns so a slow spawn followed by
+        // CAPTURE_START_TIMEOUT cannot immediately re-trigger another spawn.
+        self.last_process_restart = Some(Instant::now());
+        match result {
             Ok(mut next) => {
                 next.output_id = active.output_id.clone();
                 next.hdr = active.hdr;
-                self.pending = Some(next);
+                self.install_pending(next);
             }
             Err(err) => eprintln!("Starting keyframe encoder: {err}"),
         }
     }
 
+    pub(super) fn request_async(&mut self, mode: Mode, active: &Capture) {
+        if !self.can_request_process_restart() {
+            return;
+        }
+        self.last_process_restart = Some(Instant::now());
+        self.restart_attempts = self.restart_attempts.saturating_add(1);
+        let source = active.source.clone();
+        let secure_desktop = active.secure_desktop;
+        let output_id = active.output_id.clone();
+        let hdr = active.hdr;
+        let shared_registry = active.shared.as_ref().map(|feed| feed.registry.clone());
+        let hardware = active.hardware;
+        let (tx, rx) = mpsc::sync_channel(1);
+        match thread::Builder::new()
+            .name("capture-refresh-spawn".into())
+            .spawn(move || {
+                let result = encoder_path().and_then(|exe| {
+                    let input = shared_registry
+                        .as_ref()
+                        .map(EncoderInput::Shared)
+                        .or_else(|| hardware.map(EncoderInput::Hardware))
+                        .unwrap_or_default();
+                    let deadline = Some(Instant::now() + CAPTURE_START_TIMEOUT);
+                    let mut next = Capture::spawn(
+                        mode,
+                        &exe,
+                        &source,
+                        false,
+                        secure_desktop,
+                        input,
+                        deadline,
+                    )?;
+                    next.output_id = output_id;
+                    next.hdr = hdr;
+                    Ok(next)
+                });
+                let _ = tx.send(result);
+            }) {
+            Ok(_) => self.spawning = Some(rx),
+            Err(err) => {
+                self.last_process_restart = Some(Instant::now());
+                eprintln!("Starting keyframe encoder worker: {err}");
+            }
+        }
+    }
+
     pub(super) fn poll(&mut self, active: &mut Capture) {
+        if let Some(rx) = self.spawning.take() {
+            match rx.try_recv() {
+                Ok(Ok(next)) => {
+                    self.last_process_restart = Some(Instant::now());
+                    self.install_pending(next);
+                }
+                Ok(Err(err)) => {
+                    self.last_process_restart = Some(Instant::now());
+                    eprintln!("Starting keyframe encoder: {err}");
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.spawning = Some(rx);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.last_process_restart = Some(Instant::now());
+                }
+            }
+        }
         let Some(next) = self.pending.as_mut() else {
             return;
         };
         match next.frames.try_recv() {
             Ok(au) if au.key => {
+                next.frames.set_retain_keyframe(false);
                 next.first = Some(au);
                 std::mem::swap(active, next);
             }
-            Ok(_) | Err(mpsc::TryRecvError::Empty)
-                if self
-                    .attempted
-                    .is_some_and(|t| t.elapsed() < CAPTURE_START_TIMEOUT) =>
-            {
-                return
+            Ok(_) | Err(mpsc::TryRecvError::Empty) => {
+                if next.native_rate() {
+                    if next.frames.take_keyframe_request() {
+                        if let Some(pipe) = next.child.stdin_mut() {
+                            let _ = writeln!(pipe, "idr");
+                        }
+                    }
+                } else if let Some(au) = next.frames.take_retained_keyframe() {
+                    next.frames.set_retain_keyframe(false);
+                    next.first = Some(au);
+                    std::mem::swap(active, next);
+                    self.pending.take();
+                    self.pending_started = None;
+                    return;
+                }
+                #[cfg(test)]
+                let started = self.pending_started.or(self.attempted);
+                #[cfg(not(test))]
+                let started = self.pending_started;
+                if started.is_some_and(|t| t.elapsed() < CAPTURE_START_TIMEOUT) {
+                    return;
+                }
             }
-            _ => {}
+            Err(mpsc::TryRecvError::Disconnected) => {}
         }
         self.pending.take();
+        self.pending_started = None;
+    }
+}
+
+fn swscale_color_matrix(swscale: u8) -> &'static str {
+    match swscale {
+        9 => "bt2020nc",
+        1 => "bt709",
+        _ => "smpte170m",
+    }
+}
+
+fn gdi_filter_chain(
+    width: u32,
+    height: u32,
+    range: &str,
+    matrix: &str,
+    pix_fmt: &str,
+) -> String {
+    format!(
+        "scale={width}:{height}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format={pix_fmt},pad={width}:{height}:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2,setsar=1",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swscale_matrix_maps_bt2020_bt709_and_bt601() {
+        assert_eq!(swscale_color_matrix(9), "bt2020nc");
+        assert_eq!(swscale_color_matrix(1), "bt709");
+        assert_eq!(swscale_color_matrix(5), "smpte170m");
+    }
+
+    #[test]
+    fn gdi_filter_chain_uses_even_pad_offsets_and_bt2020_matrix() {
+        let filter = gdi_filter_chain(1920, 1080, "tv", swscale_color_matrix(9), "yuv420p");
+        assert!(filter.contains("out_color_matrix=bt2020nc"));
+        assert!(filter.contains("pad=1920:1080:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2"));
+    }
+
+    #[test]
+    fn native_idr_does_not_collide_with_process_restart_cooldown() {
+        let mut refresh = Refresh::default();
+        let mut pipe = Vec::new();
+        refresh.request_native_idr(&mut pipe);
+        assert_eq!(pipe, b"idr\n");
+        assert!(refresh.last_native_idr.is_some());
+        assert!(refresh.last_process_restart.is_none());
+        assert!(refresh.pending_started.is_none());
+        assert!(!refresh.can_request());
+        assert!(refresh.can_request_process_restart());
+
+        refresh.last_process_restart = Some(Instant::now());
+        refresh.restart_attempts = 1;
+        assert!(!refresh.can_request_process_restart());
+        assert_eq!(refresh.process_restart_cooldown(), Duration::from_secs(5));
+        refresh.restart_attempts = 2;
+        assert_eq!(refresh.process_restart_cooldown(), Duration::from_secs(10));
+        refresh.restart_attempts = 3;
+        assert_eq!(refresh.process_restart_cooldown(), Duration::from_secs(20));
+        refresh.restart_attempts = 4;
+        assert_eq!(refresh.process_restart_cooldown(), Duration::from_secs(30));
+
+        // Consecutive failure ceiling trips even after cooldown expires.
+        refresh.last_process_restart = Some(Instant::now() - Duration::from_secs(60));
+        assert!(refresh.can_request_process_restart());
+        refresh.restart_attempts = MAX_PROCESS_RESTART_ATTEMPTS;
+        assert!(!refresh.can_request_process_restart());
+
+        // Resetting backoff restores eligibility once cooldown has elapsed.
+        refresh.reset_restart_backoff();
+        assert_eq!(refresh.restart_attempts, 0);
+        assert!(refresh.can_request_process_restart());
+
+        // Backoff reset must not erase an active cooldown window.
+        refresh.last_process_restart = Some(Instant::now());
+        assert!(!refresh.can_request_process_restart());
+    }
+
+    #[test]
+    fn apply_range_throttles_rfi_on_nvenc_and_falls_back_to_idr_cooldown_on_amf() {
+        use super::super::{
+            source::{CaptureChild, MockPipe},
+            TEST_STEREO_SDP,
+        };
+        use std::sync::Mutex;
+
+        let make_native_capture = || {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let (_tx, frames) = crate::capture_queue::channel(2);
+            let mut capture = Capture {
+                child: CaptureChild::Mock(MockPipe(Arc::clone(&buf))),
+                last_sent: None,
+                rate_request: None,
+                desktop: None,
+                shared: None,
+                hardware: None,
+                cursor_visible: true,
+                secure_desktop: false,
+                source: DesktopSource::Native {
+                    method: "wgc",
+                    index: 0,
+                    monitor: 0,
+                },
+                output_id: Some("DISPLAY-1".into()),
+                hdr: None,
+                first: None,
+                clock: None,
+                frames,
+            };
+            capture.record_sent(Some(10), 11);
+            (capture, buf)
+        };
+
+        // NVENC: first RFI writes `invalidate`, subsequent RFIs within RFI_COOLDOWN are coalesced/throttled.
+        let mut nvenc_mode = Mode::from_sdp(TEST_STEREO_SDP, None, None).unwrap();
+        nvenc_mode.encoder = Backend::Nvenc;
+        let (mut nvenc_cap, nvenc_pipe) = make_native_capture();
+        let mut refresh = Refresh::default();
+        refresh.invalidate(10, 10);
+        refresh.apply_range(nvenc_mode, &mut nvenc_cap);
+        assert_eq!(*nvenc_pipe.lock().unwrap(), b"invalidate 10 10\n");
+        assert!(refresh.last_rfi.is_some());
+
+        // Advance wire frame and send another RFI immediately within 100ms cooldown.
+        nvenc_cap.record_sent(Some(11), 12);
+        refresh.invalidate(11, 11);
+        refresh.apply_range(nvenc_mode, &mut nvenc_cap);
+        // Must stay throttled and retain the pending range for coalescing.
+        assert_eq!(*nvenc_pipe.lock().unwrap(), b"invalidate 10 10\n");
+        assert_eq!(refresh.range, Some((11, 11)));
+
+        // Once RFI_COOLDOWN expires, the coalesced range is flushed.
+        refresh.last_rfi = Some(Instant::now() - RFI_COOLDOWN - Duration::from_millis(1));
+        refresh.invalidate(12, 12);
+        nvenc_cap.record_sent(Some(12), 13);
+        refresh.apply_range(nvenc_mode, &mut nvenc_cap);
+        assert_eq!(
+            *nvenc_pipe.lock().unwrap(),
+            b"invalidate 10 10\ninvalidate 11 12\n"
+        );
+
+        // AMF: does not support RFI; must route to native IDR with 300ms cooldown (never `invalidate`).
+        let mut amf_mode = nvenc_mode;
+        amf_mode.encoder = Backend::AmdVce;
+        let (mut amf_cap, amf_pipe) = make_native_capture();
+        let mut amf_refresh = Refresh::default();
+        amf_refresh.invalidate(10, 10);
+        amf_refresh.apply_range(amf_mode, &mut amf_cap);
+        assert_eq!(*amf_pipe.lock().unwrap(), b"idr\n");
+        assert!(amf_refresh.last_native_idr.is_some());
+
+        // Subsequent RFIs within 300ms native IDR cooldown are dropped, preventing ~12.5 IDR/s.
+        amf_cap.record_sent(Some(11), 12);
+        amf_refresh.invalidate(11, 11);
+        amf_refresh.apply_range(amf_mode, &mut amf_cap);
+        assert_eq!(*amf_pipe.lock().unwrap(), b"idr\n");
+    }
+
+    #[test]
+    fn async_spawn_blocks_reentry_and_installs_pending_on_poll() {
+        use super::super::source::{CaptureChild, MockPipe};
+        use std::sync::Mutex;
+
+        let make_capture = |frames| Capture {
+            child: CaptureChild::Mock(MockPipe(Arc::new(Mutex::new(Vec::new())))),
+            last_sent: None,
+            rate_request: None,
+            desktop: None,
+            shared: None,
+            hardware: None,
+            cursor_visible: true,
+            secure_desktop: false,
+            source: DesktopSource::Native {
+                method: "wgc",
+                index: 0,
+                monitor: 0,
+            },
+            output_id: Some("DISPLAY-1".into()),
+            hdr: None,
+            first: None,
+            clock: None,
+            frames,
+        };
+
+        let (_active_tx, active_rx) = crate::capture_queue::channel(2);
+        let mut active = make_capture(active_rx);
+        let (_cand_tx, cand_rx) = crate::capture_queue::channel(2);
+        let candidate = make_capture(cand_rx);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut refresh = Refresh {
+            spawning: Some(rx),
+            ..Refresh::default()
+        };
+        assert!(!refresh.can_request());
+        assert!(!refresh.can_request_process_restart());
+
+        // Still spawning -> poll leaves spawning intact.
+        refresh.poll(&mut active);
+        assert!(refresh.spawning.is_some());
+        assert!(refresh.pending.is_none());
+
+        // Spawn finishes -> poll installs pending and updates timestamps.
+        tx.send(Ok(candidate)).unwrap();
+        refresh.poll(&mut active);
+        assert!(refresh.spawning.is_none());
+        assert!(refresh.pending.is_some());
+        assert!(refresh.pending_started.is_some());
+        assert!(refresh.last_process_restart.is_some());
+
+        // clear_pending clears all pending state.
+        refresh.clear_pending();
+        assert!(refresh.pending.is_none());
+        assert!(refresh.pending_started.is_none());
+        assert!(refresh.spawning.is_none());
     }
 }

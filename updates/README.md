@@ -10,6 +10,12 @@ Android 直接复用本机已安装的正式 APK。Windows、macOS 和 Linux 会
 
 将正式命名的安装包上传至 GitHub Release，然后发布。默认分支的 release-catalog 工作流读取 GitHub 提供的资产 SHA-256，生成分块索引，按各渠道独立推进版本。已有发布若后补资产，可从 Actions 手动运行并指定原 Tag。可以用 `python3 tools/update-release-catalog.py TAG` 本地复核。发布后保持同一版本的文件内容固定。
 
-`updates/channels.json` 记录 17 个渠道的目标文件及哈希。索引用散列命名，保证正在下载的客户端仍能取得原索引。更新器从公开的 GitHub Release 文件请求缺失的字节区间，网络不支持分段时可下载完整包。升级首次具有此入口的旧版本，需要从 GitHub 下载安装一次。
+`updates/channels.json` 记录 21 个渠道的目标文件及哈希，并由离线 Ed25519 私钥签名生成 `updates/channels.json.sig`（客户端内置对应公钥强制验签，且元数据仅从官方源与 GitHub Raw 拉取，不经过第三方代理）。索引用散列命名，保证正在下载的客户端仍能取得原索引。更新器从公开的 GitHub Release 文件（或经 SHA-256 校验的镜像加速通道）请求缺失的字节区间，网络不支持分段时可下载完整包。升级首次具有此入口的旧版本，需要从 GitHub 下载安装一次。
+
+### 更新清单签名
+
+- 本机私钥默认存放在仓库外的 `~/.piulink-keys/update-signing-ed25519.pkcs8.b64`（严禁提交到任何仓库或存放到公网 VPS）。
+- 运行 `python3 tools/update-release-catalog.py TAG` 时会自动查找私钥并刷新/验证 `updates/channels.json.sig`。也可手动运行 `piulink-update-map sign updates/channels.json ~/.piulink-keys/update-signing-ed25519.pkcs8.b64` 与 `piulink-update-map verify updates/channels.json`。
+- 如需 GitHub Actions 自动签名，在仓库 Secrets 中配置 `PIULINK_UPDATE_SIGNING_KEY`（私钥文件的 base64 内容）；如坚持完全离线签名，则在发布后于本机运行签名命令并推送 `updates/channels.json.sig`。
 
 Linux 发布时可运行 `python3 tools/reuse-tar-metadata.py 旧归档 新归档 --level 5` 沿用未变化文件的时间戳。被控端沿用压缩级别 9。在两个标准压缩布局之间首次迁移，实际下载量以客户端显示为准。

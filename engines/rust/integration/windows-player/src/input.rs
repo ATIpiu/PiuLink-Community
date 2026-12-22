@@ -132,13 +132,13 @@ impl Input {
             } => {
                 let mut data = [0; 18];
                 pointer::pl_pointer_absolute(&mut data, x, y, width, height);
-                control.send_input(&data, MOUSE)
+                control.send_input_unreliable(&data, MOUSE)
             }
             Self::Relative { mut x, mut y } => {
                 let mut data = [0; 12];
                 loop {
                     let more = pointer::pl_pointer_relative(&mut data, &mut x, &mut y, modern);
-                    control.send_input(&data, MOUSE)?;
+                    control.send_input_unreliable(&data, MOUSE)?;
                     if !more {
                         break;
                     }

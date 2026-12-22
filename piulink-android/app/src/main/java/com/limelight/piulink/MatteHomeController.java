@@ -59,8 +59,16 @@ public final class MatteHomeController {
     private static final String PREF_TRANSPARENT = "matte_transparent";
     private static final String PREF_REDUCED_MOTION = "matte_reduced_motion";
     private static final String PREF_DISPLAY_THEME = "display_theme";
-    private static final int BG_COLOR_LIGHT = 0xFFE2ECEE;
-    private static final int BG_COLOR_DARK = 0xFF0E151B;
+    private static final String PREF_SKIPPED_UPDATE_VERSION = "skipped_update_version";
+    private static final String PREF_ANNOUNCEMENTS = "official_announcements";
+    private static final String PREF_DISMISSED_ANNOUNCEMENTS = "dismissed_items";
+    private static final String[] ANNOUNCEMENT_URLS = new String[]{
+            "https://atipiu.github.io/PiuLink-Community/announcements.json",
+            "https://blog.atipiu.org/piulink/announcements.json"
+    };
+    private static final int ANNOUNCEMENT_BYTE_LIMIT = 16_384;
+    private static final int BG_COLOR_LIGHT = 0xFFF5F7FB;
+    private static final int BG_COLOR_DARK = 0xFF0E1420;
 
     public interface Callbacks {
         ComputerDetails findComputer(String uuid);
@@ -82,6 +90,7 @@ public final class MatteHomeController {
         void cancelPairing();
         void submitAccessPassword(String password);
         void requestOwnerApproval();
+        void onClientCertRejected(ComputerDetails pc);
         void onComputersSynced();
     }
 
@@ -102,6 +111,10 @@ public final class MatteHomeController {
     private String connectingText = "";
     private String connectingUuid = "";
     private String activePairingJson;
+    private volatile boolean noticesInFlight;
+    private long lastNoticesFetchMs;
+    private String lastAnnouncementsJson = "[]";
+    private String lastUpdateJson = "null";
 
     @SuppressLint("SetJavaScriptEnabled")
     public MatteHomeController(Activity activity, Callbacks callbacks) {
@@ -156,6 +169,9 @@ public final class MatteHomeController {
                 if (activePairingJson != null) {
                     pushPairingEvent(activePairingJson);
                 }
+                pushAnnouncements(lastAnnouncementsJson);
+                pushUpdateAvailable(lastUpdateJson);
+                refreshNoticesAsync(false);
             }
         });
 
@@ -359,6 +375,129 @@ public final class MatteHomeController {
         runOnUi(() -> {
             if (pageLoaded) {
                 evalJs("if(window.onPairingEvent)window.onPairingEvent(" + jsQuote(json) + ");");
+            }
+        });
+    }
+
+    private void pushAnnouncements(String json) {
+        runOnUi(() -> {
+            if (pageLoaded) {
+                evalJs("if(window.onAnnouncementsUpdated)window.onAnnouncementsUpdated(" + jsQuote(json) + ");");
+            }
+        });
+    }
+
+    private void pushUpdateAvailable(String json) {
+        runOnUi(() -> {
+            if (pageLoaded) {
+                evalJs("if(window.onUpdateAvailable)window.onUpdateAvailable(" + jsQuote(json) + ");");
+            }
+        });
+    }
+
+    private static String announcementHash(String title, String body) {
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] bytes = digest.digest((title + "\n" + body).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(24);
+            for (int i = 0; i < 12 && i < bytes.length; i++) {
+                sb.append(String.format(java.util.Locale.ROOT, "%02x", bytes[i] & 0xff));
+            }
+            return sb.toString();
+        } catch (Exception ignored) {
+            return Integer.toHexString((title + "\n" + body).hashCode());
+        }
+    }
+
+    private String filterAnnouncementsJson(String rawBody) {
+        try {
+            List<Announcements.Item> items = Announcements.readItems(
+                    new JSONObject(rawBody),
+                    com.limelight.utils.UiHelper.currentLocale(activity));
+            if (items == null) return null;
+            SharedPreferences prefs = activity.getSharedPreferences(PREF_ANNOUNCEMENTS, android.content.Context.MODE_PRIVATE);
+            java.util.Set<String> dismissed = prefs.getStringSet(PREF_DISMISSED_ANNOUNCEMENTS, java.util.Collections.emptySet());
+            JSONArray out = new JSONArray();
+            for (Announcements.Item item : items) {
+                String id = announcementHash(item.title, item.body);
+                if (dismissed != null && dismissed.contains(id)) {
+                    continue;
+                }
+                JSONObject row = new JSONObject();
+                row.put("id", id);
+                row.put("title", item.title);
+                row.put("body", item.body);
+                out.put(row);
+            }
+            return out.toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void refreshNoticesAsync(boolean force) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (noticesInFlight || (!force && lastNoticesFetchMs > 0 && now - lastNoticesFetchMs < 60_000L)) {
+            return;
+        }
+        noticesInFlight = true;
+        lastNoticesFetchMs = now;
+        appsExecutor.execute(() -> {
+            try {
+                // 1) Official announcements (GitHub Pages primary, VPS fallback)
+                for (String feedUrl : ANNOUNCEMENT_URLS) {
+                    try {
+                        JSONObject rpc = new JSONObject();
+                        rpc.put("url", feedUrl);
+                        rpc.put("method", "GET");
+                        rpc.put("timeoutMs", 5000);
+                        rpc.put("followRedirects", false);
+                        String raw = PiuLinkRustBridge.invoke("publicHttpsRequest", rpc.toString());
+                        JSONObject resp = new JSONObject(raw);
+                        if (!resp.optBoolean("ok", false)) continue;
+                        JSONObject data = resp.optJSONObject("data");
+                        int code = data != null ? data.optInt("status", 0) : 0;
+                        String body = data != null ? data.optString("body", "") : "";
+                        if (code >= 200 && code < 300 && !body.isEmpty() && body.length() <= ANNOUNCEMENT_BYTE_LIMIT) {
+                            String filtered = filterAnnouncementsJson(body);
+                            if (filtered != null) {
+                                lastAnnouncementsJson = filtered;
+                                pushAnnouncements(lastAnnouncementsJson);
+                                break;
+                            }
+                        }
+                    } catch (Exception err) {
+                        LimeLog.warning("MatteHome announcements fetch failed: " + err.getMessage());
+                    }
+                }
+
+                // 2) Signed channel update check with skip-version support
+                try {
+                    String updateRaw = NativeTunnel.checkUpdate(BuildConfig.UPDATE_CHANNEL, BuildConfig.VERSION_NAME);
+                    if (updateRaw != null && !"null".equals(updateRaw) && !updateRaw.trim().isEmpty()) {
+                        JSONObject release = new JSONObject(updateRaw);
+                        String latestVer = release.optString("version", "").trim();
+                        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+                        String skipped = prefs.getString(PREF_SKIPPED_UPDATE_VERSION, "").trim();
+                        if (!latestVer.isEmpty() && !latestVer.equalsIgnoreCase(skipped)) {
+                            JSONObject payload = new JSONObject();
+                            payload.put("version", latestVer);
+                            payload.put("currentVersion", BuildConfig.VERSION_NAME);
+                            payload.put("channel", BuildConfig.UPDATE_CHANNEL);
+                            payload.put("url", release.optString("url", ""));
+                            lastUpdateJson = payload.toString();
+                        } else {
+                            lastUpdateJson = "null";
+                        }
+                    } else {
+                        lastUpdateJson = "null";
+                    }
+                    pushUpdateAvailable(lastUpdateJson);
+                } catch (Exception err) {
+                    LimeLog.warning("MatteHome update check failed: " + err.getMessage());
+                }
+            } finally {
+                noticesInFlight = false;
             }
         });
     }
@@ -598,6 +737,7 @@ public final class MatteHomeController {
                         JSONObject res = new JSONObject();
                         JSONArray items = new JSONArray();
                         String error = "";
+                        boolean certRejected = false;
                         try {
                             res.put("uuid", reqUuid);
                             if (!hasPcAndBinder) {
@@ -607,18 +747,53 @@ public final class MatteHomeController {
                             } else if (serverCert == null) {
                                 error = activity.getString(R.string.pair_fail);
                             } else {
-                                NvHTTP http = new NvHTTP(currentAddr,
-                                        httpsPort, uniqueId, serverCert,
-                                        PlatformBinding.getCryptoProvider(activity));
-                                NetHelper.bindToDirectLocalNetwork(activity, http, currentAddr.address);
-                                List<NvApp> apps = http.getAppList();
-                                items = launcherItems(apps, AppView.readHiddenAppIds(activity, pcUuid));
+                                JSONObject rpcParams = new JSONObject();
+                                rpcParams.put("host", currentAddr.address);
+                                rpcParams.put("httpsPort", httpsPort > 0 ? httpsPort : 47984);
+                                rpcParams.put("serverCertDerB64", android.util.Base64.encodeToString(
+                                        serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+                                String rustRaw = PiuLinkRustBridge.invoke("loadAppsDirect", rpcParams.toString());
+                                JSONObject rustRes = new JSONObject(rustRaw);
+                                if (rustRes.optBoolean("ok", false)) {
+                                    JSONArray rustApps = rustRes.optJSONObject("data") != null
+                                            ? rustRes.optJSONObject("data").optJSONArray("apps")
+                                            : null;
+                                    java.util.ArrayList<NvApp> apps = new java.util.ArrayList<>();
+                                    if (rustApps != null) {
+                                        for (int i = 0; i < rustApps.length(); i++) {
+                                            JSONObject a = rustApps.optJSONObject(i);
+                                            if (a == null) continue;
+                                            apps.add(new NvApp(
+                                                    a.optString("title", ""),
+                                                    a.optInt("id", 0),
+                                                    a.optBoolean("isHdrSupported", false)));
+                                        }
+                                    }
+                                    LimeLog.info("MatteHomeController.loadApps via Rust: " + apps.size() + " apps");
+                                    items = launcherItems(apps, AppView.readHiddenAppIds(activity, pcUuid));
+                                } else {
+                                    String rustErr = rustRes.optString("error", "Rust loadAppsDirect failed");
+                                    LimeLog.warning("Rust loadAppsDirect failed, falling back: " + rustErr);
+                                    NvHTTP http = new NvHTTP(currentAddr,
+                                            httpsPort, uniqueId, serverCert,
+                                            PlatformBinding.getCryptoProvider(activity));
+                                    NetHelper.bindToDirectLocalNetwork(activity, http, currentAddr.address);
+                                    List<NvApp> apps = http.getAppList();
+                                    items = launcherItems(apps, AppView.readHiddenAppIds(activity, pcUuid));
+                                }
                             }
                         } catch (Exception e) {
                             LimeLog.warning("MatteHomeController.loadApps failed: " + e.getMessage());
-                            error = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
-                                    ? e.getLocalizedMessage()
-                                    : e.getClass().getSimpleName();
+                            if (NvHTTP.isClientCertRejected(e)) {
+                                certRejected = true;
+                                error = activity.getString(R.string.pair_cert_rejected);
+                                com.limelight.utils.CacheHelper.deleteCacheFile(activity.getCacheDir(), "applist", pcUuid);
+                                com.limelight.piulink.access.DeviceAccessFlow.clearPermit(pcUuid);
+                            } else {
+                                error = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
+                                        ? e.getLocalizedMessage()
+                                        : e.getClass().getSimpleName();
+                            }
                         }
                         try {
                             res.put("items", items);
@@ -626,9 +801,13 @@ public final class MatteHomeController {
                         } catch (JSONException ignored) {
                         }
                         final String payload = res.toString();
+                        final boolean shouldTriggerRepair = certRejected && pc != null;
                         runOnUi(() -> {
                             if (pageLoaded) {
                                 evalJs("if(window.onAppsLoaded)window.onAppsLoaded(" + jsQuote(payload) + ");");
+                            }
+                            if (shouldTriggerRepair) {
+                                callbacks.onClientCertRejected(pc);
                             }
                         });
                     });
@@ -675,6 +854,7 @@ public final class MatteHomeController {
                 obj.put("bitrateKbps", bitrate);
                 obj.put("autoBitrate", prefs.getBoolean("checkbox_auto_bitrate", true));
                 obj.put("smartDisplay", prefs.getBoolean("checkbox_smart_display", true));
+                obj.put("defaultVirtualScreen", MonitorSelection.isGlobalDefaultVirtualScreen(activity));
                 obj.put("trackpad", prefs.getBoolean("checkbox_touchscreen_trackpad", true));
                 obj.put("absMouse", prefs.getBoolean("checkbox_absolute_mouse_mode", false));
                 obj.put("localCursor", prefs.getBoolean("checkbox_local_cursor", false));
@@ -754,10 +934,19 @@ public final class MatteHomeController {
                 case PREF_REDUCED_MOTION:
                     editor.putBoolean(key, Boolean.parseBoolean(val));
                     break;
+                case MonitorSelection.PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN:
+                    MonitorSelection.setGlobalDefaultVirtualScreen(activity, Boolean.parseBoolean(val));
                 default:
                     return;
             }
             editor.apply();
+            try {
+                JSONObject p = new JSONObject();
+                p.put("key", key);
+                p.put("value", val);
+                PiuLinkRustBridge.invoke("setPref", p.toString());
+            } catch (Exception ignored) {
+            }
         }
 
         @JavascriptInterface
@@ -808,6 +997,45 @@ public final class MatteHomeController {
         @JavascriptInterface
         public void requestOwnerApproval() {
             runOnUi(callbacks::requestOwnerApproval);
+        }
+
+        @JavascriptInterface
+        public void dismissAnnouncement(String id) {
+            if (id == null || id.trim().isEmpty()) return;
+            SharedPreferences prefs = activity.getSharedPreferences(PREF_ANNOUNCEMENTS, android.content.Context.MODE_PRIVATE);
+            java.util.Set<String> next = new java.util.HashSet<>(
+                    prefs.getStringSet(PREF_DISMISSED_ANNOUNCEMENTS, java.util.Collections.emptySet()));
+            next.add(id.trim());
+            prefs.edit().putStringSet(PREF_DISMISSED_ANNOUNCEMENTS, next).apply();
+            try {
+                JSONArray arr = new JSONArray(lastAnnouncementsJson);
+                JSONArray filtered = new JSONArray();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item != null && !id.trim().equals(item.optString("id"))) {
+                        filtered.put(item);
+                    }
+                }
+                lastAnnouncementsJson = filtered.toString();
+                pushAnnouncements(lastAnnouncementsJson);
+            } catch (Exception ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void skipUpdateVersion(String version) {
+            if (version == null || version.trim().isEmpty()) return;
+            PreferenceManager.getDefaultSharedPreferences(activity)
+                    .edit()
+                    .putString(PREF_SKIPPED_UPDATE_VERSION, version.trim())
+                    .apply();
+            lastUpdateJson = "null";
+            pushUpdateAvailable("null");
+        }
+
+        @JavascriptInterface
+        public void refreshNotices() {
+            refreshNoticesAsync(true);
         }
     }
 }

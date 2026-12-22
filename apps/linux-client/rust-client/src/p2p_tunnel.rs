@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
@@ -68,21 +68,161 @@ pub struct P2pTunnelHandle {
     pub session: TunnelSession,
 }
 
+fn parse_http_month(name: &str) -> Option<i64> {
+    if name.eq_ignore_ascii_case("Jan") {
+        Some(1)
+    } else if name.eq_ignore_ascii_case("Feb") {
+        Some(2)
+    } else if name.eq_ignore_ascii_case("Mar") {
+        Some(3)
+    } else if name.eq_ignore_ascii_case("Apr") {
+        Some(4)
+    } else if name.eq_ignore_ascii_case("May") {
+        Some(5)
+    } else if name.eq_ignore_ascii_case("Jun") {
+        Some(6)
+    } else if name.eq_ignore_ascii_case("Jul") {
+        Some(7)
+    } else if name.eq_ignore_ascii_case("Aug") {
+        Some(8)
+    } else if name.eq_ignore_ascii_case("Sep") {
+        Some(9)
+    } else if name.eq_ignore_ascii_case("Oct") {
+        Some(10)
+    } else if name.eq_ignore_ascii_case("Nov") {
+        Some(11)
+    } else if name.eq_ignore_ascii_case("Dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn days_in_http_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.trim().split_whitespace().collect();
+    let (day, month, year, hms_str) = match parts.as_slice() {
+        [wkday, d, m, y, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
+        [wkday, dmy, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            let mut segs = dmy.split('-');
+            let d: i64 = segs.next()?.parse().ok()?;
+            let m = parse_http_month(segs.next()?)?;
+            let y_raw = segs.next()?;
+            if segs.next().is_some() {
+                return None;
+            }
+            let y: i64 = if y_raw.len() == 2 {
+                let yy: i64 = y_raw.parse().ok()?;
+                if yy < 70 { 2000 + yy } else { 1900 + yy }
+            } else {
+                y_raw.parse().ok()?
+            };
+            (d, m, y, *hms)
+        }
+        [wkday, m, d, hms, y] if !wkday.ends_with(',') => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
+        _ => return None,
+    };
+    let mut hms = hms_str.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1970..=9999).contains(&year)
+        || !(1..=days_in_http_month(year, month)).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn anchored_offer_timestamp(server_clock: Option<(i64, Instant)>) -> Result<i64> {
+    if let Some((unix_sec, captured)) = server_clock {
+        return Ok(unix_sec.saturating_add(captured.elapsed().as_secs() as i64));
+    }
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| anyhow!("invalid system clock"))?
+        .as_secs() as i64)
+}
+
+fn is_usable_resolved_ip(ip: IpAddr) -> bool {
+    if is_clash_fake_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && v4.octets()[0] != 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_usable_resolved_ip(IpAddr::V4(v4));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            // Reject IPv6 link-local fe80::/10.
+            (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+struct RendezvousCallError {
+    status: Option<u16>,
+    server_clock: Option<(i64, Instant)>,
+    message: String,
+}
+
 fn post_rendezvous_at<T: DeserializeOwned>(
     service_base: &str,
     room: &str,
     api_version: &str,
     action: &str,
     body: Option<&Offer<'_>>,
-) -> Result<T> {
+) -> std::result::Result<(T, Option<(i64, Instant)>), RendezvousCallError> {
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(DIRECTORY_TIMEOUT))
         .build()
         .into();
     let header_val = Zeroizing::new(format!("Bearer {room}"));
-    let mut header = ureq::http::HeaderValue::from_str(&header_val)
-        .map_err(|_| anyhow!("invalid invite room bearer token"))?;
+    let mut header = ureq::http::HeaderValue::from_str(&header_val).map_err(|_| {
+        RendezvousCallError {
+            status: None,
+            server_clock: None,
+            message: "invalid invite room bearer token".into(),
+        }
+    })?;
     header.set_sensitive(true);
     let url = format!("{service_base}{api_version}/{action}");
     let req = client.post(&url).header("Authorization", header);
@@ -91,29 +231,51 @@ fn post_rendezvous_at<T: DeserializeOwned>(
     } else {
         req.send_empty()
     };
-    let reply = match response {
-        Ok(r) if r.status().is_success() => r,
-        Err(ureq::Error::StatusCode(403)) => {
-            bail!("host public direct access is disabled (403)")
+    let (reply, server_clock) = match response {
+        Ok(r) => {
+            let captured_clock = r
+                .headers()
+                .get("Date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_date_unix)
+                .map(|unix| (unix, Instant::now()));
+            let code = r.status().as_u16();
+            if r.status().is_success() {
+                (r, captured_clock)
+            } else {
+                let message = if code == 403 {
+                    "host public direct access is disabled (403)".into()
+                } else if code == 404 {
+                    "invite is closed, expired, or host offline (404)".into()
+                } else {
+                    format!("rendezvous {api_version}/{action} failed with HTTP {code}")
+                };
+                return Err(RendezvousCallError {
+                    status: Some(code),
+                    server_clock: captured_clock,
+                    message,
+                });
+            }
         }
-        Err(ureq::Error::StatusCode(404)) => {
-            bail!("invite is closed, expired, or host offline (404)")
+        Err(err) => {
+            return Err(RendezvousCallError {
+                status: None,
+                server_clock: None,
+                message: format!("rendezvous {api_version}/{action} request failed: {err}"),
+            });
         }
-        Err(ureq::Error::StatusCode(code)) => {
-            bail!("rendezvous {api_version}/{action} failed with HTTP {code}")
-        }
-        Ok(r) => bail!(
-            "rendezvous {api_version}/{action} returned HTTP {}",
-            r.status()
-        ),
-        Err(err) => bail!("rendezvous {api_version}/{action} request failed: {err}"),
     };
-    reply
+    let parsed = reply
         .into_body()
         .into_with_config()
         .limit(DIRECTORY_LIMIT)
         .read_json()
-        .map_err(|e| anyhow!("invalid JSON from rendezvous {api_version}/{action}: {e}"))
+        .map_err(|e| RendezvousCallError {
+            status: Some(200),
+            server_clock,
+            message: format!("invalid JSON from rendezvous {api_version}/{action}: {e}"),
+        })?;
+    Ok((parsed, server_clock))
 }
 
 fn validate_peer_cert(cert_b64: &str, host_key: Option<&str>) -> Result<RsaPublicKey> {
@@ -218,14 +380,15 @@ pub fn resolve_presence_concurrent(
             .name("piulink-v1-resolve".to_string())
             .spawn(move || {
                 let res = (|| -> Result<(String, ResolvedPresence)> {
-                    let mut presence: ResolvedPresence =
-                        post_rendezvous_at(&server, &room, "v1", "resolve", None)?;
+                    let (mut presence, _): (ResolvedPresence, _) =
+                        post_rendezvous_at(&server, &room, "v1", "resolve", None)
+                            .map_err(|e| anyhow!(e.message))?;
                     if !presence.host_id.eq_ignore_ascii_case(&expected_host_id) {
                         bail!("rendezvous v1/resolve hostId mismatch from {server}");
                     }
                     presence.addresses.retain(|addr| {
                         addr.parse::<IpAddr>()
-                            .map(|ip| !is_clash_fake_ip(ip))
+                            .map(is_usable_resolved_ip)
                             .unwrap_or(false)
                     });
                     if presence.addresses.is_empty() {
@@ -254,10 +417,15 @@ pub fn resolve_presence_concurrent(
 }
 
 /// Races read-only `POST v2/identity` concurrently across `candidates`, returning the first
-/// responding server immediately so slow/dead servers do not block negotiation.
-fn race_identity(candidates: &[String], room: &str) -> Result<(String, PeerInfo)> {
+/// responding server and its isolated HTTP `Date` clock anchor immediately so slow/dead
+/// serversneither block negotiation nor overwrite the winning server's clock anchor.
+fn race_identity(
+    candidates: &[String],
+    room: &str,
+) -> Result<(String, PeerInfo, Option<(i64, Instant)>)> {
     let total = candidates.len();
-    let (tx, rx) = mpsc::channel::<Result<(String, PeerInfo)>>();
+    let (tx, rx) =
+        mpsc::channel::<Result<(String, PeerInfo, Option<(i64, Instant)>)>>();
 
     for server in candidates {
         let tx = tx.clone();
@@ -267,7 +435,8 @@ fn race_identity(candidates: &[String], room: &str) -> Result<(String, PeerInfo)
             .name("piulink-v2-identity".to_string())
             .spawn(move || {
                 let res = post_rendezvous_at::<PeerInfo>(&server, &room, "v2", "identity", None)
-                    .map(|peer| (server, peer));
+                    .map(|(peer, clock)| (server, peer, clock))
+                    .map_err(|e| anyhow!(e.message));
                 let _ = tx.send(res);
             });
     }
@@ -298,7 +467,7 @@ fn open_p2p_lease_concurrent(
     configured_servers: &[String],
 ) -> Result<OpenedP2pLease> {
     let candidates = build_candidate_servers(&invite.service_base, configured_servers);
-    let (winning_server, peer) = race_identity(&candidates, &invite.room)?;
+    let (winning_server, peer, winning_clock) = race_identity(&candidates, &invite.room)?;
     if invite.host_key.is_some() && peer.public_direct.as_deref() == Some("disabled") {
         bail!("host public direct entry is disabled ({winning_server})");
     }
@@ -314,39 +483,51 @@ fn open_p2p_lease_concurrent(
 
     let mut errors = Vec::new();
     for server in ordered_servers {
-        let lease_id = Uuid::new_v4().simple().to_string();
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| anyhow!("invalid system clock"))?
-            .as_secs() as i64;
         let mut secret = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(secret.as_mut());
-
-        let offer = create_offer(
-            &invite.room,
-            &lease_id,
-            timestamp,
-            &peer_key,
-            identity,
-            &secret,
-        )?;
-        match post_rendezvous_at::<Opened>(&server, &invite.room, "v2", "open", Some(&offer)) {
-            Ok(opened) => {
-                let ticket = Zeroizing::new(opened.ticket);
-                if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    errors.push(format!("rendezvous returned invalid P2P ticket ({server})"));
-                    continue;
+        let mut succeeded = None;
+        let mut local_clock = winning_clock;
+        for clock_attempt in 0..2 {
+            let lease_id = Uuid::new_v4().simple().to_string();
+            let timestamp = anchored_offer_timestamp(local_clock)?;
+            let offer = create_offer(
+                &invite.room,
+                &lease_id,
+                timestamp,
+                &peer_key,
+                identity,
+                &secret,
+            )?;
+            match post_rendezvous_at::<Opened>(&server, &invite.room, "v2", "open", Some(&offer)) {
+                Ok((opened, _)) => {
+                    let ticket = Zeroizing::new(opened.ticket);
+                    if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        errors.push(format!("rendezvous returned invalid P2P ticket ({server})"));
+                        break;
+                    }
+                    succeeded = Some(OpenedP2pLease {
+                        service_base: server.clone(),
+                        lease_id,
+                        ticket,
+                        secret: secret.clone(),
+                    });
+                    break;
                 }
-                return Ok(OpenedP2pLease {
-                    service_base: server,
-                    lease_id,
-                    ticket,
-                    secret,
-                });
+                Err(err) => {
+                    if clock_attempt == 0
+                        && err.status == Some(400)
+                        && err.server_clock.is_some()
+                    {
+                        local_clock = err.server_clock;
+                        continue;
+                    }
+                    errors.push(format!("{server}: {}", err.message));
+                    break;
+                }
             }
-            Err(err) => {
-                errors.push(format!("{server}: {err}"));
-            }
+        }
+        if let Some(lease) = succeeded {
+            return Ok(lease);
         }
     }
     let ordered = prioritize_rendezvous_errors(errors);
@@ -421,6 +602,7 @@ pub fn connect_p2p_invite_with_servers(
             tcp_ports: Vec::new(),
             udp_ports: Vec::new(),
             reverse_file_transfer: true,
+            default_gateway_v4: None,
         },
         true,
         DESKTOP_FILE_RECEIVE_PORT,
@@ -468,5 +650,22 @@ mod tests {
         assert!(ordered_403[0].contains("(403)"));
         assert!(ordered_403[1].contains("timed out"));
         assert!(ordered_403[2].contains("certificate"));
+    }
+
+    #[test]
+    fn http_date_supports_imf_rfc850_and_asctime_formats() {
+        assert_eq!(
+            parse_http_date_unix("Fri, 18 Dec 2026 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(
+            parse_http_date_unix("Friday, 18-Dec-26 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(
+            parse_http_date_unix("Fri Dec 18 16:37:42 2026"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(parse_http_date_unix("Thu, 29 Feb 2025 12:00:00 GMT"), None);
     }
 }

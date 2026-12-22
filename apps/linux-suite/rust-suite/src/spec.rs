@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub const SUITE_PACKAGE_NAME: &str = "piulink-suite";
-pub const DEFAULT_SUITE_VERSION: &str = "0.2.0";
+pub const DEFAULT_SUITE_VERSION: &str = "0.2.9";
 pub const SYSTEMD_UNIT_NAME: &str = "piulink-host.service";
 pub const DESKTOP_ENTRY_NAME: &str = "piulink.desktop";
 pub const ICON_NAME: &str = "piulink";
@@ -39,8 +39,10 @@ pub const FORBIDDEN_LEGACY_ARTIFACTS: &[&str] = &[
     "bootstrap-ubuntu-26.04-x64.sh",
 ];
 
-pub const DEB_DEPENDS: &str = "libc6";
-pub const DEB_RECOMMENDS: &str = "libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libavcodec62 | libavcodec61 | libavcodec60 | libavcodec-extra, libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, libx11-6, libxtst6, libva2, fonts-noto-cjk | fonts-wqy-microhei";
+pub const DEFAULT_MIN_GLIBC_VERSION: &str = "2.31";
+pub const DEB_DEPENDS: &str = "libc6 (>= 2.31)";
+pub const DEB_RECOMMENDS: &str = "libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libavcodec62 | libavcodec61 | libavcodec60 | libavcodec-extra, libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, pulseaudio-utils, libx11-6, libxtst6, libva2, fonts-noto-cjk | fonts-wqy-microhei";
+pub const REQUIRED_DEB_RECOMMENDS: &[&str] = &["pulseaudio-utils"];
 
 pub const FALLBACK_COPYRIGHT: &str = "\
 PiuLink Integrated Suite for Linux (Pure Rust)\n\
@@ -224,4 +226,106 @@ pub fn is_forbidden_legacy_name(name: &str) -> bool {
     lower.ends_with(".dll")
         || lower.ends_with(".appimage")
         || lower.starts_with("libpiulink-x11-input")
+}
+
+pub fn parse_glibc_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = match parts.next() {
+        Some(p) => p.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn format_glibc_version((major, minor, patch): (u32, u32, u32)) -> String {
+    if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
+    }
+}
+
+/// Scan an ELF binary for `GLIBC_<major>.<minor>[.<patch>]` symbol version tags and
+/// return the highest required GLIBC version, if any.
+pub fn detect_elf_min_glibc(path: &Path) -> Result<Option<String>, String> {
+    let data = std::fs::read(path)
+        .map_err(|e| format!("failed to read '{}' for GLIBC scan: {e}", path.display()))?;
+    let needle = b"GLIBC_";
+    let mut max_ver: Option<(u32, u32, u32)> = None;
+    let mut i = 0;
+    while i + needle.len() < data.len() {
+        if &data[i..i + needle.len()] == needle {
+            let start = i + needle.len();
+            let mut end = start;
+            while end < data.len() && (data[end].is_ascii_digit() || data[end] == b'.') {
+                end += 1;
+            }
+            // Require a clean token boundary (NUL or non-alphanumeric/underscore)
+            let bounded = end > start
+                && (end == data.len()
+                    || (!data[end].is_ascii_alphanumeric() && data[end] != b'_'));
+            if bounded {
+                if let Ok(ver_str) = std::str::from_utf8(&data[start..end]) {
+                    if let Some(parsed) = parse_glibc_version(ver_str) {
+                        if max_ver.map_or(true, |cur| parsed > cur) {
+                            max_ver = Some(parsed);
+                        }
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(max_ver.map(format_glibc_version))
+}
+
+pub fn format_deb_depends(min_glibc: &str) -> Result<String, String> {
+    let parsed = parse_glibc_version(min_glibc).ok_or_else(|| {
+        format!("invalid minimum glibc version '{min_glibc}'; expected '<major>.<minor>'")
+    })?;
+    Ok(format!("libc6 (>= {})", format_glibc_version(parsed)))
+}
+
+pub fn validate_deb_control_fields(depends: &str, recommends: &str) -> Result<(), String> {
+    let has_versioned_libc = depends.split(',').any(|entry| {
+        let trimmed = entry.trim();
+        let Some(rest) = trimmed.strip_prefix("libc6") else {
+            return false;
+        };
+        let rest = rest.trim();
+        let Some(inner) = rest.strip_prefix("(>=").and_then(|s| s.strip_suffix(')')) else {
+            return false;
+        };
+        parse_glibc_version(inner).is_some()
+    });
+    if !has_versioned_libc {
+        return Err(format!(
+            "Debian Depends must specify a minimum libc6 version constraint (e.g. 'libc6 (>= 2.31)'), got '{depends}'"
+        ));
+    }
+
+    let rec_tokens: Vec<&str> = recommends
+        .split(',')
+        .flat_map(|group| group.split('|'))
+        .map(|item| item.trim().split_whitespace().next().unwrap_or(""))
+        .collect();
+    for required in REQUIRED_DEB_RECOMMENDS {
+        if !rec_tokens.contains(required) {
+            return Err(format!(
+                "Debian Recommends is missing required runtime package '{required}'"
+            ));
+        }
+    }
+    Ok(())
 }

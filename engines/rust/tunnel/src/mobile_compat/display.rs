@@ -358,6 +358,19 @@ pub fn mac_session_displays(
 pub(super) const WINDOWS_MANAGED_DISPLAY: &str = "2be77985-808d-4ab4-8d1a-4428aa45642c";
 pub(super) const WINDOWS_CAPTURE_UNIDENTIFIED: &str = "windows_capture_unidentified";
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsVirtualExtension {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub capture: bool,
+    #[serde(default)]
+    pub device_id: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowsSuperScreenState {
@@ -373,6 +386,8 @@ pub struct WindowsSuperScreenState {
     #[serde(skip)]
     pub(super) uses_virtual_resize: bool,
     pub(super) physical_desktop: Option<WindowsPhysicalDesktop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) virtual_extension: Option<WindowsVirtualExtension>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -453,6 +468,7 @@ pub(super) fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed:
         encoded_video: Option<EncodedVideo>,
         capture_desktop: Option<WindowsPhysicalDesktop>,
         virtual_desktop: Option<WindowsPhysicalDesktop>,
+        virtual_extension: Option<WindowsVirtualExtension>,
     }
     #[derive(Deserialize)]
     struct Output {
@@ -544,6 +560,7 @@ pub(super) fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed:
         video_reported,
         uses_virtual_resize,
         physical_desktop,
+        virtual_extension: reply.virtual_extension,
     })
 }
 
@@ -551,6 +568,7 @@ pub enum WindowsDisplayChange<'a> {
     SuperScreen(bool),
     PhysicalMode { key: &'a str, mode: WindowsDesktopMode },
     StreamMode { key: &'a str, fps: u32 },
+    VirtualExtension(bool),
 }
 
 pub fn windows_super_screen(
@@ -663,6 +681,17 @@ pub(super) fn windows_super_screen_on_route(
                 return Err("Windows Host Super Screen is unavailable".into());
             }
             enabled
+        }
+        Some(WindowsDisplayChange::VirtualExtension(enable)) => {
+            let action = if enable {
+                "extend-virtual"
+            } else {
+                "close-virtual-extension"
+            };
+            let reply = request(action, None, None, Duration::from_secs(30))?;
+            let (confirmed, managed) = read_inventory()?;
+            let after = decode_windows_super_screen(&reply, confirmed, managed)?;
+            return Ok(after);
         }
         _ => return Ok(before),
     };

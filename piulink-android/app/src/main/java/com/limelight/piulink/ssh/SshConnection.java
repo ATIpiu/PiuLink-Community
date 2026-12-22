@@ -3,116 +3,137 @@ package com.limelight.piulink.ssh;
 import android.content.SharedPreferences;
 import android.util.Base64;
 
-import com.jcraft.jsch.ChannelExec;
-import com.jcraft.jsch.ChannelSftp;
-import com.jcraft.jsch.HostKey;
-import com.jcraft.jsch.HostKeyRepository;
-import com.jcraft.jsch.JSch;
-import com.jcraft.jsch.Session;
+import com.limelight.piulink.PiuLinkRustBridge;
 
-import com.jcraft.jsch.UserInfo;
+import org.json.JSONObject;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Blocking OpenSSH transport. All methods except cancel() run off the Android UI thread. */
+/** Pure-Rust OpenSSH transport backed by {@code russh} via {@link PiuLinkRustBridge}. */
 public final class SshConnection implements TerminalTransport {
     public interface TrustPrompt { boolean accept(String endpoint, String fingerprint); }
 
-    private volatile Session session;
-    private volatile ChannelExec terminal;
+    private volatile String sessionId;
+    private volatile String host;
+    private volatile int port;
+    private volatile String user;
+    private volatile String privatePem;
+    private volatile SharedPreferences trustedPrefs;
+    private volatile TrustPrompt trustPrompt;
     private volatile OutputStream input;
+    private volatile Thread pollThread;
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private volatile int columns = 80, rows = 24;
 
     public void connect(SshProfile profile, byte[] privateKey,
                         SharedPreferences trusted, TrustPrompt prompt) throws Exception {
-        JSch jsch = new JSch();
-        jsch.setHostKeyRepository(new HostKeyRepository() {
-            @Override public int check(String host, byte[] key) {
-                try {
-                    String encoded = Base64.encodeToString(key, Base64.NO_WRAP);
-                    String saved = trusted.getString(host, null);
-                    if (saved != null) return saved.equals(encoded) ? OK : CHANGED;
-                    String fingerprint = "SHA256:" + Base64.encodeToString(
-                            MessageDigest.getInstance("SHA-256").digest(key),
-                            Base64.NO_WRAP | Base64.NO_PADDING);
-                    if (!cancelled.get() && prompt.accept(host, fingerprint) && !cancelled.get() &&
-                            trusted.edit().putString(host, encoded).commit()) return OK;
-                    return NOT_INCLUDED;
-                } catch (Exception e) {
-                    return NOT_INCLUDED;
-                }
-            }
-            @Override public void add(HostKey key, UserInfo info) { }
-            @Override public void remove(String host, String type) { }
-            @Override public void remove(String host, String type, byte[] key) { }
-            @Override public String getKnownHostsRepositoryID() { return "PiuLink verified SSH hosts"; }
-            @Override public HostKey[] getHostKey() { return new HostKey[0]; }
-            @Override public HostKey[] getHostKey(String host, String type) { return new HostKey[0]; }
-        });
-
         if (privateKey == null) throw new IOException("Device SSH key required");
-        jsch.addIdentity("piulink-device", privateKey, null, null);
-        Session ssh = jsch.getSession(profile.user, profile.host, profile.port);
-        session = ssh;
-        ssh.setConfig("StrictHostKeyChecking", "yes");
-        ssh.setConfig("PreferredAuthentications", "publickey");
-        ssh.setServerAliveInterval(15000);
-        ssh.setServerAliveCountMax(3);
-        try {
-            if (cancelled.get()) throw new IOException("Connection cancelled");
-            ssh.connect(15000);
-            if (cancelled.get()) throw new IOException("Connection cancelled");
-        } catch (Exception e) {
-            ssh.disconnect();
-            throw e;
-        } finally {
-            jsch.removeAllIdentity();
+        if (cancelled.get()) throw new IOException("Connection cancelled");
+        this.host = profile.host;
+        this.port = profile.port;
+        this.user = profile.user;
+        this.privatePem = new String(privateKey, StandardCharsets.UTF_8);
+        this.trustedPrefs = trusted;
+        this.trustPrompt = prompt;
+        openRustSession();
+    }
+
+    private void openRustSession() throws Exception {
+        String expectedKey = trustedPrefs != null ? trustedPrefs.getString(host, null) : null;
+        JSONObject rpc = new JSONObject();
+        rpc.put("host", host);
+        rpc.put("port", port);
+        rpc.put("user", user);
+        rpc.put("privatePem", privatePem);
+        if (expectedKey != null) {
+            rpc.put("expectedHostKeyB64", expectedKey);
         }
+        rpc.put("cols", columns);
+        rpc.put("rows", rows);
+        String raw = PiuLinkRustBridge.invoke("sshConnect", rpc.toString());
+        JSONObject resp = new JSONObject(raw);
+        if (!resp.optBoolean("ok", false)) {
+            throw new IOException(resp.optString("error", "Rust SSH connect failed"));
+        }
+        JSONObject data = resp.getJSONObject("data");
+        String sid = data.getString("sessionId");
+        String observedKey = data.optString("hostKeyB64", "");
+        String fp = data.optString("fingerprint", "");
+        if (expectedKey == null && !observedKey.isEmpty() && trustPrompt != null) {
+            if (cancelled.get() || !trustPrompt.accept(host, fp) || cancelled.get()) {
+                closeRustSession(sid);
+                throw new IOException("Host key rejected");
+            }
+            if (trustedPrefs != null) {
+                trustedPrefs.edit().putString(host, observedKey).commit();
+            }
+        }
+        this.sessionId = sid;
     }
 
     public InputStream openShell(boolean windows) throws Exception {
-        detach();
         if (cancelled.get()) throw new IOException("Connection cancelled");
-        ChannelExec channel = (ChannelExec) session.openChannel("exec");
-        terminal = channel;
-        channel.setCommand(PersistentShell.command(windows));
-        channel.setPty(true);
-        channel.setPtyType("xterm-256color", columns, rows, 0, 0);
-        try {
-            InputStream output = channel.getInputStream();
-            OutputStream destination = channel.getOutputStream();
-            channel.connect(10000);
-            if (cancelled.get()) throw new IOException("Connection cancelled");
-            channel.setPtySize(columns, rows, 0, 0);
-            input = destination;
-            return output;
-        } catch (Exception e) {
-            if (terminal == channel) {
-                terminal = null;
-                input = null;
-            }
-            channel.disconnect();
-            throw e;
+        if (sessionId == null) {
+            openRustSession();
         }
-    }
+        final String sid = sessionId;
+        final PipedInputStream pipeIn = new PipedInputStream(65536);
+        final PipedOutputStream pipeOut = new PipedOutputStream(pipeIn);
 
-    /** Opens a binary-safe SFTP channel on the verified SSH session. */
-    public ChannelSftp openSftp() throws Exception {
-        if (cancelled.get() || session == null || !session.isConnected())
-            throw new IOException("SSH session is not connected");
-        ChannelSftp channel = (ChannelSftp) session.openChannel("sftp");
-        channel.connect(10000);
-        if (cancelled.get()) {
-            channel.disconnect();
-            throw new IOException("Connection cancelled");
-        }
-        return channel;
+        this.input = new OutputStream() {
+            @Override public void write(int b) throws IOException {
+                write(new byte[] { (byte) b }, 0, 1);
+            }
+            @Override public void write(byte[] b, int off, int len) throws IOException {
+                if (cancelled.get() || sid == null || len <= 0) return;
+                byte[] slice = (off == 0 && len == b.length) ? b : java.util.Arrays.copyOfRange(b, off, off + len);
+                try {
+                    JSONObject p = new JSONObject();
+                    p.put("sessionId", sid);
+                    p.put("dataB64", Base64.encodeToString(slice, Base64.NO_WRAP));
+                    PiuLinkRustBridge.invoke("sshSend", p.toString());
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
+            }
+        };
+
+        Thread poller = new Thread(() -> {
+            try {
+                while (!cancelled.get() && sid.equals(sessionId)) {
+                    JSONObject p = new JSONObject().put("sessionId", sid);
+                    JSONObject resp = new JSONObject(PiuLinkRustBridge.invoke("sshPoll", p.toString()));
+                    if (!resp.optBoolean("ok", false)) break;
+                    JSONObject data = resp.optJSONObject("data");
+                    if (data == null) break;
+                    String b64 = data.optString("dataB64", "");
+                    if (!b64.isEmpty()) {
+                        byte[] chunk = Base64.decode(b64, Base64.DEFAULT);
+                        if (chunk.length > 0) {
+                            pipeOut.write(chunk);
+                            pipeOut.flush();
+                        }
+                    }
+                    if (data.optBoolean("closed", false)) break;
+                    if (b64.isEmpty()) {
+                        Thread.sleep(25);
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try { pipeOut.close(); } catch (Exception ignored) {}
+            }
+        }, "PiuLink-RustSshPoll");
+        poller.setDaemon(true);
+        poller.start();
+        this.pollThread = poller;
+        return pipeIn;
     }
 
     public OutputStream captureInput() { return input; }
@@ -132,15 +153,35 @@ public final class SshConnection implements TerminalTransport {
     public void resize(int cols, int lines) {
         columns = Math.max(2, Math.min(500, cols));
         rows = Math.max(2, Math.min(300, lines));
-        ChannelExec channel = terminal;
-        if (channel != null && channel.isConnected()) channel.setPtySize(columns, rows, 0, 0);
+        String sid = sessionId;
+        if (sid != null) {
+            try {
+                JSONObject p = new JSONObject();
+                p.put("sessionId", sid);
+                p.put("cols", columns);
+                p.put("rows", rows);
+                PiuLinkRustBridge.invoke("sshResize", p.toString());
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static void closeRustSession(String sid) {
+        if (sid == null) return;
+        try {
+            PiuLinkRustBridge.invoke("sshClose", new JSONObject().put("sessionId", sid).toString());
+        } catch (Exception ignored) {
+        }
     }
 
     public void detach() {
         input = null;
-        ChannelExec old = terminal;
-        terminal = null;
-        if (old != null) old.disconnect();
+        String old = sessionId;
+        sessionId = null;
+        closeRustSession(old);
+        Thread t = pollThread;
+        pollThread = null;
+        if (t != null) t.interrupt();
     }
 
     public void cancel() { cancelled.set(true); }
@@ -148,8 +189,5 @@ public final class SshConnection implements TerminalTransport {
     @Override public void close() {
         cancel();
         detach();
-        Session old = session;
-        if (old != null) old.disconnect();
     }
-
 }

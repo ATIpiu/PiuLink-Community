@@ -37,10 +37,6 @@ public class HelpLauncher {
         context.startActivity(i);
     }
 
-    public static void launchSetupGuide(Context context) {
-        context.startActivity(new Intent(context, com.limelight.piulink.BeginnerGuideActivity.class));
-    }
-
     public static void launchTroubleshooting(Context context) {
         context.startActivity(new Intent(context, com.limelight.piulink.BeginnerGuideActivity.class)
                 .putExtra("troubleshooting", true));

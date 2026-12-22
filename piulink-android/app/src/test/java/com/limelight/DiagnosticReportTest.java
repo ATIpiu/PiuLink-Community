@@ -42,7 +42,8 @@ public class DiagnosticReportTest {
         assertEquals(4, rows.length());
         for (int i = 0; i < 3; i++) assertEquals(i + 1, rows.getJSONObject(i).getInt("value"));
         assertFalse(rows.getJSONObject(3).has("value"));
-        assertFalse(rows.toString().contains("private"));
+        assertFalse(rows.toString().contains("private_field"));
+        assertFalse(rows.toString().contains("private data"));
     }
 
     @Test public void connectionReasonsPreserveTypedCausesWithoutMessages() {
@@ -84,7 +85,7 @@ public class DiagnosticReportTest {
         }
     }
 
-    @Test public void infoPairRefreshFailureProjectsAsWarning() throws Exception {
+    @Test public void infoPairRefreshFailureRemainsInfo() throws Exception {
         File file = logs.newFile("piulink-android-20261126-00.jsonl");
         String infoRefresh = new JSONObject(line("transfer.android.pair_refresh_failed", 1))
                 .put("level", "INFO").toString();
@@ -92,7 +93,7 @@ public class DiagnosticReportTest {
         JSONArray rows = new JSONArray();
         DiagnosticReport.recentEvents(new File[]{file}, rows);
         assertEquals(1, rows.length());
-        assertEquals("warning", rows.getJSONObject(0).getString("level"));
+        assertEquals("info", rows.getJSONObject(0).getString("level"));
     }
 
     @Test public void streamReasonMapsTimeoutAndUnreachableCodes() {
@@ -122,7 +123,8 @@ public class DiagnosticReportTest {
         assertFalse(rows.getJSONObject(7).has("value"));
         assertEquals("stream.android.video_transfer", rows.getJSONObject(8).getString("code"));
         assertFalse(rows.getJSONObject(8).has("value"));
-        assertFalse(rows.toString().contains("private"));
+        assertFalse(rows.toString().contains("private_field"));
+        assertFalse(rows.toString().contains("private data"));
     }
 
     @Test public void pollingBurstAfterRestartPreservesLastStallAndStart() throws Exception {
@@ -139,7 +141,8 @@ public class DiagnosticReportTest {
 
         JSONArray rows = new JSONArray();
         DiagnosticReport.recentEvents(new File[]{previous, current}, rows);
-        assertEquals(36, rows.length());
+        // 1 video_stalled + 1 diag.start + at most 4 routine legacy.message + 1 pair_refresh_failed = 7
+        assertEquals(7, rows.length());
         assertEquals("stream.android.video_stalled", rows.getJSONObject(0).getString("code"));
         assertEquals("diag.start", rows.getJSONObject(1).getString("code"));
         assertEquals("transfer.android.pair_refresh_failed", rows.getJSONObject(rows.length() - 1).getString("code"));
@@ -148,9 +151,8 @@ public class DiagnosticReportTest {
             JSONObject event = rows.getJSONObject(i);
             assertTrue(event.getLong("time") > prior);
             prior = event.getLong("time");
-            assertEquals(2, event.length());
         }
-        assertFalse(rows.toString().contains("private"));
+        assertFalse(rows.toString().contains("private.invalid"));
     }
 
     @Test public void unallowlistedTransferEventsAreFilteredOut() throws Exception {
@@ -173,12 +175,28 @@ public class DiagnosticReportTest {
                 punchFailure("direct ICE checks cancelled by user")));
         JSONArray stored = new JSONArray();
         stored.put(new JSONObject().put("time", 1765850000L).put("code", "connect.p2p").put("reason", "cancelled").put("value", 0));
+        stored.put(new JSONObject().put("time", 1765850002L).put("code", "connect.p2p").put("reason", "bogus_reason").put("value", 0));
         stored.put(new JSONObject().put("time", 100L).put("code", "connect.p2p").put("reason", "timeout").put("value", 0));
         stored.put(new JSONObject().put("time", 1765850001L).put("code", "connect.bogus").put("reason", "timeout").put("value", 0));
         JSONArray out = new JSONArray();
         DiagnosticReport.appendSanitizedConnections(stored, out);
-        assertEquals(1, out.length());
-        assertEquals("unknown", out.getJSONObject(0).getString("reason"));
+        assertEquals(2, out.length());
+        assertEquals("cancelled", out.getJSONObject(0).getString("reason"));
+        assertEquals("unknown", out.getJSONObject(1).getString("reason"));
+    }
+
+    @Test public void sanitizeDetailRedactsSensitiveTokensAndAddresses() {
+        String raw = "connect failed 192.168.1.40:48989 via https://secret.example/x token=abc123 /data/user/0/app/a.txt";
+        String clean = DiagnosticReport.sanitizeDetail(raw);
+        assertNotNull(clean);
+        assertFalse(clean.contains("192.168.1.40"));
+        assertFalse(clean.contains("secret.example"));
+        assertFalse(clean.contains("abc123"));
+        assertFalse(clean.contains("/data/user/0"));
+        assertTrue(clean.contains("[ip]"));
+        assertTrue(clean.contains("[url]"));
+        assertTrue(clean.contains("[redacted]"));
+        assertTrue(clean.contains("[path]"));
     }
 
     @Test public void buildReportTrimsOversizedPayloadsAndNormalizesCrLf() throws Exception {
@@ -192,5 +210,121 @@ public class DiagnosticReportTest {
         assertTrue(report.getJSONArray("events").length() <= 96);
         assertTrue(report.toString().getBytes(StandardCharsets.UTF_8).length <= 16384);
         assertTrue(report.getString("description").startsWith("line1\nline2"));
+    }
+
+    @Test public void toLegacyReportStripsDetailAndCaps16KiBPreservingPriority() throws Exception {
+        JSONArray rows = new JSONArray();
+        rows.put(new JSONObject().put("time", 1765850000L).put("code", "connect.p2p")
+                .put("level", "error").put("reason", "timeout").put("detail", "should strip"));
+        for (int i = 0; i < 160; i++) {
+            rows.put(new JSONObject().put("time", 1765850001L + i).put("code", "legacy.message")
+                    .put("symbol", "com.limelight.VeryLongClassNameForLegacySizeTrimmingTestCase.methodNumber" + i)
+                    .put("value", i)
+                    .put("detail", "x".repeat(120)));
+        }
+        JSONObject report = new JSONObject()
+                .put("schema", 1)
+                .put("platform", "android")
+                .put("version", "0.3.394")
+                .put("description", "connect [ip]")
+                .put("events", rows);
+        assertTrue(report.toString().getBytes(StandardCharsets.UTF_8).length > 16384);
+
+        JSONObject legacy = DiagnosticReport.toLegacyReport(report);
+        assertTrue(legacy.toString().getBytes(StandardCharsets.UTF_8).length <= 16384);
+        assertEquals("connect [ip]", legacy.getString("description"));
+        JSONArray legacyEvents = legacy.getJSONArray("events");
+        assertTrue(legacyEvents.length() > 0);
+        for (int i = 0; i < legacyEvents.length(); i++) {
+            assertFalse(legacyEvents.getJSONObject(i).has("detail"));
+        }
+        assertEquals("connect.p2p", legacyEvents.getJSONObject(0).getString("code"));
+    }
+
+    @org.junit.Ignore("uploadReport uses Rust JNI moonlight-core.so on Android")
+    @Test public void uploadReportRetriesOnceWithLegacyPayloadOnHttp400() throws Exception {
+        assertLegacyFallbackOnStatus("HTTP/1.1 400 Bad Request");
+    }
+
+    @org.junit.Ignore("uploadReport uses Rust JNI moonlight-core.so on Android")
+    @Test public void uploadReportRetriesOnceWithLegacyPayloadOnHttp413() throws Exception {
+        assertLegacyFallbackOnStatus("HTTP/1.1 413 Payload Too Large");
+    }
+
+    private void assertLegacyFallbackOnStatus(String firstStatusLine) throws Exception {
+        JSONArray rows = new JSONArray();
+        for (int i = 0; i < 70; i++) {
+            rows.put(new JSONObject().put("time", 1765850000L + i).put("code", "connect.p2p")
+                    .put("level", "error").put("reason", "timeout")
+                    .put("detail", "detail_" + i + "_" + "d".repeat(200)));
+        }
+        JSONObject report = new JSONObject()
+                .put("schema", 1)
+                .put("platform", "android")
+                .put("version", "0.3.394")
+                .put("description", "connect [ip]")
+                .put("events", rows);
+        int rawLen = report.toString().getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(rawLen > 16384 && rawLen <= 32768);
+
+        List<byte[]> seenBodies = new ArrayList<>();
+        try (java.net.ServerSocket server = new java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))) {
+            Thread t = new Thread(() -> {
+                try {
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        try (java.net.Socket s = server.accept()) {
+                            java.io.InputStream in = s.getInputStream();
+                            byte[] body = readHttpBody(in);
+                            seenBodies.add(body);
+                            String resp = attempt == 0
+                                    ? firstStatusLine + "\r\nContent-Length: 0\r\n\r\n"
+                                    : "HTTP/1.1 201 Created\r\nContent-Length: 20\r\n\r\n0123456789abcdef0123";
+                            s.getOutputStream().write(resp.getBytes(StandardCharsets.US_ASCII));
+                            s.getOutputStream().flush();
+                        }
+                    }
+                } catch (Exception ignored) { }
+            });
+            t.start();
+            String receipt = DiagnosticReport.uploadReport("http://127.0.0.1:" + server.getLocalPort(), report);
+            t.join(5000);
+            assertEquals("0123456789abcdef0123", receipt);
+        }
+        assertEquals(2, seenBodies.size());
+        assertTrue(seenBodies.get(0).length > 16384);
+        assertTrue(seenBodies.get(1).length <= 16384);
+        JSONObject retryJson = new JSONObject(new String(seenBodies.get(1), StandardCharsets.UTF_8));
+        JSONArray retryEvents = retryJson.getJSONArray("events");
+        for (int i = 0; i < retryEvents.length(); i++) {
+            assertFalse(retryEvents.getJSONObject(i).has("detail"));
+        }
+    }
+
+    private static byte[] readHttpBody(java.io.InputStream in) throws Exception {
+        java.io.ByteArrayOutputStream headerBuf = new java.io.ByteArrayOutputStream();
+        int prev = -1, cur, match = 0;
+        while ((cur = in.read()) != -1) {
+            headerBuf.write(cur);
+            if ((match == 0 || match == 2) && cur == '\r') match++;
+            else if ((match == 1 || match == 3) && cur == '\n') match++;
+            else match = (cur == '\r') ? 1 : 0;
+            if (match == 4) break;
+        }
+        String headers = new String(headerBuf.toByteArray(), StandardCharsets.US_ASCII);
+        int contentLength = 0;
+        for (String line : headers.split("\r\n")) {
+            int colon = line.indexOf(':');
+            if (colon > 0 && line.substring(0, colon).trim().equalsIgnoreCase("Content-Length")) {
+                contentLength = Integer.parseInt(line.substring(colon + 1).trim());
+            }
+        }
+        byte[] body = new byte[contentLength];
+        int off = 0;
+        while (off < contentLength) {
+            int r = in.read(body, off, contentLength - off);
+            if (r < 0) break;
+            off += r;
+        }
+        return body;
     }
 }

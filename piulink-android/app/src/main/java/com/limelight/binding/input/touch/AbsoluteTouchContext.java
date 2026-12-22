@@ -2,6 +2,7 @@ package com.limelight.binding.input.touch;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 
 import com.limelight.nvstream.NvConnection;
@@ -26,6 +27,11 @@ public class AbsoluteTouchContext implements TouchContext {
         public void run() {
             // This timer should have already expired, but cancel it just in case
             cancelTapDownTimer();
+
+            // Anchor cursor at the original press coordinates so tiny finger drift
+            // never misses small bottom-right tray icons.
+            updatePosition(lastTouchDownX, lastTouchDownY);
+            targetView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
 
             // Switch from a left click to a right click after a long press
             confirmedLongPress = true;
@@ -62,8 +68,11 @@ public class AbsoluteTouchContext implements TouchContext {
 
     private static final int SCROLL_SPEED_FACTOR = 3;
 
-    private static final int LONG_PRESS_TIME_THRESHOLD = 650;
-    private static final int LONG_PRESS_DISTANCE_THRESHOLD = 30;
+    private static final int LONG_PRESS_TIME_THRESHOLD = 520;
+    private int longPressDistanceThreshold() {
+        float density = targetView.getResources().getDisplayMetrics().density;
+        return Math.max(40, Math.round(density * 18f));
+    }
 
     private static final int DOUBLE_TAP_TIME_THRESHOLD = 250;
     private static final int DOUBLE_TAP_DISTANCE_THRESHOLD = 60;
@@ -221,7 +230,7 @@ public class AbsoluteTouchContext implements TouchContext {
         }
 
         if (actionIndex == 0) {
-            if (distanceExceeds(eventX - lastTouchDownX, eventY - lastTouchDownY, LONG_PRESS_DISTANCE_THRESHOLD)) {
+            if (distanceExceeds(eventX - lastTouchDownX, eventY - lastTouchDownY, longPressDistanceThreshold())) {
                 // Moved too far since touch down. Cancel the long press timer.
                 cancelLongPressTimer();
             }

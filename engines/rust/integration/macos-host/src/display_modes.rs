@@ -102,9 +102,12 @@ impl Inventory {
         process.success(deadline).then_some(result).flatten()
     }
 
-    pub(crate) fn describe(&self, key: String) -> Option<CaptureDesktop> {
+    pub(crate) fn describe_for_kind(&self, key: String, kind: DisplayKind) -> Option<CaptureDesktop> {
         let current = self.current.wire_mode();
-        let mut modes: Vec<_> = self.available_modes().map(NativeMode::wire_mode).collect();
+        let mut modes: Vec<_> = match kind {
+            DisplayKind::Virtual => self.valid_geometry_modes().map(NativeMode::wire_mode).collect(),
+            DisplayKind::Physical => self.available_modes().map(NativeMode::wire_mode).collect(),
+        };
         modes.push(current);
         modes.sort_unstable_by_key(|mode| (mode.width, mode.height, mode.fps));
         modes.dedup();
@@ -118,23 +121,68 @@ impl Inventory {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn describe(&self, key: String) -> Option<CaptureDesktop> {
+        self.describe_for_kind(key, DisplayKind::Physical)
+    }
+
+    #[cfg(test)]
     pub(crate) fn select(
         &self,
         width: u32,
         height: u32,
         kind: DisplayKind,
     ) -> Option<DesktopChange> {
-        let target = self
-            .available_modes()
-            .filter(|mode| mode.width == width && mode.height == height)
-            .min_by_key(|mode| {
-                let ratio = |a, b| u64::from(a) * u64::from(b);
-                let same_scale = ratio(self.current.pixel_width, mode.width)
-                    == ratio(mode.pixel_width, self.current.width)
-                    && ratio(self.current.pixel_height, mode.height)
-                        == ratio(mode.pixel_height, self.current.height);
-                (*mode != self.current, !same_scale, mode.id)
-            })?;
+        self.select_with_fps(width, height, None, kind)
+    }
+
+    pub(crate) fn select_with_fps(
+        &self,
+        width: u32,
+        height: u32,
+        fps: Option<u32>,
+        kind: DisplayKind,
+    ) -> Option<DesktopChange> {
+        let same_scale = |mode: NativeMode| {
+            let ratio = |a, b| u64::from(a) * u64::from(b);
+            ratio(self.current.pixel_width, mode.width)
+                == ratio(mode.pixel_width, self.current.width)
+                && ratio(self.current.pixel_height, mode.height)
+                    == ratio(mode.pixel_height, self.current.height)
+        };
+        let target = if let Some(requested_fps) = fps {
+            self.valid_geometry_modes()
+                .filter(|mode| mode.width == width && mode.height == height)
+                .min_by_key(|mode| {
+                    let fps_diff = mode
+                        .refresh_rate
+                        .map_or(u32::MAX, |rate| (rate.round() as u32).abs_diff(requested_fps));
+                    (fps_diff, *mode != self.current, !same_scale(*mode), mode.id)
+                })
+                .or_else(|| self.closest_mode(width, height, Some(requested_fps), &same_scale))?
+        } else {
+            let same_refresh = self
+                .available_modes()
+                .filter(|mode| mode.width == width && mode.height == height)
+                .min_by_key(|mode| (*mode != self.current, !same_scale(*mode), mode.id));
+            match same_refresh {
+                Some(mode) => mode,
+                None if kind == DisplayKind::Virtual => {
+                    let current_fps = self.current.refresh_rate.map(|r| r.round() as u32);
+                    self.valid_geometry_modes()
+                        .filter(|mode| mode.width == width && mode.height == height)
+                        .min_by_key(|mode| {
+                            let fps_diff = match (mode.refresh_rate, current_fps) {
+                                (Some(rate), Some(cur)) => (rate.round() as u32).abs_diff(cur),
+                                _ => u32::MAX,
+                            };
+                            (fps_diff, *mode != self.current, !same_scale(*mode), mode.id)
+                        })
+                        .or_else(|| self.closest_mode(width, height, current_fps, &same_scale))?
+                }
+                None => return None,
+            }
+        };
         // The native mode ID is the compare-and-swap value sent to Quartz.
         if self
             .modes
@@ -151,18 +199,57 @@ impl Inventory {
         })
     }
 
-    fn available_modes(&self) -> impl Iterator<Item = NativeMode> + '_ {
+    fn closest_mode(
+        &self,
+        width: u32,
+        height: u32,
+        requested_fps: Option<u32>,
+        same_scale: impl Fn(NativeMode) -> bool,
+    ) -> Option<NativeMode> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let req_aspect = f64::from(width) / f64::from(height);
+        let req_area = u64::from(width) * u64::from(height);
+        let target_fps =
+            requested_fps.or_else(|| self.current.refresh_rate.map(|r| r.round() as u32));
+        self.valid_geometry_modes().min_by_key(|mode| {
+            let mode_aspect = f64::from(mode.width) / f64::from(mode.height);
+            let aspect_diff = ((mode_aspect - req_aspect).abs() * 10_000.0).round() as u64;
+            let area_diff = (u64::from(mode.width) * u64::from(mode.height)).abs_diff(req_area);
+            let fps_diff = match (mode.refresh_rate, target_fps) {
+                (Some(rate), Some(target)) => (rate.round() as u32).abs_diff(target),
+                _ => u32::MAX,
+            };
+            (
+                aspect_diff,
+                area_diff,
+                fps_diff,
+                *mode != self.current,
+                !same_scale(*mode),
+                mode.id,
+            )
+        })
+    }
+
+    fn valid_geometry_modes(&self) -> impl Iterator<Item = NativeMode> + '_ {
         self.modes.iter().copied().filter(|mode| {
-            (match (mode.refresh_rate, self.current.refresh_rate) {
+            mode.width % 2 == 0
+                && mode.height % 2 == 0
+                && (((320..=3840).contains(&mode.width) && (240..=2160).contains(&mode.height))
+                    || ((240..=2160).contains(&mode.width) && (320..=3840).contains(&mode.height)))
+        })
+    }
+
+    fn available_modes(&self) -> impl Iterator<Item = NativeMode> + '_ {
+        self.valid_geometry_modes().filter(|mode| {
+            match (mode.refresh_rate, self.current.refresh_rate) {
                 (Some(rate), Some(current)) => {
                     (rate - current).abs() < 0.001 && rate.round() == current.round()
                 }
                 (None, None) => true,
                 _ => false,
-            }) && mode.width % 2 == 0
-                && mode.height % 2 == 0
-                && (((320..=3840).contains(&mode.width) && (240..=2160).contains(&mode.height))
-                    || ((240..=2160).contains(&mode.width) && (320..=3840).contains(&mode.height)))
+            }
         })
     }
 }
@@ -176,6 +263,7 @@ pub(crate) struct DesktopChange {
 }
 
 impl DesktopChange {
+    #[allow(dead_code)]
     pub(crate) fn target_fps(self) -> u32 {
         self.target.wire_mode().fps
     }
@@ -489,6 +577,71 @@ mod tests {
         assert!(inventory
             .select(1920, 1080, DisplayKind::Physical)
             .is_none());
+    }
+
+    #[test]
+    fn select_with_fps_matches_requested_or_closest_refresh_rate() {
+        let original = mode(1, 1920, 1080, 1, Some(60.0));
+        let target_120 = mode(2, 2560, 1440, 1, Some(120.0));
+        let target_60 = mode(3, 2560, 1440, 1, Some(60.0));
+        let inventory = Inventory {
+            display_id: 9,
+            current: original,
+            modes: vec![original, target_60, target_120],
+        };
+        let exact = inventory
+            .select_with_fps(2560, 1440, Some(120), DisplayKind::Virtual)
+            .unwrap();
+        assert_eq!(exact.target, target_120);
+        assert_eq!(exact.target_fps(), 120);
+
+        let closest = inventory
+            .select_with_fps(2560, 1440, Some(90), DisplayKind::Virtual)
+            .unwrap();
+        assert!(closest.target == target_60 || closest.target == target_120);
+
+        let virtual_desc = inventory
+            .describe_for_kind("virt".into(), DisplayKind::Virtual)
+            .unwrap();
+        assert_eq!(virtual_desc.modes.len(), 3);
+    }
+
+    #[test]
+    fn select_with_fps_falls_back_to_closest_mode_when_exact_resolution_is_unlisted() {
+        let original = mode(1, 1920, 1080, 1, Some(60.0));
+        let mode_1080_120 = mode(2, 1920, 1080, 1, Some(120.0));
+        let mode_1440_60 = mode(3, 2560, 1440, 1, Some(60.0));
+        let mode_ultrawide_60 = mode(4, 2800, 1260, 1, Some(60.0));
+        let mode_4k_60 = mode(5, 3840, 2160, 1, Some(60.0));
+        let inventory = Inventory {
+            display_id: 11,
+            current: original,
+            modes: vec![
+                original,
+                mode_1080_120,
+                mode_1440_60,
+                mode_ultrawide_60,
+                mode_4k_60,
+            ],
+        };
+
+        // Unlisted 16:9 (1280x720@120) -> closest 16:9 by area (1920x1080) and refresh (120Hz).
+        let fallback_16_9 = inventory
+            .select_with_fps(1280, 720, Some(120), DisplayKind::Virtual)
+            .unwrap();
+        assert_eq!(fallback_16_9.target, mode_1080_120);
+
+        // Unlisted phone ultrawide (2400x1080, 2.222 aspect) -> matches 2800x1260 (2.222 aspect).
+        let fallback_ultrawide = inventory
+            .select_with_fps(2400, 1080, Some(60), DisplayKind::Virtual)
+            .unwrap();
+        assert_eq!(fallback_ultrawide.target, mode_ultrawide_60);
+
+        // Virtual without explicit fps also falls back instead of returning None.
+        let fallback_no_fps = inventory
+            .select(2400, 1080, DisplayKind::Virtual)
+            .unwrap();
+        assert_eq!(fallback_no_fps.target, mode_ultrawide_60);
     }
 
     #[test]

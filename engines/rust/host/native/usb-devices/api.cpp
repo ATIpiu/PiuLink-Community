@@ -34,13 +34,21 @@ struct device_lease {
     bool stopping{};
     std::thread watcher;
     bool alive() const { return transport && transport->status().state==virtual_usb::transport_state::attached; }
-    void restore() { platf::audio::restore_default_endpoints(old_defaults,{L"PiuLink USB Microphone"},&old_endpoints); }
+    bool restore() { return platf::audio::restore_default_endpoints(old_defaults,{L"PiuLink USB Microphone"},&old_endpoints); }
     void watch() {
         watcher=std::thread([this] {
             try {
                 std::unique_lock guard(lock);
+                bool restored = false;
                 for (unsigned i=0; i<32 && !stopping; ++i) {
-                    guard.unlock(); restore(); guard.lock();
+                    guard.unlock();
+                    const bool changed = restore();
+                    guard.lock();
+                    if (changed) {
+                        restored = true;
+                    } else if (restored) {
+                        break;
+                    }
                     wake.wait_for(guard,250ms,[this]{return stopping;});
                 }
             } catch (...) { /* COM endpoint discovery may be temporarily unavailable. */ }

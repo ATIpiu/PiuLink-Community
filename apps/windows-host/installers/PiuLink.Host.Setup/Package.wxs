@@ -17,15 +17,15 @@
     <Launch Condition="Installed OR (VersionNT64 AND PIULINK_WINDOWS_BUILD &gt;= 17763)"
             Message="PiuLink 被控端需要 64 位 Windows 10 版本 1809（内部版本 17763）或更高版本。" />
     <?if "$(var.LocalMicComputer)" != "" ?>
-    <MajorUpgrade IgnoreLanguage="yes" Schedule="afterInstallInitialize" DowngradeErrorMessage="已安装较新版本的 PiuLink 被控端。" />
+    <MajorUpgrade IgnoreLanguage="yes" AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize" DowngradeErrorMessage="已安装较新版本的 PiuLink 被控端。" />
     <Property Id="PIULINK_LOCAL_MIC_SERVICE">
       <RegistrySearch Id="LocalBoundMicrophone" Root="HKLM" Key="SYSTEM\CurrentControlSet\Enum\ROOT\PIULINKVIRTUALMICROPHONE\0000" Name="Service" Type="raw" />
     </Property>
     <Launch Condition='Installed OR (WIX_UPGRADE_DETECTED AND ComputerName ~= "$(var.LocalMicComputer)" AND PIULINK_LOCAL_MIC_SERVICE ~= "SteamStreamingMicrophone")' Message="请在已安装 PiuLink 被控端并绑定麦克风的原电脑上使用此开发安装包。" />
     <?elseif $(var.RustEngine) = 1 ?>
-    <MajorUpgrade IgnoreLanguage="yes" Schedule="afterInstallInitialize" DowngradeErrorMessage="已安装较新版本的 PiuLink 被控端。" />
+    <MajorUpgrade IgnoreLanguage="yes" AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize" DowngradeErrorMessage="已安装较新版本的 PiuLink 被控端。" />
     <?else?>
-    <MajorUpgrade IgnoreLanguage="yes" DowngradeErrorMessage="已安装较新版本的 PiuLink 被控端。" />
+    <MajorUpgrade IgnoreLanguage="yes" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="已安装较新版本的 PiuLink 被控端。" />
     <?endif?>
     <!-- ShareTarget shares the Host .NET 8 runtime in INSTALLFOLDER via the
          native launcher in ShareTarget\ so the runtime is packaged once. -->
@@ -126,20 +126,40 @@
     <CustomAction Id="GrantInteractiveRustStreamControl" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; sdset PiuLinkRustStream D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="ConfigureRustStreamFailureRecovery" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;sc.exe failure PiuLinkRustStream reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null; sc.exe failureflag PiuLinkRustStream 1 | Out-Null&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <?endif?>
     <CustomAction Id="CleanupLegacyPiuLinkServiceOnInstall" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;if((gp 'HKLM:\SYSTEM\CurrentControlSet\Services\SunshineService' -EA 0).ImagePath -like '*PiuLink Host*'){sc.exe stop SunshineService | Out-Null; for($i=0; $i -lt 40; $i++){ $s=Get-Service SunshineService -EA 0; if(-not $s -or $s.Status -eq 'Stopped'){break}; Start-Sleep -Milliseconds 500 }; sc.exe delete SunshineService | Out-Null; for($i=0; $i -lt 20; $i++){ if(-not (Get-Service SunshineService -EA 0)){break}; Start-Sleep -Milliseconds 500 }}&quot;"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="CleanupPiuLinkDisplayRecoveryOnUninstall" Directory="System64Folder"
-                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;ri (Join-Path $env:LOCALAPPDATA PiuLink\DisplayRecovery) -Rec -Fo -EA 0&quot;"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;$r=Join-Path $env:LOCALAPPDATA 'PiuLink'; foreach($d in 'DisplayRecovery','RustAudioRecovery','TerminalHistory'){ri (Join-Path $r $d) -Rec -Fo -EA 0}; ri (Join-Path $r 'RustHost\*.log') -Fo -EA 0; if((Test-Path -LiteralPath $r) -and -not (gci -LiteralPath $r -Force -EA 0)){ri -LiteralPath $r -Fo -EA 0}&quot;"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
-    <CustomAction Id="StopPiuLinkHostOnUninstall" Directory="System64Folder"
-                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;Stop-Process -Name 'PiuLink.Host' -Force -ErrorAction SilentlyContinue&quot;"
+    <CustomAction Id="CleanupPiuLinkHostUserDataOnUninstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;$r=Join-Path $env:LOCALAPPDATA 'PiuLink'; ri (Join-Path $r 'RustHost') -Rec -Fo -EA 0; if((Test-Path -LiteralPath $r) -and -not (gci -LiteralPath $r -Force -EA 0)){ri -LiteralPath $r -Fo -EA 0}&quot;"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="StopPiuLinkHostBeforeInstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;sc.exe stop PiuLinkRustStream | Out-Null; for($i=0; $i -lt 20; $i++){ $s=Get-Service PiuLinkRustStream -EA 0; if(-not $s -or $s.Status -eq 'Stopped'){break}; Start-Sleep -Milliseconds 500 }; $names=@('PiuLink.Host','piulink-stream-host','piulink-stream-service','piulink-web-host','piulink-direct'); Stop-Process -Name $names -Force -ErrorAction SilentlyContinue; for($i=0; $i -lt 15; $i++){ if(-not (Get-Process -Name $names -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 200 }&quot;"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="StopPiuLinkHostOnUninstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;sc.exe failure PiuLinkRustStream reset= 0 actions= '' | Out-Null; sc.exe failureflag PiuLinkRustStream 0 | Out-Null; sc.exe stop PiuLinkRustStream | Out-Null; for($i=0; $i -lt 20; $i++){ $s=Get-Service PiuLinkRustStream -EA 0; if(-not $s -or $s.Status -eq 'Stopped'){break}; Start-Sleep -Milliseconds 500 }; $names=@('PiuLink.Host','piulink-stream-host','piulink-stream-service','piulink-web-host','piulink-direct'); Stop-Process -Name $names -Force -ErrorAction SilentlyContinue; for($i=0; $i -lt 15; $i++){ if(-not (Get-Process -Name $names -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 200 }&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="CleanupPiuLinkHostMachineStartupOnUninstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;foreach($rk in 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'){ foreach($n in 'PiuLinkHost','PiuLink Host','PiuLink','PiuLinkClient','PiuLink Client'){ Remove-ItemProperty -LiteralPath $rk -Name $n -ErrorAction SilentlyContinue } }; Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'PiuLink*' } | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="CleanupPiuLinkServiceResidualOnUninstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;sc.exe failure PiuLinkRustStream reset= 0 actions= '' | Out-Null; sc.exe failureflag PiuLinkRustStream 0 | Out-Null; sc.exe stop PiuLinkRustStream | Out-Null; sc.exe delete PiuLinkRustStream | Out-Null; Stop-Process -Name 'PiuLink.Host','piulink-stream-host','piulink-stream-service','piulink-web-host','piulink-direct' -Force -ErrorAction SilentlyContinue&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="CleanupPiuLinkStartupOnUninstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;foreach($n in 'PiuLinkHost','PiuLink Host','PiuLink','PiuLinkClient','PiuLink Client'){Remove-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $n -ErrorAction SilentlyContinue}; Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'PiuLink*' } | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue&quot;"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
+      <Custom Action="StopPiuLinkHostBeforeInstall" Before="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="SecureHostInstallFolder" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <?if $(var.RustEngine) = 1 ?>
       <Custom Action="GrantInteractiveRustStreamControl" After="InstallServices" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="ConfigureRustStreamFailureRecovery" After="GrantInteractiveRustStreamControl" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <?endif?>
       <?if $(var.BundleMicrophone) = 1 ?>
       <Custom Action="RollbackBundledMicrophone" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
@@ -181,8 +201,12 @@
       <Custom Action="UnregisterPiuLinkShareTarget" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <?endif?>
       <Custom Action="StopPiuLinkHostOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
+      <Custom Action="CleanupPiuLinkHostMachineStartupOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CleanupPiuLinkStartupOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CleanupPiuLinkServiceResidualOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CleanupLegacyPiuLinkServiceOnInstall" Before="InstallServices" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="CleanupPiuLinkDisplayRecoveryOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CleanupPiuLinkHostUserDataOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PIULINK_REMOVE_USER_DATA=&quot;1&quot;" />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">

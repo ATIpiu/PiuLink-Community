@@ -13,6 +13,24 @@
 @implementation PLDeviceSigner
 @end
 
+static NSString *PLAuthorizeExchangeSymbol(NSError *error) {
+    NSString *domain = error.domain.length ? error.domain : @"unknown";
+    if ([domain rangeOfString:@"^[A-Za-z0-9_.-]+$" options:NSRegularExpressionSearch].location == NSNotFound) {
+        domain = @"other";
+    }
+    NSInteger code = error.code;
+    NSString *codeToken = code < 0
+        ? [NSString stringWithFormat:@"n%ld", (long)(code == NSIntegerMin ? 0 : -code)]
+        : [NSString stringWithFormat:@"%ld", (long)code];
+    return [NSString stringWithFormat:@"AuthorizeExchangeFailed.%@.%@", domain, codeToken];
+}
+
+static NSString *PLInviteRequiredMessage(TemporaryHost *host) {
+    return host.serverCert.length
+        ? @"已配对主机的邀请已过期或不可用，请在主机重新开启邀请或生成新邀请后再试。"
+        : @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。";
+}
+
 @interface PLDeviceAccess ()
 @property (strong) UIViewController *presenter;
 @property (strong) TemporaryHost *host;
@@ -27,7 +45,237 @@
 @property (strong) NSProgress *attempt;
 @end
 
+static const int64_t kPLDeviceAccessWarmupTimeoutMs = 2500;
+static const NSTimeInterval kPLDeviceAccessPermitTTLSeconds = 90.0;
+
 @implementation PLDeviceAccess
+
++ (NSMutableDictionary<NSString *, NSDictionary *> *)warmedPermits {
+    static NSMutableDictionary<NSString *, NSDictionary *> *store = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        store = [NSMutableDictionary dictionary];
+    });
+    return store;
+}
+
++ (NSMutableDictionary<NSString *, NSDictionary *> *)pendingWarmups {
+    static NSMutableDictionary<NSString *, NSDictionary *> *store = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        store = [NSMutableDictionary dictionary];
+    });
+    return store;
+}
+
++ (NSMutableDictionary<NSString *, NSString *> *)warmAuthRejections {
+    static NSMutableDictionary<NSString *, NSString *> *store = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        store = [NSMutableDictionary dictionary];
+    });
+    return store;
+}
+
++ (NSString *)normalizedHostKey:(NSString *)hostID {
+    return hostID.length ? [hostID.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+}
+
++ (BOOL)isReauthRequiredStatus:(NSString *)status {
+    if (!status.length) return NO;
+    static NSSet<NSString *> *statuses = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        statuses = [NSSet setWithArray:@[
+            @"PasswordRequired",
+            @"PasswordRejected",
+            @"ApprovalRequired",
+            @"ApprovalTimedOut",
+            @"ApprovalInterrupted",
+            @"Declined",
+            @"ApprovalDenied",
+            @"InviteRequired",
+            @"Revoked",
+            @"Unauthorized",
+            @"ProofRejected",
+        ]];
+    });
+    return [statuses containsObject:status];
+}
+
++ (void)clearPermitForHostID:(NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length) return;
+    @synchronized (PLDeviceAccess.class) {
+        [[self warmedPermits] removeObjectForKey:key];
+    }
+}
+
++ (NSString *)clearWarmAuthRejectionForHostID:(NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length) return nil;
+    @synchronized (PLDeviceAccess.class) {
+        NSMutableDictionary<NSString *, NSString *> *rejections = [self warmAuthRejections];
+        NSString *existing = rejections[key];
+        [rejections removeObjectForKey:key];
+        return existing;
+    }
+}
+
++ (void)recordWarmAuthRejection:(NSString *)status forHostID:(NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length || !status.length) return;
+    @synchronized (PLDeviceAccess.class) {
+        [[self warmedPermits] removeObjectForKey:key];
+        [self warmAuthRejections][key] = [status copy];
+    }
+}
+
++ (void)cacheWarmedPermit:(MobileAccessGrant *)grant forHostID:(NSString *)hostID address:(NSString *)address {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length || !address.length || !grant.permit.length) return;
+    NSTimeInterval expires = NSProcessInfo.processInfo.systemUptime + kPLDeviceAccessPermitTTLSeconds;
+    @synchronized (PLDeviceAccess.class) {
+        [[self warmAuthRejections] removeObjectForKey:key];
+        [self warmedPermits][key] = @{
+            @"address": address,
+            @"grant": grant,
+            @"expires": @(expires),
+        };
+    }
+}
+
++ (void)warmPermitForHost:(TemporaryHost *)host {
+    if (!host || !host.uuid.length || !host.activeAddress.length || !host.serverCert.length) return;
+    NSString *key = [self normalizedHostKey:host.uuid];
+    NSString *route = [host.activeAddress copy];
+    NSString *address = [Utils addressPortStringToAddress:route];
+    if (!key.length || !address.length) return;
+
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    dispatch_group_t group = nil;
+    @synchronized (PLDeviceAccess.class) {
+        NSDictionary *existing = [self warmedPermits][key];
+        if (existing && [existing[@"address"] caseInsensitiveCompare:address] == NSOrderedSame &&
+            now + 5.0 < [existing[@"expires"] doubleValue]) {
+            return;
+        }
+        NSDictionary *pending = [self pendingWarmups][key];
+        if (pending && [pending[@"address"] caseInsensitiveCompare:address] == NSOrderedSame) {
+            return;
+        }
+        [[self warmAuthRejections] removeObjectForKey:key];
+        group = dispatch_group_create();
+        dispatch_group_enter(group);
+        [self pendingWarmups][key] = @{
+            @"address": address,
+            @"group": group,
+        };
+    }
+
+    NSString *hostID = [host.uuid copy];
+    NSData *serverCert = [host.serverCert copy];
+    uint16_t httpsPort = host.httpsPort;
+    NSString *deviceName = UIDevice.currentDevice.name.length ? UIDevice.currentDevice.name : @"iOS";
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            NSError *error = nil;
+            NSString *pin = MobileCertificatePin(serverCert, &error);
+            if (error || !pin.length) return;
+            NSData *certificate = [CryptoManager readCertFromFile];
+            NSData *privateKey = [CryptoManager readKeyFromFile];
+            uint16_t companionPort = PLResolveEnrollmentCompanionPort(address, httpsPort, hostID, pin,
+                certificate, privateKey, 0, &error);
+            if (!companionPort) return;
+            MobileAccessGrant *grant = MobileAuthorizeDevice(address, companionPort, pin,
+                certificate, privateKey, [PLDeviceSigner new], deviceName, nil, nil, NO, &error);
+            if (error || !grant) return;
+            if ([grant.status isEqualToString:@"Authorized"] && grant.certificate.length && grant.permit.length) {
+                grant.gameStreamRoute = route;
+                grant.companionPort = companionPort;
+                grant.gameStreamHTTPSPort = httpsPort;
+                [self cacheWarmedPermit:grant forHostID:hostID address:address];
+            } else if ([self isReauthRequiredStatus:grant.status]) {
+                [self recordWarmAuthRejection:grant.status forHostID:hostID];
+                Log(LOG_W, @"DeviceAccess warmup requires reauth (%@) for host %@", grant.status, hostID);
+            }
+        } @finally {
+            @synchronized (PLDeviceAccess.class) {
+                NSDictionary *current = [self pendingWarmups][key];
+                if (current && current[@"group"] == group) {
+                    [[self pendingWarmups] removeObjectForKey:key];
+                }
+            }
+            dispatch_group_leave(group);
+        }
+    });
+}
+
++ (MobileAccessGrant *)takeWarmedPermitForHostID:(NSString *)hostID address:(NSString *)address timeoutMs:(int64_t)timeoutMs {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length || !address.length) return nil;
+    int64_t boundedMs = timeoutMs > 0 ? MIN(timeoutMs, kPLDeviceAccessWarmupTimeoutMs) : kPLDeviceAccessWarmupTimeoutMs;
+
+    dispatch_group_t pendingGroup = nil;
+    @synchronized (PLDeviceAccess.class) {
+        NSDictionary *cached = [self warmedPermits][key];
+        if (cached) {
+            NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+            if ([cached[@"address"] caseInsensitiveCompare:address] == NSOrderedSame &&
+                now < [cached[@"expires"] doubleValue]) {
+                [[self warmedPermits] removeObjectForKey:key];
+                return cached[@"grant"];
+            }
+            [[self warmedPermits] removeObjectForKey:key];
+        }
+        NSDictionary *pending = [self pendingWarmups][key];
+        if (pending && [pending[@"address"] caseInsensitiveCompare:address] == NSOrderedSame) {
+            pendingGroup = pending[@"group"];
+        }
+    }
+
+    if (pendingGroup) {
+        long waited = dispatch_group_wait(pendingGroup, dispatch_time(DISPATCH_TIME_NOW, boundedMs * NSEC_PER_MSEC));
+        if (waited != 0) {
+            Log(LOG_W, @"DeviceAccess warmup timed out after %lld ms for host %@ (%@); falling back cleanly",
+                boundedMs, hostID, address);
+            return nil;
+        }
+        @synchronized (PLDeviceAccess.class) {
+            NSDictionary *cached = [self warmedPermits][key];
+            if (cached && [cached[@"address"] caseInsensitiveCompare:address] == NSOrderedSame &&
+                NSProcessInfo.processInfo.systemUptime < [cached[@"expires"] doubleValue]) {
+                [[self warmedPermits] removeObjectForKey:key];
+                return cached[@"grant"];
+            }
+        }
+    }
+    return nil;
+}
+
++ (NSString *)awaitWarmAuthRejectionForHostID:(NSString *)hostID address:(NSString *)address timeoutMs:(int64_t)timeoutMs {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length || !address.length) return nil;
+    int64_t boundedMs = MAX((int64_t)100, timeoutMs > 0 ? MIN(timeoutMs, kPLDeviceAccessWarmupTimeoutMs) : kPLDeviceAccessWarmupTimeoutMs);
+
+    dispatch_group_t pendingGroup = nil;
+    @synchronized (PLDeviceAccess.class) {
+        NSString *already = [self warmAuthRejections][key];
+        if (already.length) return already;
+        NSDictionary *pending = [self pendingWarmups][key];
+        if (pending && [pending[@"address"] caseInsensitiveCompare:address] == NSOrderedSame) {
+            pendingGroup = pending[@"group"];
+        }
+    }
+    if (pendingGroup) {
+        dispatch_group_wait(pendingGroup, dispatch_time(DISPATCH_TIME_NOW, boundedMs * NSEC_PER_MSEC));
+    }
+    @synchronized (PLDeviceAccess.class) {
+        return [self warmAuthRejections][key];
+    }
+}
+
 + (BOOL)isPresentationLink:(NSString *)text {
     if (!text.length || text.length > 2048) return NO;
     NSURLComponents *url = [NSURLComponents componentsWithString:text];
@@ -348,6 +596,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     grant.gameStreamRoute = self.gameStreamRoute;
     grant.companionPort = self.companionPort;
     grant.gameStreamHTTPSPort = self.httpsPort;
+    [PLDeviceAccess clearWarmAuthRejectionForHostID:self.hostID];
     Log(LOG_I, @"Protected device authorization accepted on companion port %u", (unsigned)self.companionPort);
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
     [self finishWithGrant:grant];
@@ -393,15 +642,29 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                     [self fail:[NSString stringWithFormat:@"无法连接主机的设备授权服务（TCP %u）。请检查电脑上的 PiuLink 主机是否正在运行。",
                         (unsigned)self.companionPort]];
                 } else {
-                    PLConnectionFailureDetail(@"auth", @"tls", @"AuthorizeExchangeFailed", self.companionPort, elapsedMs, (int)error.code);
+                    PLConnectionFailureDetail(@"auth", @"tls", PLAuthorizeExchangeSymbol(error), self.companionPort, elapsedMs, (int)error.code);
                     [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
                 }
                 return;
             }
             if ([self completeAuthorizedGrant:grant elapsedMs:elapsedMs]) return;
-            if ([grant.status isEqualToString:@"Declined"] || [grant.status isEqualToString:@"ApprovalDenied"]) {
+            if ([PLDeviceAccess isReauthRequiredStatus:grant.status]) {
+                [PLDeviceAccess recordWarmAuthRejection:grant.status forHostID:self.hostID];
+            }
+            if ([grant.status isEqualToString:@"ApprovalDenied"]) {
                 PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
                 [self fail:@"主机已拒绝本次连接"];
+                return;
+            }
+            if ([grant.status isEqualToString:@"Declined"]) {
+                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                if (self.challenge) {
+                    [self showChallengeWithError:@"主机已拒绝本次授权请求，请输入连接密码或重试。"
+                                     waitingHost:NO
+                                   clearPassword:NO];
+                } else {
+                    [self fail:@"主机已拒绝本次连接"];
+                }
                 return;
             }
             if ([grant.status isEqualToString:@"ApprovalTimedOut"] || [grant.status isEqualToString:@"ApprovalInterrupted"]) {
@@ -419,7 +682,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
                 grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
             NSString *failureMessage = [grant.status isEqualToString:@"InviteRequired"]
-                ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                ? PLInviteRequiredMessage(self.host)
                 : @"主机未授权此设备。";
             [self fail:failureMessage];
         });
@@ -470,6 +733,9 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 return;
             }
             if ([self completeAuthorizedGrant:grant elapsedMs:elapsedMs]) return;
+            if ([PLDeviceAccess isReauthRequiredStatus:grant.status]) {
+                [PLDeviceAccess recordWarmAuthRejection:grant.status forHostID:self.hostID];
+            }
             if ([grant.status isEqualToString:@"PasswordRejected"]) {
                 PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
                 self.wrongPasswordAttempts += 1;
@@ -486,16 +752,27 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 }
                 return;
             }
-            if ([grant.status isEqualToString:@"Declined"] || [grant.status isEqualToString:@"ApprovalDenied"]) {
+            if ([grant.status isEqualToString:@"ApprovalDenied"]) {
                 PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
                 [self fail:@"主机已拒绝本次连接"];
+                return;
+            }
+            if ([grant.status isEqualToString:@"Declined"]) {
+                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                if (self.challenge) {
+                    [self showChallengeWithError:@"主机已拒绝本次授权请求，请输入连接密码或重试。"
+                                     waitingHost:self.approvalInFlight
+                                   clearPassword:NO];
+                } else {
+                    [self fail:@"主机已拒绝本次连接"];
+                }
                 return;
             }
             PLConnectionFailureDetail(@"auth",
                 [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
                 grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
             NSString *failureMessage = [grant.status isEqualToString:@"InviteRequired"]
-                ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                ? PLInviteRequiredMessage(self.host)
                 : @"主机未授权此设备。";
             [self fail:failureMessage];
         });
@@ -506,6 +783,19 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     NSString *deviceName = self.deviceName.length ? self.deviceName : @"iOS";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
+        if (!password.length && !once) {
+            MobileAccessGrant *warmed = [PLDeviceAccess takeWarmedPermitForHostID:self.hostID
+                                                                          address:self.address
+                                                                        timeoutMs:kPLDeviceAccessWarmupTimeoutMs];
+            if (warmed && [warmed.status isEqualToString:@"Authorized"] && warmed.permit.length) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self.completed || self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
+                    if (warmed.companionPort) self.companionPort = warmed.companionPort;
+                    [self completeAuthorizedGrant:warmed elapsedMs:0];
+                });
+                return;
+            }
+        }
         NSError *error = nil;
         NSData *certificate = [CryptoManager readCertFromFile];
         NSData *key = [CryptoManager readKeyFromFile];
@@ -538,13 +828,17 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                         (unsigned)self.companionPort]];
                     Log(LOG_W, @"Protected device access service not reachable on TCP %u", (unsigned)self.companionPort);
                 } else {
-                    PLConnectionFailureDetail(@"auth", @"tls", @"AuthorizeExchangeFailed", self.companionPort, elapsedMs, (int)error.code);
+                    PLConnectionFailureDetail(@"auth", @"tls", PLAuthorizeExchangeSymbol(error), self.companionPort, elapsedMs, (int)error.code);
                     [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
-                    Log(LOG_W, @"Protected device authorization exchange failed on TCP %u", (unsigned)self.companionPort);
+                    Log(LOG_W, @"Protected device authorization exchange failed on TCP %u (domain=%@, code=%ld)",
+                        (unsigned)self.companionPort, error.domain ?: @"unknown", (long)error.code);
                 }
                 return;
             }
             if ([self completeAuthorizedGrant:grant elapsedMs:elapsedMs]) return;
+            if ([PLDeviceAccess isReauthRequiredStatus:grant.status]) {
+                [PLDeviceAccess recordWarmAuthRejection:grant.status forHostID:self.hostID];
+            }
             if ([grant.status isEqualToString:@"InviteRequired"] && self.host.serverCert.length &&
                 self.secret.length && !self.retriedWithoutSecret) {
                 // Retry once without a stale saved invitation secret so paired devices can use password or owner approval.
@@ -555,10 +849,17 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             }
             BOOL initialProofRecovery = !password.length && !once && [grant.status isEqualToString:@"ProofRejected"];
             BOOL unanswered = [grant.status isEqualToString:@"ApprovalTimedOut"] || [grant.status isEqualToString:@"ApprovalInterrupted"];
+            BOOL declinedSoft = [grant.status isEqualToString:@"Declined"] && self.challenge != nil;
             if (unanswered) {
                 PLConnectionFailureDetail(@"auth",
                     [grant.status isEqualToString:@"ApprovalTimedOut"] ? @"timeout" : @"protocol",
                     grant.status, self.companionPort, elapsedMs, 0);
+            } else if (declinedSoft) {
+                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                [self showChallengeWithError:@"主机已拒绝本次授权请求，请输入连接密码或重试。"
+                                 waitingHost:NO
+                               clearPassword:NO];
+                return;
             } else if ([grant.status isEqualToString:@"PasswordRejected"]) {
                 PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
                 self.wrongPasswordAttempts += 1;
@@ -573,7 +874,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 NSString *failureMessage = ([grant.status isEqualToString:@"Declined"] || [grant.status isEqualToString:@"ApprovalDenied"])
                     ? @"主机已拒绝本次连接"
                     : [grant.status isEqualToString:@"InviteRequired"]
-                        ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                        ? PLInviteRequiredMessage(self.host)
                         : @"主机未授权此设备。";
                 [self fail:failureMessage]; return;
             }

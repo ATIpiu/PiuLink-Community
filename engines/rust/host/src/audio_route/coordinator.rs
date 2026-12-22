@@ -43,7 +43,17 @@ impl<T> Default for SharedRoute<T> {
 }
 
 impl<T> SharedRoute<T> {
+    #[cfg(test)]
     fn acquire(&self, key: RouteKey, create: impl FnOnce() -> Result<T>) -> Result<()> {
+        self.acquire_with(key, create, |_| ())
+    }
+
+    fn acquire_with<R>(
+        &self,
+        key: RouteKey,
+        create: impl FnOnce() -> Result<T>,
+        inspect: impl FnOnce(&T) -> R,
+    ) -> Result<R> {
         let mut active = self.active.lock().unwrap();
         if let Some(current) = active.as_mut() {
             ensure!(
@@ -54,14 +64,16 @@ impl<T> SharedRoute<T> {
                 .users
                 .checked_add(1)
                 .context("audio route user count exhausted")?;
-            return Ok(());
+            return Ok(inspect(&current.lease));
         }
+        let lease = create()?;
+        let observed = inspect(&lease);
         *active = Some(ActiveRoute {
             key,
             users: 1,
-            lease: create()?,
+            lease,
         });
-        Ok(())
+        Ok(observed)
     }
 
     fn release(&self, key: &RouteKey) {
@@ -140,10 +152,16 @@ impl Route {
             channels,
         };
         let ownership = self.ownership.clone();
-        ownership
-            .state
-            .acquire(key.clone(), || display_context::com(|| self.acquire_output(channels)))?;
-        Ok(AudioRouteLease { ownership, key, format_revision: 0 })
+        let format_revision = ownership.state.acquire_with(
+            key.clone(),
+            || display_context::com(|| self.acquire_output(channels)),
+            |lease| lease.format_revision,
+        )?;
+        Ok(AudioRouteLease {
+            ownership,
+            key,
+            format_revision,
+        })
     }
 
     fn acquire_output(&self, channels: u8) -> Result<OutputLease> {
@@ -294,6 +312,23 @@ mod ownership_tests {
         let key = RouteKey::from(TestKey(2));
         let result = state.acquire(key, || anyhow::bail!("simulated output switch failure"));
         assert!(result.is_err());
+        assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn acquire_with_observes_initial_and_shared_format_revision() {
+        let state = SharedRoute::<u64>::default();
+        let key = RouteKey::from(TestKey(2));
+        let initial = state
+            .acquire_with(key.clone(), || Ok(3), |rev| *rev)
+            .unwrap();
+        assert_eq!(initial, 3);
+        let shared = state
+            .acquire_with(key.clone(), || panic!("must reuse active lease"), |rev| *rev)
+            .unwrap();
+        assert_eq!(shared, 3);
+        state.release(&key);
+        state.release(&key);
         assert!(state.active.lock().unwrap().is_none());
     }
 }

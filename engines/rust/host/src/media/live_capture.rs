@@ -146,7 +146,7 @@ impl LiveCapture {
                 && width % 2 == 0
                 && (240..=8192).contains(&height)
                 && height % 2 == 0
-                && (fps == 0 || (15..=240).contains(&fps)),
+                && (fps == 0 || (15..=480).contains(&fps)),
             "invalid encoder dimensions or frame rate"
         );
         let _change = self.lock_change(Duration::from_secs(4))?;
@@ -183,7 +183,7 @@ impl LiveCapture {
                     && height % 2 == 0),
             "invalid encoder dimensions"
         );
-        ensure!(fps == 0 || (15..=240).contains(&fps), "invalid encoder frame rate");
+        ensure!(fps == 0 || (15..=480).contains(&fps), "invalid encoder frame rate");
         let was_held = self.clear_topology_hold();
         let _change = self.lock_change(Duration::from_secs(4))?;
         let mut opened = self.current_within(Duration::from_secs(3))?;
@@ -255,12 +255,15 @@ impl LiveCapture {
             Err(err) => err,
         };
         if secure_desktop {
+            const MAX_SECURE_DESKTOP_RETRIES: u32 = 8;
             let fallback = Opened {
                 output: None,
                 ..opened.clone()
             };
-            let retry_interval = Duration::from_millis(250);
-            while Instant::now() < deadline {
+            let mut retry_interval = Duration::from_millis(250);
+            let mut retries = 0u32;
+            while Instant::now() < deadline && retries < MAX_SECURE_DESKTOP_RETRIES {
+                retries += 1;
                 if opened.output.is_some() {
                     match self.replace_before_as(fallback.clone(), opened.clone(), deadline) {
                         Ok(()) => return Ok(()),
@@ -272,6 +275,7 @@ impl LiveCapture {
                     break;
                 }
                 std::thread::sleep(remaining.min(retry_interval));
+                retry_interval = (retry_interval * 2).min(Duration::from_secs(2));
                 if Instant::now() >= deadline {
                     break;
                 }

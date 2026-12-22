@@ -414,9 +414,28 @@ mod recovery_tests {
         };
         assert!(!pending.remember_external_roles(&["virtual"; 3].map(str::to_owned)));
         assert!(pending.remember_external_roles(&["virtual", "virtual", "monitor"].map(str::to_owned)));
+        // Repeating the same external role must not report a state change (avoids redundant disk fsyncs).
+        assert!(!pending.remember_external_roles(&["virtual", "virtual", "monitor"].map(str::to_owned)));
         assert!(pending.remember_external_roles(&["headphones", "headphones", "virtual"].map(str::to_owned)));
+        assert!(!pending.remember_external_roles(&["headphones", "headphones", "virtual"].map(str::to_owned)));
         assert!(!pending.remember_external_roles(&["virtual"; 3].map(str::to_owned)));
         assert_eq!(pending.previous, ["headphones", "headphones", "monitor"]);
+    }
+
+    #[test]
+    fn all_roles_match_fast_path_requires_non_empty_target_and_all_three_roles() {
+        assert!(lease::all_roles_match(
+            &["virtual", "virtual", "virtual"].map(str::to_owned),
+            "virtual"
+        ));
+        assert!(!lease::all_roles_match(
+            &["virtual", "speakers", "virtual"].map(str::to_owned),
+            "virtual"
+        ));
+        assert!(!lease::all_roles_match(
+            &["", "", ""].map(str::to_owned),
+            ""
+        ));
     }
 
     #[test]

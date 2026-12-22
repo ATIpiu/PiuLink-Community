@@ -1,12 +1,8 @@
 # Installer and update safety gate
 
-## Bundled Sunshine policy
+## Streaming engine policy
 
-The Windows release may convey the pinned Sunshine MSI as a separate GPLv3 component. Run `Acquire-Sunshine.ps1` to acquire the reviewed artifact into the ignored `cache` directory. The script rejects a changed hash, invalid Authenticode signature, signer-subject change or signer-certificate change.
-
-The PiuLink UI must obtain explicit consent before elevation. It may execute only the exact staged MSI through `msiexec`; it must not accept a URL, arbitrary path or shell command from the UI. PiuLink and Sunshine remain separate executables and communicate through the loopback REST API.
-
-Before any public installer ships, run `Export-Sunshine-Source.ps1` and host its complete corresponding-source archive alongside the binary release. The script locks the exact commit, initializes required submodules and reports the archive SHA-256. Shipping only an upstream link is not the final compliance state.
+PiuLink Host now ships its own Rust streaming engine (`piulink-stream-host.exe`) instead of bundling an external Sunshine MSI.
 
 ## Safety requirements
 
@@ -22,7 +18,7 @@ The Host must download to a private temporary directory, verify hash and Authent
 
 ## Build the internal PiuLink MSI
 
-`PiuLink.Host.Setup` uses WiX Toolset 6 to publish a self-contained Windows x64 Host and package it per-machine. The MSI includes the locally acquired, verified Sunshine payload for the in-app consent flow.
+`PiuLink.Host.Setup` uses WiX Toolset 6 to publish a self-contained Windows x64 Host and package it per-machine.
 
 ```powershell
 dotnet build .\installers\PiuLink.Host.Setup\PiuLink.Host.Setup.wixproj -c Release

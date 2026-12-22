@@ -17,6 +17,19 @@ use std::{
 type Ports = Mutex<HashMap<SocketAddr, Weak<Port>>>;
 type Reply = Sender<io::Result<()>>;
 const MANAGE_INTERVAL: Duration = Duration::from_millis(100);
+const IDLE_POLL_FAST: Duration = Duration::from_micros(250);
+const IDLE_POLL_MID: Duration = Duration::from_millis(1);
+const IDLE_POLL_MAX: Duration = Duration::from_millis(2);
+
+fn adaptive_idle_poll(idle_streak: u32) -> Duration {
+    if idle_streak < 8 {
+        IDLE_POLL_FAST
+    } else if idle_streak < 24 {
+        IDLE_POLL_MID
+    } else {
+        IDLE_POLL_MAX
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct ControlHost(Arc<Ports>);
@@ -176,10 +189,26 @@ impl ControlHost {
         token: u32,
         stop: Weak<SessionStop>,
     ) -> io::Result<Endpoint> {
-        let mut ports = self.0.lock().unwrap();
-        let port = match ports.get(&address).and_then(Weak::upgrade) {
+        let port = match {
+            let ports = self.0.lock().unwrap();
+            ports.get(&address).and_then(Weak::upgrade)
+        } {
             Some(port) => port,
-            None => Arc::new(Port::bind(address)?),
+            None => {
+                let bound = Arc::new(Port::bind(address)?);
+                let chosen = {
+                    let mut ports = self.0.lock().unwrap();
+                    if let Some(existing) = ports.get(&bound.address).and_then(Weak::upgrade) {
+                        existing
+                    } else {
+                        ports.insert(bound.address, Arc::downgrade(&bound));
+                        bound.clone()
+                    }
+                };
+                // Drop `bound` after releasing the mutex if another thread won the race.
+                drop(bound);
+                chosen
+            }
         };
         let (notify, events) = incoming_queue(1024);
         let route = Route {
@@ -190,7 +219,6 @@ impl ControlHost {
             stop,
         };
         port.request(|reply| Command::Register(token, route, reply))?;
-        ports.insert(port.address, Arc::downgrade(&port));
         Ok(Endpoint {
             port: Some(port),
             ports: self.0.clone(),
@@ -241,12 +269,18 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        let mut ports = self.ports.lock().unwrap();
-        if let Some(port) = self.port.take() {
-            let _ = port.request(|reply| Command::Release(self.token, reply));
-            if Arc::strong_count(&port) == 1 {
-                ports.remove(&port.address);
+        let port = {
+            let mut ports = self.ports.lock().unwrap();
+            let port = self.port.take();
+            if let Some(port) = port.as_ref() {
+                if Arc::strong_count(port) == 1 {
+                    ports.remove(&port.address);
+                }
             }
+            port
+        };
+        if let Some(port) = port {
+            let _ = port.request(|reply| Command::Release(self.token, reply));
             drop(port);
         }
     }
@@ -430,9 +464,12 @@ fn dispatch(host: &mut Host<ControlSocket<'_>>, work: Receiver<Command>) {
     let mut routes = Routes::default();
     let mut next_manage = Instant::now() + MANAGE_INTERVAL;
     let mut live_peers = HashSet::new();
+    let mut idle_streak: u32 = 0;
     loop {
+        let mut command_busy = false;
         for _ in 0..64 {
             let Ok(command) = work.try_recv() else { break };
+            command_busy = true;
             if !routes.command(host, command) {
                 return;
             }
@@ -464,9 +501,17 @@ fn dispatch(host: &mut Host<ControlSocket<'_>>, work: Receiver<Command>) {
             host.socket_mut().retain_peers(&live_peers);
             next_manage = Instant::now() + MANAGE_INTERVAL;
         }
-        if !busy {
-            match work.recv_timeout(Duration::from_micros(250)) {
+        if busy {
+            idle_streak = 0;
+        } else {
+            if command_busy {
+                idle_streak = 0;
+            } else {
+                idle_streak = idle_streak.saturating_add(1);
+            }
+            match work.recv_timeout(adaptive_idle_poll(idle_streak)) {
                 Ok(command) => {
+                    idle_streak = 0;
                     if !routes.command(host, command) {
                         return;
                     }

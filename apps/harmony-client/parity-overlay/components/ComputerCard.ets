@@ -8,6 +8,7 @@
  * (at your option) any later version.
  */
 
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { ObservableComputer } from '../viewmodel/ComputerViewModel';
 import { formatDisplayAddress } from '../model/ComputerInfo';
 import { AppColors, AppSizes, AppSpacing, AppAnimation, AppShadows, StatusColors } from '../common/Theme';
@@ -39,6 +40,7 @@ export struct ComputerCard {
   onQuickStream: () => void = () => {};  // 快速串流回调
 
   // ========== 私有状态 ==========
+  @State private isDarkMode: boolean = false;
   @State private isPressed: boolean = false;
   @State private cardScale: number = 1;
   @State private boxArtLoadFailed: boolean = false;
@@ -61,10 +63,29 @@ export struct ComputerCard {
 
   // ========== 生命周期 ==========
   aboutToAppear() {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch (_e) {
+      this.isDarkMode = false;
+    }
     // 组件初始化时重置加载状态
     this.boxArtLoadFailed = false;
     this.consumePendingOnlineHint();
   }
+
+  private cPaper(): string { return this.isDarkMode ? '#181F2E' : '#FFFFFF'; }
+  private cSoft(): string { return this.isDarkMode ? '#222C3E' : '#F1F4F9'; }
+  private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
+  private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
+  private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
+  private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
+  private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
+  private cMint(): string { return this.isDarkMode ? '#13392F' : '#E2F6ED'; }
+  private cWarn(): string { return this.isDarkMode ? '#FFC97E' : '#AB600C'; }
+  private cSand(): string { return this.isDarkMode ? '#46331F' : '#FFF3DF'; }
 
   aboutToDisappear(): void {
     this.clearOnlineHintTimer();
@@ -93,10 +114,10 @@ export struct ComputerCard {
    * 获取状态指示点颜色
    */
   private getStatusDotColor(): string {
-    if (!this.computer.isOnline) return StatusColors.OfflineDark;
-    if (!this.computer.isPaired) return StatusColors.UnpairedDark;
-    if (this.computer.isGaming) return StatusColors.GamingDark;
-    return StatusColors.OnlineDark;
+    if (!this.computer.isOnline) return '#A2AEBE';
+    if (!this.computer.isPaired) return '#EBA440';
+    if (this.computer.isGaming) return this.cBlue();
+    return '#16BB87';
   }
 
   /**
@@ -196,27 +217,40 @@ export struct ComputerCard {
 
   private getCardBorderColor(): ResourceColor {
     if (this.isPressed) {
-      return AppColors.Primary;
+      return this.cBlue();
     }
     if (this.onlineHintActive) {
       return this.getStatusDotColor();
     }
-    return AppColors.CardBorder;
+    return this.cLine();
   }
 
   private getCardShadow(): ShadowOptions {
     if (this.isPressed) {
-      return AppShadows.GlowGreen;
+      return {
+        radius: 12,
+        color: this.isDarkMode ? '#30315FDF' : '#1F315FDF',
+        offsetX: 0,
+        offsetY: 2
+      };
     }
     if (this.onlineHintActive) {
       return {
-        radius: 24,
+        radius: 20,
         color: this.getOnlineHintShadowColor(),
         offsetX: 0,
         offsetY: 0
       };
     }
-    return AppShadows.Medium;
+    if (this.isDarkMode) {
+      return { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 };
+    }
+    return {
+      radius: 9,
+      color: '#0A162C53',
+      offsetX: 0,
+      offsetY: 3
+    };
   }
 
   // ========== UI 构建器 ==========
@@ -235,8 +269,8 @@ export struct ComputerCard {
     }
     .width(this.AVATAR_SIZE)
     .height(this.AVATAR_SIZE)
-    .borderRadius(AppSizes.RadiusLarge)
-    .backgroundColor(AppColors.Surface)
+    .borderRadius(12)
+    .backgroundColor(this.cSoft())
     .justifyContent(FlexAlign.Center)
   }
 
@@ -255,9 +289,9 @@ export struct ComputerCard {
     }
     .width(this.AVATAR_SIZE)
     .height(this.AVATAR_SIZE)
-    .borderRadius(AppSizes.RadiusLarge)
+    .borderRadius(12)
     .clip(true)
-    .margin({ right: AppSpacing.Large })
+    .margin({ right: 14 })
   }
 
   /**
@@ -273,7 +307,7 @@ export struct ComputerCard {
       Image(this.getBoxArtSource())
         .width(this.AVATAR_SIZE)
         .height(this.AVATAR_SIZE)
-        .borderRadius(AppSizes.RadiusLarge)
+        .borderRadius(12)
         .objectFit(ImageFit.Cover)
         .opacity(this.getImageOpacity())
         .onError(() => {
@@ -284,9 +318,12 @@ export struct ComputerCard {
     .height(this.AVATAR_SIZE)
   }
 
-  /** 状态文本颜色复用状态指示点颜色 */
+  /** 状态文本颜色 */
   private getStatusTextColor(): string {
-    return this.getStatusDotColor();
+    if (!this.computer.isOnline) return this.cMute();
+    if (!this.computer.isPaired) return this.cWarn();
+    if (this.computer.isGaming) return this.cBlue();
+    return this.cLive();
   }
 
   /** 获取展示名称：优先自定义备注，否则回退主机名 */
@@ -303,12 +340,12 @@ export struct ComputerCard {
     return '在线';
   }
 
-  /** 获取状态徽章背景色 */
+  /** 获取状态徽章背景色 (V6.6 Mint / Sand / Tint / Soft) */
   private getStatusBadgeBg(): string {
-    if (!this.computer.isOnline) return '#1A786858';
-    if (!this.computer.isPaired) return '#24FFB74D';
-    if (this.computer.isGaming) return '#24FF7043';
-    return '#248BC34A';
+    if (!this.computer.isOnline) return this.cSoft();
+    if (!this.computer.isPaired) return this.cSand();
+    if (this.computer.isGaming) return this.cTint();
+    return this.cMint();
   }
 
   /**
@@ -320,21 +357,21 @@ export struct ComputerCard {
       // 第一行：自定义备注（或主机名）+ 超级屏标签
       Row({ space: 6 }) {
         Text(this.getDisplayName())
-          .fontSize(AppSizes.FontTitle)
+          .fontSize(15.5)
           .fontWeight(FontWeight.Bold)
-          .fontColor(this.computer.isOnline ? AppColors.TextPrimary : AppColors.TextSecondary)
+          .fontColor(this.computer.isOnline ? this.cText() : this.cSub())
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
 
         if (this.preferSuperScreen) {
           Text('超级屏')
-            .fontSize(10)
+            .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.Primary)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .borderRadius(6)
-            .backgroundColor(AppColors.PrimaryGlow)
+            .fontColor(this.cBlue())
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .borderRadius(7)
+            .backgroundColor(this.cTint())
             .flexShrink(0)
         }
       }
@@ -345,30 +382,30 @@ export struct ComputerCard {
       Text(this.displayRemark.trim().length > 0 && this.displayRemark.trim() !== this.computer.name
         ? `${this.computer.name} · ${formatDisplayAddress(this.computer)}`
         : formatDisplayAddress(this.computer))
-        .fontSize(AppSizes.FontBody)
-        .fontColor(AppColors.TextSecondary)
+        .fontSize(12.5)
+        .fontColor(this.cSub())
         .fontFamily('monospace')
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.MARQUEE })
-        .margin({ top: AppSpacing.XSmall })
+        .margin({ top: 4 })
 
       // 第三行：状态徽章（在线 / 离线 / 串流中 / 未配对）
       Row({ space: 6 }) {
-        Row({ space: 4 }) {
+        Row({ space: 5 }) {
           this.OnlineStatusDot()
           Text(this.getStatusBadgeText())
-            .fontSize(11)
+            .fontSize(11.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.getStatusTextColor())
             .opacity(this.onlineHintActive ? this.onlineTextOpacity : 1)
             .translate({ y: this.onlineHintActive ? this.onlineTextOffset : 0 })
         }
-        .padding({ left: 4, right: 8, top: 2, bottom: 2 })
-        .borderRadius(AppSizes.RadiusFull)
+        .padding({ left: 6, right: 9, top: 3, bottom: 3 })
+        .borderRadius(7)
         .backgroundColor(this.getStatusBadgeBg())
         .alignItems(VerticalAlign.Center)
       }
-      .margin({ top: AppSpacing.Small })
+      .margin({ top: 8 })
     }
     .alignItems(HorizontalAlign.Start)
     .layoutWeight(1)
@@ -379,21 +416,20 @@ export struct ComputerCard {
     Stack({ alignContent: Alignment.Center }) {
       if (this.onlineHintActive && this.computer.isOnline) {
         Ellipse()
-          .width(18)
-          .height(18)
+          .width(16)
+          .height(16)
           .fill(this.getOnlineHintPulseFill())
           .opacity(this.onlinePulseOpacity)
           .scale({ x: this.onlinePulseScale, y: this.onlinePulseScale })
       }
       Ellipse()
-        .width(8)
-        .height(8)
+        .width(7)
+        .height(7)
         .fill(this.getStatusDotColor())
         .scale({ x: this.onlineHintActive ? this.onlineDotScale : 1, y: this.onlineHintActive ? this.onlineDotScale : 1 })
     }
-    .width(24)
-    .height(24)
-    .margin({ right: 2 })
+    .width(14)
+    .height(14)
   }
 
   /**
@@ -403,19 +439,19 @@ export struct ComputerCard {
   private QuickStreamButton() {
     Column() {
       Image($r('app.media.ic_play'))
-        .width(20)
-        .height(20)
-        .fillColor(Color.White)
+        .width(18)
+        .height(18)
+        .fillColor('#FFFFFF')
     }
-    .width(44)
-    .height(44)
-    .borderRadius(22)
-    .backgroundColor(this.quickStreamPressed ? AppColors.PrimaryDark : AppColors.Primary)
+    .width(40)
+    .height(40)
+    .borderRadius(12)
+    .backgroundColor(this.quickStreamPressed ? '#244ECE' : '#3261E7')
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
-    .shadow({
-      radius: this.quickStreamPressed ? 4 : 8,
-      color: AppColors.GlowGreen,
+    .shadow(this.isDarkMode ? undefined : {
+      radius: this.quickStreamPressed ? 3 : 7,
+      color: '#261B45B5',
       offsetX: 0,
       offsetY: 2
     })
@@ -454,15 +490,15 @@ export struct ComputerCard {
           Image($r('app.media.ic_arrow_right'))
             .width(AppSizes.IconMedium)
             .height(AppSizes.IconMedium)
-            .fillColor(this.computer.isOnline ? AppColors.Primary : AppColors.TextTertiary)
+            .fillColor(this.computer.isOnline ? this.cBlue() : this.cMute())
         }
       }
       .width('100%')
-      .padding(AppSpacing.Large)
+      .padding(16)
     }
     .width('100%')
-    .backgroundColor(AppColors.CardBackground)
-    .borderRadius(AppSizes.RadiusLarge)
+    .backgroundColor(this.cPaper())
+    .borderRadius(16)
     .borderWidth(1)
     .borderColor(this.getCardBorderColor())
     .shadow(this.getCardShadow())

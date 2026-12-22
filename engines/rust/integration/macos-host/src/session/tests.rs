@@ -201,7 +201,7 @@ fn inactive_selected_display_rejects_launch_before_opening_session() {
         b"paired",
         local.into(),
         local.into(),
-        Query::new(),
+        Query::from([("mode".into(), "1920x1080x60".into())]),
         LaunchApplication::Open(Application::desktop()),
         None,
     );
@@ -687,12 +687,23 @@ fn validates_client_mode_and_session_length() {
     assert!(Mode::parse("64x64x1").is_ok());
     assert!(Mode::parse("3840x2160x120").is_ok());
     assert!(Mode::parse("3840x2160x240").is_ok());
+    assert!(Mode::parse("3840x2160x480").is_ok());
+    assert!(Mode::parse("7680x4320x60").is_ok());
+    assert_eq!(
+        Mode::parse("1281x721x60").unwrap(),
+        Mode {
+            width: 1280,
+            height: 720,
+            fps: 60
+        }
+    );
     assert!(Mode::parse("62x720x30").is_err());
     assert!(Mode::parse("1280x62x30").is_err());
-    assert!(Mode::parse("3840x2162x120").is_err());
-    assert!(Mode::parse("3840x2160x241").is_err());
-    assert!(Mode::parse("4096x720x60").is_err());
-    assert!(Mode::parse("1281x720x60").is_err());
+    assert!(Mode::parse("8194x2160x120").is_err());
+    assert!(Mode::parse("3840x8194x120").is_err());
+    let fps_err = Mode::parse("3840x2160x481").unwrap_err().to_string();
+    assert!(fps_err.contains("unsupported video mode"));
+    assert!(fps_err.contains("3840x2160@481fps"));
     assert!(Mode::parse("1280x720x60x1").is_err());
     let message = "PLAY rtsp://client/ RTSP/1.0\r\nCSeq: 7\r\nSession: Test\r\nContent-Length: 3\r\n\r\nSDP";
     let request = Request::parse(message, "Test").unwrap();

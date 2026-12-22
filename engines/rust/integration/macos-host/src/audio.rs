@@ -364,12 +364,31 @@ struct Capture {
     reader: Option<JoinHandle<()>>,
 }
 
+fn parse_audio_sink(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn configured_audio_sink() -> Option<String> {
+    parse_audio_sink(std::env::var("PIULINK_AUDIO_SINK").ok().as_deref())
+}
+
 impl Capture {
     fn start(helper: &Path, arguments: [&str; 2], bytes: usize, framed: bool) -> Result<Self> {
-        let mut child = Command::new(helper)
+        let mut command = Command::new(helper);
+        command
             .args(arguments)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::piped());
+        if let Some(sink) = configured_audio_sink() {
+            eprintln!("Stream audio capture using configured PIULINK_AUDIO_SINK={sink}");
+            command.env("PIULINK_AUDIO_SINK", sink);
+        }
+        let mut child = command
             .spawn()
             .context("launch system audio capture")?;
         let _stdin = child.stdin.take();
@@ -584,5 +603,18 @@ mod tests {
         assert_eq!(read_packet(&mut &b"\0\0\0\x02ab"[..], 2).unwrap(), b"ab");
         assert!(read_packet(&mut &b"\0\0\0\x03ab"[..], 2).is_err());
         assert!(read_packet(&mut &b"\0\0\0\x02a"[..], 2).is_err());
+    }
+
+    #[test]
+    fn parse_audio_sink_ignores_empty_and_default() {
+        assert_eq!(parse_audio_sink(None), None);
+        assert_eq!(parse_audio_sink(Some("")), None);
+        assert_eq!(parse_audio_sink(Some("   ")), None);
+        assert_eq!(parse_audio_sink(Some("default")), None);
+        assert_eq!(parse_audio_sink(Some("DEFAULT")), None);
+        assert_eq!(
+            parse_audio_sink(Some("  BlackHole 2ch  ")),
+            Some("BlackHole 2ch".to_owned())
+        );
     }
 }

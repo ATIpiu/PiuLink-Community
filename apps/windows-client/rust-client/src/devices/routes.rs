@@ -840,7 +840,7 @@ pub(super) fn merge_route(
         Destination::Invite { .. } => "邀请链接".to_owned(),
         Destination::Direct { address } => address.clone(),
     };
-    if let Some(existing) = history
+    let route_id = if let Some(existing) = history
         .routes
         .iter_mut()
         .find(|route| route.destination.same_route(&destination))
@@ -848,14 +848,21 @@ pub(super) fn merge_route(
         if let Destination::Invite { cached_address, .. } = &mut existing.destination {
             cached_address.clone_from(&address.to_owned());
         }
+        existing.id.clone()
     } else {
+        let id = Uuid::new_v4().to_string();
         history.routes.push(StoredRoute {
-            id: Uuid::new_v4().to_string(),
+            id: id.clone(),
             label,
             last_used: None,
             confirmed_used: None,
             destination,
         });
+        id
+    };
+    if link.is_some() {
+        history.active = route_id;
+        profile.select_route(address, link);
     }
     if history.expected_host().is_none() {
         history.host_id = Some(host_id.to_string());

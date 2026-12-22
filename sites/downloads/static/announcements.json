@@ -2,16 +2,16 @@
   "version": 1,
   "items": [
     {
-      "title": "PiuLink 公告上线",
-      "body": "版本更新和服务通知将发布在这里。",
+      "title": "PiuLink v0.7.1 已发布",
+      "body": "全 6 端同步升级至 0.7.1：Windows 升级事件驱动单时钟 WASAPI 音频采集，Android 优化自适应 AAudio 抖动缓冲与微重采样；修复 Windows 输入标签 Hook 崩溃、诊断页光标跳动与 STUN DNS 超时隔离；全平台统一串流面板与移动端 V2 抽屉。可前往官网或 GitHub Releases 下载更新。",
       "locales": {
         "en": {
-          "title": "PiuLink Announcements",
-          "body": "Release updates and service notices will appear here."
+          "title": "PiuLink v0.7.1 Released",
+          "body": "All 6 platforms are updated to 0.7.1: event-driven single-clock WASAPI audio capture on Windows, adaptive AAudio jitter buffer with micro-resampling on Android, fixes for Windows Input tab hook crash, diagnostics caret jump, and STUN DNS timeout isolation, plus unified stream HUD panels and redesigned mobile V2 drawer."
         },
         "zh-TW": {
-          "title": "PiuLink 公告上線",
-          "body": "版本更新與服務通知將發布於此。"
+          "title": "PiuLink v0.7.1 已發布",
+          "body": "全 6 端同步升級至 0.7.1：Windows 升級事件驅動單時鐘 WASAPI 音訊擷取，Android 最佳化自適應 AAudio 抖動緩衝與微重採樣；修復 Windows 輸入分頁 Hook 崩潰、診斷頁游標跳動與 STUN DNS 逾時隔離；全平台統一串流面板與行動端 V2 抽屜。可前往官網或 GitHub Releases 下載更新。"
         }
       }
     }

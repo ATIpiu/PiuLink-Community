@@ -162,8 +162,13 @@ public class ComputerDatabaseManager {
                         throw new IllegalStateException("Legacy host reader returned null for " + source.name());
                     }
                     for (ComputerDetails computer : computers) {
-                        if (computer == null || computer.uuid == null) continue;
-                        if (!store.hasComputer(computer.uuid) && !store.saveComputer(computer)) {
+                        if (computer == null) continue;
+                        String normalizedUuid = normalizeUuid(computer.uuid);
+                        if (normalizedUuid == null || normalizedUuid.isEmpty()) continue;
+                        if (computer.name == null) {
+                            computer.name = "";
+                        }
+                        if (!store.hasComputer(normalizedUuid) && !store.saveComputer(computer)) {
                             throw new SQLiteException("Could not import a saved host");
                         }
                     }
@@ -313,7 +318,14 @@ public class ComputerDatabaseManager {
         try (final Cursor c = computerDb.rawQuery("SELECT * FROM "+COMPUTER_TABLE_NAME, null)) {
             LinkedList<ComputerDetails> computerList = new LinkedList<>();
             while (c.moveToNext()) {
-                computerList.add(getComputerFromCursor(c));
+                try {
+                    computerList.add(getComputerFromCursor(c));
+                } catch (RuntimeException badRow) {
+                    // One unreadable row (e.g. truncated Addresses JSON) must not
+                    // block the whole list or the legacy migration chain.
+                    LimeLog.warning("Skipping unreadable computer row: " +
+                            badRow.getClass().getSimpleName());
+                }
             }
             return computerList;
         }
@@ -338,7 +350,13 @@ public class ComputerDatabaseManager {
                 return null;
             }
 
-            return getComputerFromCursor(c);
+            try {
+                return getComputerFromCursor(c);
+            } catch (RuntimeException badRow) {
+                LimeLog.warning("Skipping unreadable computer row in getComputerByName: " +
+                        badRow.getClass().getSimpleName());
+                return null;
+            }
         }
     }
 
@@ -358,7 +376,13 @@ public class ComputerDatabaseManager {
                 return null;
             }
 
-            return getComputerFromCursor(c);
+            try {
+                return getComputerFromCursor(c);
+            } catch (RuntimeException badRow) {
+                LimeLog.warning("Skipping unreadable computer row in getComputerByUUID: " +
+                        badRow.getClass().getSimpleName());
+                return null;
+            }
         }
     }
 

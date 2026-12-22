@@ -4,10 +4,11 @@ use crate::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     ffi::{c_char, c_void, CStr},
+    io,
     net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -25,9 +26,174 @@ use windows::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) fn clone_route(route: &crate::audio_route::Route) -> crate::audio_route::Route {
+    crate::audio_route::Route {
+        sinks: route.sinks.clone(),
+        local_playback: route.local_playback,
+        continuous: route.continuous,
+        ownership: route.ownership.clone(),
+    }
+}
+
+struct EndpointGuard {
+    endpoint: Option<crate::media_udp::Endpoint>,
+    slot: Arc<Mutex<Option<crate::media_udp::Endpoint>>>,
+}
+
+impl EndpointGuard {
+    fn new(
+        endpoint: crate::media_udp::Endpoint,
+        slot: Arc<Mutex<Option<crate::media_udp::Endpoint>>>,
+    ) -> Self {
+        Self {
+            endpoint: Some(endpoint),
+            slot,
+        }
+    }
+
+    fn as_ref(&self) -> &crate::media_udp::Endpoint {
+        self.endpoint
+            .as_ref()
+            .expect("endpoint present while worker is active")
+    }
+}
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.endpoint.take() {
+            if let Ok(mut guard) = self.slot.lock() {
+                *guard = Some(endpoint);
+            }
+        }
+    }
+}
+
 pub struct Worker {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<Result<()>>>,
+}
+
+pub struct RecoverableWorker {
+    inner: Worker,
+    endpoint_slot: Arc<Mutex<Option<crate::media_udp::Endpoint>>>,
+    learned_addr: Arc<Mutex<Option<SocketAddr>>>,
+    started_at: Instant,
+}
+
+impl RecoverableWorker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        endpoint: crate::media_udp::Endpoint,
+        key: &[u8; 16],
+        key_id: u32,
+        ms: u32,
+        bitrate: i32,
+        layout: AudioLayout,
+        route: crate::audio_route::Route,
+        qos: bool,
+        deadline: crate::session_timeout::Deadline,
+        known_addr: Option<SocketAddr>,
+    ) -> std::result::Result<Self, (crate::media_udp::Endpoint, anyhow::Error)> {
+        let secret = Zeroizing::new(*key);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let endpoint_slot = Arc::new(Mutex::new(None));
+        let learned_addr = Arc::new(Mutex::new(known_addr));
+        let worker_addr = learned_addr.clone();
+        let started_at = Instant::now();
+        let worker_guard = EndpointGuard::new(endpoint, endpoint_slot.clone());
+        let handle = thread::Builder::new().name("piulink-audio".into()).spawn(move || {
+            let guard = worker_guard;
+            let ep = guard.as_ref();
+            let addr = match known_addr {
+                Some(addr) => addr,
+                None => loop {
+                    if worker_stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let Some(timeout) = endpoint_poll_timeout(deadline, Instant::now()) else {
+                        bail!("audio endpoint timed out");
+                    };
+                    match ep.wait(timeout)? {
+                        Some(addr) => {
+                            ensure!(!deadline.expired(), "audio endpoint timed out");
+                            if let Ok(mut slot) = worker_addr.lock() {
+                                *slot = Some(addr);
+                            }
+                            break addr;
+                        }
+                        None => continue,
+                    }
+                },
+            };
+            let socket = ep.socket();
+            let _flow = crate::traffic_qos::Flow::enable(
+                socket,
+                addr,
+                crate::traffic_qos::Traffic::Audio,
+                qos,
+            );
+            transmit(
+                socket,
+                addr,
+                &secret,
+                key_id,
+                ms,
+                bitrate,
+                layout,
+                route,
+                &worker_stop,
+            )
+        });
+        match handle {
+            Ok(handle) => Ok(Self {
+                inner: Worker {
+                    stop,
+                    handle: Some(handle),
+                },
+                endpoint_slot,
+                learned_addr,
+                started_at,
+            }),
+            Err(error) => {
+                // `EndpointGuard` was constructed before `spawn`, so dropping the
+                // unstarted closure returns `endpoint` to `endpoint_slot`.
+                let ep = endpoint_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                match ep {
+                    Some(ep) => Err((ep, error.into())),
+                    None => unreachable!("EndpointGuard returns endpoint when spawn closure drops"),
+                }
+            }
+        }
+    }
+
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
+    pub fn check(&mut self) -> Result<()> {
+        self.inner.check()
+    }
+
+    /// Retrieves the worker's `Endpoint` and last learned client address after the worker
+    /// thread has finished (normal exit, error, or panic). Call after `check()` returns `Err`.
+    pub fn take_recovered(&mut self) -> (Option<crate::media_udp::Endpoint>, Option<SocketAddr>) {
+        if let Some(handle) = self.inner.handle.take() {
+            self.inner.stop.store(true, Ordering::Release);
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+        let endpoint = self
+            .endpoint_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let addr = self.learned_addr.lock().ok().and_then(|slot| *slot);
+        (endpoint, addr)
+    }
 }
 
 impl Worker {
@@ -115,11 +281,16 @@ pub(super) fn packet_duration_samples(ms: u32) -> Result<usize> {
 struct AudioPacer {
     next: Instant,
     period: Duration,
+    timer: Option<crate::windows_timer::Timer>,
 }
 
 impl AudioPacer {
     fn new(start: Instant, period: Duration) -> Self {
-        Self { next: start, period }
+        Self {
+            next: start,
+            period,
+            timer: crate::windows_timer::Timer::open().ok(),
+        }
     }
 
     fn delay(&self, now: Instant) -> Duration {
@@ -127,13 +298,23 @@ impl AudioPacer {
     }
 
     fn wait_until_due(&self, stop: &AtomicBool) -> bool {
+        const HIGH_RES_WINDOW: Duration = Duration::from_millis(20);
         while !stop.load(Ordering::Acquire) {
             let delay = self.delay(Instant::now());
             if delay.is_zero() {
                 return true;
             }
-            // Unparking cancels packet pacing without changing the normal deadline.
-            thread::park_timeout(delay);
+            if let Some(timer) = self.timer.as_ref() {
+                if delay > HIGH_RES_WINDOW {
+                    // Use park_timeout for the coarse part so Worker::drop unpark() wakes immediately.
+                    thread::park_timeout(delay - HIGH_RES_WINDOW);
+                } else if timer.wait_until(self.next).is_err() {
+                    thread::park_timeout(delay);
+                }
+            } else {
+                // Unparking cancels packet pacing without changing the normal deadline.
+                thread::park_timeout(delay);
+            }
         }
         false
     }
@@ -225,6 +406,92 @@ mod timeout_tests {
         let sent = completed.recv_timeout(Duration::from_secs(1)).unwrap();
         worker.join().unwrap();
         assert!(!sent);
+    }
+
+    #[test]
+    fn fec_shard_len_requires_four_matching_nonzero_shards() {
+        assert_eq!(fec_shard_len(&[160, 160, 160, 160]), Some(160));
+        assert_eq!(fec_shard_len(&[0, 0, 0, 0]), None);
+        assert_eq!(fec_shard_len(&[160, 160, 144, 160]), None);
+        assert_eq!(fec_shard_len(&[160, 0, 160, 160]), None);
+    }
+
+    #[test]
+    fn send_audio_udp_retries_interrupted_once_and_ignores_transient_errors() {
+        let mut attempts = 0usize;
+        send_audio_udp_with(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(64)
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+        ] {
+            send_audio_udp_with(|| Err(io::Error::from(kind))).unwrap();
+        }
+        for code in [10040, 10051, 10054, 10055, 10065] {
+            send_audio_udp_with(|| Err(io::Error::from_raw_os_error(code))).unwrap();
+        }
+
+        let fatal = send_audio_udp_with(|| Err(io::Error::from(io::ErrorKind::InvalidInput)))
+            .unwrap_err();
+        assert_eq!(fatal.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn endpoint_guard_returns_endpoint_on_error_and_panic_and_preserves_learned_addr() {
+        let network = crate::media_udp::MediaUdp::default();
+        let host: crate::listener::HostAddress = "127.0.0.1".parse().unwrap();
+        let ep = network
+            .subscribe(host.with_port(0), host, *b"audio-recover-01", true)
+            .unwrap();
+        let fixed = ep.socket().local_addr().unwrap();
+        let slot = Arc::new(Mutex::new(None));
+        let learned = Arc::new(Mutex::new(None));
+        let fake_client: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+
+        let worker_guard = EndpointGuard::new(ep, slot.clone());
+        let worker_learned = learned.clone();
+        let handle = thread::spawn(move || -> Result<()> {
+            let _guard = worker_guard;
+            *worker_learned.lock().unwrap() = Some(fake_client);
+            panic!("simulated audio worker panic");
+        });
+        let mut recoverable = RecoverableWorker {
+            inner: Worker {
+                stop: Arc::new(AtomicBool::new(false)),
+                handle: Some(handle),
+            },
+            endpoint_slot: slot,
+            learned_addr: learned,
+            started_at: Instant::now(),
+        };
+        while !recoverable.inner.handle.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        assert!(recoverable.check().is_err());
+        let (recovered_ep, recovered_addr) = recoverable.take_recovered();
+        let recovered_ep = recovered_ep.expect("endpoint must be returned after panic");
+        assert_eq!(recovered_ep.socket().local_addr().unwrap(), fixed);
+        assert_eq!(recovered_addr, Some(fake_client));
+
+        // While recovered endpoint is alive, duplicate cookie subscription is rejected.
+        assert!(network
+            .subscribe(fixed, host, *b"audio-recover-01", true)
+            .is_err());
+        // Dropping the recovered endpoint unregisters the cookie cleanly.
+        drop(recovered_ep);
+        let _rebound = network
+            .subscribe(fixed, host, *b"audio-recover-01", true)
+            .unwrap();
     }
 }
 impl Drop for Worker {
@@ -370,15 +637,231 @@ fn transmit(
     let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
     let samples = packet_duration_samples(ms)?;
     let continuous = route.continuous;
+    let preferred_sink = route.sinks.physical.clone();
     let mut output = route.acquire(layout.channels)?;
     let _pro_audio = ProAudio::attach();
-    let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples, continuous);
-    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
-    send_frames(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
-        capture.read(pcm, || output.restore_stream_output())
+    let mut capture = crate::audio_capture::Loopback::new_with_route_restorer(
+        layout.channels,
+        samples,
+        continuous,
+        preferred_sink,
+        move || output.restore_stream_output(),
+    );
+    eprintln!("Audio: WASAPI rendering endpoint (event-driven single-clock), 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
+    send_frames_event_driven(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
+        capture.read_event_driven(pcm, 50, || Ok(false))
     })
 }
 
+fn is_transient_audio_udp_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            996 | 997
+                | 10035
+                | 10036
+                | 10037
+                | 10040
+                | 10050
+                | 10051
+                | 10052
+                | 10053
+                | 10054
+                | 10055
+                | 10061
+                | 10065
+        )
+    ) {
+        return true;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENOBUFS
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::ECONNREFUSED
+                | libc::ECONNRESET
+                | libc::EMSGSIZE
+        )
+    ) {
+        return true;
+    }
+    false
+}
+
+fn send_audio_udp_with(mut send: impl FnMut() -> io::Result<usize>) -> io::Result<()> {
+    let mut retried_interrupted = false;
+    loop {
+        match send() {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && !retried_interrupted => {
+                retried_interrupted = true;
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    || is_transient_audio_udp_error(&error) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn send_audio_udp(socket: &UdpSocket, packet: &[u8], addr: SocketAddr) -> Result<()> {
+    send_audio_udp_with(|| socket.send_to(packet, addr)).context("sending audio datagram")
+}
+
+fn fec_shard_len(lens: &[usize; 4]) -> Option<usize> {
+    let first = lens[0];
+    (first > 0 && lens.iter().all(|&len| len == first)).then_some(first)
+}
+
+fn send_frames_event_driven(
+    socket: &UdpSocket,
+    addr: SocketAddr,
+    key: &[u8; 16],
+    key_id: u32,
+    ms: u32,
+    opus: &Opus,
+    stop: &AtomicBool,
+    mut read: impl FnMut(&mut [f32]) -> bool,
+) -> Result<()> {
+    let samples = packet_duration_samples(ms)?;
+    let mut pcm = vec![0f32; samples * usize::from(opus.channels)];
+    let mut enc = [0u8; MAX_OPUS_BYTES];
+    let mut rtp = [0; 12];
+    let mut seq = 0u16;
+    let mut pts = 0u32;
+    let mut shards = [[0u8; 1440]; 6];
+    let mut shard_lens = [0usize; 4];
+    let mut fec_mismatch_logged = false;
+
+    while !stop.load(Ordering::Acquire) {
+        if !read(&mut pcm) {
+            continue;
+        }
+        encode_and_send_frame(
+            socket,
+            addr,
+            key,
+            key_id,
+            ms,
+            samples,
+            opus,
+            &pcm,
+            &mut enc,
+            &mut rtp,
+            &mut seq,
+            &mut pts,
+            &mut shards,
+            &mut shard_lens,
+            &mut fec_mismatch_logged,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_send_frame(
+    socket: &UdpSocket,
+    addr: SocketAddr,
+    key: &[u8; 16],
+    key_id: u32,
+    ms: u32,
+    samples: usize,
+    opus: &Opus,
+    pcm: &[f32],
+    enc: &mut [u8; MAX_OPUS_BYTES],
+    rtp: &mut [u8; 12],
+    seq: &mut u16,
+    pts: &mut u32,
+    shards: &mut [[u8; 1440]; 6],
+    shard_lens: &mut [usize; 4],
+    fec_mismatch_logged: &mut bool,
+) -> Result<()> {
+    let n = unsafe {
+        (opus.encode)(
+            opus.state,
+            pcm.as_ptr(),
+            samples as i32,
+            enc.as_mut_ptr(),
+            enc.len() as i32,
+        )
+    };
+    if n < 0 {
+        let description = unsafe { CStr::from_ptr((opus.describe)(n)) }.to_string_lossy();
+        bail!("Opus encode failed ({n}): {description}");
+    }
+    ensure!(n > 0, "Opus encoder returned an empty packet");
+    let last = *seq;
+    let timestamp = *pts;
+    let index = (last % 4) as usize;
+    let mut iv = [0; 16];
+    audio_sender::pl_audio_iv(&mut iv, key_id, last);
+    let data = &mut shards[index];
+    let bytes = unsafe {
+        media_crypto::pl_opus_crypt(
+            key.as_ptr(),
+            16,
+            iv.as_ptr(),
+            true,
+            enc.as_ptr(),
+            n as usize,
+            data.as_mut_ptr(),
+            data.len(),
+        )
+    };
+    ensure!(bytes > 0, "audio encryption failed");
+    let bytes = bytes as usize;
+    shard_lens[index] = bytes;
+    let repair = audio_sender::pl_audio_data(rtp, seq, pts, ms);
+    let mut packet = [0; 1464];
+    packet[..12].copy_from_slice(rtp);
+    packet[12..12 + bytes].copy_from_slice(&data[..bytes]);
+    send_audio_udp(socket, &packet[..12 + bytes], addr)?;
+    if repair {
+        if let Some(fec_bytes) = fec_shard_len(shard_lens) {
+            let ptrs = shards.each_mut().map(|s| s.as_mut_ptr());
+            ensure!(
+                unsafe { recovery::pl_audio_encode(ptrs.as_ptr(), fec_bytes as u32) } == 0,
+                "audio FEC failed"
+            );
+            for i in 0..2 {
+                let mut header = [0; 24];
+                audio_sender::pl_audio_parity(&mut header, last, timestamp, ms, i as u8);
+                packet[..24].copy_from_slice(&header);
+                packet[24..24 + fec_bytes].copy_from_slice(&shards[4 + i][..fec_bytes]);
+                send_audio_udp(socket, &packet[..24 + fec_bytes], addr)?;
+            }
+        } else if !*fec_mismatch_logged {
+            *fec_mismatch_logged = true;
+            eprintln!(
+                "Audio: skipping RS FEC parity for mismatched shard lengths {shard_lens:?}"
+            );
+        }
+        *shard_lens = [0; 4];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn send_frames(
     socket: &UdpSocket,
     addr: SocketAddr,
@@ -396,6 +879,8 @@ fn send_frames(
     let mut seq = 0u16;
     let mut pts = 0u32;
     let mut shards = [[0u8; 1440]; 6];
+    let mut shard_lens = [0usize; 4];
+    let mut fec_mismatch_logged = false;
     let period = Duration::from_millis(ms.into());
     let mut pacer = AudioPacer::new(Instant::now(), period);
 
@@ -404,59 +889,23 @@ fn send_frames(
         if !read(&mut pcm) {
             continue;
         }
-        let n = unsafe {
-            (opus.encode)(
-                opus.state,
-                pcm.as_ptr(),
-                samples as i32,
-                enc.as_mut_ptr(),
-                enc.len() as i32,
-            )
-        };
-        if n < 0 {
-            let description = unsafe { CStr::from_ptr((opus.describe)(n)) }.to_string_lossy();
-            bail!("Opus encode failed ({n}): {description}");
-        }
-        ensure!(n > 0, "Opus encoder returned an empty packet");
-        let last = seq;
-        let timestamp = pts;
-        let index = (last % 4) as usize;
-        let mut iv = [0; 16];
-        audio_sender::pl_audio_iv(&mut iv, key_id, last);
-        let data = &mut shards[index];
-        let bytes = unsafe {
-            media_crypto::pl_opus_crypt(
-                key.as_ptr(),
-                16,
-                iv.as_ptr(),
-                true,
-                enc.as_ptr(),
-                n as usize,
-                data.as_mut_ptr(),
-                data.len(),
-            )
-        };
-        ensure!(bytes > 0, "audio encryption failed");
-        let bytes = bytes as usize;
-        let repair = audio_sender::pl_audio_data(&mut rtp, &mut seq, &mut pts, ms);
-        let mut packet = [0; 1464];
-        packet[..12].copy_from_slice(&rtp);
-        packet[12..12 + bytes].copy_from_slice(&data[..bytes]);
-        socket.send_to(&packet[..12 + bytes], addr)?;
-        if repair {
-            let ptrs = shards.each_mut().map(|s| s.as_mut_ptr());
-            ensure!(
-                unsafe { recovery::pl_audio_encode(ptrs.as_ptr(), bytes as u32) } == 0,
-                "audio FEC failed"
-            );
-            for i in 0..2 {
-                let mut header = [0; 24];
-                audio_sender::pl_audio_parity(&mut header, last, timestamp, ms, i as u8);
-                packet[..24].copy_from_slice(&header);
-                packet[24..24 + bytes].copy_from_slice(&shards[4 + i][..bytes]);
-                socket.send_to(&packet[..24 + bytes], addr)?;
-            }
-        }
+        encode_and_send_frame(
+            socket,
+            addr,
+            key,
+            key_id,
+            ms,
+            samples,
+            opus,
+            &pcm,
+            &mut enc,
+            &mut rtp,
+            &mut seq,
+            &mut pts,
+            &mut shards,
+            &mut shard_lens,
+            &mut fec_mismatch_logged,
+        )?;
     }
 
     Ok(())

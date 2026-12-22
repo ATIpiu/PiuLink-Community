@@ -8,7 +8,9 @@ mod tests;
 
 pub use conn::{Path, RendezvousOutcome};
 pub use frame::{MAGIC_BYTE, PUNCH_FRAME_LEN, PUNCH_MAGIC};
-pub use rendezvous::{rendezvous_v3, rendezvous_v3_with_deps, PunchOptions};
+pub use rendezvous::{
+    rendezvous_v3, rendezvous_v3_with_deps, rendezvous_v3_with_gateway, PunchOptions,
+};
 pub use strategies::stratified_random_ports;
 
 use conn::{IncomingPacket, PunchedConn, SocketPool};
@@ -17,6 +19,7 @@ use loop_runner::run_punch_loop;
 use rendezvous::{path_bonus, PunchTelemetry, WinResult, WonCandidate};
 use strategies::{
     all_v4_srflx, birthday_params, compute_dual_predict_target, compute_start_after,
-    dual_predict_socket_count, has_plausible_lan, is_plausible_lan_target, launch_birthday_side,
-    launch_cone_predict_sweep, launch_dual_predict_side, launch_sym_easy_side, refresh_for_kind,
+    dual_predict_socket_count, has_plausible_lan, is_hard_birthday_side, is_plausible_lan_target,
+    launch_birthday_side, launch_cone_predict_sweep, launch_dual_predict_side,
+    launch_sym_easy_side, refresh_for_kind,
 };

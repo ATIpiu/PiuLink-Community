@@ -1,0 +1,36 @@
+name: Rendezvous service tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'services/rendezvous/**'
+      - '.github/workflows/rendezvous.yml'
+  pull_request:
+    paths:
+      - 'services/rendezvous/**'
+      - '.github/workflows/rendezvous.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/rendezvous
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: go test ./...
+        run: go test ./...
+  web-render-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v4.1.0
+        with:
+          node-version: '20'
+      - name: node --test web-render.test.cjs
+        run: node --test services/rendezvous/web-render.test.cjs

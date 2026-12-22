@@ -137,7 +137,7 @@ typedef struct {
     unsigned height;
 } Geometry;
 
-enum { kModeCapacity = 8 };
+enum { kModeCapacity = 16 };
 
 static BOOL parse_geometry(const char *width, const char *height, const char *fps,
                            Geometry *geometry, unsigned *refresh) {
@@ -155,29 +155,37 @@ static BOOL same_geometry(Geometry first, Geometry second) {
     return first.width == second.width && first.height == second.height;
 }
 
-static BOOL same_aspect_ratio(Geometry first, Geometry second) {
-    return (uint64_t)first.width * second.height == (uint64_t)second.width * first.height;
-}
-
 static size_t display_modes(Geometry initial, BOOL multi, Geometry modes[kModeCapacity]) {
     modes[0] = initial;
     if (!multi) return 1;
     static const Geometry choices[] = {
-        {640, 360}, {960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160},
-        {640, 400}, {1280, 800}, {1440, 900}, {1920, 1200}, {2560, 1600},
-        {640, 480}, {800, 600}, {1024, 768}, {1440, 1080}, {1920, 1440},
+        {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160},
+        {1440, 900}, {1920, 1200}, {2560, 1600},
     };
     size_t count = 1;
     for (size_t i = 0; i < sizeof(choices) / sizeof(*choices) && count < kModeCapacity; ++i) {
-        if (!same_geometry(initial, choices[i]) && same_aspect_ratio(initial, choices[i])) {
+        if (!same_geometry(initial, choices[i])) {
             modes[count++] = choices[i];
         }
     }
     return count;
 }
 
+static size_t display_refresh_rates(unsigned initial_fps, BOOL multi, unsigned rates[4]) {
+    rates[0] = initial_fps;
+    if (!multi) return 1;
+    size_t count = 1;
+    static const unsigned standard[] = {60, 120};
+    for (size_t i = 0; i < sizeof(standard) / sizeof(*standard); ++i) {
+        if (standard[i] != initial_fps) {
+            rates[count++] = standard[i];
+        }
+    }
+    return count;
+}
+
 static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry *geometries,
-                                        size_t count, unsigned fps) {
+                                        size_t count, unsigned fps, BOOL multi) {
     id<PreviewDescriptor> descriptor = [[classes.descriptor alloc] init];
     if (descriptor == nil) return nil;
     [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0)];
@@ -206,12 +214,16 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
 
     id<PreviewSettings> settings = [[classes.settings alloc] init];
     if (settings == nil) return nil;
-    NSMutableArray *modes = [NSMutableArray arrayWithCapacity:count];
+    unsigned rates[4];
+    size_t rate_count = display_refresh_rates(fps, multi, rates);
+    NSMutableArray *modes = [NSMutableArray arrayWithCapacity:count * rate_count];
     for (size_t i = 0; i < count; ++i) {
-        id<PreviewMode> mode = [(id<PreviewMode>)[classes.mode alloc] initWithWidth:geometries[i].width
-                                                                         height:geometries[i].height refreshRate:fps];
-        if (mode == nil) return nil;
-        [modes addObject:mode];
+        for (size_t r = 0; r < rate_count; ++r) {
+            id<PreviewMode> mode = [(id<PreviewMode>)[classes.mode alloc] initWithWidth:geometries[i].width
+                                                                             height:geometries[i].height refreshRate:rates[r]];
+            if (mode == nil) return nil;
+            [modes addObject:mode];
+        }
     }
     [settings setHiDPI:0];
     [settings setModes:modes];
@@ -255,7 +267,7 @@ static BOOL verified_catalog(CGDirectDisplayID display, Geometry initial, unsign
 
     CFArrayRef observed = CGDisplayCopyAllDisplayModes(display, NULL);
     if (observed == NULL) return NO;
-    if (CFArrayGetCount(observed) > 128 || !mode_id_matches(observed, current_id, initial, fps)) {
+    if (CFArrayGetCount(observed) > 256 || !mode_id_matches(observed, current_id, initial, fps)) {
         CFRelease(observed);
         return NO;
     }
@@ -300,7 +312,7 @@ static BOOL check_from_observer(CGDirectDisplayID display, Geometry initial, uns
     observer.standardOutput = NSFileHandle.fileHandleWithNullDevice;
     observer.standardError = NSFileHandle.fileHandleWithNullDevice;
     if (![observer launchAndReturnError:NULL]) return NO;
-    for (unsigned attempt = 0; attempt < 30; ++attempt) {
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
         if (!host_pipe_open() || !desktop_available()) break;
         if (!observer.running) return observer.terminationStatus == 0;
         const struct timespec delay = {.tv_sec = 0, .tv_nsec = 25000000};
@@ -356,7 +368,7 @@ static int run(int argc, const char **argv) {
         unsigned display;
         if (!parse_decimal(argv[2], UINT32_MAX, &display) || display == 0 ||
             !parse_geometry(argv[3], argv[4], argv[5], &initial, &fps)) return 1;
-        for (unsigned attempt = 0; attempt < 20 && desktop_available(); ++attempt) {
+        for (unsigned attempt = 0; attempt < 100 && desktop_available(); ++attempt) {
             if (verified_catalog(display, initial, fps)) return 0;
             const struct timespec delay = {.tv_sec = 0, .tv_nsec = 25000000};
             nanosleep(&delay, NULL);
@@ -380,7 +392,7 @@ static int run(int argc, const char **argv) {
         return fail("The existing display topology could not be read.");
     }
     __attribute__((objc_precise_lifetime))
-    id<PreviewDisplay> display = create_display(classes, geometries, mode_count, fps);
+    id<PreviewDisplay> display = create_display(classes, geometries, mode_count, fps, multi);
     if (display == nil) return fail("The system rejected the virtual display.");
     CGDirectDisplayID id = [display displayID];
     if (id == 0) return fail("The system did not assign a display ID.");

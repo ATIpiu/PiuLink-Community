@@ -29,7 +29,7 @@ pub struct AuthenticodeVerificationResult {
     pub message: String,
 }
 
-/// Verified parity with `PiuLink.Host.Core.Install.AuthenticodeVerifier.Verify`.
+/// Verifies a file's Windows Authenticode signature against expected subject and thumbprint.
 pub fn verify_authenticode(
     file_path: &str,
     expected_subject: &str,
@@ -54,6 +54,10 @@ pub fn verify_authenticode(
     }
 
     let script = r#"
+# The desktop app may inherit a PowerShell 7 module search path. This
+# Windows PowerShell process must use its own bundled Security module.
+$env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules')
+$ErrorActionPreference = 'Stop'
 $p = $env:PIULINK_VERIFY_PATH
 $sig = Get-AuthenticodeSignature -LiteralPath $p
 $obj = [PSCustomObject]@{
@@ -63,24 +67,69 @@ $obj = [PSCustomObject]@{
 }
 $obj | ConvertTo-Json -Compress
 "#;
-    let output = std::process::Command::new(system_powershell_exe())
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("PIULINK_VERIFY_PATH", file_path)
-        .output();
+    let mut cmd = std::process::Command::new(system_powershell_exe());
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("PIULINK_VERIFY_PATH", file_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(err) => {
+            return AuthenticodeVerificationResult {
+                is_valid: false,
+                signer_subject: None,
+                signer_thumbprint: None,
+                message: format!(
+                    "Failed to launch Windows PowerShell for Authenticode verification: {err}"
+                ),
+            };
+        }
+    };
 
-    let Ok(output) = output else {
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let snippet: String = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("no error output")
+            .chars()
+            .take(180)
+            .collect();
         return AuthenticodeVerificationResult {
             is_valid: false,
             signer_subject: None,
             signer_thumbprint: None,
-            message: "Windows rejected the Authenticode signature (0x800B0100).".to_string(),
+            message: format!(
+                "Authenticode verification tool exited with code {code}: {snippet}"
+            ),
         };
-    };
+    }
 
-    let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+    let parsed: Value = match serde_json::from_slice(&output.stdout) {
+        Ok(value) => value,
+        Err(err) => {
+            return AuthenticodeVerificationResult {
+                is_valid: false,
+                signer_subject: None,
+                signer_thumbprint: None,
+                message: format!(
+                    "Authenticode verification returned unreadable output: {err}"
+                ),
+            };
+        }
+    };
     let status = parsed
-        .as_ref()
-        .and_then(|v| v.get("Status"))
+        .get("Status")
         .and_then(Value::as_str)
         .unwrap_or("UnknownError");
 
@@ -89,18 +138,14 @@ $obj | ConvertTo-Json -Compress
             is_valid: false,
             signer_subject: None,
             signer_thumbprint: None,
-            message: "Windows rejected the Authenticode signature (0x800B0100).".to_string(),
+            message: format!(
+                "Windows rejected the Authenticode signature (0x800B0100, status: {status})."
+            ),
         };
     }
 
-    let subject = parsed
-        .as_ref()
-        .and_then(|v| v.get("Subject"))
-        .and_then(Value::as_str);
-    let thumbprint = parsed
-        .as_ref()
-        .and_then(|v| v.get("Thumbprint"))
-        .and_then(Value::as_str);
+    let subject = parsed.get("Subject").and_then(Value::as_str);
+    let thumbprint = parsed.get("Thumbprint").and_then(Value::as_str);
 
     let (Some(subject), Some(thumbprint)) = (subject, thumbprint) else {
         return AuthenticodeVerificationResult {

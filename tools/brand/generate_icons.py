@@ -118,9 +118,7 @@ def main() -> None:
             (foreground_size, foreground_size),
         )
 
-    windows_source = ROOT / "apps" / "windows-host" / "src" / "PiuLink.Host" / "Assets"
     windows_store = ROOT / "apps" / "windows-host" / "store-assets"
-    save_png(legacy_icon, windows_source / "PiuLink-256.png", (256, 256))
     save_png(store_icon, windows_store / "StoreListing-300.png", (300, 300))
     save_png(store_icon, brand_windows / "piulink-microsoft-store-300.png", (300, 300))
 
@@ -150,12 +148,6 @@ def main() -> None:
         )
 
     ico_source = legacy_icon.resize((256, 256), Image.Resampling.LANCZOS)
-    ico_path = windows_source / "PiuLink.ico"
-    ico_source.save(
-        ico_path,
-        format="ICO",
-        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-    )
     ico_source.save(
         brand_windows / "piulink-host.ico",
         format="ICO",

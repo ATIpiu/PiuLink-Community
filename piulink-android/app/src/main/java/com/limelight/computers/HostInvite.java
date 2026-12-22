@@ -337,6 +337,11 @@ public final class HostInvite {
                 }
             }
             if (emptyResult != null) {
+                for (IOException failure : failures) {
+                    if (failure instanceof FileNotFoundException) {
+                        throw failure;
+                    }
+                }
                 return emptyResult;
             }
             IOException preferred = selectPreferredFailure(failures);
@@ -367,7 +372,7 @@ public final class HostInvite {
             int status = connection.getResponseCode();
             if (status == 404) throw new FileNotFoundException("Host offline");
             if (status >= 502 && status <= 504) throw new ServiceUnavailable(status);
-            if (status != 200) throw new IOException("Directory unavailable");
+            if (status != 200) throw new IOException("Directory unavailable (HTTP " + status + ")");
             ByteArrayOutputStream body = new ByteArrayOutputStream();
             try (InputStream input = connection.getInputStream()) {
                 byte[] buf = new byte[512];

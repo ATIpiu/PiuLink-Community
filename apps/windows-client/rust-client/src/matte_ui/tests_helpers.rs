@@ -71,6 +71,12 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
         s.local_host = LocalHostSummary {
             installed: true,
             ready: true,
+            service_stopped: false,
+            stream_service_running: true,
+            stream_service_state: Some("Running".to_string()),
+            stream_port_listening: true,
+            stream_engine_issue: None,
+            host_daemon_connected: true,
             enabled: true,
             link: Some(Zeroizing::new("https://atipiu.org:8443/piulink/join#test-token".into())),
             approval_id: Some(Uuid::new_v4()),
@@ -84,10 +90,16 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
             auto_start: true,
             silent_start: true,
             recover_windows: true,
+            exclusive_display: false,
+            smart_display: true,
+            static_low_hz: false,
             session_guardian: true,
+            auto_unlock_enabled: true,
             vdd_installed: true,
             vdd_enabled: true,
             vdd_status: "已启用".to_string(),
+            has_physical_display: true,
+            display_ready: true,
             mic_ready: false,
             mic_has_package: true,
             mic_status: "待安装".to_string(),
@@ -134,6 +146,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
                 detail: "正在发送 1/1".to_string(),
                 progress: 45.0,
                 status: TransferStatus::Sending,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             TransferItem {
                 id: 2,
@@ -141,6 +154,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
                 detail: "远端已确认保存".to_string(),
                 progress: 100.0,
                 status: TransferStatus::Done,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             TransferItem {
                 id: 3,
@@ -148,6 +162,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
                 detail: "连接中断".to_string(),
                 progress: 0.0,
                 status: TransferStatus::Failed,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         ];
         (s, rx)

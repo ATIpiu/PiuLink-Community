@@ -1,7 +1,8 @@
 use super::runtime::HostRuntimeState;
 use super::shell::{
-    autostart_command_line, launch_shell_target, pick_files_to_send_dialog, set_windows_autostart,
-    supported_languages, AUTOSTART_VALUE_NAME,
+    autostart_command_line, clear_legacy_windows_autostart, launch_shell_target,
+    pick_files_to_send_dialog, set_windows_autostart, supported_languages, AUTOSTART_VALUE_NAME,
+    CLIENT_AUTOSTART_VALUE_NAME,
 };
 use super::wire::{
     RedactedFileTransferConfig, WireReply, WireRequest, MAX_APPROVAL_LABEL_UTF16,
@@ -103,7 +104,14 @@ impl HostRuntimeState {
                     }
                 };
                 match outcome {
-                    Ok(out) => WireReply::ok(self.snapshot_state(false, true, Some(out), false)),
+                    Ok(out) => {
+                        if req.command == "removeDevice" && self.allow_shell_launch {
+                            let admin_port = self.config.derived_ports().admin;
+                            let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
+                            self.active_stream_count = 0;
+                        }
+                        WireReply::ok(self.snapshot_state(false, true, Some(out), false))
+                    }
                     Err(err) => WireReply::err(err.to_string()),
                 }
             }
@@ -165,6 +173,11 @@ impl HostRuntimeState {
                         return WireReply::err(err.to_string());
                     }
                 }
+                if self.allow_shell_launch {
+                    let admin_port = self.config.derived_ports().admin;
+                    let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
+                }
+                self.active_stream_count = 0;
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "setHostPort" => {
@@ -195,12 +208,44 @@ impl HostRuntimeState {
                                     "Failed to update Windows startup entry: {err}"
                                 ));
                             }
+                            clear_legacy_windows_autostart();
+                            if !value {
+                                let _ = set_windows_autostart(CLIENT_AUTOSTART_VALUE_NAME, false, "");
+                            }
+                            if let Err(err) =
+                                crate::service_control::set_service_start_type_with_fallback(
+                                    crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                    value,
+                                )
+                            {
+                                eprintln!(
+                                    "[piulink-host] WARN: failed to update {} StartType(auto={value}): {err}",
+                                    crate::service_control::RUST_STREAM_SERVICE_NAME
+                                );
+                            }
+                            if value {
+                                let snap = crate::service_control::query_service_status(
+                                    crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                );
+                                if snap.installed
+                                    && snap.state == crate::service_control::ServiceRunState::Stopped
+                                {
+                                    let port = self.config.get_configured_http_port();
+                                    let _ = crate::service_control::start_service_with_fallback(
+                                        crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                        Some(port),
+                                    );
+                                }
+                            }
                         }
                         self.preferences.auto_start = value;
                     }
                     "silentStart" => self.preferences.silent_start = value,
                     "recoverWindows" => self.preferences.recover_windows = value,
                     "sessionGuardian" => self.preferences.session_guardian = value,
+                    "autoUnlockEnabled" | "autoUnlockAgent" => {
+                        self.preferences.auto_unlock_enabled = value;
+                    }
                     "exclusiveDisplay" => {
                         self.preferences.exclusive_display = value;
                     }
@@ -514,11 +559,68 @@ impl HostRuntimeState {
                             "Host status refreshed.",
                         )
                     }
+                    "start" => {
+                        if self.allow_shell_launch {
+                            let port = self.config.get_configured_http_port();
+                            if let Err(err) = crate::service_control::start_service_with_fallback(
+                                crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                Some(port),
+                            ) {
+                                return WireReply::err(format!(
+                                    "Failed to start streaming service: {err}"
+                                ));
+                            }
+                            self.refresh_active_stream_count();
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Streaming service started.",
+                        )
+                    }
+                    "stop" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = crate::service_control::stop_service_with_fallback(
+                                crate::service_control::RUST_STREAM_SERVICE_NAME,
+                            ) {
+                                return WireReply::err(format!(
+                                    "Failed to stop streaming service: {err}"
+                                ));
+                            }
+                            self.active_stream_count = 0;
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Streaming service stopped.",
+                        )
+                    }
+                    "restart" | "restartEngine" => {
+                        if self.allow_shell_launch {
+                            let port = self.config.get_configured_http_port();
+                            if let Err(err) = crate::service_control::restart_service_with_fallback(
+                                crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                Some(port),
+                            ) {
+                                return WireReply::err(format!(
+                                    "Failed to restart streaming service: {err}"
+                                ));
+                            }
+                            self.refresh_active_stream_count();
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Streaming service restarted.",
+                        )
+                    }
+                    "startHostDaemon" => WireReply::ok_with_message(
+                        self.snapshot_state(false, false, None, false),
+                        "Host daemon is already running.",
+                    ),
                     "repairDesktop" => match self.recovery.repair_desktop() {
-                        Ok(report) => WireReply::ok_with_message(
+                        Ok(report) if report.succeeded => WireReply::ok_with_message(
                             self.snapshot_state(false, false, None, false),
                             report.message,
                         ),
+                        Ok(report) => WireReply::err(report.message),
                         Err(err) => WireReply::err(err.to_string()),
                     },
                     "recoverWindows" => {
@@ -526,6 +628,9 @@ impl HostRuntimeState {
                             Ok(report) => report,
                             Err(err) => return WireReply::err(err.to_string()),
                         };
+                        if !report.succeeded {
+                            return WireReply::err(report.message);
+                        }
                         let msg = if self.allow_shell_launch && !report.had_pending_journal {
                             let moved = crate::display_topology::gather_windows_to_primary();
                             format!("Recovered {moved} window(s) onto the primary display.")
@@ -654,17 +759,77 @@ impl HostRuntimeState {
                     }
                     "wingetVdd" => {
                         if self.allow_shell_launch {
-                            if let Err(err) = crate::virtual_devices::install_vdd_from_winget() {
+                            let has_display_package = self.virtual_devices.has_display_package();
+                            let mut direct_err: Option<String> = None;
+                            if has_display_package {
+                                if let Err(err) = self
+                                    .virtual_devices
+                                    .dispatch_flag_with_os("--msi-install-display", true)
+                                {
+                                    direct_err = Some(err.to_string());
+                                }
                                 self.cached_vdev = self.virtual_devices.probe();
-                                return WireReply::err(format!(
-                                    "WinGet virtual display install failed: {err}"
-                                ));
+                            }
+                            if !self.cached_vdev.vdd_installed {
+                                if has_display_package {
+                                    let elevated = match std::env::current_exe() {
+                                        Ok(exe) => crate::virtual_devices::run_elevated_executable(
+                                            &exe,
+                                            "--msi-install-display",
+                                            exe.parent(),
+                                            true,
+                                        ),
+                                        Err(err) => Err(anyhow::anyhow!(
+                                            "resolve current executable failed: {err}"
+                                        )),
+                                    };
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    match elevated {
+                                        Ok(0) => {}
+                                        Ok(code) => {
+                                            let detail = direct_err
+                                                .map(|first| {
+                                                    format!(" (direct attempt: {first})")
+                                                })
+                                                .unwrap_or_default();
+                                            return WireReply::err(format!(
+                                                "Virtual display driver installation failed with elevation exit {code}{detail}."
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            let detail = direct_err
+                                                .map(|first| {
+                                                    format!(" (direct attempt: {first})")
+                                                })
+                                                .unwrap_or_default();
+                                            return WireReply::err(format!(
+                                                "Virtual display driver installation failed: {err}{detail}"
+                                            ));
+                                        }
+                                    }
+                                    if !self.cached_vdev.vdd_installed {
+                                        let detail = direct_err
+                                            .map(|first| {
+                                                format!(" (direct attempt: {first})")
+                                            })
+                                            .unwrap_or_default();
+                                        return WireReply::err(format!(
+                                            "Virtual display driver installation did not register a compatible device (live status: {}){detail}.",
+                                            self.cached_vdev.vdd_status
+                                        ));
+                                    }
+                                } else if let Err(err) =
+                                    crate::virtual_devices::install_vdd_from_winget()
+                                {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!("{err}"));
+                                }
                             }
                             self.cached_vdev = self.virtual_devices.probe();
                             WireReply::ok_with_message(
                                 self.snapshot_state(false, false, None, false),
                                 format!(
-                                    "Virtual display driver installed via WinGet (live status: {}).",
+                                    "虚拟显示器驱动已就绪（当前状态：{}）。",
                                     self.cached_vdev.vdd_status
                                 ),
                             )
@@ -673,7 +838,7 @@ impl HostRuntimeState {
                             WireReply::ok_with_message(
                                 self.snapshot_state(false, false, None, false),
                                 format!(
-                                    "winget install MikeTheTech.VirtualDisplayDriver (live status: {})",
+                                    "winget install VirtualDrivers.Virtual-Display-Driver (live status: {})",
                                     self.cached_vdev.vdd_status
                                 ),
                             )
@@ -798,18 +963,31 @@ impl HostRuntimeState {
                         }
                     }
                     "openWebAccess" => {
-                        let url = format!(
-                            "http://127.0.0.1:{}",
-                            self.config.get_configured_http_port()
-                        );
+                        let host_ui = std::env::current_exe()
+                            .ok()
+                            .and_then(|exe| exe.parent().map(|d| d.join("PiuLink.Host.exe")))
+                            .filter(|p| p.is_file())
+                            .or_else(|| {
+                                std::env::var_os("ProgramFiles").map(|pf| {
+                                    PathBuf::from(pf)
+                                        .join("ATIPiu Labs")
+                                        .join("PiuLink Host")
+                                        .join("PiuLink.Host.exe")
+                                })
+                            })
+                            .filter(|p| p.is_file());
+                        let target = host_ui
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "https://blog.atipiu.org/piulink/web".to_string());
                         if self.allow_shell_launch {
-                            if let Err(err) = launch_shell_target(&url) {
+                            if let Err(err) = launch_shell_target(&target) {
                                 return WireReply::err(format!("Failed to open Web Access: {err}"));
                             }
                         }
                         WireReply::ok_with_message(
                             self.snapshot_state(false, false, None, false),
-                            url,
+                            target,
                         )
                     }
                     "openSendFiles" => {

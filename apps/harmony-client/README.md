@@ -26,7 +26,7 @@ git -C work/piulink-harmony submodule update --init --recursive
 
 首次授权在 HUKS 返回密钥不存在时生成设备密钥。启动和重连沿用配对证书的 Base64 编解码辅助函数，并从原生核心取得加密 RTSP 参数。此次模拟器候选 HAP 的 SHA-256 为 `297e8f57360974b2bcd6f6d329a960091b78ebe7e8cd108e2953f820c3681a3b`。
 
-0.1.7 使用 Rust 依据播放设备的回调间隔调整音频缓冲裁剪，适配集中到来的播放请求。API 24 模拟器的测试音、重复连接和欠载数据见[鸿蒙音频验证](../../docs/harmony-audio-playout-2026-11-27.md)。视频及跨平台原生库验证见[跨端串流核心验证](../../docs/rust-client-core-2026-11-27.md)。
+0.1.7 使用 Rust 依据播放设备的回调间隔调整音频缓冲裁剪，适配集中到来的播放请求。
 
 ## 2026-11-27 模拟器验证
 

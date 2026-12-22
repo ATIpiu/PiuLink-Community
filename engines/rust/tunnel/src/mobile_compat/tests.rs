@@ -76,6 +76,15 @@ fn paired_host_uses_reachable_address_after_a_refused_address() {
 }
 
 #[test]
+fn connect_resolved_prefers_ipv4_before_link_local_ipv6() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ipv4 = listener.local_addr().unwrap();
+    let link_local_v6 = SocketAddr::from(([0xfe80, 0, 0, 0, 0, 0, 0, 1], ipv4.port()));
+    let client = connect_resolved(&[link_local_v6, ipv4], Duration::from_secs(3)).unwrap();
+    assert_eq!(client.peer_addr().unwrap(), ipv4);
+}
+
+#[test]
 fn matching_desktop_alone_does_not_confirm_video_resize() {
     let mode = WindowsDesktopMode { width: 1920, height: 1200, fps: 60 };
     let mut reply = windows_super_reply(false);

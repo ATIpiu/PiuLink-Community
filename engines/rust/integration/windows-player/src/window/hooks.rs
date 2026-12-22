@@ -11,8 +11,8 @@ use crate::{
     virtual_pad::VirtualPadInput,
 };
 use piulink_windows_player::{
-    BitrateController, BitrateSample, Input, Nv12Frame, P010Frame, Packed444Frame, PlaybackHooks,
-    StartupPhase, VideoProfile,
+    BitrateController, BitrateSample, GpuFrame, Input, Nv12Frame, P010Frame, Packed444Frame,
+    PlaybackHooks, StartupPhase, VideoProfile,
 };
 use std::{
     io,
@@ -26,6 +26,63 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{PostMessageW, HTCLIENT, WM_SETCURSOR},
 };
 
+const TELEMETRY_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
+const TELEMETRY_RECONNECT_MAX: Duration = Duration::from_secs(10);
+const TELEMETRY_DISCONNECTED_DETAIL: &str = "串流控制通道已断开。";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TelemetryReconnectState {
+    consecutive_failures: u32,
+    next_attempt_at: Option<Instant>,
+}
+
+impl TelemetryReconnectState {
+    fn can_attempt(&self, now: Instant) -> bool {
+        self.next_attempt_at.is_none_or(|until| now >= until)
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        let shift = self.consecutive_failures.min(5);
+        let delay = TELEMETRY_RECONNECT_INITIAL
+            .saturating_mul(1u32 << shift)
+            .min(TELEMETRY_RECONNECT_MAX);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_attempt_at = Some(now + delay);
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_attempt_at = None;
+    }
+}
+
+fn attempt_telemetry_reconnect<B, E>(
+    telemetry: &mut Option<B>,
+    telemetry_name: Option<&str>,
+    reconnect: &mut TelemetryReconnectState,
+    now: Instant,
+    open: impl FnOnce(&str) -> Result<B, E>,
+) -> Option<bool> {
+    if telemetry.is_some() {
+        return None;
+    }
+    let name = telemetry_name?;
+    if !reconnect.can_attempt(now) {
+        return None;
+    }
+    match open(name) {
+        Ok(bridge) => {
+            *telemetry = Some(bridge);
+            reconnect.record_success();
+            Some(true)
+        }
+        Err(_) => {
+            reconnect.record_failure(now);
+            Some(false)
+        }
+    }
+}
+
 pub(super) struct Hooks {
     pub(super) window: usize,
     pub(super) frames: FrameSlot,
@@ -34,6 +91,7 @@ pub(super) struct Hooks {
     pub(super) input: mpsc::Receiver<Input>,
     pub(super) telemetry: Option<Bridge>,
     pub(super) telemetry_name: Option<String>,
+    pub(super) telemetry_reconnect: TelemetryReconnectState,
     pub(super) first_reported: bool,
     pub(super) last_startup_notice: Instant,
     pub(super) measured: Instant,
@@ -77,14 +135,18 @@ impl PlaybackHooks for Hooks {
     }
 
     fn service_presentation(&mut self) -> io::Result<()> {
+        if self.telemetry.is_none() && self.sequence > 0 {
+            self.maybe_connect_telemetry(Instant::now());
+        }
         if self.first_reported || self.telemetry.is_none() {
             return Ok(());
         }
         if self.controls.first_presented.load(Ordering::Acquire) {
-            if self.report(0.0, true).is_err() {
+            if self.report(0.0, true).is_ok() {
+                self.first_reported = true;
+            } else {
                 self.degrade_telemetry();
             }
-            self.first_reported = true;
         } else if self.last_startup_notice.elapsed() >= Duration::from_secs(1) {
             if self.report_pending_presentation().is_err() {
                 self.degrade_telemetry();
@@ -93,11 +155,20 @@ impl PlaybackHooks for Hooks {
         Ok(())
     }
 
+    fn gpu_frames_ready(&self) -> bool {
+        self.gpu_surface
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|h| !h.is_failed()))
+            .unwrap_or(false)
+    }
+
     fn frame(&mut self, frame: Nv12Frame) -> io::Result<()> {
         self.publish_frame(
             frame.width,
             frame.height,
             frame.bytes,
+            frame.gpu_frame,
             frame.timestamp,
             PictureFormat::Nv12,
         )
@@ -116,6 +187,7 @@ impl PlaybackHooks for Hooks {
             frame.width,
             frame.height,
             frame.bytes,
+            None,
             frame.timestamp,
             PictureFormat::Chroma444(frame.format),
         )
@@ -126,6 +198,7 @@ impl PlaybackHooks for Hooks {
             frame.width,
             frame.height,
             frame.bytes,
+            frame.gpu_frame,
             frame.timestamp,
             PictureFormat::P010,
         )
@@ -138,14 +211,25 @@ impl PlaybackHooks for Hooks {
             self.telemetry.as_mut().filter(|_| self.first_reported)
         {
             let microphone = self.controls.microphone_intent.swap(0, Ordering::AcqRel);
-            let sent = if microphone != 0 {
+            let open_file_transfer = self
+                .controls
+                .file_transfer_intent
+                .swap(false, Ordering::AcqRel);
+            let sent = (if microphone != 0 {
                 pipe.request_microphone(
                     microphone > 0,
                     self.controls.microphone_port.load(Ordering::Acquire),
                 )
             } else {
                 Ok(())
-            };
+            })
+            .and_then(|()| {
+                if open_file_transfer {
+                    pipe.request_open_file_transfer()
+                } else {
+                    Ok(())
+                }
+            });
             match sent.and_then(|()| {
                 pipe.poll(
                     fps,
@@ -247,24 +331,28 @@ impl PlaybackHooks for Hooks {
         } else if operation == 6 {
             if value == 2 {
                 self.controls.host_screen_off.store(true, Ordering::Release);
-                stream_bar::push_hot_apply_toast("被控端息屏 · 已开启");
+                super::state::save_host_screen_off(true);
+                stream_bar::push_hot_apply_toast("隐私屏 · 已开启");
             } else if value == 1 {
                 self.controls.host_screen_off.store(false, Ordering::Release);
-                stream_bar::push_hot_apply_toast("被控端息屏 · 已关闭");
+                super::state::save_host_screen_off(false);
+                stream_bar::push_hot_apply_toast("隐私屏 · 已关闭");
             } else {
                 self.controls.host_screen_off.store(false, Ordering::Release);
-                stream_bar::push_hot_apply_toast("当前主机暂不支持被控端息屏");
+                stream_bar::push_hot_apply_toast("当前主机暂不支持隐私屏");
             }
         } else if operation == 7 {
             if value == 2 {
                 self.controls
                     .lock_on_disconnect
                     .store(true, Ordering::Release);
+                super::state::save_lock_on_disconnect(true);
                 stream_bar::push_hot_apply_toast("断开后锁定主机 · 已开启");
             } else if value == 1 {
                 self.controls
                     .lock_on_disconnect
                     .store(false, Ordering::Release);
+                super::state::save_lock_on_disconnect(false);
                 stream_bar::push_hot_apply_toast("断开后锁定主机 · 已关闭");
             } else {
                 self.controls
@@ -288,6 +376,20 @@ impl PlaybackHooks for Hooks {
         }
         self.rate.observe(self.rate_time(), sample);
         self.publish_rate();
+        super::state::log_stream_trace(
+            "stream.sample",
+            serde_json::json!({
+                "receivedFps": sample.received_fps,
+                "renderedFps": sample.rendered_fps,
+                "receivedKbps": sample.received_kbps,
+                "networkLoss": sample.network_loss_percent,
+                "jitterLoss": sample.jitter_loss_percent,
+                "rttMs": sample.rtt_ms,
+                "hostMs": sample.host_ms,
+                "decodeMs": sample.decode_ms,
+                "renderMs": sample.render_ms,
+            }),
+        );
         if let Ok(mut performance) = self.controls.performance.lock() {
             performance.sample = Some(sample);
         }
@@ -303,6 +405,7 @@ impl Hooks {
         width: u32,
         height: u32,
         bytes: Vec<u8>,
+        gpu_frame: Option<GpuFrame>,
         timestamp: Option<i64>,
         format: PictureFormat,
     ) -> io::Result<()> {
@@ -311,6 +414,7 @@ impl Hooks {
             width,
             height,
             bytes,
+            gpu_frame,
             serial: self.sequence,
             format,
             bitmap: OnceLock::new(),
@@ -327,22 +431,59 @@ impl Hooks {
             )?;
         }
         self.frame_count += 1;
-        if let Some(name) = self.telemetry_name.take() {
-            self.telemetry = Some(Bridge::open(&name)?);
-            self.report_pending_presentation()?;
-        } else if self.measured.elapsed() >= Duration::from_secs(1) {
+        if self.telemetry.is_none() {
+            self.maybe_connect_telemetry(Instant::now());
+        }
+        if self.measured.elapsed() >= Duration::from_secs(1) {
             let fps = f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64();
-            if self.first_reported {
-                if self.report(fps, false).is_err() {
-                    self.degrade_telemetry();
-                }
-            } else {
-                self.report(fps, false)?;
+            if self.report(fps, false).is_err() {
+                self.degrade_telemetry();
             }
             self.measured = Instant::now();
             self.frame_count = 0;
         }
         Ok(())
+    }
+
+    fn maybe_connect_telemetry(&mut self, now: Instant) {
+        let Some(connected) = attempt_telemetry_reconnect(
+            &mut self.telemetry,
+            self.telemetry_name.as_deref(),
+            &mut self.telemetry_reconnect,
+            now,
+            Bridge::open,
+        ) else {
+            return;
+        };
+        if !connected {
+            self.mark_telemetry_disconnected();
+            return;
+        }
+        if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
+            if mic.state == MicrophoneState::Failed
+                && mic.detail == TELEMETRY_DISCONNECTED_DETAIL
+            {
+                mic.state = MicrophoneState::Off;
+                mic.detail.clear();
+                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+            }
+        }
+        if !self.first_reported {
+            if self.controls.first_presented.load(Ordering::Acquire) {
+                if self.report(0.0, true).is_ok() {
+                    self.first_reported = true;
+                } else {
+                    self.degrade_telemetry();
+                }
+            } else if self.report_pending_presentation().is_err() {
+                self.degrade_telemetry();
+            }
+        } else {
+            let fps = f64::from(self.controls.fps_milli.load(Ordering::Relaxed)) / 1000.0;
+            if self.report(fps, false).is_err() {
+                self.degrade_telemetry();
+            }
+        }
     }
 
     fn rate_time(&self) -> u64 {
@@ -362,12 +503,21 @@ impl Hooks {
             .store(rate.auto_selected, Ordering::Relaxed);
     }
 
-    fn degrade_telemetry(&mut self) {
+    fn mark_telemetry_disconnected(&mut self) {
         if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
-            mic.state = MicrophoneState::Failed;
-            mic.detail = "串流控制通道已断开。".into();
-            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+            if mic.state != MicrophoneState::Failed
+                || mic.detail != TELEMETRY_DISCONNECTED_DETAIL
+            {
+                mic.state = MicrophoneState::Failed;
+                mic.detail = TELEMETRY_DISCONNECTED_DETAIL.into();
+                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+            }
         }
+    }
+
+    fn degrade_telemetry(&mut self) {
+        self.telemetry_reconnect.record_failure(Instant::now());
+        self.mark_telemetry_disconnected();
         self.telemetry = None;
     }
 
@@ -396,5 +546,114 @@ impl Hooks {
             self.last_startup_notice = Instant::now();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_reconnect_preserves_pipe_name_and_backs_off_until_recovery() {
+        let mut telemetry: Option<String> = None;
+        let telemetry_name = Some("piulink-engine-1234-test".to_string());
+        let mut reconnect = TelemetryReconnectState::default();
+        let t0 = Instant::now();
+        let mut attempts = 0usize;
+
+        // First attempt fails -> backoff 500ms, pipe name preserved.
+        let res = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t0,
+            |name| {
+                attempts += 1;
+                assert_eq!(name, "piulink-engine-1234-test");
+                Err::<String, _>("pipe busy")
+            },
+        );
+        assert_eq!(res, Some(false));
+        assert!(telemetry.is_none());
+        assert_eq!(attempts, 1);
+
+        // Attempt before backoff elapses is skipped.
+        let skipped = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t0 + Duration::from_millis(499),
+            |_| {
+                attempts += 1;
+                Ok::<String, &str>("should-not-run".into())
+            },
+        );
+        assert_eq!(skipped, None);
+        assert_eq!(attempts, 1);
+
+        // Second failure at +500ms doubles backoff to 1000ms.
+        let t1 = t0 + TELEMETRY_RECONNECT_INITIAL;
+        let res2 = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t1,
+            |_| {
+                attempts += 1;
+                Err::<String, _>("still down")
+            },
+        );
+        assert_eq!(res2, Some(false));
+        assert_eq!(attempts, 2);
+        assert!(!reconnect.can_attempt(t1 + Duration::from_millis(999)));
+        assert!(reconnect.can_attempt(t1 + Duration::from_secs(1)));
+
+        // Reconnect succeeds once backoff expires and resets failure counter.
+        let t2 = t1 + Duration::from_secs(1);
+        let res3 = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t2,
+            |name| {
+                attempts += 1;
+                Ok::<String, &str>(format!("connected:{name}"))
+            },
+        );
+        assert_eq!(res3, Some(true));
+        assert_eq!(telemetry.as_deref(), Some("connected:piulink-engine-1234-test"));
+        assert_eq!(reconnect.consecutive_failures, 0);
+        assert!(reconnect.next_attempt_at.is_none());
+
+        // Mid-session drop can reconnect again using the preserved pipe name.
+        telemetry = None;
+        reconnect.record_failure(t2);
+        assert!(!reconnect.can_attempt(t2 + Duration::from_millis(400)));
+        let res4 = attempt_telemetry_reconnect(
+            &mut telemetry,
+            telemetry_name.as_deref(),
+            &mut reconnect,
+            t2 + TELEMETRY_RECONNECT_INITIAL,
+            |name| Ok::<String, &str>(format!("reconnected:{name}")),
+        );
+        assert_eq!(res4, Some(true));
+        assert_eq!(
+            telemetry.as_deref(),
+            Some("reconnected:piulink-engine-1234-test")
+        );
+
+        // Repeated failures cap backoff at TELEMETRY_RECONNECT_MAX.
+        let mut cap_state = TelemetryReconnectState::default();
+        let mut now = t0;
+        for _ in 0..10 {
+            cap_state.record_failure(now);
+            let next = cap_state.next_attempt_at.unwrap();
+            assert!(next.duration_since(now) <= TELEMETRY_RECONNECT_MAX);
+            now = next;
+        }
+        assert_eq!(
+            cap_state.next_attempt_at.unwrap().duration_since(now - TELEMETRY_RECONNECT_MAX),
+            TELEMETRY_RECONNECT_MAX
+        );
     }
 }

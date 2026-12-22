@@ -53,19 +53,44 @@ impl<'a> Request<'a> {
     }
 }
 
-pub(super) fn reject_request(socket: &mut TcpStream, key: &[u8; 16], outgoing: &mut u32, error: anyhow::Error) {
+pub(super) fn parse_cseq(msg: &str) -> Option<u32> {
+    let head = msg.split_once("\r\n\r\n").map_or(msg, |(head, _)| head);
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("CSeq"))
+        .and_then(|(_, v)| v.trim().parse().ok())
+}
+
+pub(super) fn reject_request(
+    socket: &mut TcpStream,
+    key: &[u8; 16],
+    outgoing: &mut u32,
+    cseq: Option<u32>,
+    error: anyhow::Error,
+) {
     eprintln!("Rejected RTSP record: {error}");
-    if let Err(reply_error) = send_bad_request(socket, key, outgoing) {
+    if let Err(reply_error) = send_bad_request(socket, key, outgoing, cseq) {
         eprintln!("Unable to send encrypted RTSP error: {reply_error}");
     }
 }
 
-pub(super) fn send_bad_request(socket: &mut TcpStream, key: &[u8; 16], outgoing: &mut u32) -> Result<()> {
+pub(super) fn send_bad_request(
+    socket: &mut TcpStream,
+    key: &[u8; 16],
+    outgoing: &mut u32,
+    cseq: Option<u32>,
+) -> Result<()> {
     *outgoing = (*outgoing)
         .checked_add(1)
         .context("RTSP sequence exhausted")?;
     let mut record = vec![0; rtsp_record::HEADER];
-    record.extend_from_slice(b"RTSP/1.0 400 BAD REQUEST\r\n\r\n");
+    if let Some(cseq) = cseq {
+        let body = format!("RTSP/1.0 400 BAD REQUEST\r\nCSeq: {cseq}\r\n\r\n");
+        record.extend_from_slice(body.as_bytes());
+    } else {
+        record.extend_from_slice(b"RTSP/1.0 400 BAD REQUEST\r\n\r\n");
+    }
     ensure!(
         rtsp_record::seal(key, true, *outgoing, &mut record),
         "RTSP error reply encryption failed"

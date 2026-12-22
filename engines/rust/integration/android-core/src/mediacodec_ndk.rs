@@ -2,6 +2,93 @@
 //! video decoder module for zero-JNI-per-frame video decode.
 
 use serde::Serialize;
+use std::time::{Duration, Instant};
+
+/// Tracks keyframe (IDR) request backoff for NDK `AMediaCodec` input enqueue stalls/errors.
+///
+/// Crucially, `queue_nalu() == Ok(true)` only means an input buffer accepted a packet (which can
+/// even be a codec-config SPS/PPS/VPS packet or a frame that produces no output). Therefore,
+/// transient input-enqueue success MUST NOT clear the keyframe request backoff — only actual
+/// decoded output frame progress (`current_output_frames > last_output_frames`) resets it.
+#[derive(Debug, Clone)]
+pub struct NdkKeyframeBackoff {
+    last_output_frames: u64,
+    consecutive_requests: u32,
+    last_request_at: Option<Instant>,
+    base_interval: Duration,
+    max_interval: Duration,
+}
+
+impl NdkKeyframeBackoff {
+    pub const DEFAULT_BASE_INTERVAL: Duration = Duration::from_millis(250);
+    pub const DEFAULT_MAX_INTERVAL: Duration = Duration::from_millis(2_000);
+
+    pub fn new(initial_output_frames: u64) -> Self {
+        Self::with_intervals(
+            initial_output_frames,
+            Self::DEFAULT_BASE_INTERVAL,
+            Self::DEFAULT_MAX_INTERVAL,
+        )
+    }
+
+    pub fn with_intervals(
+        initial_output_frames: u64,
+        base_interval: Duration,
+        max_interval: Duration,
+    ) -> Self {
+        Self {
+            last_output_frames: initial_output_frames,
+            consecutive_requests: 0,
+            last_request_at: None,
+            base_interval,
+            max_interval: max_interval.max(base_interval),
+        }
+    }
+
+    /// Current minimum interval before the next keyframe request is allowed.
+    pub fn current_interval(&self) -> Duration {
+        if self.consecutive_requests == 0 {
+            return Duration::ZERO;
+        }
+        let shift = self.consecutive_requests.saturating_sub(1).min(4);
+        let factor = 1u32 << shift;
+        self.base_interval
+            .saturating_mul(factor)
+            .min(self.max_interval)
+    }
+
+    /// Updates state from a `queue_nalu` outcome and the latest cumulative decoded output frame count.
+    ///
+    /// Returns `true` when the caller should return `-1` from `submit_decode_unit` to request a
+    /// keyframe (IDR) from the host.
+    pub fn on_queue_result(
+        &mut self,
+        queue_ok: bool,
+        _is_video_frame: bool,
+        current_output_frames: u64,
+        now: Instant,
+    ) -> bool {
+        if current_output_frames > self.last_output_frames {
+            self.last_output_frames = current_output_frames;
+            self.consecutive_requests = 0;
+            self.last_request_at = None;
+        }
+        if queue_ok {
+            return false;
+        }
+        let allow = match self.last_request_at {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.current_interval(),
+        };
+        if allow {
+            self.consecutive_requests = self.consecutive_requests.saturating_add(1);
+            self.last_request_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -351,6 +438,7 @@ mod imp {
     }
 
     unsafe impl Send for NdkVideoDecoder {}
+    unsafe impl Sync for NdkVideoDecoder {}
 
     impl NdkVideoDecoder {
         pub fn new(
@@ -381,13 +469,30 @@ mod imp {
                 (api.format_set_string)(fmt, b"mime\0".as_ptr() as *const c_char, c_mime.as_ptr());
                 (api.format_set_int32)(fmt, b"width\0".as_ptr() as *const c_char, width as c_int);
                 (api.format_set_int32)(fmt, b"height\0".as_ptr() as *const c_char, height as c_int);
+                // Real-time low-latency hardware decode tuning (Android 11+ & Qualcomm/MTK/Exynos VPU)
+                (api.format_set_int32)(fmt, b"low-latency\0".as_ptr() as *const c_char, 1);
+                (api.format_set_int32)(fmt, b"priority\0".as_ptr() as *const c_char, 0);
+                (api.format_set_int32)(fmt, b"operating-rate\0".as_ptr() as *const c_char, 120);
+                let max_input = (width.saturating_mul(height)).max(1024 * 1024);
+                (api.format_set_int32)(fmt, b"max-input-size\0".as_ptr() as *const c_char, max_input);
 
                 let win_ptr = window
                     .as_ref()
                     .map(|w| w.as_ptr())
                     .unwrap_or(ptr::null_mut());
-                let cfg_rc = (api.configure)(codec, fmt, win_ptr, ptr::null_mut(), 0);
+                let mut cfg_rc = (api.configure)(codec, fmt, win_ptr, ptr::null_mut(), 0);
                 let _ = (api.format_delete)(fmt);
+                if cfg_rc != MEDIA_OK {
+                    // Fallback without low-latency / operating-rate for older vendor codecs
+                    let fmt_fb = (api.format_new)();
+                    if !fmt_fb.is_null() {
+                        (api.format_set_string)(fmt_fb, b"mime\0".as_ptr() as *const c_char, c_mime.as_ptr());
+                        (api.format_set_int32)(fmt_fb, b"width\0".as_ptr() as *const c_char, width as c_int);
+                        (api.format_set_int32)(fmt_fb, b"height\0".as_ptr() as *const c_char, height as c_int);
+                        cfg_rc = (api.configure)(codec, fmt_fb, win_ptr, ptr::null_mut(), 0);
+                        let _ = (api.format_delete)(fmt_fb);
+                    }
+                }
                 if cfg_rc != MEDIA_OK {
                     let _ = (api.delete)(codec);
                     return Err(format!("AMediaCodec_configure failed: {cfg_rc}"));
@@ -420,7 +525,7 @@ mod imp {
         }
 
         pub fn queue_nalu(
-            &mut self,
+            &self,
             data: &[u8],
             pts_us: u64,
             flags: u32,
@@ -464,11 +569,13 @@ mod imp {
             }
         }
 
-        pub fn drain_output(&mut self, render: bool, timeout_us: i64) -> usize {
+        pub fn drain_output(&self, render: bool, timeout_us: i64) -> usize {
             let mut count = 0usize;
             let mut info = AMediaCodecBufferInfo::default();
+            let mut wait = timeout_us;
             loop {
-                let idx = unsafe { (self.api.dequeue_output_buffer)(self.codec, &mut info, timeout_us) };
+                let idx = unsafe { (self.api.dequeue_output_buffer)(self.codec, &mut info, wait) };
+                wait = 0; // Only wait on the first poll; drain any additional ready frames immediately.
                 if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
                     || idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
                 {
@@ -525,3 +632,83 @@ mod imp {
 pub use imp::{probe_mediacodec_ndk, probe_mediacodec_ndk_with_decoders};
 #[cfg(unix)]
 pub use imp::{AMediaCodecBufferInfo, NativeWindowHandle, NdkVideoDecoder};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alternating_enqueue_success_and_failure_keeps_backoff() {
+        let t0 = Instant::now();
+        let mut backoff = NdkKeyframeBackoff::with_intervals(
+            0,
+            Duration::from_millis(200),
+            Duration::from_millis(1_600),
+        );
+
+        // First failure triggers an immediate IDR request.
+        assert!(backoff.on_queue_result(false, true, 0, t0));
+        assert_eq!(backoff.current_interval(), Duration::from_millis(200));
+
+        // A transient Ok(true) enqueue with no decoded output must NOT clear backoff.
+        assert!(!backoff.on_queue_result(true, true, 0, t0 + Duration::from_millis(20)));
+        assert_eq!(backoff.current_interval(), Duration::from_millis(200));
+
+        // Subsequent failure within the backoff window is suppressed.
+        assert!(!backoff.on_queue_result(false, true, 0, t0 + Duration::from_millis(100)));
+
+        // Once the backoff interval elapses, the next failure requests IDR and doubles backoff.
+        assert!(backoff.on_queue_result(false, true, 0, t0 + Duration::from_millis(250)));
+        assert_eq!(backoff.current_interval(), Duration::from_millis(400));
+
+        // Another alternating Ok(true) still does not reset the 400ms backoff.
+        assert!(!backoff.on_queue_result(true, true, 0, t0 + Duration::from_millis(300)));
+        assert!(!backoff.on_queue_result(false, true, 0, t0 + Duration::from_millis(550)));
+        assert!(backoff.on_queue_result(false, true, 0, t0 + Duration::from_millis(660)));
+    }
+
+    #[test]
+    fn config_packet_enqueue_without_output_does_not_reset_backoff() {
+        let t0 = Instant::now();
+        let mut backoff = NdkKeyframeBackoff::with_intervals(
+            10,
+            Duration::from_millis(250),
+            Duration::from_millis(2_000),
+        );
+
+        // Initial enqueue failure triggers IDR request.
+        assert!(backoff.on_queue_result(false, true, 10, t0));
+        assert_eq!(backoff.current_interval(), Duration::from_millis(250));
+
+        // SPS/PPS/VPS config packets (is_video_frame=false) succeed on input queue,
+        // but decoded output frame count stays at 10.
+        assert!(!backoff.on_queue_result(true, false, 10, t0 + Duration::from_millis(10)));
+        assert!(!backoff.on_queue_result(true, false, 10, t0 + Duration::from_millis(20)));
+        assert_eq!(backoff.current_interval(), Duration::from_millis(250));
+
+        // Failure right after config packets is still throttled by backoff.
+        assert!(!backoff.on_queue_result(false, true, 10, t0 + Duration::from_millis(120)));
+    }
+
+    #[test]
+    fn output_frame_advance_resets_backoff() {
+        let t0 = Instant::now();
+        let mut backoff = NdkKeyframeBackoff::with_intervals(
+            5,
+            Duration::from_millis(250),
+            Duration::from_millis(2_000),
+        );
+
+        assert!(backoff.on_queue_result(false, true, 5, t0));
+        assert!(backoff.on_queue_result(false, true, 5, t0 + Duration::from_millis(300)));
+        assert_eq!(backoff.current_interval(), Duration::from_millis(500));
+
+        // Decoder produces a new output frame (5 -> 6): backoff resets cleanly.
+        assert!(!backoff.on_queue_result(true, true, 6, t0 + Duration::from_millis(350)));
+        assert_eq!(backoff.current_interval(), Duration::ZERO);
+
+        // Next failure after real decoded output can immediately request an IDR again.
+        assert!(backoff.on_queue_result(false, true, 6, t0 + Duration::from_millis(360)));
+        assert_eq!(backoff.current_interval(), Duration::from_millis(250));
+    }
+}

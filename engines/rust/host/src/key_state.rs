@@ -261,11 +261,18 @@ impl Keyboard {
         mut send: impl FnMut(Stroke) -> Result<(), E>,
     ) -> Result<(), E> {
         self.shortcut_held.clear();
-        while let Some(&(code, flags)) = self.held.first() {
-            send(self.release(code, flags))?;
-            self.held.pop_first();
+        let keys = std::mem::take(&mut self.held);
+        let mut first_err: Option<E> = None;
+        for (code, flags) in keys {
+            if let Err(err) = send(self.release(code, flags)) {
+                self.held.insert((code, flags));
+                first_err.get_or_insert(err);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 

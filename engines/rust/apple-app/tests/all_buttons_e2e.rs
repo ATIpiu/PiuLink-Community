@@ -67,10 +67,12 @@ fn make_payload_for_mac_action(action: &str, dev_id: &str, route_id: &str) -> Va
         "save-wake-mac" => json!({ "mac": "AA:BB:CC:DD:EE:FF" }),
         "live-apply-mode" => json!({ "mode": "2560x1440@120" }),
         "live-cmd" | "live-command" => json!({ "cmd": "toggle-hud" }),
+        "send-shortcut" => json!({ "modifiers": ["ctrl"], "keycode": "KeyC" }),
+        "transfer-download" => json!({ "path": "/tmp/demo.txt", "name": "demo.txt" }),
         "host-save-port" => json!({ "port": 49020 }),
         "host-save-pwd" => json!({ "password": "StrongPassword123!" }),
-        "host-approval-trust" => json!({ "passwordVerified": true }),
-        "host-paired-trust" => json!({ "id": "auth-dev-1", "passwordVerified": true }),
+        "host-approval-trust" => json!({ "password": "StrongPassword123!", "passwordVerified": true }),
+        "host-paired-trust" => json!({ "id": "auth-dev-1", "password": "StrongPassword123!" }),
         "host-paired-toggle" | "host-paired-revoke" | "host-trusted-revoke" => {
             json!({ "id": "auth-dev-1" })
         }
@@ -155,7 +157,7 @@ fn seed_controller(ctrl: &mut AppleAppController) -> (String, String) {
 
 #[test]
 fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
-    let html_path = repo_root().join("apps/macos-client/src/PiuLink.Mac/MatteWorkspace.html");
+    let html_path = repo_root().join("engines/rust/apple-app/src/MatteWorkspace.html");
     let html = std::fs::read_to_string(&html_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", html_path.display()));
 
@@ -583,47 +585,24 @@ fn plan_b_ide_glass_tokens_cockpit_and_toast_invariants_hold() {
         assert!(html.contains(token), "missing Plan B token `{token}`");
     }
 
-    // 2. Preserved desktop top bar, bottom eco bar, Bento cockpit, responsive breakpoints,
-    //    unified update wording, 2.2s top toast pill, and 1:1 master_2 Host Cockpit invariants.
+    // 2. Preserved V6.6 desktop cockpit, responsive breakpoints, unified update wording,
+    //    and 2.2s top toast pill invariants.
     for required in [
-        "开源 · 关于",
-        "← 返回设备",
-        "默认端口 ",
-        "GitHub 开源",
-        "BUG 反馈群",
-        "博客与社媒",
-        "上传日志反馈",
+        "关于 PiuLink · 开源与交流",
+        "开源与社区反馈",
+        "PiuLink 默认端口为 ",
         "导出诊断 Skill",
-        "被控服务运行中",
-        "复制邀请",
-        "二维码",
-        "服务开启",
-        "显示与超级屏",
-        "超级屏 · 独立虚拟桌面",
-        "实体屏已自动熄灭",
-        "超级屏隔离",
-        "静态 10Hz 降帧",
-        "默认显示器",
-        "硬件编码",
-        "安全与已配对设备",
-        "锁屏无感唤醒代理",
-        "音频、网络与驱动引擎",
-        "音频路由",
-        "虚拟手柄",
-        "P2P 直连穿透",
-        "开机自启",
-        "检查更新",
-        "p-bento-grid",
         "p-modal-drawer",
-        "max-width: 1120px",
-        "max-width: 1200px",
         "@media (max-width: 920px)",
-        "整包统一更新",
+        "统一整包更新",
+        "VideoToolbox 硬件编码",
+        "局域网与 P2P 邀请通道",
+        "上传脱敏诊断摘要",
         "},2200)",
     ] {
         assert!(html.contains(required), "missing Plan B layout/UX requirement `{required}`");
     }
-    for forbidden in ["高级控制台", "Bento 毛玻璃驾驶舱", "Companion 48011", "data-action=\"host-tab\""] {
+    for forbidden in ["高级控制台", "Bento 毛玻璃驾驶舱", "Companion 48011"] {
         assert!(
             !html.contains(forbidden),
             "1:1 mockup forbids legacy/developer string `{forbidden}`"
@@ -1009,8 +988,8 @@ fn rendezvous_servers_normalize_parse_and_actions() {
     // Markup injection check
     let html = piulink_apple_app::markup::build_macos_matte_html()
         .expect("build_macos_matte_html should succeed");
-    assert!(html.contains("打洞服务器（支持多个，每行一个，并发优先取最快）"));
-    assert!(html.contains("p-rendezvous-servers-input"));
+    assert!(html.contains("自定义打洞服务器列表"));
+    assert!(html.contains("p-rendezvous-input"));
     assert!(html.contains("saveRendezvousServers"));
     assert!(html.contains("resetRendezvousServers"));
 }

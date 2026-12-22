@@ -1,4 +1,9 @@
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use ring::{
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair as _, UnparsedPublicKey, ED25519},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,6 +16,7 @@ use std::{
 };
 use ureq::{config::RedirectAuthHeaders, Agent};
 
+const OFFICIAL_IP: &str = "https://47.93.41.226:8443/updates/";
 const OFFICIAL: &str = "https://piulink.atipiu.org:8443/updates/";
 const RAW: &str = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/";
 const RELEASE: &str = "https://github.com/ATIpiu/PiuLink-Community/releases/download/";
@@ -18,6 +24,100 @@ const CDN: &str = "https://gh-proxy.org/";
 const MAX_SIZE: u64 = 1 << 30;
 const MIN_BLOCK: usize = 16 << 10;
 const MAX_BLOCK: usize = 256 << 10;
+const CATALOG_SIGNATURE_DOMAIN: &[u8] = b"piulink-update-catalog-v1\n";
+
+/// Offline Ed25519 public key used to verify `updates/channels.json.sig`.
+pub const CATALOG_SIGNING_PUBLIC_KEY_HEX: &str =
+    "28efaf4b602229c16a1396184a14a0dbfd0c4913301260020cf6d3796bb987c1";
+
+fn decode_hex_exact<const N: usize>(text: &str) -> Result<[u8; N], String> {
+    let trimmed = text.trim();
+    if trimmed.len() != N * 2 {
+        return Err("invalid hex length".into());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; N];
+    for i in 0..N {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("invalid hex character".into()),
+    }
+}
+
+fn catalog_signing_message(catalog_bytes: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(CATALOG_SIGNATURE_DOMAIN.len() + catalog_bytes.len());
+    msg.extend_from_slice(CATALOG_SIGNATURE_DOMAIN);
+    msg.extend_from_slice(catalog_bytes);
+    msg
+}
+
+pub fn generate_signing_keypair() -> Result<(Vec<u8>, [u8; 32]), String> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| "failed to generate Ed25519 keypair".to_string())?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| "failed to parse generated Ed25519 keypair".to_string())?;
+    let pub_bytes: [u8; 32] = pair
+        .public_key()
+        .as_ref()
+        .try_into()
+        .map_err(|_| "unexpected Ed25519 public key length".to_string())?;
+    Ok((pkcs8.as_ref().to_vec(), pub_bytes))
+}
+
+pub fn decode_pkcs8_key_material(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if Ed25519KeyPair::from_pkcs8(raw).is_ok() {
+        return Ok(raw.to_vec());
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| "invalid signing key encoding".to_string())?;
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(decoded) = BASE64_STANDARD.decode(compact.as_bytes()) {
+        if Ed25519KeyPair::from_pkcs8(&decoded).is_ok() {
+            return Ok(decoded);
+        }
+    }
+    Err("invalid Ed25519 PKCS#8 private key".into())
+}
+
+pub fn sign_catalog_bytes(catalog_bytes: &[u8], pkcs8_key: &[u8]) -> Result<String, String> {
+    let key_der = decode_pkcs8_key_material(pkcs8_key)?;
+    let pair = Ed25519KeyPair::from_pkcs8(&key_der)
+        .map_err(|_| "invalid Ed25519 PKCS#8 private key".to_string())?;
+    let msg = catalog_signing_message(catalog_bytes);
+    let sig = pair.sign(&msg);
+    Ok(hex_lower(sig.as_ref()))
+}
+
+pub fn verify_catalog_signature_with_key(
+    catalog_bytes: &[u8],
+    sig_bytes: &[u8],
+    public_key: &[u8; 32],
+) -> Result<(), String> {
+    let sig_text =
+        std::str::from_utf8(sig_bytes).map_err(|_| "invalid catalog signature encoding".to_string())?;
+    let sig = decode_hex_exact::<64>(sig_text)
+        .map_err(|_| "invalid catalog signature format".to_string())?;
+    let msg = catalog_signing_message(catalog_bytes);
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&msg, &sig)
+        .map_err(|_| "update catalog signature verification failed".to_string())
+}
+
+pub fn verify_catalog_signature(catalog_bytes: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
+    let public_key = decode_hex_exact::<32>(CATALOG_SIGNING_PUBLIC_KEY_HEX)
+        .map_err(|_| "invalid built-in catalog public key".to_string())?;
+    verify_catalog_signature_with_key(catalog_bytes, sig_bytes, &public_key)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Block {
@@ -133,6 +233,7 @@ pub fn safe_name(name: &str) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 151
         && bytes[0].is_ascii_alphanumeric()
+        && !name.ends_with('.')
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -166,7 +267,7 @@ enum UpdateOrigin {
 }
 
 fn origin_for_url(address: &str) -> UpdateOrigin {
-    if address.starts_with(OFFICIAL) {
+    if address.starts_with(OFFICIAL_IP) || address.starts_with(OFFICIAL) {
         UpdateOrigin::Official
     } else if address.starts_with(CDN) {
         UpdateOrigin::Cdn
@@ -194,7 +295,9 @@ fn allowed_update_uri(uri: &ureq::http::Uri, origin: UpdateOrigin) -> bool {
         return false;
     }
     match origin {
-        UpdateOrigin::Official => auth == "piulink.atipiu.org:8443",
+        UpdateOrigin::Official => {
+            auth == "piulink.atipiu.org:8443" || auth == "47.93.41.226:8443"
+        }
         UpdateOrigin::Cdn => auth == "gh-proxy.org" || github_authority(auth),
         UpdateOrigin::Github => github_authority(auth),
     }
@@ -204,6 +307,8 @@ fn http_agent(timeout: Duration) -> Agent {
     let config = Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(timeout))
+        .timeout_recv_response(Some(Duration::from_secs(15).min(timeout)))
+        .timeout_recv_body(Some(Duration::from_secs(30).min(timeout)))
         .max_redirects(0)
         .max_redirects_will_error(false)
         .http_status_as_error(false)
@@ -225,11 +330,9 @@ fn get_with_allowed_redirects(
         if !allowed_update_uri(&uri, origin) {
             return Err("update redirect target outside allowed origin".into());
         }
-        let mut req = agent.get(uri.clone());
+        let mut req = agent.get(uri.clone()).header("Accept-Encoding", "identity");
         if let Some(range_hdr) = range {
-            req = req
-                .header("Range", range_hdr)
-                .header("Accept-Encoding", "identity");
+            req = req.header("Range", range_hdr);
         }
         let resp = req
             .call()
@@ -305,6 +408,9 @@ fn channel_tag_allowed(channel: &str, tag: &str, version: &str) -> bool {
     if tag == format!("v{ver}") {
         return true;
     }
+    if channel.ends_with("-assist") {
+        return tag == format!("assist-{ver}");
+    }
     if channel.starts_with("win-") {
         tag == format!("windows-{ver}")
     } else if channel.starts_with("android-") {
@@ -358,6 +464,8 @@ fn apply_macos_quarantine(path: &Path) {
 
 fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Option<Release>, String> {
     let data = read_url(&format!("{origin}channels.json"), 256 << 10)?;
+    let sig = read_url(&format!("{origin}channels.json.sig"), 256)?;
+    verify_catalog_signature(&data, &sig)?;
     check_catalog_bytes(&data, channel, installed)
 }
 
@@ -366,12 +474,17 @@ fn check_catalog_bytes(
     channel: &str,
     installed: [u32; 3],
 ) -> Result<Option<Release>, String> {
-    let catalog: HashMap<String, Release> =
+    let raw: serde_json::Value =
         serde_json::from_slice(data).map_err(|e| format!("invalid channels.json: {e}"))?;
-    let r = catalog
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "invalid channels.json: root is not an object".to_string())?;
+    let entry = obj
         .get(channel)
         .cloned()
         .ok_or_else(|| "unsupported update channel".to_string())?;
+    let r: Release =
+        serde_json::from_value(entry).map_err(|e| format!("invalid channel entry: {e}"))?;
     let Some(candidate) = parse_version(&r.version) else {
         return Err("invalid release version".into());
     };
@@ -391,8 +504,10 @@ fn check_catalog_bytes(
 }
 
 fn try_metadata_origins<T>(mut fetch: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
-    let cdn_raw = format!("{CDN}{RAW}");
-    let origins = [OFFICIAL, cdn_raw.as_str(), RAW];
+    // Never fetch update metadata (`channels.json` / `.sig` / block maps) through
+    // third-party proxies such as `gh-proxy.org`. Only official and GitHub raw origins
+    // are allowed for metadata; third-party CDN is restricted to hash-verified binaries.
+    let origins = [OFFICIAL_IP, OFFICIAL, RAW];
     let mut errors = Vec::with_capacity(origins.len());
     for origin in origins {
         match fetch(origin) {
@@ -411,6 +526,146 @@ pub fn check(channel: &str, installed: &str) -> Result<Option<Release>, String> 
         return Err("invalid update channel".into());
     }
     try_metadata_origins(|origin| check_catalog(origin, channel, installed_ver))
+}
+
+pub const ANNOUNCEMENTS_URL: &str = "https://atipiu.github.io/PiuLink-Community/announcements.json";
+pub const ANNOUNCEMENTS_FALLBACK_URL: &str = "https://blog.atipiu.org/piulink/announcements.json";
+pub const ANNOUNCEMENTS_BYTE_LIMIT: usize = 16_384;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnouncementItem {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    match (parse_version(candidate.trim_start_matches(['v', 'V'])), parse_version(current.trim_start_matches(['v', 'V']))) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
+}
+
+pub fn announcement_item_id(title: &str, body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(title.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(body.as_bytes());
+    hex_lower(&hasher.finalize()[..12])
+}
+
+fn valid_announcement_text(title: &str, body: &str) -> Option<AnnouncementItem> {
+    let title = title.trim();
+    let body = body.trim();
+    if title.is_empty() || body.is_empty() {
+        return None;
+    }
+    if title.chars().count() > 100 || body.chars().count() > 600 {
+        return None;
+    }
+    Some(AnnouncementItem {
+        id: announcement_item_id(title, body),
+        title: title.to_string(),
+        body: body.to_string(),
+    })
+}
+
+fn contains_han(text: &str) -> bool {
+    text.chars().any(|c| {
+        let code = c as u32;
+        (0x3400..=0x4DBF).contains(&code)
+            || (0x4E00..=0x9FFF).contains(&code)
+            || (0xF900..=0xFAFF).contains(&code)
+    })
+}
+
+pub fn parse_announcements_json(raw: &str, lang: &str) -> Result<Vec<AnnouncementItem>, String> {
+    if raw.len() > ANNOUNCEMENTS_BYTE_LIMIT {
+        return Err("announcements payload exceeded 16 KiB limit".into());
+    }
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid announcements json: {e}"))?;
+    if root.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return Err("unsupported announcements schema version".into());
+    }
+    let Some(entries) = root.get("items").and_then(|v| v.as_array()) else {
+        return Err("announcements missing items array".into());
+    };
+    let lang_lower = lang.trim().to_ascii_lowercase().replace('_', "-");
+    let is_zh = lang_lower.is_empty() || lang_lower.starts_with("zh");
+    let is_zh_tw = lang_lower.contains("hant")
+        || lang_lower.starts_with("zh-tw")
+        || lang_lower.starts_with("zh-hk")
+        || lang_lower.starts_with("zh-mo");
+
+    let mut out = Vec::new();
+    for entry in entries.iter().take(3) {
+        let locales = entry.get("locales").and_then(|v| v.as_object());
+        let chosen = if let Some(map) = locales {
+            let mut found = None;
+            if is_zh_tw {
+                found = map
+                    .iter()
+                    .find(|(k, _)| {
+                        let kl = k.to_ascii_lowercase().replace('_', "-");
+                        kl == "zh-tw" || kl == "zh-hk" || kl == "zh-hant"
+                    })
+                    .map(|(_, v)| v);
+            } else if !is_zh {
+                found = map
+                    .iter()
+                    .find(|(k, _)| {
+                        let kl = k.to_ascii_lowercase().replace('_', "-");
+                        kl == lang_lower || kl == lang_lower.split('-').next().unwrap_or("")
+                    })
+                    .or_else(|| map.iter().find(|(k, _)| k.eq_ignore_ascii_case("en")))
+                    .map(|(_, v)| v);
+            }
+            found
+        } else {
+            None
+        };
+
+        if let Some(loc) = chosen {
+            if let (Some(t), Some(b)) = (
+                loc.get("title").and_then(|v| v.as_str()),
+                loc.get("body").and_then(|v| v.as_str()),
+            ) {
+                if let Some(item) = valid_announcement_text(t, b) {
+                    out.push(item);
+                    continue;
+                }
+            }
+        }
+
+        if let (Some(t), Some(b)) = (
+            entry.get("title").and_then(|v| v.as_str()),
+            entry.get("body").and_then(|v| v.as_str()),
+        ) {
+            if !is_zh && (contains_han(t) || contains_han(b)) {
+                continue;
+            }
+            if let Some(item) = valid_announcement_text(t, b) {
+                out.push(item);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn fetch_announcements(lang: &str) -> Result<Vec<AnnouncementItem>, String> {
+    let mut errors = Vec::new();
+    for url in [ANNOUNCEMENTS_URL, ANNOUNCEMENTS_FALLBACK_URL] {
+        match read_url(url, ANNOUNCEMENTS_BYTE_LIMIT) {
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| format!("invalid utf-8 from {url}"))?;
+                return parse_announcements_json(text, lang);
+            }
+            Err(err) => errors.push(format!("{url}: {err}")),
+        }
+    }
+    Err(errors.join("; "))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,34 +764,12 @@ fn prepare_inner(
             return Err("the available release changed; check for updates again".into());
         }
     }
-    let primary_url = if r.cdn_url.is_empty() {
-        format!("{CDN}{}", release_path(RELEASE, &r))
-    } else {
-        r.cdn_url.clone()
-    };
-    match prepare_from(&r, channel, Path::new(cache), seed, &primary_url) {
-        Ok(res) => Ok(res),
-        Err((true, e1)) => {
-            let backup_url = release_path(RELEASE, &r);
-            prepare_from(&r, channel, Path::new(cache), seed, &backup_url)
-                .map_err(|(_, e2)| format!("{e1}; {e2}"))
-        }
-        Err((false, e1)) => Err(e1),
+    let cache_path = Path::new(cache);
+    if !safe_name(channel) || !cache_path.is_absolute() {
+        return Err("invalid update directory".into());
     }
-}
-
-fn prepare_from(
-    r: &Release,
-    channel: &str,
-    cache: &Path,
-    seed: &str,
-    address: &str,
-) -> Result<UpdateResult, (bool, String)> {
-    if !safe_name(channel) || !cache.is_absolute() {
-        return Err((false, "invalid update directory".into()));
-    }
-    let dir = cache.join(channel);
-    fs::create_dir_all(&dir).map_err(|e| (false, e.to_string()))?;
+    let dir = cache_path.join(channel);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join(&r.name);
     if digest_file(&target).as_deref() == Some(r.sha256.as_str()) {
         return Ok(UpdateResult {
@@ -545,7 +778,7 @@ fn prepare_from(
             reused: r.bytes,
         });
     }
-    let blocks = load_map(r).map_err(|e| (false, e))?;
+    let blocks = load_map(&r)?;
     let chosen_seed = if !seed.is_empty() {
         Some(PathBuf::from(seed))
     } else {
@@ -581,6 +814,47 @@ fn prepare_from(
         }
         Some(file)
     });
+    let primary_url = if r.cdn_url.is_empty() {
+        format!("{CDN}{}", release_path(RELEASE, &r))
+    } else {
+        r.cdn_url.clone()
+    };
+    match prepare_from(
+        &r,
+        &dir,
+        &target,
+        &blocks,
+        &mut local,
+        base_file.as_mut(),
+        &primary_url,
+    ) {
+        Ok(res) => Ok(res),
+        Err((true, e1)) => {
+            let backup_url = release_path(RELEASE, &r);
+            prepare_from(
+                &r,
+                &dir,
+                &target,
+                &blocks,
+                &mut local,
+                base_file.as_mut(),
+                &backup_url,
+            )
+            .map_err(|(_, e2)| format!("{e1}; {e2}"))
+        }
+        Err((false, e1)) => Err(e1),
+    }
+}
+
+fn prepare_from(
+    r: &Release,
+    dir: &Path,
+    target: &Path,
+    blocks: &[Block],
+    local: &mut HashMap<Block, u64>,
+    mut base_file: Option<&mut File>,
+    address: &str,
+) -> Result<UpdateResult, (bool, String)> {
     let tmp_path = dir.join(format!(".part-{}.tmp", uuid::Uuid::new_v4().simple()));
     let result = (|| -> Result<UpdateResult, (bool, String)> {
         let mut tmp = OpenOptions::new()
@@ -590,9 +864,9 @@ fn prepare_from(
             .open(&tmp_path)
             .map_err(|e| (false, e.to_string()))?;
         let mut pos = 0u64;
-        if let Some(base) = base_file.as_mut() {
+        if let Some(base) = base_file.as_deref_mut() {
             let mut copy_buf = vec![0u8; 64 << 10];
-            for b in &blocks {
+            for b in blocks {
                 if let Some(&off) = local.get(b) {
                     tmp.seek(SeekFrom::Start(pos)).map_err(|e| (false, e.to_string()))?;
                     if base.seek(SeekFrom::Start(off)).is_err() {
@@ -617,11 +891,11 @@ fn prepare_from(
         let mut network = 0u64;
         let mut reused = r.bytes;
         let agent = Arc::new(http_agent(Duration::from_secs(600)));
-        for span in missing_spans(&blocks, &local) {
+        for span in missing_spans(blocks, local) {
             let full = fetch_range(&agent, address, &mut tmp, span, r.bytes)
                 .map_err(|e| (true, e))?;
             if full {
-                network += r.bytes;
+                network = r.bytes;
                 reused = 0;
                 break;
             }
@@ -636,8 +910,8 @@ fn prepare_from(
         }
         #[cfg(target_os = "macos")]
         apply_macos_quarantine(&tmp_path);
-        if let Err(e) = fs::rename(&tmp_path, &target) {
-            if digest_file(&target).as_deref() != Some(r.sha256.as_str()) {
+        if let Err(e) = fs::rename(&tmp_path, target) {
+            if digest_file(target).as_deref() != Some(r.sha256.as_str()) {
                 return Err((false, e.to_string()));
             }
         }
@@ -678,6 +952,13 @@ fn fetch_range(
     } else {
         return Err(format!("invalid update range response ({status})"));
     };
+    if resp.headers().get("content-encoding").is_some_and(|value| {
+        !value
+            .to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))
+    }) {
+        return Err("update response was not returned as raw bytes".into());
+    }
     out.seek(SeekFrom::Start(target.start))
         .map_err(|e| e.to_string())?;
     let expected_len = target.end - target.start;
@@ -715,20 +996,28 @@ mod tests {
     }
 
     #[test]
-    fn metadata_origins_fall_back_official_then_cdn_then_raw() {
+    fn metadata_origins_fall_back_official_then_raw_without_third_party_proxy() {
         let mut tried = Vec::new();
-        let err = try_metadata_origins::<()> (|origin| {
+        let err = try_metadata_origins::<()>(|origin| {
             tried.push(origin.to_string());
             Err(format!("fail:{origin}"))
         })
         .unwrap_err();
-        assert_eq!(tried, vec![OFFICIAL.to_string(), format!("{CDN}{RAW}"), RAW.to_string()]);
-        assert!(err.contains(OFFICIAL) && err.contains(CDN) && err.contains(RAW));
+        assert_eq!(
+            tried,
+            vec![
+                OFFICIAL_IP.to_string(),
+                OFFICIAL.to_string(),
+                RAW.to_string()
+            ]
+        );
+        assert!(err.contains(OFFICIAL_IP) && err.contains(OFFICIAL) && err.contains(RAW));
+        assert!(!err.contains(CDN));
 
         let mut tried_ok = Vec::new();
         let hit = try_metadata_origins(|origin| {
             tried_ok.push(origin.to_string());
-            if origin == OFFICIAL {
+            if origin == OFFICIAL_IP {
                 Ok("from-official")
             } else {
                 Err("unexpected".into())
@@ -736,7 +1025,20 @@ mod tests {
         })
         .unwrap();
         assert_eq!(hit, "from-official");
-        assert_eq!(tried_ok, vec![OFFICIAL.to_string()]);
+        assert_eq!(tried_ok, vec![OFFICIAL_IP.to_string()]);
+    }
+
+    #[test]
+    fn ed25519_catalog_signature_roundtrip_and_tamper_rejection() {
+        let (pkcs8, pub_key) = generate_signing_keypair().unwrap();
+        let payload = br#"{"win-suite":{"version":"0.2.304"}}"#;
+        let sig_hex = sign_catalog_bytes(payload, &pkcs8).unwrap();
+        assert_eq!(sig_hex.len(), 128);
+        verify_catalog_signature_with_key(payload, sig_hex.as_bytes(), &pub_key).unwrap();
+
+        let tampered = br#"{"win-suite":{"version":"0.2.305"}}"#;
+        assert!(verify_catalog_signature_with_key(tampered, sig_hex.as_bytes(), &pub_key).is_err());
+        assert!(verify_catalog_signature_with_key(payload, b"not-a-sig", &pub_key).is_err());
     }
 
     #[test]
@@ -758,6 +1060,14 @@ mod tests {
     }
 
     #[test]
+    fn real_channels_json_signature_is_valid() {
+        let catalog = include_bytes!("../../../../updates/channels.json");
+        let sig = include_bytes!("../../../../updates/channels.json.sig");
+        verify_catalog_signature(catalog, sig)
+            .expect("updates/channels.json.sig must match built-in Ed25519 public key");
+    }
+
+    #[test]
     fn tag_and_extension_validation_handles_platforms_v_tags_and_rejects_invalid() {
         assert!(channel_tag_allowed("win-suite", "windows-0.2.303", "0.2.303"));
         assert!(channel_tag_allowed("win-suite", "v0.2.303", "0.2.303"));
@@ -773,5 +1083,38 @@ mod tests {
         assert!(!channel_tag_allowed("linux-suite", "linux-client-notaversion", "0.1.8"));
         assert!(channel_tag_allowed("harmony-client", "harmony-0.1.22", "0.1.22"));
         assert!(channel_extension_allowed("harmony-client", "PiuLink-HarmonyOS-0.1.22-unsigned.hap"));
+    }
+
+    #[test]
+    fn announcements_parser_handles_locales_and_limits() {
+        let sample = r#"{
+            "version": 1,
+            "items": [
+                {
+                    "title": "PiuLink 0.7.1 发布",
+                    "body": "中文内容",
+                    "locales": {
+                        "en": { "title": "PiuLink 0.7.1 Released", "body": "English body" },
+                        "zh-TW": { "title": "PiuLink 0.7.1 發布", "body": "繁體內容" }
+                    }
+                }
+            ]
+        }"#;
+        let zh = parse_announcements_json(sample, "zh-CN").unwrap();
+        assert_eq!(zh.len(), 1);
+        assert_eq!(zh[0].title, "PiuLink 0.7.1 发布");
+
+        let en = parse_announcements_json(sample, "en-US").unwrap();
+        assert_eq!(en.len(), 1);
+        assert_eq!(en[0].title, "PiuLink 0.7.1 Released");
+
+        let tw = parse_announcements_json(sample, "zh-TW").unwrap();
+        assert_eq!(tw.len(), 1);
+        assert_eq!(tw[0].title, "PiuLink 0.7.1 發布");
+
+        assert!(is_newer_version("0.7.1", "0.7.0"));
+        assert!(is_newer_version("v0.8.0", "0.7.1"));
+        assert!(!is_newer_version("0.7.1", "0.7.1"));
+        assert!(!is_newer_version("0.6.9", "0.7.0"));
     }
 }

@@ -217,7 +217,9 @@ async fn run_session(
             {
                 Err(e) => {
                     if first {
-                        return Err(e);
+                        eprintln!("web-session initial poll failed (retrying): {e}");
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
                     }
                 }
                 Ok(reply) => {
@@ -283,7 +285,10 @@ async fn run_session(
                                     let Some(v) = maybe_dec else {
                                         return Ok(());
                                     };
-                                    if v.id != reply.id || !v.allow {
+                                    if v.id != reply.id {
+                                        continue;
+                                    }
+                                    if !v.allow {
                                         rejected = dir.post(Signal {
                                             action: "reject".into(),
                                             id: reply.id.clone(),

@@ -39,7 +39,7 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 
 ## 主机
 
-在运行 Host 的电脑上，以设置过 Sunshine 安全控制的 Windows 用户运行命令。
+在运行 Host 的电脑上，以安装并配置了 PiuLink 被控端的 Windows 用户运行命令。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -47,7 +47,7 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 | `check [--json] [--upload] [--dry-run] [--yes]` | 运行无状态完整连接自检（端口、监听、服务与设备状态），加 `--upload --dry-run` 本地生成脱敏预览，经确认后上传。 |
 | `upload-logs [--json] [--dry-run] [--yes] [--description TEXT]` | 无状态预览仅含应用信息的脱敏主机诊断报告，经用户确认后上传。 |
 | `status [--json]` | 查看发布应用数、配对客户端数、当前活动串流与保留应用状态。 |
-| `end-stream` | 结束当前 Sunshine 应用和串流。 |
+| `end-stream` | 结束当前 PiuLink 应用和串流。 |
 | `repair-desktop` | 调用 Host 的桌面恢复流程。 |
 
 ```powershell
@@ -71,17 +71,19 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 & $hostCli upload-logs --dry-run --json
 ```
 
-如需将脱敏摘要上传以便进一步排查，AI 必须先把 `--dry-run --json` 返回的 `payload`（仅含版本号、粗粒度系统/架构信息与事件码白名单，不含用户名、电脑名、IP 地址、密钥、邀请链接或文件路径）展示给用户；非交互管道未传 `--yes` 时会以退出码 `2` 拒绝上传，**仅在用户明确允许后**才通过交互确认或传入 `--yes` 发起上传：
+如需将脱敏摘要上传以便进一步排查，AI 必须先把 `--dry-run --json` 返回的 `payload`（仅含版本号、粗粒度系统/架构信息与优先保留 ERROR/WARN 的事件码白名单，不含用户名、电脑名、IP 地址、密钥、邀请链接或文件路径）展示给用户；非交互管道未传 `--yes` 时会以退出码 `2` 拒绝上传，**仅在用户明确允许后**才通过交互确认或传入 `--yes` 发起上传：
 
 ```powershell
 & $client upload-logs --yes --json --description "切换分辨率后超时"
 & $hostCli upload-logs --yes --json
 ```
 
+排查连接或串流问题时，建议优先筛选 `ERROR`/`WARN` 报错事件（避免整份全量日志粘贴），并在需要双端对照时同时收集电脑端与手机端/另一端上传后的 20 位 `receipt` 回执编号，通过受鉴权的只读诊断查询接口（`GET /piulink/v1/diagnostics?receipts=<id1>,<id2>&priority_only=1`）进行多端联合排查。详情见 [PiuLink AI 诊断 Skill](../skills/piulink-diagnose/SKILL.md)。
+
 ## 从源码运行
 
 ```powershell
-dotnet run --project apps/windows-host/src/PiuLink.Host.Cli -c Release -- status --json
+cargo run --manifest-path apps/windows-host/rust-host/Cargo.toml --release --bin piulink-host -- status
 cargo run --manifest-path apps/windows-client/rust-client/Cargo.toml --release --bin piulink -- hosts --json
 ```
 

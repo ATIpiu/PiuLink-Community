@@ -5,9 +5,14 @@
 class PiuLinkPcmQueue
 {
 public:
-    static constexpr unsigned Capacity = 7680; // 40 ms at 48 kHz, stereo, 16-bit PCM.
+    static constexpr unsigned Capacity = 19200;    // 100 ms at 48 kHz, stereo, 16-bit PCM.
+    static constexpr unsigned PrefillBytes = 2880; // 15 ms jitter watermark after reset/underrun.
 
-    void Clear() { head = count = 0; }
+    void Clear()
+    {
+        head = count = 0;
+        priming = true;
+    }
 
     void Write(const unsigned char* data, unsigned bytes)
     {
@@ -24,20 +29,30 @@ public:
             head = (head + count - Capacity) % Capacity;
             count = Capacity;
         }
+        if (priming && count >= PrefillBytes) {
+            priming = false;
+        }
     }
 
     unsigned Read(unsigned char* data, unsigned bytes)
     {
+        if (priming) {
+            return 0;
+        }
         const unsigned available = bytes < count ? bytes : count;
         const unsigned first = available < Capacity - head ? available : Capacity - head;
         memcpy(data, storage + head, first);
         memcpy(data + first, storage, available - first);
         head = (head + available) % Capacity;
         count -= available;
+        if (available < bytes) {
+            priming = true;
+        }
         return available;
     }
 
 private:
     unsigned char storage[Capacity];
-    unsigned head, count;
+    unsigned head = 0, count = 0;
+    bool priming = true;
 };

@@ -34,7 +34,7 @@ curl -fsS https://connect.example.org/piulink/join
 
 环境变量：
 
-- `PIULINK_PUNCH_LOG_PATH`：配置后按 UTC 日期切分 JSONL 文件（例如 `/var/log/piulink-rendezvous/punch-audit-2026-12-16.jsonl`），**自动清理超过 7 天的历史日志文件**；单日文件超过 20 MiB 自动轮转为 `.1`。`piulink-rendezvous.service` 默认启用 `/var/log/piulink-rendezvous/punch-audit.jsonl`。
+- `PIULINK_PUNCH_LOG_PATH`：配置后按 UTC 日期切分 JSONL 文件（例如 `/var/log/piulink-rendezvous/punch-audit-2026-12-16.jsonl`），**自动清理超过 7 天的历史日志文件**；单日文件超过 20 MiB 自动轮转为 `.1`。`piulink-rendezvous.service` 默认启用 `/var/log/piulink-rendezvous/punch-audit.jsonl`。同时每 10 分钟在同目录写入不含任何 IP/凭据的聚合统计文件 `punch-stats-YYYY-MM-DD.jsonl`（按 `proto`、NAT 组合、`winPath`、阶段汇总成功/失败/取消/过期计数，同样保留 7 天，可用 `PIULINK_PUNCH_STATS_PATH` 自定义路径）。
 - `PIULINK_PUNCH_LOG_FULL_IP`：默认脱敏为 IPv4 `/24` 或 IPv6 `/48` 前缀；设为 `1` 时记录完整出口 IP（仅建议短期排障开启）。
 
 核心字段说明：

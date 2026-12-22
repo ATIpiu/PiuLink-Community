@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 const MARKER: &str = "piulink-device-access.required";
 const PROFILE_FILES: [&str; 3] = ["host.pem", "host-key.pem", "state.json"];
-const LEGACY_SETTINGS: [&str; 2] = ["sunshine.conf", "apps.json"];
+const LEGACY_SETTINGS: [&str; 2] = ["host.conf", "apps.json"];
 const LEGACY_FILES: [&str; 3] = [
     "credentials/cacert.pem",
     "credentials/cakey.pem",
@@ -159,7 +159,7 @@ fn initialize(
     engine: &Path,
     read_account: impl FnOnce() -> Result<Option<Account>>,
     write_account: impl FnOnce(&Account) -> Result<()>,
-    publish: impl FnOnce(&Path, &Path) -> Result<()>,
+    publish: impl Fn(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         path_present(&engine.with_file_name(MARKER), false)?,
@@ -174,11 +174,8 @@ fn initialize(
         .truncate(false)
         .open(parent.join("RustHost-bootstrap.lock"))?;
     FileExt::lock_exclusive(&lock).context("lock Host profile initialization")?;
-    if path_present(profile, true)? {
-        ensure!(
-            has_identity(profile, PROFILE_FILES)?,
-            "existing Host profile has no identity"
-        );
+    let profile_exists = path_present(profile, true)?;
+    if profile_exists && has_identity(profile, PROFILE_FILES)? {
         // The normal Identity::open validates the files before opening control ports.
         return Ok(());
     }
@@ -239,7 +236,45 @@ fn initialize(
         }
     }
     drop(identity);
-    publish(&stage.0, profile)
+    if !profile_exists {
+        return publish(&stage.0, profile);
+    }
+    publish_into_existing_profile(&stage.0, profile, &publish)
+}
+
+fn publish_into_existing_profile(
+    staged: &Path,
+    profile: &Path,
+    publish: &impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    // Preserve any settings already created in the existing profile directory (for example,
+    // host.conf or prelogin-invite.json written by the UI on a clean install).
+    let mut moved: Vec<PathBuf> = Vec::new();
+    for file in LEGACY_SETTINGS {
+        let src = staged.join(file);
+        let dst = profile.join(file);
+        if path_present(&src, false)? && !path_present(&dst, false)? {
+            if let Err(err) = publish(&src, &dst) {
+                for path in moved.into_iter().rev() {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(err);
+            }
+            moved.push(dst);
+        }
+    }
+    for file in PROFILE_FILES {
+        let src = staged.join(file);
+        let dst = profile.join(file);
+        if let Err(err) = publish(&src, &dst) {
+            for path in moved.into_iter().rev() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+        moved.push(dst);
+    }
+    Ok(())
 }
 
 fn validate_imported_pairings(state: &Value) -> Result<()> {
@@ -403,7 +438,7 @@ mod tests {
         let (cert, key) = windows::new_identity()?;
         fs::write(legacy.join(LEGACY_FILES[0]), &cert)?;
         fs::write(legacy.join(LEGACY_FILES[1]), key.as_bytes())?;
-        fs::write(legacy.join("sunshine.conf"), b"")?;
+        fs::write(legacy.join("host.conf"), b"")?;
         fs::write(legacy.join("apps.json"), b"{\"apps\":[]}")?;
 
         let saved_account = RefCell::new(None::<Account>);
@@ -499,7 +534,7 @@ mod tests {
         fs::write(legacy.join(LEGACY_FILES[0]), &cert)?;
         fs::write(legacy.join(LEGACY_FILES[1]), key.as_bytes())?;
         fs::write(legacy.join(LEGACY_FILES[2]), &record)?;
-        fs::write(legacy.join("sunshine.conf"), b"capture = wgc\n")?;
+        fs::write(legacy.join("host.conf"), b"capture = wgc\n")?;
         fs::write(legacy.join("apps.json"), b"{\"apps\":[]}")?;
         fixture.initialize(|| panic!("read vault"), |_| panic!("write vault"))?;
 
@@ -634,6 +669,77 @@ mod tests {
         let updated = id.state()?;
         assert_eq!(updated["root"]["uniqueid"], host_id.to_string());
         assert!(admin_password::matches(&updated, "piulink", "durable-vault-secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn existing_profile_without_identity_bootstraps_and_preserves_existing_files() -> Result<()> {
+        let fixture = Fixture::new(true)?;
+        fs::create_dir_all(&fixture.profile)?;
+        fs::write(fixture.profile.join("host.conf"), b"port = 48989\n")?;
+        fs::write(fixture.profile.join("prelogin-invite.json"), b"{\"ok\":true}")?;
+
+        let saved_account = RefCell::new(None::<Account>);
+        fixture.initialize(
+            || Ok(None),
+            |account| {
+                saved_account.replace(Some(Account {
+                    username: account.username.clone(),
+                    password: account.password.clone(),
+                }));
+                Ok(())
+            },
+        )?;
+
+        let identity = identity::Identity::open(&fixture.profile)?;
+        let saved = saved_account.borrow();
+        let saved = saved.as_ref().expect("account written to vault");
+        assert!(admin_password::matches(
+            &identity.state()?,
+            &saved.username,
+            &saved.password
+        ));
+        assert_eq!(
+            fs::read(fixture.profile.join("host.conf"))?,
+            b"port = 48989\n"
+        );
+        assert_eq!(
+            fs::read(fixture.profile.join("prelogin-invite.json"))?,
+            b"{\"ok\":true}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_profile_partial_publish_failure_rolls_back_identity_files() -> Result<()> {
+        let fixture = Fixture::new(true)?;
+        fs::create_dir_all(&fixture.profile)?;
+        fs::write(fixture.profile.join("host.conf"), b"port = 48989\n")?;
+
+        let err = initialize(
+            &fixture.profile,
+            &fixture.engine,
+            || Ok(None),
+            |_| Ok(()),
+            |src, dst| {
+                if dst.file_name().and_then(|n| n.to_str()) == Some("host-key.pem") {
+                    anyhow::bail!("simulated publish failure");
+                }
+                windows::publish_directory(src, dst)
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated publish failure"));
+        for file in PROFILE_FILES {
+            assert!(
+                !fixture.profile.join(file).exists(),
+                "{file} should have been rolled back"
+            );
+        }
+        assert_eq!(
+            fs::read(fixture.profile.join("host.conf"))?,
+            b"port = 48989\n"
+        );
         Ok(())
     }
 }

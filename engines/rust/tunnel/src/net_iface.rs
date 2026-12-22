@@ -52,9 +52,25 @@ pub(crate) fn physical(name: &str) -> bool {
     if name == "lo" || name == "lo0" || name.starts_with("loopback") {
         return false;
     }
+    if name.contains("vpn")
+        || name.contains("bluetooth")
+        || name.contains("蓝牙")
+        || name.starts_with("local area connection*")
+        || name.starts_with("本地连接*")
+    {
+        return false;
+    }
     name.starts_with("vethernet (wsl")
         || ![
             "tailscale",
+            "radmin",
+            "hamachi",
+            "nordlynx",
+            "mullvad",
+            "easytier",
+            "oray",
+            "pgy",
+            "sangfor",
             "tun",
             "tap",
             "utun",
@@ -67,6 +83,16 @@ pub(crate) fn physical(name: &str) -> bool {
             "wireguard",
             "zerotier",
             "vethernet",
+            "vmenet",
+            "feth",
+            "zt",
+            "cni",
+            "flannel",
+            "cilium",
+            "podman",
+            "lxc",
+            "incus",
+            "cali",
             "veth",
             "virbr",
             "br-",
@@ -89,6 +115,7 @@ pub(crate) fn physical(name: &str) -> bool {
             "swlan",
             "p2p",
             "ap0",
+            "ap1",
             "ims",
             "v4-epdg",
         ]
@@ -96,7 +123,94 @@ pub(crate) fn physical(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+#[cfg(any(windows, test))]
+fn windows_description_is_vpn_or_local_virtual(desc: &str) -> bool {
+    let desc = desc.to_ascii_lowercase();
+    [
+        "wintun",
+        "tap-windows",
+        "tap-win",
+        "openvpn",
+        "wireguard",
+        "zerotier",
+        "tailscale",
+        "radmin",
+        "hamachi",
+        "wi-fi direct",
+        "bluetooth",
+        "npcap",
+        "loopback",
+        "vpn",
+        "sangfor",
+        "oray",
+        "easytier",
+        "anyconnect",
+        "fortinet",
+        "tunnel",
+    ]
+    .iter()
+    .any(|kw| desc.contains(kw))
+}
+
+#[cfg(any(windows, test))]
+fn windows_description_is_vm_virtual(desc: &str) -> bool {
+    let desc = desc.to_ascii_lowercase();
+    ["virtual", "hyper-v", "vmware", "virtualbox", "virtio"]
+        .iter()
+        .any(|kw| desc.contains(kw))
+}
+
+#[cfg(any(windows, test))]
+fn windows_description_is_virtual(desc: &str) -> bool {
+    windows_description_is_vpn_or_local_virtual(desc) || windows_description_is_vm_virtual(desc)
+}
+
+pub(crate) const UDP_RECV_NETWORK_DOWN_BACKOFF: Duration = Duration::from_millis(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdpRecvErrorClass {
+    Transient,
+    NetworkDown,
+    Fatal,
+}
+
+pub(crate) fn is_network_down_udp_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::EADDRNOTAVAIL
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        err.raw_os_error(),
+        Some(10049 | 10050 | 10051 | 10052 | 10065)
+    ) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn classify_udp_recv_error(err: &io::Error) -> UdpRecvErrorClass {
+    if is_network_down_udp_error(err) {
+        return UdpRecvErrorClass::NetworkDown;
+    }
     if matches!(
         err.kind(),
         io::ErrorKind::ConnectionReset
@@ -105,27 +219,36 @@ pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
     ) {
-        return true;
+        return UdpRecvErrorClass::Transient;
     }
     #[cfg(unix)]
-    if matches!(
-        err.raw_os_error(),
-        Some(
-            libc::ENOBUFS
-                | libc::EMSGSIZE
-                | libc::ENETUNREACH
-                | libc::EHOSTUNREACH
-                | libc::ENETDOWN
-                | libc::EHOSTDOWN
-        )
-    ) {
-        return true;
+    if matches!(err.raw_os_error(), Some(libc::ENOBUFS | libc::EMSGSIZE)) {
+        return UdpRecvErrorClass::Transient;
     }
     #[cfg(windows)]
     if matches!(
         err.raw_os_error(),
-        Some(996 | 997 | 10035 | 10036 | 10037 | 10040 | 10050 | 10051 | 10052 | 10054 | 10055 | 10061 | 10065)
+        Some(996 | 997 | 10035 | 10036 | 10037 | 10040 | 10054 | 10055 | 10061)
     ) {
+        return UdpRecvErrorClass::Transient;
+    }
+    UdpRecvErrorClass::Fatal
+}
+
+pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+    !matches!(classify_udp_recv_error(err), UdpRecvErrorClass::Fatal)
+}
+
+pub(crate) fn is_network_down_udp_send_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::EHOSTDOWN)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(10050 | 10051 | 10065)) {
         return true;
     }
     false
@@ -325,11 +448,11 @@ fn adapter_buffer(family: u32, flags: u32) -> Option<Vec<u64>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
+fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
     use windows_sys::Win32::{
         NetworkManagement::{
             IpHelper::{
-                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+                GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
                 GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
                 IP_ADAPTER_ADDRESSES_LH,
             },
@@ -340,17 +463,22 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
         },
     };
 
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
     let Some(buf) = adapter_buffer(AF_UNSPEC as u32, flags) else {
-        return WindowsPhysicalAddresses { ipv4: Vec::new(), ipv6: Vec::new() };
+        return PhysicalInterfaces::default();
     };
 
-    let mut primary_v4 = Vec::new();
-    let mut secondary_v4 = Vec::new();
+    let mut primary_v4: Vec<(u32, V4IfaceAddr)> = Vec::new();
+    let mut vm_fallback_v4: Vec<(u32, V4IfaceAddr)> = Vec::new();
+    let mut secondary_v4: Vec<(u32, V4IfaceAddr)> = Vec::new();
     let mut seen_v4 = HashSet::new();
 
-    let mut primary_v6 = Vec::new();
-    let mut secondary_v6 = Vec::new();
+    let mut primary_v6: Vec<(u32, V6IfaceAddr)> = Vec::new();
+    let mut vm_fallback_v6: Vec<(u32, V6IfaceAddr)> = Vec::new();
+    let mut secondary_v6: Vec<(u32, V6IfaceAddr)> = Vec::new();
     let mut seen_v6 = HashSet::new();
 
     let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
@@ -362,8 +490,20 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
             && entry.IfType != IF_TYPE_TUNNEL
         {
             let name = unsafe { decode_wide_cstr(entry.FriendlyName) };
-            if !name.is_empty() && physical(&name) {
-                let is_wsl = name.to_ascii_lowercase().starts_with("vethernet (wsl");
+            let desc = unsafe { decode_wide_cstr(entry.Description) };
+            let is_wsl = name.to_ascii_lowercase().starts_with("vethernet (wsl");
+            let has_gateway = !entry.FirstGatewayAddress.is_null();
+            let is_vm_gateway = !is_wsl
+                && has_gateway
+                && !windows_description_is_vpn_or_local_virtual(&desc)
+                && windows_description_is_vm_virtual(&desc);
+            if !name.is_empty()
+                && physical(&name)
+                && (is_wsl || !windows_description_is_virtual(&desc) || is_vm_gateway)
+            {
+                let is_secondary = is_wsl || !has_gateway;
+                let v4_metric = entry.Ipv4Metric;
+                let v6_metric = entry.Ipv6Metric;
                 let v4_if_index = unsafe { entry.Anonymous1.Anonymous.IfIndex };
                 let v6_if_index = entry.Ipv6IfIndex;
                 let mut unicast = entry.FirstUnicastAddress;
@@ -380,10 +520,25 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
                             let ip =
                                 Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
                             if usable(IpAddr::V4(ip)) && seen_v4.insert((name.clone(), ip)) {
-                                if is_wsl {
-                                    secondary_v4.push((name.clone(), ip, v4_if_index));
+                                let netmask = (1..=32).contains(&u.OnLinkPrefixLength).then(|| {
+                                    Ipv4Addr::from(
+                                        u32::MAX
+                                            .checked_shl(32 - u32::from(u.OnLinkPrefixLength))
+                                            .unwrap_or(0),
+                                    )
+                                });
+                                let item = V4IfaceAddr {
+                                    name: name.clone(),
+                                    ip,
+                                    if_index: v4_if_index,
+                                    netmask,
+                                };
+                                if is_vm_gateway {
+                                    vm_fallback_v4.push((v4_metric, item));
+                                } else if is_secondary {
+                                    secondary_v4.push((v4_metric, item));
                                 } else {
-                                    primary_v4.push((name.clone(), ip, v4_if_index));
+                                    primary_v4.push((v4_metric, item));
                                 }
                             }
                         } else if family == AF_INET6
@@ -393,10 +548,17 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
                             let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
                             let ip = Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte });
                             if usable(IpAddr::V6(ip)) && seen_v6.insert((name.clone(), ip)) {
-                                if is_wsl {
-                                    secondary_v6.push((name.clone(), ip, v6_if_index));
+                                let item = V6IfaceAddr {
+                                    name: name.clone(),
+                                    ip,
+                                    if_index: v6_if_index,
+                                };
+                                if is_vm_gateway {
+                                    vm_fallback_v6.push((v6_metric, item));
+                                } else if is_secondary {
+                                    secondary_v6.push((v6_metric, item));
                                 } else {
-                                    primary_v6.push((name.clone(), ip, v6_if_index));
+                                    primary_v6.push((v6_metric, item));
                                 }
                             }
                         }
@@ -408,14 +570,42 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
         adapter = entry.Next;
     }
 
+    // On Cloud PCs / VMs (VirtIO, VMware, Hyper-V, VirtualBox) where no bare-metal gateway
+    // NIC exists, promote default-gateway VM adapters ahead of secondary/WSL adapters.
+    if primary_v4.is_empty() && !vm_fallback_v4.is_empty() {
+        primary_v4 = vm_fallback_v4;
+    }
+    if primary_v6.is_empty() && !vm_fallback_v6.is_empty() {
+        primary_v6 = vm_fallback_v6;
+    }
+
+    primary_v4.sort_by_key(|(metric, _)| *metric);
+    secondary_v4.sort_by_key(|(metric, _)| *metric);
     primary_v4.extend(secondary_v4);
-    primary_v6.sort_by_key(|(_, ip, _)| u8::from(!is_global_ipv6(*ip)));
-    secondary_v6.sort_by_key(|(_, ip, _)| u8::from(!is_global_ipv6(*ip)));
+    primary_v6.sort_by_key(|(metric, item)| (u8::from(!is_global_ipv6(item.ip)), *metric));
+    secondary_v6.sort_by_key(|(metric, item)| (u8::from(!is_global_ipv6(item.ip)), *metric));
     primary_v6.extend(secondary_v6);
 
+    PhysicalInterfaces {
+        ipv4: primary_v4.into_iter().map(|(_, item)| item).collect(),
+        ipv6: primary_v6.into_iter().map(|(_, item)| item).collect(),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
+    let phys = windows_physical_interfaces_inner();
     WindowsPhysicalAddresses {
-        ipv4: primary_v4,
-        ipv6: primary_v6,
+        ipv4: phys
+            .ipv4
+            .into_iter()
+            .map(|i| (i.name, i.ip, i.if_index))
+            .collect(),
+        ipv6: phys
+            .ipv6
+            .into_iter()
+            .map(|i| (i.name, i.ip, i.if_index))
+            .collect(),
     }
 }
 
@@ -458,24 +648,7 @@ fn apple_ipv6_addr_flags(ioctl_fd: i32, ifname: &str, sin6: &libc::sockaddr_in6)
 pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
     #[cfg(windows)]
     {
-        let addrs = windows_physical_addresses();
-        PhysicalInterfaces {
-            ipv4: addrs
-                .ipv4
-                .into_iter()
-                .map(|(name, ip, if_index)| V4IfaceAddr {
-                    name,
-                    ip,
-                    if_index,
-                    netmask: None,
-                })
-                .collect(),
-            ipv6: addrs
-                .ipv6
-                .into_iter()
-                .map(|(name, ip, if_index)| V6IfaceAddr { name, ip, if_index })
-                .collect(),
-        }
+        windows_physical_interfaces_inner()
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -627,15 +800,25 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
             if !physical(&name) {
                 continue;
             }
+            #[cfg(unix)]
+            let if_index = std::ffi::CString::new(name.as_str())
+                .ok()
+                .map(|cstr| unsafe { libc::if_nametoindex(cstr.as_ptr()) })
+                .unwrap_or(0);
+            #[cfg(not(unix))]
             let if_index = 0u32;
             for net_addr in entry.addrs() {
                 match net_addr.addr() {
                     IpAddr::V4(ip) if usable(IpAddr::V4(ip)) && seen_v4.insert((name.clone(), ip)) => {
+                        let netmask = match net_addr.netmask() {
+                            IpAddr::V4(mask) if !mask.is_unspecified() => Some(mask),
+                            _ => None,
+                        };
                         out.ipv4.push(V4IfaceAddr {
                             name: name.clone(),
                             ip,
                             if_index,
-                            netmask: None,
+                            netmask,
                         });
                     }
                     IpAddr::V6(ip) if usable(IpAddr::V6(ip)) && seen_v6.insert((name.clone(), ip)) => {
@@ -649,29 +832,91 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                 }
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let route_metrics = std::fs::read_to_string("/proc/net/route")
+            .ok()
+            .map(|t| parse_linux_default_route_metrics(&t))
+            .unwrap_or_default();
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let route_metrics: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        let route_key = |ifname: &str| -> (u8, u32) {
+            route_metrics
+                .get(ifname)
+                .copied()
+                .map_or((1u8, u32::MAX), |m| (0u8, m))
+        };
         let iface_rank = unix_iface_rank;
-        out.ipv4
-            .sort_by(|a, b| (iface_rank(&a.name), &a.name, a.ip).cmp(&(iface_rank(&b.name), &b.name, b.ip)));
+        out.ipv4.sort_by(|a, b| {
+            (route_key(&a.name), iface_rank(&a.name), &a.name, a.ip).cmp(&(
+                route_key(&b.name),
+                iface_rank(&b.name),
+                &b.name,
+                b.ip,
+            ))
+        });
         out.ipv6.sort_by(|a, b| {
-            (u8::from(!is_global_ipv6(a.ip)), iface_rank(&a.name), &a.name, a.ip)
-                .cmp(&(u8::from(!is_global_ipv6(b.ip)), iface_rank(&b.name), &b.name, b.ip))
+            (
+                u8::from(!is_global_ipv6(a.ip)),
+                route_key(&a.name),
+                iface_rank(&a.name),
+                &a.name,
+                a.ip,
+            )
+                .cmp(&(
+                    u8::from(!is_global_ipv6(b.ip)),
+                    route_key(&b.name),
+                    iface_rank(&b.name),
+                    &b.name,
+                    b.ip,
+                ))
         });
         out
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_linux_default_route_metrics(table: &str) -> std::collections::HashMap<String, u32> {
+    let mut metrics = std::collections::HashMap::new();
+    for line in table.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 8 && cols[1] == "00000000" && cols[7] == "00000000" && physical(cols[0]) {
+            let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+                continue;
+            };
+            let Ok(gw_raw) = u32::from_str_radix(cols[2], 16) else {
+                continue;
+            };
+            // RTF_UP (0x1) | RTF_GATEWAY (0x2)
+            if (flags & 0x3) == 0x3 && gw_raw != 0 {
+                let metric = cols[6].parse::<u32>().unwrap_or(0);
+                metrics
+                    .entry(cols[0].to_owned())
+                    .and_modify(|m: &mut u32| *m = (*m).min(metric))
+                    .or_insert(metric);
+            }
+        }
+    }
+    metrics
+}
+
 #[cfg(any(not(windows), test))]
 fn unix_iface_rank(name: &str) -> u8 {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("en") || lower.starts_with("wlan") {
+    if lower.starts_with("eth") || lower.starts_with("en") {
         0
+    } else if lower.starts_with("wlan")
+        || lower.starts_with("wlp")
+        || lower.starts_with("wlo")
+    {
+        1
     } else if lower.starts_with("v4-rmnet")
         || lower.starts_with("rmnet_data")
         || lower.starts_with("ccmni")
     {
-        1
-    } else {
         2
+    } else {
+        3
     }
 }
 
@@ -1104,8 +1349,15 @@ pub(crate) async fn resolve_ipv6_via_direct_dns(
                         return Some(SocketAddr::new(IpAddr::V6(ip), port));
                     }
                 }
-                Ok(Err(ref err)) if is_transient_udp_recv_error(err) => continue,
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(ref err)) => match classify_udp_recv_error(err) {
+                    UdpRecvErrorClass::Transient => continue,
+                    UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(UDP_RECV_NETWORK_DOWN_BACKOFF.min(remaining)).await;
+                        continue;
+                    }
+                    UdpRecvErrorClass::Fatal => break,
+                },
+                Err(_) => break,
             }
         }
     }
@@ -1145,8 +1397,15 @@ pub(crate) async fn resolve_ipv4_via_direct_dns(
                         return Some(SocketAddr::new(IpAddr::V4(ip), port));
                     }
                 }
-                Ok(Err(ref err)) if is_transient_udp_recv_error(err) => continue,
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(ref err)) => match classify_udp_recv_error(err) {
+                    UdpRecvErrorClass::Transient => continue,
+                    UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(UDP_RECV_NETWORK_DOWN_BACKOFF.min(remaining)).await;
+                        continue;
+                    }
+                    UdpRecvErrorClass::Fatal => break,
+                },
+                Err(_) => break,
             }
         }
     }
@@ -1208,30 +1467,171 @@ mod dns_request_tests {
             "swlan0",
             "p2p0",
             "ap0",
+            "ap1",
+            "vmenet0",
+            "feth0",
+            "zt3j2k4l5m",
+            "cni0",
+            "flannel.1",
+            "podman0",
             "ims0",
             "v4-epdg0",
         ] {
             assert!(!physical(excluded), "{excluded} should be excluded");
         }
-        for allowed in ["wlan0", "v4-rmnet_data0", "rmnet_data1", "ccmni0", "en0"] {
+        for allowed in ["eth0", "enp3s0", "wlan0", "wlp2s0", "wlo1", "v4-rmnet_data0", "rmnet_data1", "ccmni0", "en0"] {
             assert!(physical(allowed), "{allowed} should be allowed");
         }
-        assert_eq!(unix_iface_rank("wlan0"), 0);
+        assert_eq!(unix_iface_rank("eth0"), 0);
         assert_eq!(unix_iface_rank("en0"), 0);
-        assert_eq!(unix_iface_rank("v4-rmnet_data0"), 1);
-        assert_eq!(unix_iface_rank("rmnet_data0"), 1);
-        assert_eq!(unix_iface_rank("ccmni0"), 1);
-        assert_eq!(unix_iface_rank("pdp_ip0"), 2);
-        assert_eq!(unix_iface_rank("eth0"), 2);
+        assert_eq!(unix_iface_rank("enp3s0"), 0);
+        assert_eq!(unix_iface_rank("wlan0"), 1);
+        assert_eq!(unix_iface_rank("wlp2s0"), 1);
+        assert_eq!(unix_iface_rank("wlo1"), 1);
+        assert_eq!(unix_iface_rank("v4-rmnet_data0"), 2);
+        assert_eq!(unix_iface_rank("rmnet_data0"), 2);
+        assert_eq!(unix_iface_rank("ccmni0"), 2);
+        assert_eq!(unix_iface_rank("pdp_ip0"), 3);
+
+        let sample_route = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+tun0\t00000000\t010012C6\t0003\t0\t0\t50\t00000000\t0\t0\t0
+wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+        let metrics = parse_linux_default_route_metrics(sample_route);
+        assert!(!metrics.contains_key("tun0"), "virtual tun0 must be ignored");
+        assert!(!metrics.contains_key("enp4s0"), "link-only subnet route is not default route");
+        assert_eq!(metrics.get("eth0"), Some(&100));
+        assert_eq!(metrics.get("wlan0"), Some(&600));
+    }
+
+    #[test]
+    fn windows_virtual_and_vpn_adapters_are_excluded() {
+        for excluded in [
+            "Radmin VPN",
+            "radmin0",
+            "本地连接* 2",
+            "本地连接* 11",
+            "Local Area Connection* 10",
+            "Hamachi",
+            "NordLynx",
+            "Mullvad",
+            "Tailscale",
+            "ZeroTier One",
+            "蓝牙网络连接",
+            "Bluetooth Network Connection",
+            "EasyTier",
+        ] {
+            assert!(!physical(excluded), "{excluded} should be excluded");
+        }
+        for allowed in ["WLAN", "Wi-Fi", "以太网", "Ethernet", "Ethernet 2"] {
+            assert!(physical(allowed), "{allowed} should be allowed");
+        }
+        for virtual_desc in [
+            "Wintun Userspace Tunnel",
+            "TAP-Windows Adapter V9",
+            "Microsoft Wi-Fi Direct Virtual Adapter",
+            "Hyper-V Virtual Ethernet Adapter",
+            "Radmin VPN",
+            "Bluetooth Device (Personal Area Network)",
+        ] {
+            assert!(
+                windows_description_is_virtual(virtual_desc),
+                "{virtual_desc} should be flagged virtual"
+            );
+        }
+        for real_desc in [
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            "Realtek PCIe 2.5GbE Family Controller",
+            "Killer E3100G 2.5 Gigabit Ethernet Controller",
+        ] {
+            assert!(
+                !windows_description_is_virtual(real_desc),
+                "{real_desc} should be allowed"
+            );
+        }
     }
 
     #[cfg(windows)]
     #[test]
     fn transient_udp_recv_error_covers_windows_wsa_codes() {
-        for code in [10040, 10050, 10051, 10052, 10054, 10055, 10061, 10065] {
+        for code in [10040, 10049, 10050, 10051, 10052, 10054, 10055, 10061, 10065] {
             assert!(is_transient_udp_recv_error(&io::Error::from_raw_os_error(
                 code
             )));
+        }
+    }
+
+    #[test]
+    fn classifies_udp_recv_errors_into_transient_network_down_and_fatal() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            assert_eq!(
+                classify_udp_recv_error(&io::Error::from(kind)),
+                UdpRecvErrorClass::Transient
+            );
+        }
+        for kind in [
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::AddrNotAvailable,
+        ] {
+            assert_eq!(
+                classify_udp_recv_error(&io::Error::from(kind)),
+                UdpRecvErrorClass::NetworkDown
+            );
+        }
+        assert_eq!(
+            classify_udp_recv_error(&io::Error::from(io::ErrorKind::PermissionDenied)),
+            UdpRecvErrorClass::Fatal
+        );
+        #[cfg(windows)]
+        {
+            for code in [10049, 10050, 10051, 10052, 10065] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::NetworkDown,
+                    "WSA {code} should be NetworkDown"
+                );
+            }
+            for code in [996, 997, 10035, 10036, 10037, 10040, 10054, 10055, 10061] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::Transient,
+                    "WSA {code} should be Transient"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            for code in [
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+                libc::EHOSTDOWN,
+                libc::EHOSTUNREACH,
+                libc::EADDRNOTAVAIL,
+            ] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::NetworkDown,
+                    "errno {code} should be NetworkDown"
+                );
+            }
+            for code in [libc::ENOBUFS, libc::EMSGSIZE] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::Transient,
+                    "errno {code} should be Transient"
+                );
+            }
         }
     }
 }

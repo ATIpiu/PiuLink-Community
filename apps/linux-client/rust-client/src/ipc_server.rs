@@ -6,7 +6,8 @@
 
 use anyhow::{Context, Result};
 use piulink_client_app::{
-    AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref, DEFAULT_WOL_PORT,
+    prefs::ResolutionMode, AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref,
+    DEFAULT_WOL_PORT,
 };
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -151,6 +152,10 @@ pub fn start_ipc_server_with_options(
                 break;
             }
             let Ok(stream) = incoming else {
+                // Back off briefly on transient accept errors (e.g. EMFILE) to avoid spinning a core.
+                if !shutdown_clone.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(25));
+                }
                 continue;
             };
             let st = state.clone();
@@ -265,7 +270,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         } else {
             serde_json::from_slice(&body).unwrap_or(Value::Null)
         };
-        match dispatch_api(method, api_path, &payload, state) {
+        match dispatch_api(method, api_path, query, &payload, state) {
             Ok(resp) => write_json(&mut stream, 200, &resp)?,
             Err(err) => {
                 crate::append_client_log(&format!("ipc error {api_path}: {err}"));
@@ -279,7 +284,71 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     Ok(())
 }
 
-fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) -> Result<Value> {
+fn resolve_transfer_target(
+    state: &ServerState,
+    body: &Value,
+    query: &str,
+) -> Result<(String, String, u16)> {
+    let companion_port = body
+        .get("companionPort")
+        .and_then(Value::as_u64)
+        .map(|p| p as u16)
+        .unwrap_or(DEFAULT_COMPANION_PORT);
+
+    if let Some(direct_host) = body
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if local_host::is_self_host_address(direct_host) {
+            anyhow::bail!("不能连接本机作为远程主机。");
+        }
+        let uuid = body
+            .get("hostUuid")
+            .and_then(Value::as_str)
+            .unwrap_or(direct_host)
+            .to_string();
+        return Ok((uuid, direct_host.to_string(), companion_port));
+    }
+
+    let query_uuid = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("hostUuid="))
+        .filter(|s| !s.is_empty());
+    let host_uuid = body
+        .get("hostUuid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(query_uuid);
+
+    let reg = load_registry(&state.paths)?;
+    let rec = if let Some(uuid) = host_uuid {
+        reg.get_by_uuid(uuid)
+            .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?
+    } else {
+        reg.list()
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no saved host available for file transfer"))?
+    };
+    let host = rec
+        .preferred_address()
+        .ok_or_else(|| anyhow::anyhow!("host '{}' has no address", rec.name))?;
+    if local_host::is_self_host_address(host) {
+        anyhow::bail!("不能连接本机作为远程主机。");
+    }
+    Ok((rec.uuid.clone(), host.to_string(), companion_port))
+}
+
+fn dispatch_api(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &Value,
+    state: &ServerState,
+) -> Result<Value> {
     match path {
         "smoke-ack" => {
             let ack: SmokeAck = serde_json::from_value(body.clone())?;
@@ -309,7 +378,39 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                     .collect();
                 ui.rendezvous_servers = invite::normalize_rendezvous_servers_list(&list);
             }
+            if let Some(v) = body.get("smartSuperScreen").and_then(Value::as_bool) {
+                ui.smart_super_screen = v;
+            }
+            if let Some(v) = body.get("privacyScreen").and_then(Value::as_bool) {
+                ui.privacy_screen = v;
+            }
+            if let Some(v) = body.get("lockOnDisconnect").and_then(Value::as_bool) {
+                ui.lock_on_disconnect = v;
+            }
+            if let Some(v) = body.get("captureSystemKeys").and_then(Value::as_bool) {
+                ui.capture_system_keys = v;
+            }
             crate::save_ui_prefs(&state.paths, &ui)?;
+            if let Some(enabled) = body.get("privacyScreen").and_then(Value::as_bool) {
+                let _ = state.players.send_stream_ipc_command(
+                    None,
+                    &json!({
+                        "protocolVersion": 1,
+                        "command": "setPrivacyScreen",
+                        "enabled": enabled,
+                    }),
+                );
+            }
+            if let Some(enabled) = body.get("lockOnDisconnect").and_then(Value::as_bool) {
+                let _ = state.players.send_stream_ipc_command(
+                    None,
+                    &json!({
+                        "protocolVersion": 1,
+                        "command": "setLockOnDisconnect",
+                        "enabled": enabled,
+                    }),
+                );
+            }
             Ok(serde_json::to_value(ui)?)
         }
         "onboarding/status" => {
@@ -446,11 +547,17 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let server = tunnel.service_base.clone();
             let host_id = tunnel.host_id.clone();
             let alive = tunnel.session.alive();
+            let tunnel_key = body["uuid"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&host_id)
+                .to_ascii_lowercase();
             if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
                 // Keep the opened TunnelSession alive after the HTTP handler returns;
                 // prune any dead tunnels and replace any prior tunnel for the same host.
                 tunnels.retain(|_, handle| handle.session.alive());
-                tunnels.insert(host_id.to_ascii_lowercase(), tunnel);
+                tunnels.insert(tunnel_key, tunnel);
             }
             Ok(json!({
                 "server": server,
@@ -460,14 +567,69 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 "alive": alive,
             }))
         }
+        "hosts/rename" => {
+            let uuid = body["uuid"]
+                .as_str()
+                .or_else(|| body["id"].as_str())
+                .unwrap_or("")
+                .trim();
+            let name = body["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let remark = body["remark"].as_str().map(str::trim);
+            if uuid.is_empty() {
+                return Err(anyhow::anyhow!("missing host uuid"));
+            }
+            if name.is_none() && remark.is_none() {
+                return Err(anyhow::anyhow!("name or remark must be provided"));
+            }
+            let mut reg = load_registry(&state.paths)?;
+            let Some(entry) = reg.get_by_uuid_mut(uuid) else {
+                return Err(anyhow::anyhow!("host not found: {uuid}"));
+            };
+            if let Some(new_name) = name {
+                entry.name = new_name.chars().take(64).collect();
+            }
+            if let Some(new_remark) = remark {
+                entry.remark = if new_remark.is_empty() {
+                    None
+                } else {
+                    Some(new_remark.chars().take(64).collect())
+                };
+            }
+            let updated_name = entry.name.clone();
+            let updated_remark = entry.remark.clone();
+            save_registry(&state.paths, &reg)?;
+            Ok(json!({
+                "uuid": uuid,
+                "name": updated_name,
+                "remark": updated_remark,
+            }))
+        }
         "hosts/remove" => {
             let uuid = body["uuid"].as_str().unwrap_or("");
+            let uuid_lower = uuid.to_ascii_lowercase();
             let mut reg = load_registry(&state.paths)?;
-            let removed = reg.remove(uuid).is_some();
-            if removed {
+            let removed_entry = reg.remove(uuid);
+            if removed_entry.is_some() {
                 save_registry(&state.paths, &reg)?;
             }
-            Ok(json!({ "uuid": uuid, "removed": removed }))
+            if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
+                tunnels.remove(&uuid_lower);
+                if let Some(entry) = removed_entry.as_ref() {
+                    let addrs: Vec<&str> = [
+                        entry.manual_address.as_deref(),
+                        entry.remote_address.as_deref(),
+                        entry.local_address.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    tunnels.retain(|_, handle| {
+                        let local = handle.local_address.to_string();
+                        !addrs.iter().any(|a| a.eq_ignore_ascii_case(&local))
+                    });
+                }
+            }
+            Ok(json!({ "uuid": uuid, "removed": removed_entry.is_some() }))
         }
         "hosts/authorize" => {
             let uuid = body["uuid"].as_str().unwrap_or("");
@@ -522,12 +684,16 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 anyhow::bail!("不能连接本机作为远程主机。");
             }
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let pinned_fp = rec
+                .server_cert_pem
+                .as_deref()
+                .and_then(gamestream::cert_pem_fingerprint_bytes);
             let apps = gamestream::fetch_app_list(
                 host,
                 rec.http_port,
                 rec.https_port,
                 &identity,
-                None,
+                pinned_fp,
                 Duration::from_secs(5),
             )?;
             Ok(json!({ "apps": apps }))
@@ -576,6 +742,10 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             }
             let prefs = load_prefs(&state.paths)?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let pinned_fp = rec
+                .server_cert_pem
+                .as_deref()
+                .and_then(gamestream::cert_pem_fingerprint_bytes);
             let prepared_id =
                 crate::device_access::DeviceKey::load_or_create(&state.paths.identity_dir())
                     .ok()
@@ -592,19 +762,29 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                         .ok()
                         .flatten()
                     });
-            let cfg = gamestream::negotiate_stream_launch(
+            let live_client_size = body
+                .get("clientWidth")
+                .and_then(Value::as_u64)
+                .zip(body.get("clientHeight").and_then(Value::as_u64))
+                .and_then(|(w, h)| {
+                    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+                });
+            let cfg = gamestream::negotiate_stream_launch_with_client_size(
                 host,
                 rec.http_port,
                 rec.https_port,
                 app_id,
                 app_title,
                 &prefs,
+                live_client_size,
                 &identity,
-                None,
+                pinned_fp,
                 prepared_id.as_deref(),
                 Duration::from_secs(8),
             )?;
-            let session = state.players.launch(&cfg)?;
+            let session = state
+                .players
+                .launch_for_host(&cfg, Some(uuid.to_string()))?;
             Ok(serde_json::to_value(session)?)
         }
         "stream/sessions" => Ok(serde_json::to_value(state.players.list())?),
@@ -612,6 +792,109 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let id = body["sessionId"].as_str().unwrap_or("");
             let stopped = state.players.stop(id)?;
             Ok(json!({ "sessionId": id, "stopped": stopped }))
+        }
+        "stream/control" => {
+            let session_id = body
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let command = body
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("stream control command is required"))?;
+            match command {
+                "setPrivacyScreen"
+                | "setLockOnDisconnect"
+                | "sendKeyChord"
+                | "sendCtrlAltDel"
+                | "setBitrateKbps"
+                | "setDisplay"
+                | "toggleMute"
+                | "toggleViewOnly"
+                | "toggleStats"
+                | "toggleFullscreen"
+                | "stop" => {}
+                other => anyhow::bail!("unsupported stream control command: {other}"),
+            }
+            let mut msg = serde_json::Map::new();
+            msg.insert("protocolVersion".to_string(), json!(1));
+            msg.insert("command".to_string(), json!(command));
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                msg.insert("enabled".to_string(), json!(enabled));
+            }
+            if let Some(value) = body.get("value").and_then(Value::as_i64) {
+                msg.insert("value".to_string(), json!(value));
+            }
+            if let Some(vk) = body.get("vk").and_then(Value::as_u64) {
+                msg.insert("vk".to_string(), json!(vk));
+            }
+            if let Some(modifiers) = body.get("modifiers").and_then(Value::as_u64) {
+                msg.insert("modifiers".to_string(), json!(modifiers));
+            }
+            let ipc_payload = Value::Object(msg);
+            let send_res = state
+                .players
+                .send_stream_ipc_command(session_id, &ipc_payload);
+            if command == "stop" {
+                if let Some(id) = session_id {
+                    let _ = state.players.stop(id);
+                } else if let Some(first) = state.players.list().into_iter().find(|s| s.running) {
+                    let _ = state.players.stop(&first.session_id);
+                }
+                return Ok(json!({ "ok": true, "command": command }));
+            }
+            send_res?;
+            persist_stream_control_pref(&state.paths, command, body)?;
+            Ok(json!({ "ok": true, "command": command }))
+        }
+        "shortcuts" => {
+            if method == "GET" || body.is_null() {
+                let shortcuts = crate::load_custom_shortcuts(&state.paths);
+                return Ok(json!({ "shortcuts": shortcuts }));
+            }
+            if let Some(arr) = body.get("shortcuts") {
+                let list: Vec<crate::CustomShortcut> = serde_json::from_value(arr.clone())?;
+                crate::save_custom_shortcuts(&state.paths, &list)?;
+                return Ok(json!({ "shortcuts": list }));
+            }
+            let action = body
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("add");
+            let mut shortcuts = crate::load_custom_shortcuts(&state.paths);
+            match action {
+                "add" => {
+                    let label = body["label"].as_str().unwrap_or("").trim();
+                    let vk = body["vk"].as_u64().unwrap_or(0) as u16;
+                    let modifiers = body["modifiers"].as_u64().unwrap_or(0) as u8;
+                    let key_name = body
+                        .get("keyName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if label.is_empty() || vk == 0 {
+                        anyhow::bail!("shortcut label and key (vk) are required");
+                    }
+                    shortcuts.push(crate::CustomShortcut {
+                        id: Uuid::new_v4().to_string(),
+                        label: label.to_string(),
+                        vk,
+                        modifiers,
+                        key_name,
+                    });
+                    crate::save_custom_shortcuts(&state.paths, &shortcuts)?;
+                }
+                "delete" | "remove" => {
+                    let id = body["id"].as_str().unwrap_or("");
+                    shortcuts.retain(|s| s.id != id);
+                    crate::save_custom_shortcuts(&state.paths, &shortcuts)?;
+                }
+                other => anyhow::bail!("unknown shortcuts action: {other}"),
+            }
+            Ok(json!({ "shortcuts": shortcuts }))
         }
         "local-host/status" => Ok(serde_json::to_value(local_host::inspect_local_host())?),
         "local-host/start" => local_host::start_local_host_service(),
@@ -644,6 +927,11 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let fp = body["fingerprint"].as_str().unwrap_or("");
             let trusted = body["trusted"].as_bool().unwrap_or(false);
             local_host::local_host_set_peer_trust(fp, trusted)
+        }
+        "local-host/virtual-display" => {
+            let action = body["action"].as_str().unwrap_or("status");
+            let resolution = body.get("resolution").and_then(Value::as_str);
+            local_host::local_host_virtual_display(action, resolution)
         }
         "ssh/list" => {
             let store = ssh::SshStore::load(&state.paths.ssh_file())?;
@@ -683,9 +971,139 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let res = ssh::run_ssh_command(prof, cmd)?;
             Ok(serde_json::to_value(res)?)
         }
-        "files/list" => {
+        "files/roots" => {
+            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let roots = companion::fetch_transfer_roots(
+                &host,
+                companion_port,
+                &identity,
+                Duration::from_secs(10),
+            )?;
+            Ok(json!({
+                "hostUuid": host_uuid,
+                "host": host,
+                "roots": roots,
+            }))
+        }
+        "files/queue" => {
             let store = files::FileTransferStore::load(&state.paths.files_file())?;
             Ok(serde_json::to_value(store)?)
+        }
+        "files/list" => {
+            if method == "POST"
+                && body
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|p| !p.is_empty())
+            {
+                let remote_path = body["path"].as_str().unwrap_or("").trim();
+                let (host_uuid, host, companion_port) =
+                    resolve_transfer_target(state, body, query)?;
+                let identity =
+                    gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+                let listed = companion::fetch_transfer_list(
+                    &host,
+                    companion_port,
+                    &identity,
+                    remote_path,
+                    Duration::from_secs(10),
+                )?;
+                return Ok(json!({
+                    "hostUuid": host_uuid,
+                    "host": host,
+                    "path": listed.path,
+                    "parent": listed.parent,
+                    "entries": listed.entries,
+                    "truncated": listed.truncated,
+                }));
+            }
+            let store = files::FileTransferStore::load(&state.paths.files_file())?;
+            Ok(serde_json::to_value(store)?)
+        }
+        "files/download" => {
+            let remote_path = body
+                .get("remotePath")
+                .or_else(|| body.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("remotePath is required"))?;
+            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let dest_dir = body
+                .get("destDir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(files::default_download_dir);
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let downloaded = companion::download_transfer_file(
+                &host,
+                companion_port,
+                &identity,
+                remote_path,
+                &dest_dir,
+                Duration::from_secs(15),
+            )?;
+            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+            let item = store.record_receive(
+                &host_uuid,
+                &downloaded.file_name,
+                &PathBuf::from(&downloaded.local_path),
+                downloaded.size_bytes,
+            );
+            let _ = store.save(&state.paths.files_file());
+            Ok(json!({
+                "ok": true,
+                "download": downloaded,
+                "item": item,
+            }))
+        }
+        "files/upload" => {
+            let local_path_str = body
+                .get("localPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("localPath is required"))?;
+            let local_path = PathBuf::from(local_path_str);
+            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+            let item = store.enqueue_send(&host_uuid, &local_path)?;
+            store.mark_in_progress(&item.id);
+            let _ = store.save(&state.paths.files_file());
+
+            match companion::upload_transfer_file(
+                &host,
+                companion_port,
+                &identity,
+                &local_path,
+                Duration::from_secs(15),
+            ) {
+                Ok(uploaded) => {
+                    store.mark_completed(&item.id, uploaded.size_bytes);
+                    let _ = store.save(&state.paths.files_file());
+                    let updated = store
+                        .items
+                        .iter()
+                        .find(|i| i.id == item.id)
+                        .cloned()
+                        .unwrap_or(item);
+                    Ok(json!({
+                        "ok": true,
+                        "upload": uploaded,
+                        "item": updated,
+                    }))
+                }
+                Err(err) => {
+                    store.mark_failed(&item.id, err.to_string());
+                    let _ = store.save(&state.paths.files_file());
+                    Err(err)
+                }
+            }
         }
         "files/enqueue" => {
             let host_uuid = body["hostUuid"].as_str().unwrap_or("");
@@ -718,11 +1136,30 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
         "prefs" => Ok(serde_json::to_value(load_prefs(&state.paths)?)?),
         "prefs/save" => {
             let mut prefs = load_prefs(&state.paths)?;
-            if let Some(v) = body.get("width").and_then(Value::as_u64) {
-                prefs.width = v as u32;
+            let prev_bitrate = prefs.bitrate_kbps;
+            if let Some(v) = body.get("resolutionMode").and_then(Value::as_str) {
+                prefs.resolution_mode = match v.to_ascii_lowercase().as_str() {
+                    "match_client" | "match-client" | "matchclient" => ResolutionMode::MatchClient,
+                    "match_host" | "match-host" | "matchhost" => ResolutionMode::MatchHost,
+                    _ => ResolutionMode::Fixed,
+                };
             }
-            if let Some(v) = body.get("height").and_then(Value::as_u64) {
-                prefs.height = v as u32;
+            if prefs.resolution_mode == ResolutionMode::Fixed {
+                if let Some(v) = body.get("width").and_then(Value::as_u64) {
+                    prefs.width =
+                        u32::try_from(v).map_err(|_| anyhow::anyhow!("width out of range"))?;
+                }
+                if let Some(v) = body.get("height").and_then(Value::as_u64) {
+                    prefs.height =
+                        u32::try_from(v).map_err(|_| anyhow::anyhow!("height out of range"))?;
+                }
+            }
+            if let Some(v) = body.get("resolutionMode").and_then(Value::as_str) {
+                prefs.resolution_mode = match v.to_ascii_lowercase().as_str() {
+                    "match_client" | "match-client" => ResolutionMode::MatchClient,
+                    "match_host" | "match-host" => ResolutionMode::MatchHost,
+                    _ => ResolutionMode::Fixed,
+                };
             }
             if let Some(v) = body.get("fps").and_then(Value::as_u64) {
                 prefs.fps = v as u32;
@@ -756,9 +1193,122 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 };
             }
             save_prefs(&state.paths, &prefs)?;
+            if prefs.bitrate_kbps != prev_bitrate {
+                let _ = state.players.send_stream_ipc_command(
+                    None,
+                    &json!({
+                        "protocolVersion": 1,
+                        "command": "setBitrateKbps",
+                        "value": prefs.bitrate_kbps,
+                    }),
+                );
+            }
             Ok(serde_json::to_value(prefs)?)
         }
         "diagnose" => Ok(serde_json::to_value(run_diagnostics(&state.paths)?)?),
+        "notices/fetch" => {
+            let lang = body
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("zh-CN");
+            let notices_path = state.paths.data_dir.join("notices-state.json");
+            let saved: Value = std::fs::read_to_string(&notices_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let skipped = saved
+                .get("skippedUpdateVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let dismissed: Vec<String> = saved
+                .get("dismissedAnnouncementIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let announcements: Vec<Value> = piulink_tunnel::updates::fetch_announcements(lang)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|it| !dismissed.contains(&it.id))
+                .map(|it| json!({ "id": it.id, "title": it.title, "body": it.body }))
+                .collect();
+            let current_ver = env!("CARGO_PKG_VERSION");
+            let update = match piulink_tunnel::updates::check("linux-suite", current_ver) {
+                Ok(Some(rel)) if !rel.version.eq_ignore_ascii_case(&skipped) => json!({
+                    "version": rel.version,
+                    "currentVersion": current_ver,
+                    "tag": rel.tag,
+                    "bytes": rel.bytes,
+                    "url": format!("https://github.com/ATIpiu/PiuLink-Community/releases/tag/{}", rel.tag),
+                }),
+                _ => Value::Null,
+            };
+            Ok(json!({
+                "announcements": announcements,
+                "update": update,
+            }))
+        }
+        "notices/dismiss" => {
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !id.is_empty() {
+                let notices_path = state.paths.data_dir.join("notices-state.json");
+                let mut saved: Value = std::fs::read_to_string(&notices_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let mut dismissed: Vec<String> = saved
+                    .get("dismissedAnnouncementIds")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !dismissed.contains(&id) {
+                    dismissed.push(id);
+                }
+                saved["dismissedAnnouncementIds"] = json!(dismissed);
+                if let Some(parent) = notices_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?);
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "notices/skip-update" => {
+            let version = body
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !version.is_empty() {
+                let notices_path = state.paths.data_dir.join("notices-state.json");
+                let mut saved: Value = std::fs::read_to_string(&notices_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                saved["skippedUpdateVersion"] = json!(version);
+                if let Some(parent) = notices_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?);
+            }
+            Ok(json!({ "ok": true }))
+        }
         other => anyhow::bail!("unknown IPC endpoint: {other}"),
     }
 }
@@ -788,6 +1338,118 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
     Ok(())
 }
 
+/// Persists in-stream control changes back into the single authoritative local prefs stores
+/// (`stream-prefs.json` and `ui-prefs.json`) so global Settings and live controls never diverge.
+fn persist_stream_control_pref(paths: &ClientPaths, command: &str, body: &Value) -> Result<()> {
+    match command {
+        "setBitrateKbps" => {
+            if let Some(v) = body.get("value").and_then(Value::as_i64) {
+                if v <= 0 {
+                    anyhow::bail!("bitrateKbps must be positive");
+                }
+                let mut prefs = load_prefs(paths)?;
+                prefs.bitrate_kbps = u32::try_from(v)
+                    .map_err(|_| anyhow::anyhow!("bitrateKbps out of range"))?;
+                save_prefs(paths, &prefs)?;
+            }
+        }
+        "setPrivacyScreen" => {
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                let mut ui = crate::load_ui_prefs(paths);
+                ui.privacy_screen = enabled;
+                crate::save_ui_prefs(paths, &ui)?;
+            }
+        }
+        "setLockOnDisconnect" => {
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                let mut ui = crate::load_ui_prefs(paths);
+                ui.lock_on_disconnect = enabled;
+                crate::save_ui_prefs(paths, &ui)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Ensure `UiPrefs` type is used in serde checks.
 #[allow(dead_code)]
 fn _ui_prefs_marker(_: &UiPrefs, _: &StreamPrefs) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_paths(tag: &str) -> ClientPaths {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-linux-ipc-settings-{tag}-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        ClientPaths::resolve(Some(dir))
+    }
+
+    #[test]
+    fn stream_control_persists_to_authoritative_prefs_stores() {
+        let paths = test_paths("ctrl-persist");
+
+        persist_stream_control_pref(&paths, "setBitrateKbps", &json!({ "value": 35000 })).unwrap();
+        assert_eq!(load_prefs(&paths).unwrap().bitrate_kbps, 35000);
+
+        persist_stream_control_pref(&paths, "setPrivacyScreen", &json!({ "enabled": true }))
+            .unwrap();
+        assert!(crate::load_ui_prefs(&paths).privacy_screen);
+
+        persist_stream_control_pref(&paths, "setLockOnDisconnect", &json!({ "enabled": true }))
+            .unwrap();
+        assert!(crate::load_ui_prefs(&paths).lock_on_disconnect);
+
+        assert!(persist_stream_control_pref(&paths, "setBitrateKbps", &json!({ "value": 0 })).is_err());
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn prefs_save_persists_resolution_mode_and_preserves_untouched_fields() {
+        let paths = test_paths("prefs-save-mode");
+        let mut initial = StreamPrefs::default();
+        initial.preferred_display_id = Some("DP-1".to_string());
+        initial.play_audio_on_host = true;
+        save_prefs(&paths, &initial).unwrap();
+
+        let state = ServerState {
+            paths: paths.clone(),
+            token: "test-token".to_string(),
+            smoke_mode: false,
+            verify_all_buttons: false,
+            players: PlayerManager::new(),
+            active_p2p_tunnels: Mutex::new(HashMap::new()),
+            smoke_ack: Arc::new(Mutex::new(None)),
+            on_smoke_ack: Arc::new(Mutex::new(None)),
+        };
+
+        dispatch_api(
+            "POST",
+            "prefs/save",
+            "",
+            &json!({
+                "width": 2560,
+                "height": 1440,
+                "resolutionMode": "match_client",
+                "bitrateKbps": 45000
+            }),
+            &state,
+        )
+        .unwrap();
+
+        let reloaded = load_prefs(&paths).unwrap();
+        assert_eq!(reloaded.width, 2560);
+        assert_eq!(reloaded.height, 1440);
+        assert_eq!(reloaded.resolution_mode, ResolutionMode::MatchClient);
+        assert_eq!(reloaded.bitrate_kbps, 45000);
+        assert_eq!(reloaded.preferred_display_id.as_deref(), Some("DP-1"));
+        assert!(reloaded.play_audio_on_host);
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+}

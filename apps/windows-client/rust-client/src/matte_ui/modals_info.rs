@@ -197,7 +197,7 @@ pub(super) fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Ele
                         state.write().host_pwd_confirm_disconnect = false;
                         spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
                     },
-                    "断开连接并继续"
+                    if busy { "正在断开..." } else { "断开连接并继续" }
                 }
             } else {
                 button {
@@ -237,9 +237,8 @@ pub(super) fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Ele
                                 clear_passwords: true,
                             });
                         });
-                        state.write().navigate_to_modal(ModalKind::Settings);
                     },
-                    "保存"
+                    if busy { "保存中..." } else { "保存" }
                 }
             }
         }

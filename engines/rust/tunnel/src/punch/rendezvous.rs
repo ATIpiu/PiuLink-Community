@@ -33,7 +33,7 @@ impl Default for PunchOptions {
             stun_override: None,
             stun_v6_override: None,
             disable_sym_birthday,
-            total_timeout: Duration::from_secs(16),
+            total_timeout: Duration::from_secs(18),
         }
     }
 }
@@ -48,12 +48,39 @@ pub async fn rendezvous_v3(
     bound: Option<(&str, &Arc<SocketBinder>)>,
     stopping: Arc<AtomicBool>,
 ) -> Result<RendezvousOutcome, String> {
+    rendezvous_v3_with_gateway(
+        base,
+        id,
+        ticket,
+        key,
+        role,
+        host_fingerprint,
+        bound,
+        None,
+        stopping,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn rendezvous_v3_with_gateway(
+    base: &str,
+    id: &str,
+    ticket: &str,
+    key: &[u8; 32],
+    role: Role,
+    host_fingerprint: Option<&str>,
+    bound: Option<(&str, &Arc<SocketBinder>)>,
+    default_gateway_v4: Option<std::net::Ipv4Addr>,
+    stopping: Arc<AtomicBool>,
+) -> Result<RendezvousOutcome, String> {
     let stun_host = ureq::http::Uri::try_from(base)
         .ok()
         .and_then(|uri| uri.host().map(str::to_owned));
-    let factory: Arc<dyn UdpSocketFactory> = Arc::new(OsSocketFactory::new(
-        bound.map(|(iface, b)| (iface.to_owned(), b.clone())),
-    ));
+    let factory: Arc<dyn UdpSocketFactory> = Arc::new(
+        OsSocketFactory::new(bound.map(|(iface, b)| (iface.to_owned(), b.clone())))
+            .with_default_gateway_v4(default_gateway_v4),
+    );
     let signal_transport: Arc<dyn SignalTransport> =
         Arc::new(HttpSignalTransport::with_stopping(base, stopping.clone()));
     rendezvous_v3_with_deps(
@@ -87,22 +114,13 @@ pub async fn rendezvous_v3_with_deps(
     let started = Instant::now();
     let crypto = PunchCrypto::new(key, id);
 
-    let mut probe: ProbeResult = probe_nat_profile(
-        factory.clone(),
-        stun_host,
-        opts.stun_override.clone(),
-        opts.stun_v6_override,
-        &[],
-    )
-    .await;
-
-    let mut local_cands = build_initial_candidates(&probe);
-    if local_cands.is_empty() {
-        return Err("no direct UDP candidates on physical interfaces".into());
-    }
-    let pending_upnp = probe.pending_upnp.take();
-    let mut active_upnp_lease = probe.v4_upnp.take();
-
+    // Start the signaling poll loop immediately in parallel with NAT probing so:
+    // 1. The poll connection warms up and registers our peer IP while DNS/STUN runs.
+    // 2. Peer Hello/Candidates arriving during probing are buffered without blocking.
+    // 3. PeerFallbackV2 / V3Unsupported abort probing immediately without sending Hello.
+    // We still wait for the real NAT profile before sending our first Hello because
+    // peers (loop_runner.rs) only inspect Hello.nat, fingerprint, and signal_rtt_ms
+    // on the first Hello event.
     let sig = SignalV3Client::new(
         signal_transport,
         id.to_owned(),
@@ -112,9 +130,50 @@ pub async fn rendezvous_v3_with_deps(
         stopping.clone(),
     );
 
-    let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<PeerSignalEvent>();
-    let poll_handle = sig.spawn_poll_loop(sig_tx);
+    let (poll_handle, forward_handle, mut sig_rx, mut fallback_rx) =
+        spawn_poll_with_fallback_watch(&sig);
 
+    let abort_poll = |poll_h: tokio::task::JoinHandle<()>, fwd_h: tokio::task::JoinHandle<()>| async move {
+        poll_h.abort();
+        fwd_h.abort();
+        let _ = poll_h.await;
+        let _ = fwd_h.await;
+    };
+
+    let mut probe: ProbeResult = match tokio::select! {
+        p = probe_nat_profile(
+            factory.clone(),
+            stun_host,
+            opts.stun_override.clone(),
+            opts.stun_v6_override,
+            &[],
+        ) => Some(p),
+        _ = wait_for_fallback(&mut fallback_rx) => None,
+    } {
+        Some(p) => p,
+        None => {
+            abort_poll(poll_handle, forward_handle).await;
+            return Ok(RendezvousOutcome::FallbackToV2);
+        }
+    };
+
+    if *fallback_rx.borrow() {
+        abort_poll(poll_handle, forward_handle).await;
+        return Ok(RendezvousOutcome::FallbackToV2);
+    }
+
+    let mut local_cands = build_initial_candidates(&probe);
+    if local_cands.is_empty() {
+        abort_poll(poll_handle, forward_handle).await;
+        return Err("no direct UDP candidates on physical interfaces".into());
+    }
+    let pending_upnp = probe.pending_upnp.take();
+    let mut active_upnp_lease = probe.v4_upnp.take();
+
+    // Keep 40ms as the conservative initial default: the concurrent poll loop uses a
+    // 3s long-poll (wait_ms=3000), so its duration reflects peer arrival rather than
+    // network RTT. True signaling RTT is measured by send_hello -> ack.rtt_ms and
+    // passed as local_sig_rtt into run_punch_loop.
     let hello = HelloPayload {
         fingerprint: host_fingerprint.unwrap_or("").to_owned(),
         nat: probe.profile.clone(),
@@ -124,25 +183,21 @@ pub async fn rendezvous_v3_with_deps(
     let ack = match sig.send_hello(&hello).await {
         Ok(ack) => ack,
         Err(crate::signal_v3::SignalError::V3Unsupported) => {
-            poll_handle.abort();
-            let _ = poll_handle.await;
+            abort_poll(poll_handle, forward_handle).await;
             return Ok(RendezvousOutcome::FallbackToV2);
         }
         Err(crate::signal_v3::SignalError::Cancelled) => {
-            poll_handle.abort();
-            let _ = poll_handle.await;
+            abort_poll(poll_handle, forward_handle).await;
             return Err("cancelled".into());
         }
         Err(crate::signal_v3::SignalError::Fatal(msg)) => {
-            poll_handle.abort();
-            let _ = poll_handle.await;
+            abort_poll(poll_handle, forward_handle).await;
             return Err(msg);
         }
     };
 
     if ack.peer_mode == crate::signal_v3::PeerMode::V2 {
-        poll_handle.abort();
-        let _ = poll_handle.await;
+        abort_poll(poll_handle, forward_handle).await;
         return Ok(RendezvousOutcome::FallbackToV2);
     }
 
@@ -188,6 +243,7 @@ pub async fn rendezvous_v3_with_deps(
         _ => None,
     };
 
+    let is_simulated = factory.is_simulated();
     let mut telemetry = PunchTelemetry::default();
     let outcome = run_punch_loop(
         role,
@@ -212,8 +268,7 @@ pub async fn rendezvous_v3_with_deps(
     )
     .await;
 
-    poll_handle.abort();
-    let _ = poll_handle.await;
+    abort_poll(poll_handle, forward_handle).await;
 
     let build_report = |outcome_str: &str,
                         win_path: Option<String>,
@@ -262,6 +317,11 @@ pub async fn rendezvous_v3_with_deps(
             if local.is_ipv4() {
                 sock.set_ttl_v4(64).map_err(|e| format!("restore data socket TTL: {e}"))?;
             }
+            if !is_simulated {
+                if let SocketAddr::V4(v4) = local {
+                    crate::nat_probe::remember_best_v4_port(*v4.ip(), v4.port());
+                }
+            }
             sock.tune_media_buffers();
             let conn = Arc::new(PunchedConn {
                 sock,
@@ -282,7 +342,7 @@ pub async fn rendezvous_v3_with_deps(
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(2500),
-                    sig_c.send_punch_report(&report),
+                    sig_c.send_punch_report_final(&report),
                 )
                 .await;
             });
@@ -298,26 +358,41 @@ pub async fn rendezvous_v3_with_deps(
             pool.close_all_except(None).await;
             if err == "cancelled" {
                 let report = build_report("cancelled", None, Some("cancelled".to_owned()), None);
-                let sig_c = sig.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(1500),
-                        sig_c.send_punch_report(&report),
-                    )
-                    .await;
-                });
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    sig.send_punch_report_final(&report),
+                )
+                .await;
             } else {
-                let fail_reason = if err.starts_with("direct punch v3 timed out") {
-                    "timeout"
-                } else {
-                    "error"
-                };
+                let (fail_reason, fail_detail) = classify_and_sanitize_fail_detail(&err);
                 let report = build_report(
                     "failed",
                     None,
                     Some(fail_reason.to_owned()),
-                    Some(err.clone()),
+                    Some(fail_detail),
                 );
+                if std::env::var_os("PIULINK_ICE_DEBUG")
+                    .is_some_and(|v| v != "0" && !v.is_empty())
+                {
+                    eprintln!(
+                        "[punch_v3] FAILED role={:?} stage={} dur={}ms local_nat={:?}(d={:?},v6={},upnp={}) remote_nat={:?}(d={:?},v6={:?},upnp={:?}) local_cands={} reason={:?} detail={:?} err={}",
+                        role,
+                        report.stage,
+                        report.duration_ms,
+                        report.local_nat,
+                        report.local_delta,
+                        report.local_v6,
+                        report.local_upnp,
+                        report.remote_nat,
+                        report.remote_delta,
+                        report.remote_v6,
+                        report.remote_upnp,
+                        local_cands.len(),
+                        report.fail_reason,
+                        report.fail_detail,
+                        err
+                    );
+                }
                 let _ = tokio::time::timeout(
                     Duration::from_millis(1500),
                     sig.send_punch_report(&report),
@@ -325,6 +400,42 @@ pub async fn rendezvous_v3_with_deps(
                 .await;
             }
             Err(err)
+        }
+    }
+}
+
+fn spawn_poll_with_fallback_watch(
+    sig: &Arc<SignalV3Client>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    mpsc::UnboundedReceiver<PeerSignalEvent>,
+    tokio::sync::watch::Receiver<bool>,
+) {
+    let (sig_tx, sig_rx) = mpsc::unbounded_channel::<PeerSignalEvent>();
+    let (raw_sig_tx, mut raw_sig_rx) = mpsc::unbounded_channel::<PeerSignalEvent>();
+    let (fallback_tx, fallback_rx) = tokio::sync::watch::channel(false);
+    let poll_handle = sig.spawn_poll_loop(raw_sig_tx);
+    let forward_handle = tokio::spawn(async move {
+        while let Some(ev) = raw_sig_rx.recv().await {
+            if matches!(
+                ev,
+                PeerSignalEvent::V3Unsupported | PeerSignalEvent::PeerFallbackV2
+            ) {
+                let _ = fallback_tx.send(true);
+            }
+            if sig_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+    (poll_handle, forward_handle, sig_rx, fallback_rx)
+}
+
+async fn wait_for_fallback(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -450,6 +561,478 @@ pub(super) fn path_bonus(kind: Option<CandidateKind>, peer: SocketAddr) -> i32 {
                 100
             }
         }
+    }
+}
+
+const MAX_FAIL_DETAIL_CHARS: usize = 160;
+
+fn classify_and_sanitize_fail_detail(err: &str) -> (&'static str, String) {
+    let reason = if err.starts_with("direct punch v3 timed out") {
+        "timeout"
+    } else if err == "cancelled" {
+        "cancelled"
+    } else if err.contains("no direct UDP candidates") {
+        "no_candidates"
+    } else if err.contains("socket") || err.contains("TTL") {
+        "socket_error"
+    } else if err.contains("signal") {
+        "signal_error"
+    } else {
+        "error"
+    };
+    (reason, sanitize_fail_detail(err))
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "token"
+            | "ticket"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "proof"
+            | "signature"
+            | "sig"
+            | "wrapped"
+            | "key"
+            | "auth"
+            | "authorization"
+            | "cookie"
+    )
+}
+
+fn looks_like_ip_or_socket(s: &str) -> bool {
+    if s.parse::<SocketAddr>().is_ok() || s.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        let base = inner.split('%').next().unwrap_or(inner);
+        if base.parse::<std::net::Ipv6Addr>().is_ok() {
+            return true;
+        }
+    }
+    if let Some(bracket_end) = s.find("]:") {
+        if let Some(inner) = s[..bracket_end].strip_prefix('[') {
+            let base = inner.split('%').next().unwrap_or(inner);
+            let port = &s[bracket_end + 2..];
+            if base.parse::<std::net::Ipv6Addr>().is_ok() && port.parse::<u16>().is_ok() {
+                return true;
+            }
+        }
+    }
+    if let Some((base, _zone)) = s.split_once('%') {
+        if base.parse::<std::net::Ipv6Addr>().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_long_token(s: &str) -> bool {
+    s.len() >= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'='))
+}
+
+fn redact_value_token(tok: &str) -> String {
+    let lead_trim = |c: char| matches!(c, '(' | '{' | '\'' | '"' | '<');
+    let trail_trim = |c: char| matches!(c, ')' | '}' | ',' | ';' | '.' | '\'' | '"' | '>');
+
+    let start = tok.find(|c| !lead_trim(c)).unwrap_or(tok.len());
+    let rest = &tok[start..];
+    let end_rel = rest
+        .rfind(|c| !trail_trim(c))
+        .map(|i| i + rest[i..].chars().next().map_or(0, char::len_utf8))
+        .unwrap_or(0);
+    let prefix = &tok[..start];
+    let core = &rest[..end_rel];
+    let suffix = &rest[end_rel..];
+
+    if core.is_empty() {
+        return tok.to_owned();
+    }
+    if looks_like_ip_or_socket(core) {
+        return format!("{prefix}<ip>{suffix}");
+    }
+    if looks_like_long_token(core) {
+        return format!("{prefix}<redacted>{suffix}");
+    }
+    tok.to_owned()
+}
+
+fn sanitize_fail_detail(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let normalized = normalized.trim();
+    if normalized.is_empty() {
+        return String::new();
+    }
+
+    let mut out_words = Vec::new();
+    let mut redact_next = false;
+    for word in normalized.split(' ') {
+        if redact_next {
+            out_words.push("<redacted>".to_owned());
+            redact_next = false;
+            continue;
+        }
+        if word.eq_ignore_ascii_case("bearer") {
+            out_words.push(word.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if let Some((lhs, rhs)) = word.split_once('=') {
+            let clean_key = lhs.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            if is_sensitive_key(clean_key) {
+                let trail = rhs
+                    .rfind(|c: char| !matches!(c, ')' | '}' | ',' | ';' | '.' | '\'' | '"' | '>'))
+                    .map(|i| &rhs[i + rhs[i..].chars().next().map_or(0, char::len_utf8)..])
+                    .unwrap_or("");
+                out_words.push(format!("{lhs}=<redacted>{trail}"));
+                continue;
+            }
+            out_words.push(format!("{lhs}={}", redact_value_token(rhs)));
+            continue;
+        }
+        out_words.push(redact_value_token(word));
+    }
+
+    let joined = out_words.join(" ");
+    joined.chars().take(MAX_FAIL_DETAIL_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_fail_detail_redacts_ips_control_chars_and_tokens() {
+        let raw = "dial 203.0.113.42:51820\r\npeer=[2001:db8::1]:443\x07 ipv6 2001:db8:abcd::56 token=supersecret123 Bearer eyJhbGciOiJIUzI1NiJ9";
+        let (reason, detail) = classify_and_sanitize_fail_detail(raw);
+        assert_eq!(reason, "error");
+        assert!(!detail.contains("203.0.113.42"), "IPv4 leaked: {detail}");
+        assert!(!detail.contains("2001:db8"), "IPv6 leaked: {detail}");
+        assert!(!detail.contains('\n') && !detail.contains('\r') && !detail.contains('\x07'));
+        assert!(!detail.contains("supersecret123"), "token leaked: {detail}");
+        assert!(!detail.contains("eyJhbGciOiJIUzI1NiJ9"), "bearer leaked: {detail}");
+        assert!(detail.contains("<ip>"));
+        assert!(detail.contains("token=<redacted>"));
+        assert!(detail.contains("Bearer <redacted>"));
+    }
+
+    #[test]
+    fn sanitize_fail_detail_preserves_timeout_summary_and_truncates_utf8() {
+        let timeout_msg = "direct punch v3 timed out (local=SymHard, remote=Some(SymHard), stage=2, remote_delta=Some(0), remote_cands=3, rx_packets=0)";
+        let (reason, detail) = classify_and_sanitize_fail_detail(timeout_msg);
+        assert_eq!(reason, "timeout");
+        assert_eq!(detail, timeout_msg);
+
+        let long_cn = "打洞失败".repeat(60);
+        let (_, truncated) = classify_and_sanitize_fail_detail(&long_cn);
+        assert_eq!(truncated.chars().count(), MAX_FAIL_DETAIL_CHARS);
+    }
+
+    #[tokio::test]
+    async fn poll_fallback_watch_signals_immediately_and_preserves_event_order() {
+        use crate::signal_v3::{
+            PollBatch, SignalAck, SignalEnvelope, SignalError, SignalTransport, PeerMode,
+        };
+        use crate::nat_probe::{NatProfile, PortPoolHint};
+
+        struct ScriptedTransport {
+            events: std::sync::Mutex<Vec<Result<PollBatch, SignalError>>>,
+            polls: std::sync::atomic::AtomicUsize,
+            sent: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl SignalTransport for ScriptedTransport {
+            async fn send_signal(
+                &self,
+                _id: &str,
+                _ticket: &str,
+                _envelope: SignalEnvelope,
+            ) -> Result<SignalAck, SignalError> {
+                self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(SignalAck {
+                    ack_seq: 1,
+                    peer_mode: PeerMode::V3,
+                    extra_stun: Vec::new(),
+                    rtt_ms: 10,
+                })
+            }
+
+            async fn poll_signals(
+                &self,
+                _id: &str,
+                _ticket: &str,
+                _after_seq: u32,
+                _wait_ms: u32,
+            ) -> Result<PollBatch, SignalError> {
+                self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut guard = self.events.lock().unwrap();
+                if guard.is_empty() {
+                    Ok(PollBatch {
+                        peer_mode: PeerMode::Unknown,
+                        events: Vec::new(),
+                    })
+                } else {
+                    guard.remove(0)
+                }
+            }
+        }
+
+        let key = [7u8; 32];
+        let id = "0123456789abcdef0123456789abcdef";
+        let hello_body = serde_json::to_string(&HelloPayload {
+            fingerprint: "fp-host".into(),
+            nat: NatProfile {
+                v4_kind: NatKind::Cone,
+                v4_delta: 0,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: None,
+            },
+            signal_rtt_ms: 20,
+            candidates: Vec::new(),
+        })
+        .unwrap();
+        let hello_env = SignalEnvelope::sign(&key, id, Role::Host, 1, "hello", hello_body);
+        let cands_body =
+            serde_json::to_string(&CandidatesPayload { candidates: Vec::new() }).unwrap();
+        let cands_env = SignalEnvelope::sign(&key, id, Role::Host, 2, "candidates", cands_body);
+
+        let transport = Arc::new(ScriptedTransport {
+            events: std::sync::Mutex::new(vec![
+                Ok(PollBatch {
+                    peer_mode: PeerMode::V3,
+                    events: vec![(1, hello_env), (2, cands_env)],
+                }),
+                Err(SignalError::V3Unsupported),
+            ]),
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            sent: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        let sig = SignalV3Client::new(
+            transport.clone(),
+            id.to_owned(),
+            "ticket".to_owned(),
+            key,
+            Role::Source,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (poll_h, fwd_h, mut sig_rx, fallback_rx) = spawn_poll_with_fallback_watch(&sig);
+
+        // First batch delivers Hello then Candidates in exact FIFO order without tripping fallback.
+        let ev1 = tokio::time::timeout(Duration::from_secs(1), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev1, PeerSignalEvent::Hello(h) if h.fingerprint == "fp-host"));
+        let ev2 = tokio::time::timeout(Duration::from_secs(1), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev2, PeerSignalEvent::Candidates(_)));
+        assert!(!*fallback_rx.borrow());
+
+        // Subsequent V3Unsupported trips the fallback watch immediately.
+        // Because seen_any_v3 became true on batch 1, poll loop emits Closed instead of V3Unsupported.
+        let ev3 = tokio::time::timeout(Duration::from_secs(1), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev3, PeerSignalEvent::Closed(_)));
+        assert!(!*fallback_rx.borrow());
+
+        poll_h.abort();
+        fwd_h.abort();
+        let _ = poll_h.await;
+        let _ = fwd_h.await;
+        assert!(transport.polls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert_eq!(transport.sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Fresh transport returning PeerMode::V2 immediately triggers wait_for_fallback.
+        let v2_transport = Arc::new(ScriptedTransport {
+            events: std::sync::Mutex::new(vec![Ok(PollBatch {
+                peer_mode: PeerMode::V2,
+                events: Vec::new(),
+            })]),
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            sent: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let sig_v2 = SignalV3Client::new(
+            v2_transport,
+            id.to_owned(),
+            "ticket".to_owned(),
+            key,
+            Role::Source,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (poll_h2, fwd_h2, _sig_rx2, mut fallback_rx2) = spawn_poll_with_fallback_watch(&sig_v2);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_fallback(&mut fallback_rx2))
+            .await
+            .expect("PeerMode::V2 must trigger fallback watch promptly");
+        poll_h2.abort();
+        fwd_h2.abort();
+        let _ = poll_h2.await;
+        let _ = fwd_h2.await;
+    }
+
+    #[tokio::test]
+    async fn rendezvous_aborts_poll_when_no_candidates_and_handles_v2_peer_during_probe() {
+        use crate::signal_v3::{PeerMode, PollBatch, SignalAck, SignalEnvelope, SignalError};
+        use crate::transport::{UdpSocketFactory, UdpSocketLike};
+        use crate::net_iface::{V4IfaceAddr, V6IfaceAddr};
+
+        struct EmptyIfaceFactory;
+        impl UdpSocketFactory for EmptyIfaceFactory {
+            fn local_v4_ifaces(&self) -> Vec<V4IfaceAddr> {
+                Vec::new()
+            }
+            fn local_v6_ifaces(&self) -> Vec<V6IfaceAddr> {
+                Vec::new()
+            }
+            fn bind_v4(
+                &self,
+                _ip: std::net::Ipv4Addr,
+                _port: u16,
+                _if_index: u32,
+            ) -> std::io::Result<Arc<dyn UdpSocketLike>> {
+                Err(std::io::Error::other("no iface"))
+            }
+            fn bind_ephemeral_v4_many(
+                &self,
+                _ip: std::net::Ipv4Addr,
+                _count: usize,
+                _if_index: u32,
+            ) -> Vec<Arc<dyn UdpSocketLike>> {
+                Vec::new()
+            }
+            fn bind_v6(
+                &self,
+                _ip: std::net::Ipv6Addr,
+                _port: u16,
+                _if_index: u32,
+            ) -> std::io::Result<Arc<dyn UdpSocketLike>> {
+                Err(std::io::Error::other("no iface"))
+            }
+            fn default_gateway_v4(&self) -> Option<std::net::Ipv4Addr> {
+                None
+            }
+            fn is_simulated(&self) -> bool {
+                true
+            }
+        }
+
+        struct V2PeerTransport {
+            poll_started: Arc<tokio::sync::Notify>,
+            sent_count: Arc<std::sync::atomic::AtomicUsize>,
+            peer_mode: PeerMode,
+        }
+
+        #[async_trait::async_trait]
+        impl SignalTransport for V2PeerTransport {
+            async fn send_signal(
+                &self,
+                _id: &str,
+                _ticket: &str,
+                _envelope: SignalEnvelope,
+            ) -> Result<SignalAck, SignalError> {
+                self.sent_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(SignalAck {
+                    ack_seq: 1,
+                    peer_mode: self.peer_mode,
+                    extra_stun: Vec::new(),
+                    rtt_ms: 10,
+                })
+            }
+            async fn poll_signals(
+                &self,
+                _id: &str,
+                _ticket: &str,
+                _after_seq: u32,
+                _wait_ms: u32,
+            ) -> Result<PollBatch, SignalError> {
+                self.poll_started.notify_waiters();
+                if self.peer_mode == PeerMode::V2 {
+                    return Ok(PollBatch {
+                        peer_mode: PeerMode::V2,
+                        events: Vec::new(),
+                    });
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(PollBatch {
+                    peer_mode: PeerMode::Unknown,
+                    events: Vec::new(),
+                })
+            }
+        }
+
+        let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = Arc::new(V2PeerTransport {
+            poll_started: Arc::new(tokio::sync::Notify::new()),
+            sent_count: sent_count.clone(),
+            peer_mode: PeerMode::Unknown,
+        });
+        let err = rendezvous_v3_with_deps(
+            Arc::new(EmptyIfaceFactory),
+            transport,
+            None,
+            "0123456789abcdef0123456789abcdef",
+            "ticket",
+            &[3u8; 32],
+            Role::Source,
+            None,
+            PunchOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(sent_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let sent_v2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let v2_transport = Arc::new(V2PeerTransport {
+            poll_started: Arc::new(tokio::sync::Notify::new()),
+            sent_count: sent_v2.clone(),
+            peer_mode: PeerMode::V2,
+        });
+        let outcome = rendezvous_v3_with_deps(
+            Arc::new(EmptyIfaceFactory),
+            v2_transport,
+            None,
+            "0123456789abcdef0123456789abcdef",
+            "ticket",
+            &[3u8; 32],
+            Role::Source,
+            None,
+            PunchOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        // EmptyIfaceFactory has no interfaces, so either the concurrent V2 poll wins
+        // (FallbackToV2) or the fast empty-interface check aborts the poll loop and
+        // returns Err("no direct UDP candidates..."). Either way, no Hello is sent.
+        match outcome {
+            Ok(RendezvousOutcome::FallbackToV2) => {}
+            Err(msg) => assert!(msg.contains("no direct UDP candidates"), "unexpected err: {msg}"),
+            Ok(RendezvousOutcome::Connected(_)) => panic!("must not connect"),
+        }
+        assert_eq!(sent_v2.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
 

@@ -93,6 +93,93 @@ pub(crate) const TOGGLE_LOCK_ON_DISCONNECT: i32 = 14;
 pub(super) const LOCK_ON_DISCONNECT_MENU_ITEM: usize = 47;
 pub(crate) const TOGGLE_SYSTEM_KEYS: i32 = 15;
 pub(super) const SYSTEM_KEYS_MENU_ITEM: usize = 48;
+pub(crate) const OPEN_FILE_TRANSFER: i32 = 16;
+pub(super) const OPEN_FILE_TRANSFER_MENU_ITEM: usize = 49;
+pub(crate) const SEND_SHORTCUT_PRESET: i32 = 17;
+pub(crate) const SEND_CUSTOM_SHORTCUT: i32 = 18;
+pub(super) const SHORTCUT_PRESET_BASE: usize = 100;
+pub(super) const SHORTCUT_CUSTOM_BASE: usize = 200;
+pub(super) const MAX_CUSTOM_SHORTCUTS: usize = 64;
+
+pub(crate) const MOD_SHIFT: u8 = 0x01;
+pub(crate) const MOD_CTRL: u8 = 0x02;
+pub(crate) const MOD_ALT: u8 = 0x04;
+pub(crate) const MOD_META: u8 = 0x08;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CustomShortcut {
+    pub id: String,
+    pub label: String,
+    pub vk: u8,
+    pub modifiers: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BuiltinShortcut {
+    pub en: &'static str,
+    pub zh: &'static str,
+    pub vk: u8,
+    pub modifiers: u8,
+}
+
+pub(crate) const BUILTIN_SHORTCUTS: [BuiltinShortcut; 6] = [
+    BuiltinShortcut {
+        en: "Ctrl+Alt+Del",
+        zh: "Ctrl+Alt+Del",
+        vk: 0x2E,
+        modifiers: MOD_CTRL | MOD_ALT,
+    },
+    BuiltinShortcut {
+        en: "Win+L (Lock screen)",
+        zh: "Win+L（锁屏）",
+        vk: 0x4C,
+        modifiers: MOD_META,
+    },
+    BuiltinShortcut {
+        en: "Alt+Tab (Switch window)",
+        zh: "Alt+Tab（切换窗口）",
+        vk: 0x09,
+        modifiers: MOD_ALT,
+    },
+    BuiltinShortcut {
+        en: "Ctrl+Shift+Esc (Task Manager)",
+        zh: "Ctrl+Shift+Esc（任务管理器）",
+        vk: 0x1B,
+        modifiers: MOD_CTRL | MOD_SHIFT,
+    },
+    BuiltinShortcut {
+        en: "Win+D (Show desktop)",
+        zh: "Win+D（显示桌面）",
+        vk: 0x44,
+        modifiers: MOD_META,
+    },
+    BuiltinShortcut {
+        en: "Alt+F4 (Close window)",
+        zh: "Alt+F4（关闭窗口）",
+        vk: 0x73,
+        modifiers: MOD_ALT,
+    },
+];
+
+pub(crate) fn load_custom_shortcuts() -> Vec<CustomShortcut> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let path = std::path::PathBuf::from(base)
+        .join("PiuLink")
+        .join("Client")
+        .join("custom_shortcuts.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<CustomShortcut>>(&text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|sc| !sc.label.trim().is_empty() && sc.vk != 0)
+        .take(MAX_CUSTOM_SHORTCUTS)
+        .collect()
+}
 
 pub(super) const DISPLAY_PENDING: i32 = 1;
 pub(super) const DISPLAY_APPLIED: i32 = 2;

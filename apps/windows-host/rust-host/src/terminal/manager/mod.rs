@@ -318,17 +318,27 @@ impl RemoteTerminalManager {
     }
 
     pub fn get_transcript(&self, id: &str) -> Option<TerminalTranscriptResponse> {
-        let (info, bytes) = {
+        let live_bytes;
+        let (info, archived_path) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(live) = st.live_sessions.get(id) {
-                (live.get_info(), live.snapshot_scrollback())
+                live_bytes = Some(live.snapshot_scrollback());
+                (Some(live.get_info()), None)
             } else if let Some(archived) = st.history.get(id) {
-                let log_path = self.transcript_path(id);
-                let bytes = std::fs::read(log_path).unwrap_or_default();
-                (archived.clone(), bytes)
+                live_bytes = None;
+                (Some(archived.clone()), Some(self.transcript_path(id)))
             } else {
-                return None;
+                live_bytes = None;
+                (None, None)
             }
+        };
+        let Some(info) = info else { return None };
+        // Read archived transcripts outside the lock: a slow disk must not stall the manager.
+        let bytes = match live_bytes {
+            Some(b) => b,
+            None => archived_path
+                .map(|p| std::fs::read(p).unwrap_or_default())
+                .unwrap_or_default(),
         };
         Some(TerminalTranscriptResponse {
             id: info.id,
@@ -385,32 +395,23 @@ impl RemoteTerminalManager {
 
     pub fn delete_session(&self, id: &str, remove_history: bool) -> bool {
         let live = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.live_sessions.contains_key(id) && !st.history.contains_key(id) {
                 return false;
             }
-            st.live_sessions.get(id).cloned()
+            if remove_history {
+                st.history.remove(id);
+                st.live_sessions.remove(id)
+            } else {
+                st.live_sessions.get(id).cloned()
+            }
         };
 
         if let Some(live) = live {
             live.terminate();
-            if remove_history {
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.live_sessions.remove(id);
-                    st.history.remove(id);
-                }
-                self.delete_transcript_file(id);
-                self.persist_history_index();
-            }
-            return true;
         }
 
         if remove_history {
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.history.remove(id);
-            }
             self.delete_transcript_file(id);
             self.persist_history_index();
         }
@@ -484,12 +485,20 @@ impl RemoteTerminalManager {
 
     fn on_session_updated(&self, session: &LiveTerminalSession, persist_transcript: bool) {
         let info = session.get_info();
-        {
+        let still_tracked = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.history.insert(info.id.clone(), info.clone());
-            if info.status == "exited" {
-                st.live_sessions.remove(&info.id);
+            if !st.live_sessions.contains_key(&info.id) && !st.history.contains_key(&info.id) {
+                false
+            } else {
+                st.history.insert(info.id.clone(), info.clone());
+                if info.status == "exited" {
+                    st.live_sessions.remove(&info.id);
+                }
+                true
             }
+        };
+        if !still_tracked {
+            return;
         }
         if persist_transcript {
             self.write_transcript_tail(&info.id, &session.snapshot_transcript_tail());
@@ -549,7 +558,7 @@ impl RemoteTerminalManager {
 
     fn persist_history_index(&self) {
         let _ = std::fs::create_dir_all(&self.history_dir);
-        let snapshot: Vec<TerminalSessionInfo> = {
+        let (snapshot, stale): (Vec<TerminalSessionInfo>, Vec<String>) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut items: Vec<TerminalSessionInfo> = st.history.values().cloned().collect();
             items.sort_by(|a, b| {
@@ -561,21 +570,25 @@ impl RemoteTerminalManager {
             });
             items.truncate(MAX_STORED_SESSIONS);
 
+            let mut stale: Vec<String> = Vec::new();
             if st.history.len() > MAX_STORED_SESSIONS {
                 let keep: HashSet<String> = items.iter().map(|s| s.id.clone()).collect();
-                let stale: Vec<String> = st
+                stale = st
                     .history
                     .keys()
                     .filter(|k| !keep.contains(*k) && !st.live_sessions.contains_key(*k))
                     .cloned()
                     .collect();
-                for id in stale {
-                    st.history.remove(&id);
-                    self.delete_transcript_file(&id);
+                for id in &stale {
+                    st.history.remove(id);
                 }
             }
-            items
+            (items, stale)
         };
+        // Delete transcripts outside the lock: N file removals must not stall the manager.
+        for id in stale {
+            self.delete_transcript_file(&id);
+        }
         if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
             let tmp = self.history_dir.join("sessions.json.tmp");
             if std::fs::write(&tmp, bytes).is_ok() {

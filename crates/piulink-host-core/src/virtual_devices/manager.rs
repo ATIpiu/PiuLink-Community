@@ -3,6 +3,8 @@ use super::probe::{
 };
 use super::vdd::inspect_vdd;
 #[cfg(windows)]
+use super::mic_setup;
+#[cfg(windows)]
 use super::vdd_setup;
 use crate::config::atomic_write;
 use crate::shared_text::local_data_dir;
@@ -205,18 +207,30 @@ impl VirtualDeviceManager {
         })
     }
 
+    pub fn has_display_package(&self) -> bool {
+        self.driver_search_dirs.iter().any(|dir| {
+            dir.join("display").join("MttVDD.inf").is_file()
+                || dir.join("MttVDD.inf").is_file()
+                || dir.join("display").join("PiuLinkDisplay.inf").is_file()
+                || dir.join("PiuLinkDisplay.inf").is_file()
+        })
+    }
+
     /// Probes Windows registry (PowerShell-free) for installed virtual displays, mics, and speakers.
     pub fn probe(&self) -> VirtualDeviceStatus {
         let probed = probe_virtual_devices_registry();
         let vdd_info = inspect_vdd(None);
         let mic_has_package = self.has_mic_package();
-        let vdd_installed = vdd_info.installed;
+        let vdd_installed = vdd_info.installed || !probed.vdd_devices.is_empty();
         let vdd_enabled = vdd_info.installed && vdd_info.enabled;
-        let mic_ready = !probed.mic_devices.is_empty();
+        let wasapi_mic_ready = crate::microphone::has_wasapi_virtual_microphone();
+        let mic_ready = !probed.mic_devices.is_empty() || wasapi_mic_ready;
         let speaker_ready = !probed.speaker_devices.is_empty();
 
         let vdd_devices = if vdd_info.installed {
             vec![vdd_info.display_name.clone()]
+        } else if !probed.vdd_devices.is_empty() {
+            probed.vdd_devices.clone()
         } else {
             Vec::new()
         };
@@ -230,8 +244,10 @@ impl VirtualDeviceManager {
         } else {
             "Not installed".to_string()
         };
-        let mic_status = if mic_ready {
+        let mic_status = if !probed.mic_devices.is_empty() {
             format!("Ready ({})", probed.mic_devices.join(", "))
+        } else if wasapi_mic_ready {
+            "Ready (WASAPI Virtual Mic)".to_string()
         } else if mic_has_package {
             "Package ready (not installed)".to_string()
         } else {
@@ -323,7 +339,9 @@ impl VirtualDeviceManager {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             use std::process::Command;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let system32 = std::env::var("SystemRoot")
                 .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
                 .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
@@ -339,6 +357,7 @@ impl VirtualDeviceManager {
                     bail!("The virtual {kind} driver path exceeds 259 characters.");
                 }
                 let out = Command::new(&pnputil)
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args(["/add-driver", &inf_str, "/install"])
                     .output()?;
                 // 0 = OK, 259 (ERROR_NO_MORE_ITEMS) = already up-to-date, 3010 = reboot required.
@@ -375,15 +394,14 @@ impl VirtualDeviceManager {
                         "microphone/PiuLinkMic.inf",
                         "PiuLinkMic/PiuLinkMic.inf",
                         "PiuLinkMic.inf",
-                        "vbaudio_cable.inf",
                     ]) {
+                        mic_setup::install_piulink_virtual_microphone(&inf)?;
+                    } else if let Some(inf) = self.find_inf(&["vbaudio_cable.inf"]) {
                         run_pnputil_install(inf, "microphone")?;
                     }
                 }
                 MsiDeviceAction::RollbackMicrophone => {
-                    let _ = Command::new(&pnputil)
-                        .args(["/remove-device", r"ROOT\PIULINKVIRTUALMICROPHONE\0000"])
-                        .output();
+                    mic_setup::rollback_piulink_virtual_microphone()?;
                 }
                 MsiDeviceAction::InstallSpeaker => {
                     if let Some(inf) = self.find_inf(&[
@@ -396,6 +414,7 @@ impl VirtualDeviceManager {
                 }
                 MsiDeviceAction::RollbackSpeaker => {
                     let _ = Command::new(&pnputil)
+                        .creation_flags(CREATE_NO_WINDOW)
                         .args(["/remove-device", r"ROOT\PIULINKVIRTUALSPEAKER\0000"])
                         .output();
                 }

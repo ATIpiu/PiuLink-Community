@@ -40,20 +40,25 @@ impl Mode {
             .split('x')
             .collect::<Vec<_>>()
             .try_into()
-            .map_err(|_| anyhow!("invalid video mode"))?;
+            .map_err(|_| anyhow!("invalid video mode ({value})"))?;
+        let raw_width: u32 = width.parse()?;
+        let raw_height: u32 = height.parse()?;
+        let fps: u32 = fps.parse()?;
         let mode = Self {
-            width: width.parse()?,
-            height: height.parse()?,
-            fps: fps.parse()?,
+            width: if raw_width > 1 { raw_width & !1 } else { raw_width },
+            height: if raw_height > 1 { raw_height & !1 } else { raw_height },
+            fps,
         };
-        ensure!(mode.supported(), "unsupported video mode");
+        ensure!(
+            mode.supported(),
+            "unsupported video mode ({raw_width}x{raw_height}@{fps}fps; allowed: 64..=8192 dimensions, 1..=480 fps)"
+        );
         Ok(mode)
     }
 
     pub(super) fn supported(self) -> bool {
-        let within_4k = ((64..=3840).contains(&self.width) && (64..=2160).contains(&self.height))
-            || ((64..=2160).contains(&self.width) && (64..=3840).contains(&self.height));
-        within_4k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=240).contains(&self.fps)
+        let within_8k = (64..=8192).contains(&self.width) && (64..=8192).contains(&self.height);
+        within_8k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=480).contains(&self.fps)
     }
 
     pub(super) fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {
@@ -75,13 +80,23 @@ impl Mode {
             _ => return Err(461),
         };
         let audio = AudioLayout::negotiate(offer.channels, offer.mask, 8).ok_or(461u16)?;
-        if offer.width != i64::from(self.width)
-            || offer.height != i64::from(self.height)
+        let offer_width = if offer.width > 1 {
+            offer.width & !1
+        } else {
+            offer.width
+        };
+        let offer_height = if offer.height > 1 {
+            offer.height & !1
+        } else {
+            offer.height
+        };
+        if offer_width != i64::from(self.width)
+            || offer_height != i64::from(self.height)
             || offer.fps != i64::from(self.fps)
             || !(256..=1472).contains(&offer.packet_size)
             || !(0..=255).contains(&offer.fec_min)
             || offer.control != 13
-            || !matches!(offer.packet_duration, 5 | 10 | 20)
+            || !matches!(offer.packet_duration, 5 | 10 | 20 | 40 | 60)
             || (audio != AudioLayout::Stereo && offer.quality != 0)
         {
             return Err(461);

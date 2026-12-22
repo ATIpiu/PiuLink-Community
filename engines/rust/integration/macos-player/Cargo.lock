@@ -1232,6 +1232,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -1252,6 +1253,7 @@ dependencies = [
  "quinn",
  "rand 0.8.8",
  "rcgen",
+ "ring",
  "rsa",
  "rustls",
  "rustls-pemfile",

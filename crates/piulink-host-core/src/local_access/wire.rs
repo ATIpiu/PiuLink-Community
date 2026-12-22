@@ -130,10 +130,19 @@ pub struct WireState {
     pub auto_start: bool,
     pub silent_start: bool,
     pub recover_windows: bool,
+    pub exclusive_display: bool,
+    pub smart_display: bool,
+    pub static_low_hz: bool,
     pub session_guardian: bool,
+    #[serde(default = "default_true")]
+    pub auto_unlock_enabled: bool,
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,
+    #[serde(default = "default_true")]
+    pub has_physical_display: bool,
+    #[serde(default = "default_true")]
+    pub display_ready: bool,
     pub mic_ready: bool,
     pub mic_has_package: bool,
     pub mic_status: String,
@@ -144,6 +153,16 @@ pub struct WireState {
     pub ssh_status: String,
     pub ssh_username: String,
     pub ssh_port: u16,
+    #[serde(default = "default_true")]
+    pub stream_service_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_service_state: Option<String>,
+    #[serde(default = "default_true")]
+    pub stream_port_listening: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_engine_issue: Option<String>,
+    #[serde(default)]
+    pub service_stopped: bool,
     pub active_stream_count: u32,
     pub companion_listening: bool,
     pub file_transfer_listening: bool,
@@ -208,4 +227,8 @@ impl WireReply {
             diagnostics: None,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }

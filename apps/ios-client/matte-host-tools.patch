@@ -93,13 +93,15 @@
          [longClickAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Set Device Remark", @"设置设备备注")
              style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self plEditRemarkForHost:host]; }]];
      }
-@@ -825,8 +850,11 @@
+@@ -825,8 +850,13 @@
  #if !TARGET_OS_TV
              NSString *remarkKey = PLHostRemarkKey(host);
              if (remarkKey) [NSUserDefaults.standardUserDefaults removeObjectForKey:remarkKey];
 -            [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plRouteHistoryKey:host]];
 -            [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plSavedRoutesKey:host]];
 +            if (host.uuid.length) {
++                [PiuLinkInvite saveLink:nil uuid:host.uuid];
++                [NSUserDefaults.standardUserDefaults removeObjectForKey:[PLDeviceAccess marker:host]];
 +                [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plRouteHistoryKey:host]];
 +                [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plSavedRoutesKey:host]];
 +                if ([self->_plPreferredHomeHostID isEqualToString:host.uuid]) self->_plPreferredHomeHostID = nil;

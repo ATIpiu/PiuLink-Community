@@ -52,6 +52,7 @@ pub(super) struct Options {
     pub(super) microphone_device: Option<String>,
     pub(super) microphone_default_input: bool,
     pub(super) virtual_displays: bool,
+    pub(super) super_screen_isolate: Option<bool>,
     pub(super) headless_capture: bool,
 }
 
@@ -71,6 +72,7 @@ impl Options {
         let mut microphone_device = None;
         let mut microphone_default_input = false;
         let mut virtual_displays = true;
+        let mut super_screen_isolate = None;
         let mut headless_capture = false;
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -99,6 +101,13 @@ impl Options {
                     virtual_displays = value
                         .parse()
                         .context("Virtual displays must be true or false")?
+                }
+                "--super-screen-isolate" => {
+                    super_screen_isolate = Some(
+                        value
+                            .parse()
+                            .context("Super screen isolate must be true or false")?,
+                    );
                 }
                 "--file-inbox" => {
                     let inbox = PathBuf::from(value);
@@ -189,6 +198,7 @@ impl Options {
             microphone_device,
             microphone_default_input,
             virtual_displays,
+            super_screen_isolate,
             headless_capture,
         })
     }
@@ -202,7 +212,7 @@ pub(super) fn valid_managed_port(port: u16) -> bool {
 }
 
 pub(super) fn configured_port(profile: &Path) -> u16 {
-    fs::read_to_string(profile.join("sunshine.conf"))
+    fs::read_to_string(profile.join("host.conf"))
         .ok()
         .and_then(|config| parse_configured_port(&config))
         .unwrap_or(DEFAULT_GAMESTREAM_PORT)

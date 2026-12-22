@@ -451,7 +451,7 @@ pub(super) fn derive_device_name(name_input: &str, addr: &str) -> String {
         return trimmed.to_string();
     }
     if addr.contains("://") {
-        "受邀电脑".to_string()
+        "新电脑".to_string()
     } else {
         crate::devices::Endpoint::parse_persisted(addr)
             .map(|endpoint| endpoint.host)
@@ -776,6 +776,7 @@ pub(super) fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> El
                         st.busy = false;
                         st.connection_text.clear();
                     }
+                    st.new_invite_input.clear();
                     st.modal = ModalKind::None;
                 },
                 if busy { "取消连接" } else { "取消" }

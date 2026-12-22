@@ -6,7 +6,7 @@ use crate::models::{ComponentHealth, ComponentState, GpuInfo, HostSnapshot};
 use crate::tailscale;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -55,36 +55,80 @@ impl HostDiagnosticsService {
         let (tailscale_health, tailscale_ip) = probe_tailscale();
 
         let ports = self.config.derived_ports();
-        let endpoint_ready = TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], ports.http)),
-            Duration::from_millis(250),
-        )
-        .is_ok();
+        let expected_host_id = self.config.read_host_unique_id();
+        let engine_probe = crate::service_control::probe_local_stream_engine(
+            ports.http,
+            expected_host_id.as_deref(),
+        );
+        let endpoint_ready = engine_probe.verified;
+        let svc_snap = crate::service_control::guardian_check();
+        let svc_running =
+            svc_snap.installed && svc_snap.state == crate::service_control::ServiceRunState::Running;
+        let engine_ready = endpoint_ready && svc_running;
+        let engine_summary = if engine_ready {
+            format!(
+                "Service {} running and verified PiuLink engine on port {}",
+                svc_snap.service_name, ports.http
+            )
+        } else if let Some(ref conflict) = engine_probe.conflict_detail {
+            format!(
+                "Port {} conflict or unresponsive engine: {} (service {} is {:?})",
+                ports.http, conflict, svc_snap.service_name, svc_snap.state
+            )
+        } else if !svc_snap.installed {
+            format!(
+                "Windows service {} is not installed (port {} {})",
+                svc_snap.service_name,
+                ports.http,
+                if endpoint_ready {
+                    "verified"
+                } else {
+                    "not ready"
+                }
+            )
+        } else if !svc_running {
+            format!(
+                "Windows service {} is {:?} (port {} not ready)",
+                svc_snap.service_name, svc_snap.state, ports.http
+            )
+        } else if !engine_probe.worker_process_running {
+            format!(
+                "Windows service {} is Running, but piulink-stream-host.exe is not running (port {} not listening)",
+                svc_snap.service_name, ports.http
+            )
+        } else {
+            format!(
+                "Windows service {} is Running, but loopback port {} is not responding as PiuLink",
+                svc_snap.service_name, ports.http
+            )
+        };
 
         let sunshine = ComponentHealth::new(
             "Streaming Engine",
-            if endpoint_ready {
+            if engine_ready {
                 ComponentState::Ready
+            } else if engine_probe.conflict_detail.is_some() {
+                ComponentState::NeedsAttention
             } else {
                 ComponentState::Stopped
             },
-            if endpoint_ready {
-                format!("Listening on port {}", ports.http)
-            } else {
-                format!("Not listening on loopback port {}", ports.http)
-            },
-            Some(format!("Config: {}", self.config.sunshine_conf_path().display())),
+            engine_summary,
+            Some(format!("Config: {}", self.config.host_conf_path().display())),
         );
 
         let sunshine_endpoint = Some(ComponentHealth::new(
             "HTTP Discovery",
             if endpoint_ready {
                 ComponentState::Ready
+            } else if engine_probe.conflict_detail.is_some() {
+                ComponentState::NeedsAttention
             } else {
                 ComponentState::Stopped
             },
             if endpoint_ready {
-                format!("TCP {} reachable", ports.http)
+                format!("TCP {} verified (PiuLink /serverinfo OK)", ports.http)
+            } else if let Some(ref conflict) = engine_probe.conflict_detail {
+                conflict.clone()
             } else {
                 format!("TCP {} unreachable", ports.http)
             },
@@ -92,6 +136,28 @@ impl HostDiagnosticsService {
         ));
 
         let firewall = Some(probe_firewall(ports.http));
+        let has_physical_display = crate::companion::has_active_physical_display();
+        let vdd_info = crate::virtual_devices::inspect_vdd(None);
+        let display = Some(
+            if crate::companion::is_host_display_ready(has_physical_display, vdd_info.installed) {
+                let summary = match (has_physical_display, vdd_info.installed) {
+                    (true, true) => "Physical display and PiuLink virtual display available",
+                    (true, false) => "Physical display available",
+                    (false, true) => "PiuLink virtual display installed",
+                    (false, false) => unreachable!(),
+                };
+                ComponentHealth::new("Display", ComponentState::Ready, summary, None)
+            } else {
+                let mut health = ComponentHealth::new(
+                    "Display",
+                    ComponentState::NeedsAttention,
+                    "No physical display and no PiuLink virtual display installed",
+                    Some("Install PiuLink Virtual Display (MttVDD) or connect a physical monitor.".to_string()),
+                );
+                health.code = Some("DISPLAY_NOT_READY".to_string());
+                health
+            },
+        );
 
         HostSnapshot {
             checked_at,
@@ -104,6 +170,7 @@ impl HostDiagnosticsService {
             tailscale_ip,
             sunshine_endpoint,
             firewall,
+            display,
             lan_addresses,
         }
     }
@@ -328,63 +395,328 @@ fn is_rfc1918_ipv4(ip: std::net::Ipv4Addr) -> bool {
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
 
+#[cfg(any(windows, test))]
+fn is_physical_windows_adapter_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "lo"
+        || lower == "lo0"
+        || lower.starts_with("loopback")
+        || lower.contains("vpn")
+        || lower.contains("bluetooth")
+        || lower.contains("蓝牙")
+        || lower.starts_with("local area connection*")
+        || lower.starts_with("本地连接*")
+    {
+        return false;
+    }
+    ![
+        "tailscale",
+        "radmin",
+        "hamachi",
+        "nordlynx",
+        "mullvad",
+        "easytier",
+        "oray",
+        "pgy",
+        "sangfor",
+        "tun",
+        "tap",
+        "utun",
+        "meta",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "wintun",
+        "wireguard",
+        "zerotier",
+        "vethernet",
+        "vmenet",
+        "feth",
+        "zt",
+        "cni",
+        "flannel",
+        "cilium",
+        "podman",
+        "lxc",
+        "incus",
+        "cali",
+        "veth",
+        "virbr",
+        "br-",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "awdl",
+        "llw",
+        "anpi",
+        "bridge",
+        "gif",
+        "stf",
+        "ppp",
+        "wg",
+        "dummy",
+        "ipsec",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+#[cfg(any(windows, test))]
+fn is_virtual_windows_adapter_description(desc: &str) -> bool {
+    let lower = desc.to_ascii_lowercase();
+    [
+        "wintun",
+        "tap-windows",
+        "tap-win",
+        "openvpn",
+        "wireguard",
+        "zerotier",
+        "tailscale",
+        "radmin",
+        "hamachi",
+        "virtual",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "wi-fi direct",
+        "bluetooth",
+        "npcap",
+        "loopback",
+        "vpn",
+        "sangfor",
+        "oray",
+        "easytier",
+        "anyconnect",
+        "fortinet",
+        "tunnel",
+        "wsl",
+        "clash",
+        "mihomo",
+        "sing-box",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+#[cfg(windows)]
+unsafe fn decode_wide_cstr(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
 #[cfg(windows)]
 fn enumerate_windows_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
+    use std::ffi::c_void;
+    use std::net::Ipv4Addr;
+
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct MibIpAddrRow {
-        dw_addr: u32,
-        dw_index: u32,
-        dw_mask: u32,
-        dw_bcast_addr: u32,
-        dw_reasm_size: u32,
-        unused1: u16,
-        w_type: u16,
+    struct SocketAddress {
+        lp_sockaddr: *const SockAddrIn,
+        i_sockaddr_length: i32,
     }
+
     #[repr(C)]
-    struct MibIpAddrTable {
-        dw_num_entries: u32,
-        table: [MibIpAddrRow; 1],
+    #[derive(Clone, Copy)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
     }
+
+    #[repr(C)]
+    struct IpAdapterUnicastAddressLh {
+        alignment: u64,
+        next: *mut IpAdapterUnicastAddressLh,
+        address: SocketAddress,
+        prefix_origin: i32,
+        suffix_origin: i32,
+        dad_state: i32,
+        valid_lifetime: u32,
+        preferred_lifetime: u32,
+        lease_lifetime: u32,
+        on_link_prefix_length: u8,
+    }
+
+    #[repr(C)]
+    struct IpAdapterGatewayAddressLh {
+        alignment: u64,
+        next: *mut IpAdapterGatewayAddressLh,
+        address: SocketAddress,
+    }
+
+    #[repr(C)]
+    struct IpAdapterAddressesLh {
+        alignment: u64,
+        next: *mut IpAdapterAddressesLh,
+        adapter_name: *mut u8,
+        first_unicast_address: *mut IpAdapterUnicastAddressLh,
+        first_anycast_address: *mut c_void,
+        first_multicast_address: *mut c_void,
+        first_dns_server_address: *mut c_void,
+        dns_suffix: *const u16,
+        description: *const u16,
+        friendly_name: *const u16,
+        physical_address: [u8; 8],
+        physical_address_length: u32,
+        flags: u32,
+        mtu: u32,
+        if_type: u32,
+        oper_status: i32,
+        ipv6_if_index: u32,
+        zone_indices: [u32; 16],
+        first_prefix: *mut c_void,
+        transmit_link_speed: u64,
+        receive_link_speed: u64,
+        first_wins_server_address: *mut c_void,
+        first_gateway_address: *mut IpAdapterGatewayAddressLh,
+        ipv4_metric: u32,
+        ipv6_metric: u32,
+    }
+
     #[link(name = "iphlpapi")]
     extern "system" {
-        fn GetIpAddrTable(
-            p_ip_addr_table: *mut MibIpAddrTable,
-            pdw_size: *mut u32,
-            b_order: i32,
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut c_void,
+            adapter_addresses: *mut IpAdapterAddressesLh,
+            size_pointer: *mut u32,
         ) -> u32;
     }
 
-    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-    const MIB_IPADDR_DISCONNECTED: u16 = 0x0008;
-    const MIB_IPADDR_DELETED: u16 = 0x0040;
-    const MIB_IPADDR_TRANSIENT: u16 = 0x0080;
+    const AF_INET: u16 = 2;
+    const NO_ERROR: u32 = 0;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
+    const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
+    const GAA_FLAG_SKIP_DNS_SERVER: u32 = 0x0008;
+    const GAA_FLAG_INCLUDE_GATEWAYS: u32 = 0x0080;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_TYPE_TUNNEL: u32 = 131;
+    const IF_OPER_STATUS_UP: i32 = 1;
+    const IP_DAD_STATE_PREFERRED: i32 = 4;
 
-    let mut size: u32 = 0;
-    let first = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
-    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-        return Vec::new();
+    const {
+        assert!(std::mem::align_of::<IpAdapterAddressesLh>() <= std::mem::align_of::<u64>());
     }
-    let mut buf = vec![0u8; size as usize];
-    let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr() as *mut MibIpAddrTable, &mut size, 0) };
-    if rc != 0 {
-        return Vec::new();
-    }
-    let table_ptr = buf.as_ptr() as *const MibIpAddrTable;
-    let count = unsafe { (*table_ptr).dw_num_entries } as usize;
-    let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table) as *const MibIpAddrRow };
-    let max_possible = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
-        / std::mem::size_of::<MibIpAddrRow>();
-    let count = count.min(max_possible);
-    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
-    let mut out = Vec::new();
-    for row in rows {
-        if (row.w_type & (MIB_IPADDR_DISCONNECTED | MIB_IPADDR_DELETED | MIB_IPADDR_TRANSIENT)) != 0
-        {
+
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 32 * 1024;
+    let mut storage: Option<Vec<u64>> = None;
+    for _ in 0..4 {
+        let capacity = size;
+        let mut buf = vec![0u64; (capacity as usize).div_ceil(std::mem::size_of::<u64>())];
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast::<IpAdapterAddressesLh>(),
+                &mut size,
+            )
+        };
+        if rc == NO_ERROR {
+            storage = Some(buf);
+            break;
+        }
+        if rc == ERROR_BUFFER_OVERFLOW && size > capacity {
             continue;
         }
-        let ip = std::net::Ipv4Addr::from(row.dw_addr.to_ne_bytes());
-        out.push(ip);
+        return Vec::new();
+    }
+    let Some(buf) = storage else {
+        return Vec::new();
+    };
+
+    let mut primary_v4: Vec<(u32, Ipv4Addr)> = Vec::new();
+    let mut secondary_v4: Vec<(u8, u32, Ipv4Addr)> = Vec::new();
+
+    let mut adapter = buf.as_ptr().cast::<IpAdapterAddressesLh>();
+    while !adapter.is_null() {
+        let entry = unsafe { &*adapter };
+        if entry.oper_status == IF_OPER_STATUS_UP
+            && entry.if_type != IF_TYPE_SOFTWARE_LOOPBACK
+            && entry.if_type != IF_TYPE_TUNNEL
+        {
+            let name = unsafe { decode_wide_cstr(entry.friendly_name) };
+            let desc = unsafe { decode_wide_cstr(entry.description) };
+            if !name.is_empty()
+                && is_physical_windows_adapter_name(&name)
+                && !is_virtual_windows_adapter_description(&desc)
+            {
+                let mut has_gateway = false;
+                let mut gw = entry.first_gateway_address;
+                while !gw.is_null() {
+                    let g = unsafe { &*gw };
+                    if !g.address.lp_sockaddr.is_null()
+                        && (g.address.i_sockaddr_length as usize) >= std::mem::size_of::<SockAddrIn>()
+                    {
+                        let sin = unsafe { &*g.address.lp_sockaddr };
+                        if sin.sin_family == AF_INET {
+                            let gw_ip = Ipv4Addr::from(sin.sin_addr.to_ne_bytes());
+                            if !gw_ip.is_unspecified() && !gw_ip.is_loopback() {
+                                has_gateway = true;
+                                break;
+                            }
+                        }
+                    }
+                    gw = g.next;
+                }
+
+                let metric = entry.ipv4_metric;
+                let mut unicast = entry.first_unicast_address;
+                while !unicast.is_null() {
+                    let u = unsafe { &*unicast };
+                    if !u.address.lp_sockaddr.is_null()
+                        && u.dad_state == IP_DAD_STATE_PREFERRED
+                        && (u.address.i_sockaddr_length as usize) >= std::mem::size_of::<SockAddrIn>()
+                    {
+                        let sin = unsafe { &*u.address.lp_sockaddr };
+                        if sin.sin_family == AF_INET {
+                            let ip = Ipv4Addr::from(sin.sin_addr.to_ne_bytes());
+                            if is_local_hint_ipv4(ip) {
+                                if has_gateway && is_rfc1918_ipv4(ip) {
+                                    primary_v4.push((metric, ip));
+                                } else {
+                                    secondary_v4.push((u8::from(!is_rfc1918_ipv4(ip)), metric, ip));
+                                }
+                            }
+                        }
+                    }
+                    unicast = u.next;
+                }
+            }
+        }
+        adapter = entry.next;
+    }
+
+    primary_v4.sort_by_key(|(metric, _)| *metric);
+    secondary_v4.sort_by_key(|(not_rfc1918, metric, _)| (*not_rfc1918, *metric));
+
+    let mut out = Vec::with_capacity(primary_v4.len() + secondary_v4.len());
+    for (_, ip) in primary_v4 {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    for (_, _, ip) in secondary_v4 {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
     }
     out
 }
@@ -411,18 +743,23 @@ pub fn filter_lan_ipv4_candidates(candidates: impl IntoIterator<Item = std::net:
 
 pub fn detect_lan_ipv4() -> Vec<String> {
     let mut candidates = Vec::new();
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                if let std::net::IpAddr::V4(v4) = local.ip() {
-                    candidates.push(v4);
-                }
-            }
-        }
-    }
     #[cfg(windows)]
     {
         candidates.extend(enumerate_windows_ipv4_addrs());
+    }
+    // Only fall back to an outbound 8.8.8.8 UDP route probe on non-Windows or if
+    // adapter enumeration returned empty, so a VPN/TUN default route (e.g. 10.8.0.2)
+    // can never jump ahead of physical gateway-bearing LAN NICs.
+    if candidates.is_empty() {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("8.8.8.8:80").is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if let std::net::IpAddr::V4(v4) = local.ip() {
+                        candidates.push(v4);
+                    }
+                }
+            }
+        }
     }
     filter_lan_ipv4_candidates(candidates)
 }
@@ -551,7 +888,7 @@ fn is_http_200_response(resp: &str) -> bool {
 }
 
 fn find_streaming_engine_binary() -> Option<std::path::PathBuf> {
-    let candidates = ["piulink-stream-host.exe", "PiuLink.Engine.exe", "sunshine.exe"];
+    let candidates = ["piulink-stream-host.exe", "PiuLink.Engine.exe"];
     let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -712,7 +1049,7 @@ fn evaluate_firewall_health(summary: &FirewallProbeSummary, has_companion_exe: b
     ComponentHealth::new(
         "Windows Firewall",
         ComponentState::Ready,
-        format!("{} enabled PiuLink/Sunshine inbound rule(s)", all_allows.len()),
+        format!("{} enabled PiuLink inbound rule(s)", all_allows.len()),
         Some(all_allows.join(", ")),
     )
     .with_code("FIREWALL_OK")
@@ -905,6 +1242,64 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 8),
         ]);
         assert_eq!(filtered, vec!["192.168.1.42", "10.0.0.8", "100.64.1.9"]);
+    }
+
+    #[test]
+    fn windows_virtual_vpn_wsl_and_bluetooth_adapters_are_excluded() {
+        for excluded_name in [
+            "vEthernet (WSL)",
+            "vEthernet (Default Switch)",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Network",
+            "Radmin VPN",
+            "Tailscale",
+            "ZeroTier One",
+            "WireGuard Tunnel",
+            "Meta",
+            "Clash",
+            "Mihomo",
+            "Bluetooth Network Connection",
+            "蓝牙网络连接",
+            "本地连接* 12",
+            "Local Area Connection* 9",
+        ] {
+            assert!(
+                !is_physical_windows_adapter_name(excluded_name),
+                "{excluded_name} should be excluded by FriendlyName"
+            );
+        }
+        for physical_name in ["Ethernet", "Ethernet 2", "以太网", "Wi-Fi", "WLAN"] {
+            assert!(
+                is_physical_windows_adapter_name(physical_name),
+                "{physical_name} should be allowed by FriendlyName"
+            );
+        }
+        for virtual_desc in [
+            "Wintun Userspace Tunnel",
+            "TAP-Windows Adapter V9",
+            "Hyper-V Virtual Ethernet Adapter",
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "Microsoft Wi-Fi Direct Virtual Adapter",
+            "Bluetooth Device (Personal Area Network)",
+            "WireGuard Tunnel",
+            "Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter",
+        ] {
+            assert!(
+                is_virtual_windows_adapter_description(virtual_desc),
+                "{virtual_desc} should be flagged virtual by Description"
+            );
+        }
+        for real_desc in [
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            "Realtek PCIe 2.5GbE Family Controller",
+            "Intel(R) Ethernet Controller I226-V",
+        ] {
+            assert!(
+                !is_virtual_windows_adapter_description(real_desc),
+                "{real_desc} should be allowed by Description"
+            );
+        }
     }
 
     #[test]

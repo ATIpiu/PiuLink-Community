@@ -23,9 +23,11 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
-        Authorization::*, DuplicateTokenEx, SecurityImpersonation, SetTokenInformation,
-        TokenPrimary, TokenSessionId, TokenUIAccess, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
+        Authorization::*, DuplicateTokenEx, ImpersonateLoggedOnUser, RevertToSelf,
+        SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TokenUIAccess,
+        SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
     },
+    Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES},
     System::{
         Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS},
         Environment::*,
@@ -270,6 +272,18 @@ fn prelogin_profile_record_path() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
+fn write_prelogin_profile_if_changed(record: &Path, content: &str) -> io::Result<bool> {
+    if std::fs::read_to_string(record).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    if let Some(parent) = record.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(record, content)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
 fn save_prelogin_local_app_data(token: &OwnedHandle) {
     let mut env = null_mut();
     if unsafe { CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0) } == 0 || env.is_null() {
@@ -284,11 +298,9 @@ fn save_prelogin_local_app_data(token: &OwnedHandle) {
         return;
     }
     let record = prelogin_profile_record_path();
-    if let Some(parent) = record.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(sid) = owned_vdd_broker::user_sid(token) {
-        let _ = std::fs::write(&record, format!("{sid}\n{}", path.display()));
+        let content = format!("{sid}\n{}", path.display());
+        let _ = write_prelogin_profile_if_changed(&record, &content);
     }
 }
 
@@ -323,24 +335,94 @@ fn launch_in_session(
 const STREAM_HOST_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[cfg(windows)]
-fn open_stream_host_log(local_app_data: &OsStr) -> Option<std::fs::File> {
-    let dir = std::path::PathBuf::from(local_app_data)
+struct ImpersonationGuard;
+
+#[cfg(windows)]
+impl ImpersonationGuard {
+    fn impersonate(token: &OwnedHandle) -> io::Result<Self> {
+        checked(unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) })?;
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> bool {
+    let w = wide(path.as_os_str());
+    let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(windows)]
+fn any_reparse_point_in_chain(base: &Path, leaf: &Path) -> bool {
+    let mut cur = base.to_path_buf();
+    if is_reparse_point(&cur) {
+        return true;
+    }
+    if let Ok(rel) = leaf.strip_prefix(base) {
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            if is_reparse_point(&cur) {
+                return true;
+            }
+        }
+    } else if is_reparse_point(leaf) {
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn open_stream_host_log(local_app_data: &OsStr, token: &OwnedHandle) -> Option<std::fs::File> {
+    // Impersonate the target user token before touching user-writable %LOCALAPPDATA%
+    // so SYSTEM never performs privileged file operations on user-controlled paths.
+    let _impersonation = match ImpersonationGuard::impersonate(token) {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("Service: failed to impersonate user token for log open: {err}");
+            return None;
+        }
+    };
+    let base = std::path::PathBuf::from(local_app_data);
+    let dir = base
         .join("ATIPiu Labs")
         .join("PiuLink Host")
         .join("logs");
+    if any_reparse_point_in_chain(&base, &dir) {
+        eprintln!("Service: refusing to use reparse point in stream-host log dir {}", dir.display());
+        return None;
+    }
     if let Err(err) = std::fs::create_dir_all(&dir) {
         eprintln!("Service: failed to create stream-host log dir {}: {err}", dir.display());
         return None;
     }
     let path = dir.join("stream-host.log");
     let backup = dir.join("stream-host.log.1");
+    if any_reparse_point_in_chain(&base, &path) || any_reparse_point_in_chain(&base, &backup) {
+        eprintln!("Service: refusing to rotate/open reparse point in {}", dir.display());
+        return None;
+    }
     let retention = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-    if let Ok(meta) = std::fs::metadata(&backup) {
-        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention) {
+    if let Ok(meta) = std::fs::symlink_metadata(&backup) {
+        if !meta.file_type().is_symlink()
+            && meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention)
+        {
             let _ = std::fs::remove_file(&backup);
         }
     }
-    if let Ok(meta) = std::fs::metadata(&path) {
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            eprintln!("Service: refusing to open symlink stream-host.log");
+            return None;
+        }
         let expired = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention);
         if expired {
             let _ = std::fs::remove_file(&path);
@@ -398,13 +480,17 @@ fn launch_in_session_ex(
             .as_mut()
             .map(|buf| buf.as_mut_ptr().cast())
             .unwrap_or(environment.0);
-        let log_file = if redirect_stream_host {
+        let is_prelogin_override = extra_env
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("PIULINK_PROFILE_LOCALAPPDATA"));
+        // Never open/rotate logs inside user-writable %LOCALAPPDATA% when running as pre-login SYSTEM.
+        let log_file = if redirect_stream_host && !is_prelogin_override {
             extra_env
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("PIULINK_PROFILE_LOCALAPPDATA") || k.eq_ignore_ascii_case("LOCALAPPDATA"))
+                .find(|(k, _)| k.eq_ignore_ascii_case("LOCALAPPDATA"))
                 .map(|(_, v)| v.to_os_string())
                 .or_else(|| extract_env_var(environment.0.cast(), "LOCALAPPDATA"))
-                .and_then(|dir| open_stream_host_log(&dir))
+                .and_then(|dir| open_stream_host_log(&dir, token))
         } else {
             None
         };
@@ -554,19 +640,329 @@ enum SignIn {
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreloginSignInDecision {
+    RestartIntoUserSession,
+    AdoptWhileStreaming,
+    KeepAdopted,
+}
+
+#[cfg(windows)]
+const PRELOGIN_STREAM_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+#[cfg(windows)]
+fn decide_prelogin_sign_in(
+    user_signed_in: bool,
+    owner_matches: bool,
+    active_stream: bool,
+) -> PreloginSignInDecision {
+    if !owner_matches || !active_stream {
+        PreloginSignInDecision::RestartIntoUserSession
+    } else if !user_signed_in {
+        PreloginSignInDecision::AdoptWhileStreaming
+    } else {
+        PreloginSignInDecision::KeepAdopted
+    }
+}
+
+#[cfg(windows)]
+fn parse_serverinfo_active_stream(response: &str) -> bool {
+    if response.contains("SUNSHINE_SERVER_BUSY") {
+        return true;
+    }
+    if let Some(start) = response.find("<currentgame>") {
+        let rest = &response[start + "<currentgame>".len()..];
+        if let Some(end) = rest.find("</currentgame>") {
+            let value = rest[..end].trim();
+            return !value.is_empty() && value != "0";
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn prelogin_worker_has_active_stream() -> bool {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 48989));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    if stream
+        .write_all(b"GET /serverinfo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let mut response = String::new();
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if response.len() >= 16_384 || response.contains("</root>") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    parse_serverinfo_active_stream(&response)
+}
+
+#[cfg(windows)]
+const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const WORKER_RECOVERY_SUPPRESS_THRESHOLD: u32 = 3;
+#[cfg(windows)]
+const MAX_PRELOGIN_TRAY_RETRIES: u32 = 4;
+#[cfg(windows)]
+const MAX_PRELOGIN_BRIDGE_FAILURES: u32 = 5;
+
+#[cfg(windows)]
+fn should_run_worker_recovery(consecutive_failures: u32) -> bool {
+    consecutive_failures < WORKER_RECOVERY_SUPPRESS_THRESHOLD
+}
+
+#[cfg(windows)]
+const EXIT_ALREADY_RUNNING: u32 = 2;
+
+#[cfg(windows)]
+fn worker_restart_backoff(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(5),
+        2 => Duration::from_secs(10),
+        3 => Duration::from_secs(20),
+        4 => Duration::from_secs(40),
+        _ => Duration::from_secs(60),
+    }
+}
+
+#[cfg(windows)]
+fn worker_exit_backoff(failures: u32, exit_code: Option<u32>) -> Duration {
+    if exit_code == Some(EXIT_ALREADY_RUNNING) {
+        match failures {
+            0 | 1 => Duration::from_secs(30),
+            2 => Duration::from_secs(60),
+            _ => Duration::from_secs(120),
+        }
+    } else {
+        worker_restart_backoff(failures)
+    }
+}
+
+#[cfg(windows)]
+fn format_worker_exit_log(
+    session: u32,
+    exit_code: Option<u32>,
+    failures: u32,
+    delay: Duration,
+) -> String {
+    if exit_code == Some(EXIT_ALREADY_RUNNING) {
+        format!(
+            "Service: worker(session={session}) exited — 检测到旧实例占用单实例锁（exit code 2），请检查残留 PiuLink.Host / piulink-stream-host 进程或执行 --exit (failure={failures}, retrying in {} s)",
+            delay.as_secs()
+        )
+    } else {
+        let code_text = exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string());
+        format!(
+            "Service: worker(session={session}) exited (code={code_text}, failure={failures}, retrying in {} s)",
+            delay.as_secs()
+        )
+    }
+}
+
+#[cfg(windows)]
+const REPEATED_LOG_SUMMARY_INTERVAL: u32 = 10;
+
+#[cfg(windows)]
+#[derive(Default)]
+struct RepeatedLogSuppressor {
+    last_key: Option<String>,
+    last_message: Option<String>,
+    suppressed: u32,
+}
+
+#[cfg(windows)]
+impl RepeatedLogSuppressor {
+    /// Returns `Some(line)` when the message should be emitted, or `None` if suppressed.
+    /// Deduplicates by `key` so messages with incrementing attempt counters are still collapsed.
+    fn filter(&mut self, key: &str, message: String) -> Option<String> {
+        if self.last_key.as_deref() == Some(key) {
+            self.suppressed = self.suppressed.saturating_add(1);
+            self.last_message = Some(message.clone());
+            if self.suppressed.is_multiple_of(REPEATED_LOG_SUMMARY_INTERVAL) {
+                return Some(format!(
+                    "{message} (repeated {} additional times)",
+                    self.suppressed
+                ));
+            }
+            return None;
+        }
+        let prefix = if self.suppressed > 0 {
+            let prev = self.last_message.as_deref().unwrap_or("");
+            let count = self.suppressed;
+            self.suppressed = 0;
+            Some(format!("(previous log suppressed {count}x: {prev}) "))
+        } else {
+            None
+        };
+        self.last_key = Some(key.to_owned());
+        self.last_message = Some(message.clone());
+        Some(match prefix {
+            Some(p) => format!("{p}{message}"),
+            None => message,
+        })
+    }
+
+    fn reset(&mut self) -> Option<String> {
+        let suppressed = std::mem::take(&mut self.suppressed);
+        self.last_key = None;
+        let prev = self.last_message.take();
+        if suppressed > 0 {
+            Some(format!(
+                "Service: previous error stopped after {suppressed} suppressed repeat(s): {}",
+                prev.as_deref().unwrap_or("")
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn prelogin_tray_backoff(failures: u32) -> Option<Duration> {
+    match failures {
+        0 | 1 => Some(Duration::from_secs(5)),
+        2 => Some(Duration::from_secs(15)),
+        3 => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn prelogin_bridge_backoff(failures: u32) -> Option<Duration> {
+    match failures {
+        0 | 1 => Some(Duration::from_secs(3)),
+        2 => Some(Duration::from_secs(6)),
+        3 => Some(Duration::from_secs(15)),
+        4 => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct PreloginTrayRetry {
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+impl PreloginTrayRetry {
+    fn ready(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        let delay = prelogin_tray_backoff(self.failures);
+        self.retry_at = delay.map(|d| now + d);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct BridgeRestartState {
+    started_at: Option<std::time::Instant>,
+    retry_at: Option<std::time::Instant>,
+    failures: u32,
+}
+
+#[cfg(windows)]
+impl BridgeRestartState {
+    fn mark_started(&mut self, now: std::time::Instant) {
+        self.started_at = Some(now);
+        self.retry_at = None;
+    }
+
+    fn maybe_reset_healthy(&mut self, now: std::time::Instant) {
+        if self
+            .started_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= HEALTHY_UPTIME_RESET)
+        {
+            self.failures = 0;
+        }
+    }
+
+    fn record_failure_with_code(
+        &mut self,
+        now: std::time::Instant,
+        exit_code: Option<u32>,
+    ) -> Option<Duration> {
+        self.maybe_reset_healthy(now);
+        self.failures = self.failures.saturating_add(1);
+        self.started_at = None;
+        let delay = if exit_code == Some(EXIT_ALREADY_RUNNING) {
+            match self.failures {
+                1 => Some(Duration::from_secs(30)),
+                2 => Some(Duration::from_secs(60)),
+                _ => None,
+            }
+        } else {
+            prelogin_bridge_backoff(self.failures)
+        };
+        self.retry_at = delay.map(|d| now + d);
+        delay
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) -> Option<Duration> {
+        self.record_failure_with_code(now, None)
+    }
+
+    fn should_restart(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
+
+    fn clear(&mut self) {
+        self.started_at = None;
+        self.retry_at = None;
+        self.failures = 0;
+    }
+}
+
+#[cfg(windows)]
 struct Worker {
     session: u32,
     token: OwnedHandle,
     prelogin: bool,
     user_signed_in: bool,
+    suppress_recovery: bool,
     prelogin_owner: Option<String>,
     prelogin_local_app_data: Option<std::path::PathBuf>,
     stop_event: OwnedHandle,
     child: Option<Child>,
     display_broker: Option<OwnedDisplayBroker>,
     secure_input_helper: Option<Child>,
+    secure_input_id: uuid::Uuid,
+    pending_broker_reanchor: bool,
     prelogin_bridge: Option<Child>,
     prelogin_handoff_event: Option<OwnedHandle>,
+    prelogin_token: Option<String>,
+    prelogin_handoff_event_name: Option<String>,
+    prelogin_bridge_state: BridgeRestartState,
+    prelogin_tray_retry: PreloginTrayRetry,
+    prelogin_stream_check_at: Option<std::time::Instant>,
 }
 
 #[cfg(windows)]
@@ -587,7 +983,16 @@ impl Child {
         executable: &Path,
         arguments: &str,
     ) -> io::Result<Self> {
-        Self::start_ex(token, executable, arguments, "winsta0\\default", &[])
+        Self::start_executable_on_desktop(token, executable, arguments, "winsta0\\default")
+    }
+
+    fn start_executable_on_desktop(
+        token: &OwnedHandle,
+        executable: &Path,
+        arguments: &str,
+        desktop_name: &str,
+    ) -> io::Result<Self> {
+        Self::start_ex(token, executable, arguments, desktop_name, &[])
     }
 
     fn start_ex(
@@ -691,7 +1096,7 @@ impl Worker {
         let id = uuid::Uuid::new_v4();
         let stop_event = Self::create_stop_event(&id)?;
         // Create the first pipe instance before revealing the worker generation ID.
-        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
+        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token, None);
         let ui_token = match token_with_ui_access(&token) {
             Ok(elevated_ui) => Some(elevated_ui),
             Err(error) => {
@@ -707,23 +1112,35 @@ impl Worker {
             None => Child::start(&token, &format!("--installed --service-stop {id}"))?,
         };
         // A broker bind error disables device operations for this generation.
-        let display_broker = display_pipe
-            .and_then(|pipe| pipe.serve(&child.process))
-            .ok();
+        let display_broker = match display_pipe.and_then(|pipe| pipe.serve(&child.process)) {
+            Ok(broker) => Some(broker),
+            Err(error) => {
+                eprintln!("PiuLink service: owned display pipe unavailable for session {session}: {error}");
+                None
+            }
+        };
         let secure_input_helper = Self::start_secure_input_helper(session, &id, &token, &child.process, None);
         Ok(Self {
             session,
             token,
             prelogin: false,
             user_signed_in: true,
+            suppress_recovery: false,
             prelogin_owner: None,
             prelogin_local_app_data: None,
             stop_event,
             child: Some(child),
             display_broker,
             secure_input_helper,
+            secure_input_id: id,
+            pending_broker_reanchor: false,
             prelogin_bridge: None,
             prelogin_handoff_event: None,
+            prelogin_token: None,
+            prelogin_handoff_event_name: None,
+            prelogin_bridge_state: BridgeRestartState::default(),
+            prelogin_tray_retry: PreloginTrayRetry::default(),
+            prelogin_stream_check_at: None,
         })
     }
 
@@ -735,7 +1152,7 @@ impl Worker {
         let stop_event = Self::create_stop_event(&id)?;
         let handoff_event_name = format!("Global\\PiuLinkPreloginHandoff-{id}");
         let prelogin_handoff_event = Self::create_named_event(&handoff_event_name).ok();
-        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
+        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token, Some("S-1-5-18"));
         let host_exe = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
         let prelogin_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let extra_env = [
@@ -746,30 +1163,50 @@ impl Worker {
         let args = format!("--installed --service-stop {id}");
         let child = Child::start_ex(&token, &host_exe, &args, "winsta0\\Winlogon", &extra_env)
             .or_else(|_| Child::start_ex(&token, &host_exe, &args, "winsta0\\default", &extra_env))?;
-        let display_broker = display_pipe
-            .and_then(|pipe| pipe.serve(&child.process))
-            .ok();
+        let display_broker = match display_pipe.and_then(|pipe| pipe.serve(&child.process)) {
+            Ok(broker) => Some(broker),
+            Err(error) => {
+                eprintln!("PiuLink service: pre-login owned display pipe unavailable for session {session}: {error}");
+                None
+            }
+        };
         let secure_input_helper =
             Self::start_secure_input_helper(session, &id, &token, &child.process, Some("S-1-5-18"));
+        let handoff_name_opt = prelogin_handoff_event.as_ref().map(|_| handoff_event_name.clone());
         let prelogin_bridge = Self::start_prelogin_bridge(
             &token,
             &local_app_data,
             &prelogin_token,
-            prelogin_handoff_event.as_ref().map(|_| handoff_event_name.as_str()),
+            handoff_name_opt.as_deref(),
         );
+        let mut prelogin_bridge_state = BridgeRestartState::default();
+        let now = std::time::Instant::now();
+        if prelogin_bridge.is_some() {
+            prelogin_bridge_state.mark_started(now);
+        } else {
+            prelogin_bridge_state.record_failure(now);
+        }
         Ok(Self {
             session,
             token,
             prelogin: true,
             user_signed_in: false,
+            suppress_recovery: false,
             prelogin_owner,
             prelogin_local_app_data: Some(local_app_data),
             stop_event,
             child: Some(child),
             display_broker,
             secure_input_helper,
+            secure_input_id: id,
+            pending_broker_reanchor: true,
             prelogin_bridge,
             prelogin_handoff_event,
+            prelogin_token: Some(prelogin_token),
+            prelogin_handoff_event_name: handoff_name_opt,
+            prelogin_bridge_state,
+            prelogin_tray_retry: PreloginTrayRetry::default(),
+            prelogin_stream_check_at: None,
         })
     }
 
@@ -838,13 +1275,30 @@ impl Worker {
             }
         };
         let args = format!("--secure-input-broker {id} {worker_pid} {sid}");
-        match Child::start_executable(&sys_token, &service_exe, &args) {
+        // Windows rejects SendInput from a process that was created on winsta0\default
+        // and later switched to Winlogon, even with a SYSTEM + TokenUIAccess token.
+        // Launch the broker directly on the secure desktop so lock-screen input works.
+        let winlogon = Child::start_executable_on_desktop(
+            &sys_token,
+            &service_exe,
+            &args,
+            "winsta0\\Winlogon",
+        );
+        match winlogon {
             Ok(helper) => Some(helper),
             Err(error) => {
                 eprintln!(
-                    "PiuLink service: could not start SYSTEM secure input broker ({error}); UAC/Winlogon prompts may block remote input"
+                    "PiuLink service: could not start secure input broker on Winlogon desktop ({error}); falling back to default desktop"
                 );
-                None
+                match Child::start_executable(&sys_token, &service_exe, &args) {
+                    Ok(helper) => Some(helper),
+                    Err(error) => {
+                        eprintln!(
+                            "PiuLink service: could not start SYSTEM secure input broker ({error}); UAC/Winlogon prompts may block remote input"
+                        );
+                        None
+                    }
+                }
             }
         }
     }
@@ -854,7 +1308,44 @@ impl Worker {
         unsafe { WaitForSingleObject(child.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
     }
 
+    fn exit_code(&self) -> Option<u32> {
+        let child = self.child.as_ref()?;
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut code) } != 0 {
+            Some(code)
+        } else {
+            None
+        }
+    }
+
+    fn user_autostart_explicitly_disabled(token: &OwnedHandle) -> bool {
+        let mut env = null_mut();
+        if unsafe { CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0) } == 0
+            || env.is_null()
+        {
+            return false;
+        }
+        let environment = Environment(env);
+        let Some(local_app_data) = extract_env_var(environment.0.cast(), "LOCALAPPDATA") else {
+            return false;
+        };
+        let prefs_path = std::path::PathBuf::from(local_app_data)
+            .join("PiuLink")
+            .join("RustHost")
+            .join("host-prefs.json");
+        let Ok(raw) = std::fs::read_to_string(&prefs_path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        val.get("autoStart").and_then(serde_json::Value::as_bool) == Some(false)
+    }
+
     fn launch_tray_with_token(token: &OwnedHandle) -> io::Result<()> {
+        if Self::user_autostart_explicitly_disabled(token) {
+            return Ok(());
+        }
         let service = std::env::current_exe()?;
         let install_root = service
             .parent()
@@ -873,6 +1364,22 @@ impl Worker {
         Self::launch_tray_with_token(&self.token)
     }
 
+    fn restart_secure_input_helper(&mut self) {
+        drop(self.secure_input_helper.take());
+        let explicit_sid = self.prelogin.then_some("S-1-5-18");
+        let helper = match self.child.as_ref() {
+            Some(child) => Self::start_secure_input_helper(
+                self.session,
+                &self.secure_input_id,
+                &self.token,
+                &child.process,
+                explicit_sid,
+            ),
+            None => None,
+        };
+        self.secure_input_helper = helper;
+    }
+
     fn check_prelogin_sign_in(&mut self) -> SignIn {
         if !self.prelogin {
             return SignIn::Unchanged;
@@ -883,37 +1390,159 @@ impl Worker {
         }
         let user_token = unsafe { OwnedHandle::from_raw_handle(raw) };
         let owner = owned_vdd_broker::user_sid(&user_token);
-        if !owner.is_ok_and(|sid| self.prelogin_owner.as_ref() == Some(&sid)) {
-            return SignIn::Restart;
+        let owner_matches = owner.is_ok_and(|sid| self.prelogin_owner.as_ref() == Some(&sid));
+        let now = std::time::Instant::now();
+        if self.user_signed_in
+            && owner_matches
+            && self
+                .prelogin_stream_check_at
+                .is_some_and(|at| now.saturating_duration_since(at) < PRELOGIN_STREAM_IDLE_POLL_INTERVAL)
+        {
+            return SignIn::Unchanged;
         }
-        if self.user_signed_in {
+        let active_stream = if owner_matches {
+            self.prelogin_stream_check_at = Some(now);
+            prelogin_worker_has_active_stream()
+        } else {
+            false
+        };
+        match decide_prelogin_sign_in(self.user_signed_in, owner_matches, active_stream) {
+            PreloginSignInDecision::RestartIntoUserSession => {
+                save_prelogin_local_app_data(&user_token);
+                if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
+                    unsafe { SetEvent(handoff.as_raw_handle()) };
+                }
+                eprintln!(
+                    "PiuLink service: active console user signed into session {} (owner_matches={owner_matches}, active_stream={active_stream}) — restarting pre-login SYSTEM worker into interactive user session",
+                    self.session
+                );
+                return SignIn::Restart;
+            }
+            PreloginSignInDecision::KeepAdopted => {
+                return SignIn::Unchanged;
+            }
+            PreloginSignInDecision::AdoptWhileStreaming => {}
+        }
+        if !self.prelogin_tray_retry.ready(now) {
             return SignIn::Unchanged;
         }
         save_prelogin_local_app_data(&user_token);
+        eprintln!(
+            "PiuLink service: active stream detected during sign-in on session {}; temporarily adopting pre-login worker and will switch to interactive user session once stream ends",
+            self.session
+        );
+        // The pre-login broker was created on the logon screen's Winlogon desktop.
+        // Re-create it after the session has actually signed in so it attaches to
+        // the current Winlogon desktop instance before the next lock.
+        if self.pending_broker_reanchor {
+            self.pending_broker_reanchor = false;
+            self.restart_secure_input_helper();
+        }
         // Signal the pre-login WAN invite bridge to release TCP 48011 and stop polling
         // rendezvous for new offers, while keeping any active P2P tunnel alive across
         // the Winlogon -> user desktop sign-in transition so live streams do not freeze.
-        if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
-            unsafe { SetEvent(handoff.as_raw_handle()) };
-            if let Some(bridge) = self.prelogin_bridge.as_ref() {
-                if unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 1500) } == WAIT_OBJECT_0 {
+        if self.prelogin_bridge.is_some() {
+            if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
+                unsafe { SetEvent(handoff.as_raw_handle()) };
+                let exited = self.prelogin_bridge.as_ref().is_some_and(|bridge| unsafe {
+                    WaitForSingleObject(bridge.process.as_raw_handle(), 1500) == WAIT_OBJECT_0
+                });
+                if exited {
                     drop(self.prelogin_bridge.take());
+                } else {
+                    eprintln!(
+                        "PiuLink service: pre-login bridge still draining active session on handoff; deferring reap"
+                    );
                 }
             }
-        } else {
-            drop(self.prelogin_bridge.take());
         }
-        let _ = Self::launch_tray_with_token(&user_token);
+        self.prelogin_bridge_state.clear();
+        if let Err(error) = Self::launch_tray_with_token(&user_token) {
+            if let Some(delay) = self.prelogin_tray_retry.record_failure(now) {
+                eprintln!(
+                    "PiuLink service: launch_tray_with_token(session={}) failed during prelogin adoption (attempt {}/{MAX_PRELOGIN_TRAY_RETRIES}, retrying in {} s): {error:#}",
+                    self.session,
+                    self.prelogin_tray_retry.failures,
+                    delay.as_secs()
+                );
+                return SignIn::Unchanged;
+            }
+            eprintln!(
+                "PiuLink service: launch_tray_with_token(session={}) exhausted after {MAX_PRELOGIN_TRAY_RETRIES} attempts; adopting session without tray: {error:#}",
+                self.session
+            );
+            self.user_signed_in = true;
+            return SignIn::Adopted;
+        }
+        self.prelogin_tray_retry.reset();
         self.user_signed_in = true;
         SignIn::Adopted
     }
 
     fn reap_exited_prelogin_bridge(&mut self) {
+        let now = std::time::Instant::now();
+        if self.prelogin_bridge.is_some() {
+            self.prelogin_bridge_state.maybe_reset_healthy(now);
+        }
         let exited = self.prelogin_bridge.as_ref().is_some_and(|bridge| {
             unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
         });
         if exited {
+            let bridge_exit_code = self.prelogin_bridge.as_ref().and_then(|bridge| {
+                let mut code = 0u32;
+                (unsafe { GetExitCodeProcess(bridge.process.as_raw_handle(), &mut code) } != 0)
+                    .then_some(code)
+            });
             drop(self.prelogin_bridge.take());
+            if let Some(delay) = self
+                .prelogin_bridge_state
+                .record_failure_with_code(now, bridge_exit_code)
+            {
+                if bridge_exit_code == Some(EXIT_ALREADY_RUNNING) {
+                    eprintln!(
+                        "PiuLink service: pre-login bridge exited — 检测到旧实例占用单实例锁（exit code 2），请检查残留 PiuLink.Host / piulink-stream-host 进程或执行 --exit (failure {}/{MAX_PRELOGIN_BRIDGE_FAILURES}); scheduling restart in {} s",
+                        self.prelogin_bridge_state.failures,
+                        delay.as_secs()
+                    );
+                } else {
+                    eprintln!(
+                        "PiuLink service: pre-login bridge exited unexpectedly (failure {}/{MAX_PRELOGIN_BRIDGE_FAILURES}); scheduling restart in {} s",
+                        self.prelogin_bridge_state.failures,
+                        delay.as_secs()
+                    );
+                }
+            } else {
+                eprintln!(
+                    "PiuLink service: pre-login bridge hit consecutive failure circuit breaker ({}/{MAX_PRELOGIN_BRIDGE_FAILURES}); disabling further automatic restarts",
+                    self.prelogin_bridge_state.failures
+                );
+            }
+        }
+        if self.prelogin
+            && !self.user_signed_in
+            && self.prelogin_bridge.is_none()
+            && self.prelogin_bridge_state.should_restart(now)
+        {
+            if let (Some(local_app_data), Some(prelogin_token)) = (
+                self.prelogin_local_app_data.as_deref(),
+                self.prelogin_token.as_deref(),
+            ) {
+                let restarted = Self::start_prelogin_bridge(
+                    &self.token,
+                    local_app_data,
+                    prelogin_token,
+                    self.prelogin_handoff_event_name.as_deref(),
+                );
+                if restarted.is_some() {
+                    self.prelogin_bridge_state.mark_started(now);
+                } else if self.prelogin_bridge_state.record_failure(now).is_none() {
+                    eprintln!(
+                        "PiuLink service: pre-login bridge restart hit circuit breaker ({}/{MAX_PRELOGIN_BRIDGE_FAILURES}); disabling further automatic restarts",
+                        self.prelogin_bridge_state.failures
+                    );
+                }
+                self.prelogin_bridge = restarted;
+            }
         }
     }
 }
@@ -938,7 +1567,11 @@ impl Drop for Worker {
         drop(child); // Reap the job, including any remaining capture or application processes.
         drop(self.secure_input_helper.take());
         drop(self.display_broker.take());
-        if !clean {
+        if !clean && self.suppress_recovery {
+            eprintln!(
+                "PiuLink service: suppressing --recover-worker-state after consecutive fast worker exits"
+            );
+        } else if !clean {
             // Use the original account even if another console user is now active.
             let repair = if let Some(local_app_data) = self.prelogin_local_app_data.as_ref() {
                 let extra_env = [
@@ -1012,19 +1645,63 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
         0,
     );
-    owned_vdd_broker::heal_failed_mttvdd_on_startup();
+    // Keep the slow PnP/VDD startup self-check off the worker startup path: the
+    // pre-login worker/broker must be ready immediately after reboot so the
+    // lock screen is reachable even when a driver repair is needed.
+    let _ = thread::Builder::new()
+        .name("vdd-startup-heal".into())
+        .spawn(|| {
+            owned_vdd_broker::heal_failed_mttvdd_on_startup();
+        });
     let mut worker: Option<Worker> = None;
+    let mut worker_started_at: Option<std::time::Instant> = None;
+    let mut start_failures: u32 = 0;
+    let mut sign_in_restarts: u32 = 0;
+    let mut log_suppressor = RepeatedLogSuppressor::default();
     let mut tray_session = None;
     let mut retry = std::time::Instant::now();
     let allow_single_active_wts = ALLOW_SINGLE_ACTIVE_WTS.load(Ordering::Acquire);
     while !STOP.load(Ordering::Acquire) {
         let console = unsafe { WTSGetActiveConsoleSessionId() };
         let session = select_session(console, allow_single_active_wts, enumerate_active_session);
-        if worker
-            .as_ref()
-            .is_some_and(|w| Some(w.session) != session || w.exited())
+        if worker.is_some()
+            && worker_started_at.is_some_and(|at| at.elapsed() >= HEALTHY_UPTIME_RESET)
         {
+            start_failures = 0;
+            sign_in_restarts = 0;
+            if let Some(summary) = log_suppressor.reset() {
+                eprintln!("{summary}");
+            }
+        }
+        if let Some((exited, worker_session, exit_code)) = worker.as_ref().and_then(|w| {
+            let exited = w.exited();
+            (Some(w.session) != session || exited)
+                .then(|| (exited, w.session, exited.then(|| w.exit_code()).flatten()))
+        }) {
+            let healthy = worker_started_at.is_some_and(|at| at.elapsed() >= HEALTHY_UPTIME_RESET);
+            if healthy || !exited {
+                start_failures = 0;
+            } else {
+                start_failures = start_failures.saturating_add(1);
+            }
+            if let Some(w) = worker.as_mut() {
+                w.suppress_recovery = exit_code == Some(EXIT_ALREADY_RUNNING)
+                    || !should_run_worker_recovery(start_failures);
+            }
             worker.take();
+            worker_started_at = None;
+            let delay = if exited {
+                let d = worker_exit_backoff(start_failures, exit_code);
+                let msg = format_worker_exit_log(worker_session, exit_code, start_failures, d);
+                let key = format!("worker-exit:{worker_session}:{exit_code:?}");
+                if let Some(line) = log_suppressor.filter(&key, msg) {
+                    eprintln!("{line}");
+                }
+                d
+            } else {
+                Duration::ZERO
+            };
+            retry = std::time::Instant::now() + delay;
         }
         if let Some(session) =
             session.filter(|_| worker.is_none() && std::time::Instant::now() >= retry)
@@ -1032,21 +1709,51 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             // PiuLink Rust Host uses its dedicated 48984-49010 port block and can run
             // side-by-side with an independent Sunshine installation on 47984-48010.
             worker = match Worker::start(session) {
-                Ok(started) => Some(started),
+                Ok(started) => {
+                    worker_started_at = Some(std::time::Instant::now());
+                    if should_run_worker_recovery(start_failures) {
+                        let _ = thread::Builder::new()
+                            .name("vdd-session-heal".into())
+                            .spawn(owned_vdd_broker::heal_failed_mttvdd_on_startup);
+                    } else {
+                        eprintln!(
+                            "Service: suppressing vdd-session-heal after {start_failures} consecutive fast worker failures"
+                        );
+                    }
+                    Some(started)
+                }
                 Err(error) => {
-                    eprintln!("Service: Worker::start(session={session}) failed: {error:#}");
+                    start_failures = start_failures.saturating_add(1);
+                    let delay = worker_restart_backoff(start_failures);
+                    let msg = format!(
+                        "Service: Worker::start(session={session}) failed (retrying in {} s): {error:#}",
+                        delay.as_secs()
+                    );
+                    let key = format!("worker-start:{session}:{:?}", error.kind());
+                    if let Some(line) = log_suppressor.filter(&key, msg) {
+                        eprintln!("{line}");
+                    }
+                    retry = std::time::Instant::now() + delay;
                     None
                 }
             };
-            retry = std::time::Instant::now() + Duration::from_secs(5);
         }
         if let Some(active) = worker.as_mut() {
             active.reap_exited_prelogin_bridge();
             match active.check_prelogin_sign_in() {
                 SignIn::Restart => {
                     worker.take();
+                    worker_started_at = None;
                     tray_session = None;
-                    retry = std::time::Instant::now();
+                    sign_in_restarts = sign_in_restarts.saturating_add(1);
+                    let delay = Duration::from_secs(match sign_in_restarts {
+                        1 => 1,
+                        2 => 3,
+                        3 => 5,
+                        _ => 10,
+                    });
+                    retry = std::time::Instant::now() + delay;
+                    thread::sleep(Duration::from_millis(250));
                     continue;
                 }
                 SignIn::Adopted => tray_session = Some(active.session),
@@ -1188,5 +1895,187 @@ mod tests {
             None
         );
         assert_eq!(select_session(u32::MAX, true, || None), None);
+    }
+
+    #[test]
+    fn prelogin_profile_write_deduplicates_unchanged_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("PiuLink").join("prelogin-profile.txt");
+        let first = "S-1-5-21-1\nC:\\Users\\Alice\\AppData\\Local";
+        let second = "S-1-5-21-2\nC:\\Users\\Bob\\AppData\\Local";
+        assert!(write_prelogin_profile_if_changed(&record, first).unwrap());
+        assert!(!write_prelogin_profile_if_changed(&record, first).unwrap());
+        assert!(write_prelogin_profile_if_changed(&record, second).unwrap());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), second);
+    }
+
+    #[test]
+    fn prelogin_tray_retry_backs_off_and_stops_at_limit() {
+        let mut retry = PreloginTrayRetry::default();
+        let t0 = std::time::Instant::now();
+        assert!(retry.ready(t0));
+
+        assert_eq!(retry.record_failure(t0), Some(Duration::from_secs(5)));
+        assert!(!retry.ready(t0 + Duration::from_secs(4)));
+        assert!(retry.ready(t0 + Duration::from_secs(5)));
+
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(retry.record_failure(t1), Some(Duration::from_secs(15)));
+        assert!(!retry.ready(t1 + Duration::from_secs(14)));
+        assert!(retry.ready(t1 + Duration::from_secs(15)));
+
+        let t2 = t1 + Duration::from_secs(15);
+        assert_eq!(retry.record_failure(t2), Some(Duration::from_secs(30)));
+        assert!(!retry.ready(t2 + Duration::from_secs(29)));
+        assert!(retry.ready(t2 + Duration::from_secs(30)));
+
+        let t3 = t2 + Duration::from_secs(30);
+        assert_eq!(retry.record_failure(t3), None);
+        assert_eq!(retry.failures, MAX_PRELOGIN_TRAY_RETRIES);
+    }
+
+    #[test]
+    fn worker_exit_code_2_uses_longer_backoff_and_clear_diagnostic() {
+        assert_eq!(
+            worker_exit_backoff(0, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            worker_exit_backoff(1, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            worker_exit_backoff(2, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            worker_exit_backoff(3, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            worker_exit_backoff(10, Some(EXIT_ALREADY_RUNNING)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(worker_exit_backoff(1, Some(1)), Duration::from_secs(5));
+        assert_eq!(worker_exit_backoff(2, None), Duration::from_secs(10));
+
+        let msg = format_worker_exit_log(1, Some(EXIT_ALREADY_RUNNING), 1, Duration::from_secs(30));
+        assert!(msg.contains("检测到旧实例占用单实例锁（exit code 2）"));
+        assert!(msg.contains("PiuLink.Host / piulink-stream-host"));
+        assert!(msg.contains("--exit"));
+
+        let other = format_worker_exit_log(1, Some(1), 1, Duration::from_secs(5));
+        assert!(other.contains("code=1"));
+        assert!(!other.contains("单实例锁"));
+    }
+
+    #[test]
+    fn worker_restart_backoff_and_recovery_suppression() {
+        assert_eq!(worker_restart_backoff(0), Duration::from_secs(5));
+        assert_eq!(worker_restart_backoff(1), Duration::from_secs(5));
+        assert_eq!(worker_restart_backoff(2), Duration::from_secs(10));
+        assert_eq!(worker_restart_backoff(3), Duration::from_secs(20));
+        assert_eq!(worker_restart_backoff(4), Duration::from_secs(40));
+        assert_eq!(worker_restart_backoff(5), Duration::from_secs(60));
+        assert_eq!(worker_restart_backoff(99), Duration::from_secs(60));
+
+        assert!(should_run_worker_recovery(0));
+        assert!(should_run_worker_recovery(1));
+        assert!(should_run_worker_recovery(2));
+        assert!(!should_run_worker_recovery(3));
+        assert!(!should_run_worker_recovery(4));
+    }
+
+    #[test]
+    fn repeated_log_suppressor_deduplicates_and_summarizes() {
+        let mut s = RepeatedLogSuppressor::default();
+        assert_eq!(s.filter("key-a", "err A #1".into()), Some("err A #1".into()));
+        for i in 2..=REPEATED_LOG_SUMMARY_INTERVAL {
+            assert_eq!(s.filter("key-a", format!("err A #{i}")), None);
+        }
+        let summary = s
+            .filter("key-a", "err A #11".into())
+            .expect("summary expected");
+        assert!(summary.contains("repeated 10 additional times"));
+        let next = s
+            .filter("key-b", "err B".into())
+            .expect("new message expected");
+        assert!(next.contains("suppressed 10x"));
+        assert!(next.contains("err B"));
+        assert_eq!(s.reset(), None);
+    }
+
+    #[test]
+    fn prelogin_sign_in_restarts_into_user_session_unless_streaming() {
+        // Normal reboot + local login (no active stream): immediately switch out of SYSTEM session.
+        assert_eq!(
+            decide_prelogin_sign_in(false, true, false),
+            PreloginSignInDecision::RestartIntoUserSession
+        );
+        // Remote unlock (active stream): adopt temporarily so the live stream does not freeze.
+        assert_eq!(
+            decide_prelogin_sign_in(false, true, true),
+            PreloginSignInDecision::AdoptWhileStreaming
+        );
+        // While remote-unlock stream is still active: keep adopted.
+        assert_eq!(
+            decide_prelogin_sign_in(true, true, true),
+            PreloginSignInDecision::KeepAdopted
+        );
+        // Once remote-unlock stream ends: restart into interactive user session.
+        assert_eq!(
+            decide_prelogin_sign_in(true, true, false),
+            PreloginSignInDecision::RestartIntoUserSession
+        );
+        // Different user signed in: always restart immediately.
+        assert_eq!(
+            decide_prelogin_sign_in(false, false, true),
+            PreloginSignInDecision::RestartIntoUserSession
+        );
+    }
+
+    #[test]
+    fn serverinfo_active_stream_parser_detects_busy_and_idle() {
+        assert!(!parse_serverinfo_active_stream(
+            "<root><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state></root>"
+        ));
+        assert!(parse_serverinfo_active_stream(
+            "<root><currentgame>881448767</currentgame><state>SUNSHINE_SERVER_BUSY</state></root>"
+        ));
+        assert!(parse_serverinfo_active_stream("<currentgame>1</currentgame>"));
+        assert!(!parse_serverinfo_active_stream(""));
+    }
+
+    #[test]
+    fn prelogin_bridge_backoff_circuit_breaker_and_healthy_reset() {
+        let mut state = BridgeRestartState::default();
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(state.record_failure(t0), Some(Duration::from_secs(3)));
+        assert!(!state.should_restart(t0 + Duration::from_secs(2)));
+        assert!(state.should_restart(t0 + Duration::from_secs(3)));
+
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(state.record_failure(t1), Some(Duration::from_secs(6)));
+
+        let t2 = t1 + Duration::from_secs(6);
+        assert_eq!(state.record_failure(t2), Some(Duration::from_secs(15)));
+
+        let t3 = t2 + Duration::from_secs(15);
+        assert_eq!(state.record_failure(t3), Some(Duration::from_secs(30)));
+
+        let t4 = t3 + Duration::from_secs(30);
+        assert_eq!(state.record_failure(t4), None);
+        assert_eq!(state.failures, MAX_PRELOGIN_BRIDGE_FAILURES);
+        assert!(!state.should_restart(t4 + Duration::from_secs(3600)));
+
+        // Surviving past HEALTHY_UPTIME_RESET resets consecutive failure count.
+        let mut healthy_state = BridgeRestartState::default();
+        healthy_state.record_failure(t0);
+        healthy_state.record_failure(t0 + Duration::from_secs(3));
+        healthy_state.mark_started(t0 + Duration::from_secs(10));
+        let later = t0 + Duration::from_secs(10) + HEALTHY_UPTIME_RESET;
+        assert_eq!(healthy_state.record_failure(later), Some(Duration::from_secs(3)));
+        assert_eq!(healthy_state.failures, 1);
     }
 }

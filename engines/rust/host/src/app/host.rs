@@ -197,6 +197,9 @@ impl Host {
                 if !authenticated {
                     eprintln!("Host /piulink/auto-unlock rejected with 403: unauthenticated client ({peer:?})");
                     (403, String::new())
+                } else if !self.catalog.auto_unlock_enabled() {
+                    eprintln!("Host /piulink/auto-unlock rejected with 403: disabled by host preference ({peer:?})");
+                    (403, "<auto_unlock>disabled</auto_unlock>".into())
                 } else {
                     const MAX_UNLOCK_BODY: usize = 1024;
                     let total_len = content_length.unwrap_or(0);
@@ -269,13 +272,15 @@ impl Host {
             }
             "/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" if !authenticated => {
                 eprintln!("Host {path} rejected with 403: unauthenticated client ({peer:?})");
-                (403, String::new())
+                status_message = Some("Client certificate is not authenticated".to_string());
+                (403, "<error>unauthenticated</error>".into())
             }
             "/launch" | "/resume" => {
                 let client = owner.context("unpaired launch")?;
                 let resume = path == "/resume";
                 let start = |output: Option<String>, shared: bool| {
-                    let prepared_display = self.gate.is_some() && !shared;
+                    let prepared_display = self.gate.is_some();
+                    let allow_prepared_share = shared;
                     ensure!(self.identity.authorized(client)?, "pairing revoked");
                     let settings = self.catalog.current_video();
                     let settings = settings.as_ref();
@@ -291,7 +296,15 @@ impl Host {
                     }));
                     if resume {
                         return self.sessions.launch(
-                            client, None, &q, peer, local, output, settings, prepared_display,
+                            client,
+                            None,
+                            &q,
+                            peer,
+                            local,
+                            output,
+                            settings,
+                            prepared_display,
+                            allow_prepared_share,
                         );
                     }
                     let id = app_catalog::parse_app_id(q.get("appid").context("missing application ID")?)?;
@@ -307,12 +320,30 @@ impl Host {
                                 .flatten()
                         })
                         .context("unknown application")?;
+                    if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_some()
+                        && (!app.desktop_only
+                            || !app.plan.command.trim().is_empty()
+                            || !app.plan.prep.is_empty()
+                            || !app.plan.detached.is_empty())
+                    {
+                        anyhow::bail!(
+                            "External application commands are disabled in pre-login system mode"
+                        );
+                    }
                     self.sessions.launch(
-                        client, Some(app), &q, peer, local, output, settings, prepared_display,
+                        client,
+                        Some(app),
+                        &q,
+                        peer,
+                        local,
+                        output,
+                        settings,
+                        prepared_display,
+                        allow_prepared_share,
                     )
                 };
                 let confirmed = match &self.gate {
-                    Some(gate) => gate.launch_checked_with_share(
+                    Some(gate) => gate.launch_checked_with_share_diagnosed(
                         q.get("piulinkprepared"),
                         client,
                         peer,
@@ -323,7 +354,7 @@ impl Host {
                             })
                         },
                     ),
-                    None => Some(
+                    None => Ok(
                         start(None, false).and_then(|pending| {
                             pending.map(session::Launch::wait).transpose()
                         }),
@@ -331,35 +362,45 @@ impl Host {
                 };
                 let field = if resume { "resume" } else { "gamesession" };
                 match confirmed {
-                    None => {
-                        eprintln!("Host {path} rejected with 403: approval gate denied ({peer:?})");
-                        (403, String::new())
+                    Err(rejection) => {
+                        eprintln!(
+                            "Host {path} rejected with 403 ({}): {} ({peer:?})",
+                            rejection.code(),
+                            rejection.message()
+                        );
+                        status_message = Some(rejection.message().to_string());
+                        (
+                            403,
+                            format!("<{field}>0</{field}><error>{}</error>", rejection.code()),
+                        )
                     }
-                    Some(Ok(Some(port))) => (
+                    Ok(Ok(Some(port))) => (
                         200,
                         format!(
                             "<sessionUrl0>rtspenc://{}</sessionUrl0><{field}>1</{field}>",
                             local.with_port(port)
                         ),
                     ),
-                    Some(Ok(_)) => {
+                    Ok(Ok(_)) => {
                         eprintln!("Host {path} failed with 503: session launch returned no RTSP port ({peer:?})");
                         (503, format!("<{field}>0</{field}>"))
                     }
-                    Some(Err(error)) if error.is::<audio_route::SilentOutputUnavailable>() => {
+                    Ok(Err(error)) if error.is::<audio_route::SilentOutputUnavailable>() => {
                         eprintln!("Host {path} failed with 503: silent audio output unavailable ({peer:?})");
                         status_message = Some(audio_route::NO_SILENT_OUTPUT.to_string());
                         (503, format!("<{field}>0</{field}>"))
                     }
-                    Some(Err(error)) => {
+                    Ok(Err(error)) => {
                         let detail = format!("{error:#}");
                         eprintln!("Host {path} failed with 400: {detail}");
-                        if let Some(dir) = env::var_os("LOCALAPPDATA") {
-                            let log_path = std::path::PathBuf::from(dir)
-                                .join("PiuLink")
-                                .join("RustHost")
-                                .join("last-launch-error.log");
-                            let _ = std::fs::write(&log_path, format!("{path} 400: {detail}\n"));
+                        if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
+                            if let Some(dir) = env::var_os("LOCALAPPDATA") {
+                                let log_path = std::path::PathBuf::from(dir)
+                                    .join("PiuLink")
+                                    .join("RustHost")
+                                    .join("last-launch-error.log");
+                                let _ = std::fs::write(&log_path, format!("{path} 400: {detail}\n"));
+                            }
                         }
                         status_message = Some(detail);
                         (400, format!("<{field}>0</{field}>"))
@@ -460,8 +501,14 @@ impl Host {
         for upnp in &self.upnp {
             upnp.stop();
         }
-        let display = display_modes::recover_pending();
-        release_leased_owned_vdd(self.owned_vdd.as_ref());
+        let display = if self.gate.is_none() {
+            display_modes::recover_pending()
+        } else {
+            Ok(())
+        };
+        if self.gate.is_none() {
+            release_leased_owned_vdd(self.owned_vdd.as_ref());
+        }
         if let Err(error) = audio_route::recover_on_start()
             .and(audio_route::recover_display_context()) {
             eprintln!("Audio restoration at service stop: {error}");

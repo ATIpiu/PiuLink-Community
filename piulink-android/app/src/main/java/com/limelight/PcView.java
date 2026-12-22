@@ -145,6 +145,13 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private volatile long directLaunchGeneration;
     private ReminderNotifications.Progress routeProgress;
     private String manualDesktopId;
+    private static volatile String pendingRepairUuid;
+
+    public static void requestRepair(String uuid) {
+        if (uuid != null && !uuid.trim().isEmpty()) {
+            pendingRepairUuid = uuid.trim();
+        }
+    }
     private String pendingSendFileUuid;
     private ComputerDetails pendingAccessPc;
     private String confirmedAccessPin;
@@ -167,6 +174,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             managerBinder = localBinder;
             startComputerUpdates();
             openSelectedDesktop();
+            processPendingRepair();
 
             // Wait in a separate thread to avoid stalling the UI
             new Thread() {
@@ -486,6 +494,21 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         else if (peer != null) openHost(peer);
     }
 
+    private void processPendingRepair() {
+        String uuid = pendingRepairUuid;
+        if (uuid == null || !inForeground || managerBinder == null) return;
+        ComputerDetails peer = managerBinder.getComputer(uuid);
+        if (peer == null) {
+            pendingRepairUuid = null;
+            return;
+        }
+        if (peer.state != ComputerDetails.State.ONLINE || peer.activeAddress == null) {
+            return;
+        }
+        pendingRepairUuid = null;
+        doPair(peer);
+    }
+
     private void openRoutePicker(ComputerDetails pc) {
         openRoutePicker(pc, false);
     }
@@ -694,6 +717,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
         inForeground = true;
         openSelectedDesktop();
+        processPendingRepair();
         startComputerUpdates();
         if (completeOnCreateCalled) {
             refreshTvContinue();
@@ -971,7 +995,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
                 final String toastMessage = message;
                 if (!success && !requiresDeviceAccess && !pairingCancelled)
-                    DiagnosticReport.connection(PcView.this, "pair", failureReason, failureCode);
+                    DiagnosticReport.connection(PcView.this, "pair", failureReason, failureCode, null, toastMessage);
                 final boolean toastSuccess = success;
                 final boolean openAuthorization = requiresDeviceAccess;
                 runOnUiThread(new Runnable() {
@@ -1206,14 +1230,16 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             com.limelight.nvstream.http.NvApp target = null;
             String errorText = null;
             boolean choosePublishedApp = false;
+            boolean certRejected = false;
             try {
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 com.limelight.nvstream.http.ComputerDetails.AddressTuple endpoint =
                         ServerHelper.getCurrentAddressFromComputer(computer);
-                if (endpoint != null && endpoint.address != null) {
-                    com.limelight.piulink.MonitorSelection.warmInventory(PcView.this, computer.uuid, endpoint.address);
+                final String endpointAddress = (endpoint != null && endpoint.address != null) ? endpoint.address : null;
+                if (endpointAddress != null) {
+                    com.limelight.piulink.MonitorSelection.warmInventory(PcView.this, computer.uuid, endpointAddress);
                     com.limelight.piulink.access.DeviceAccessFlow.warmLaunchPermit(
-                            PcView.this, computer.uuid, endpoint.address);
+                            PcView.this, computer.uuid, endpointAddress);
                 }
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 int runningId = computer.runningGameId;
@@ -1243,7 +1269,21 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 } catch (Exception ignored) {
                 }
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
-                if (apps == null) {
+                if (apps != null && endpointAddress != null) {
+                    String warmRejection = com.limelight.piulink.access.DeviceAccessFlow
+                            .awaitWarmAuthRejection(computer.uuid, endpointAddress, 1200L);
+                    if (warmRejection != null) {
+                        LimeLog.warning("launchDesktopDirectly blocked cached applist due to auth rejection: " + warmRejection);
+                        com.limelight.utils.CacheHelper.deleteCacheFile(getCacheDir(), "applist", computer.uuid);
+                        com.limelight.piulink.access.DeviceAccessFlow.clearWarmAuthRejection(computer.uuid);
+                        com.limelight.piulink.access.DeviceAccessFlow.clearPermit(computer.uuid);
+                        apps = null;
+                        certRejected = true;
+                        errorText = getString(R.string.pair_cert_rejected);
+                    }
+                }
+                if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
+                if (apps == null && !certRejected) {
                     com.limelight.nvstream.http.NvHTTP http = new com.limelight.nvstream.http.NvHTTP(
                             endpoint,
                             computer.httpsPort, binder.getUniqueId(), computer.serverCert,
@@ -1272,20 +1312,28 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     target = AppView.findPublishedDesktop(apps, AppView.readHiddenAppIds(this, computer.uuid));
                     choosePublishedApp = target == null;
                 }
-                if (target == null) {
+                if (target == null && !certRejected) {
                     errorText = getString(R.string.pc_desktop_unavailable);
                 }
             } catch (Exception e) {
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 LimeLog.warning("launchDesktopDirectly failed: " + e.getMessage());
-                errorText = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
-                        ? e.getLocalizedMessage()
-                        : getString(R.string.pc_desktop_unavailable);
+                if (com.limelight.nvstream.http.NvHTTP.isClientCertRejected(e)) {
+                    com.limelight.utils.CacheHelper.deleteCacheFile(getCacheDir(), "applist", computer.uuid);
+                    com.limelight.piulink.access.DeviceAccessFlow.clearPermit(computer.uuid);
+                    certRejected = true;
+                    errorText = getString(R.string.pair_cert_rejected);
+                } else {
+                    errorText = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
+                            ? e.getLocalizedMessage()
+                            : getString(R.string.pc_desktop_unavailable);
+                }
             }
             if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
             final com.limelight.nvstream.http.NvApp launchTarget = target;
             final String failure = errorText;
             final boolean showLibrary = choosePublishedApp;
+            final boolean repairNeeded = certRejected;
             runOnUiThread(() -> {
                 if (directLaunchGeneration != launchGeneration || directLaunchRequest != currentThread) return;
                 directLaunchRequest = null;
@@ -1294,6 +1342,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     matteHome.setConnectingState(false, "", computer.uuid);
                 }
                 if (!inForeground || isFinishing() || isDestroyed()) return;
+                if (repairNeeded) {
+                    Toast.makeText(PcView.this, R.string.pair_cert_rejected_repairing, Toast.LENGTH_LONG).show();
+                    doPair(computer);
+                    return;
+                }
                 if (showLibrary) {
                     Toast.makeText(PcView.this, R.string.pc_choose_desktop, Toast.LENGTH_LONG).show();
                     doAppList(computer, false, false);
@@ -1685,7 +1738,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void connectDesktop(ComputerDetails pc, boolean invitationOnly) {
-                if (pc.serverCert == null && pc.pairState != PairState.PAIRED) {
+                if (pc.pairState != PairState.PAIRED) {
                     if (pc.deviceAccessRequired && pc.state == ComputerDetails.State.ONLINE && pc.activeAddress != null) {
                         if (matteHome != null && matteHome.isPageLoaded()) {
                             startMatteDeviceAccess(pc);
@@ -1720,8 +1773,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void refreshDiscovery() {
-                if (managerBinder != null) managerBinder.clearDismissedMdnsHosts();
                 startComputerUpdates();
+                if (managerBinder != null) managerBinder.clearDismissedMdnsHosts();
                 syncMatteComputers();
             }
 
@@ -1815,6 +1868,25 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 if (pendingAccessPc != null && approvalAuthThread == null) {
                     startMatteOwnerApproval(pendingAccessPc, accessSessionId, confirmedAccessPin);
                 }
+            }
+
+            private String lastCertRepairUuid;
+            private long lastCertRepairAtMs;
+
+            @Override
+            public void onClientCertRejected(ComputerDetails pc) {
+                if (pc == null || !inForeground || isFinishing() || isDestroyed()) return;
+                if (pairingInProgress || openingLibrary || pendingAccessPc != null) return;
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (pc.uuid != null && pc.uuid.equalsIgnoreCase(lastCertRepairUuid) && (now - lastCertRepairAtMs) < 15_000L) {
+                    return;
+                }
+                lastCertRepairUuid = pc.uuid;
+                lastCertRepairAtMs = now;
+                com.limelight.utils.CacheHelper.deleteCacheFile(getCacheDir(), "applist", pc.uuid);
+                com.limelight.piulink.access.DeviceAccessFlow.clearPermit(pc.uuid);
+                Toast.makeText(PcView.this, R.string.pair_cert_rejected_repairing, Toast.LENGTH_LONG).show();
+                doPair(pc);
             }
 
             @Override
@@ -1924,8 +1996,10 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     approvalAuthThread = null;
                     approvalAuthCancellation = null;
                     if (matteHome != null) matteHome.setConnectingState(false, "", "");
-                    if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(auth.status)) {
+                    if ("ApprovalDenied".equals(auth.status)) {
                         abortMatteDeviceAccess(getString(R.string.device_owner_declined));
+                    } else if ("Declined".equals(auth.status)) {
+                        showMatteApprovalModal(pc, confirmedAccessPin, getString(R.string.device_owner_declined), passwordAuthThread != null, false);
                     } else if ("ApprovalTimedOut".equals(auth.status) || "ApprovalInterrupted".equals(auth.status)) {
                         // Keep the unified modal open so the user can still enter the password.
                         showMatteApprovalModal(pc, confirmedAccessPin, "", passwordAuthThread != null, false);

@@ -21,6 +21,7 @@ import com.limelight.binding.video.CrashListener;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
+import com.limelight.binding.video.PerformanceOverlayData;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.StreamConfiguration;
@@ -38,13 +39,13 @@ import com.limelight.piulink.AutoCodecPolicy;
 import com.limelight.piulink.MonitorSelection;
 import com.limelight.piulink.StreamViewport;
 import com.limelight.piulink.StreamLayout;
-import com.limelight.piulink.NetworkPathClassifier;
 import com.limelight.piulink.P2pReconnectPolicy;
 import com.limelight.computers.DirectInviteTunnel;
 import com.limelight.piulink.ShortcutRailConfiguration;
 import com.limelight.piulink.ShortcutChord;
 import com.limelight.ui.GameGestures;
 import com.limelight.ui.StreamView;
+import com.limelight.ui.PerformanceOverlayView;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.NetHelper;
 import com.limelight.utils.ServerHelper;
@@ -91,6 +92,7 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.View.OnGenericMotionListener;
 import android.view.View.OnSystemUiVisibilityChangeListener;
@@ -138,34 +140,39 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private static final int STYLUS_UP_DEAD_ZONE_RADIUS = 50;
 
     private ControllerHandler controllerHandler;
-    private KeyboardTranslator keyboardTranslator;
-    private com.limelight.piulink.KeyboardCustomization keySettings;
+    KeyboardTranslator keyboardTranslator;
+    com.limelight.piulink.KeyboardCustomization keySettings;
     private final com.limelight.piulink.HeldRemoteKeys keyOwners = new com.limelight.piulink.HeldRemoteKeys();
-    private static final int BOTTOM_KEYS = Integer.MIN_VALUE, RAIL_KEYS = Integer.MIN_VALUE + 1;
+    static final int BOTTOM_KEYS = Integer.MIN_VALUE, RAIL_KEYS = Integer.MIN_VALUE + 1;
+    private final GameReconnectController reconnectController = new GameReconnectController(this);
+    private final GameLocalCursorController localCursorController = new GameLocalCursorController(this);
+    private final GameShortcutRailController shortcutRailController = new GameShortcutRailController(this);
+    private final GameHudController hudController = new GameHudController(this);
     private VirtualController virtualController;
+    private boolean keyboardInterceptorWarningShown;
 
-    private PreferenceConfiguration prefConfig;
-    private int initialPrefWidth;
-    private int initialPrefHeight;
-    private int initialPrefFps;
+    PreferenceConfiguration prefConfig;
+    int initialPrefWidth;
+    int initialPrefHeight;
+    int initialPrefFps;
     private SharedPreferences tombstonePrefs;
 
-    private NvConnection conn;
+    NvConnection conn;
     private SpinnerDialog spinner;
     private boolean displayedFailureDialog = false;
     private boolean connecting = false;
-    private boolean connected = false;
+    boolean connected = false;
     private long connectionStartedAt;
     private boolean firstVideoFrameRendered;
     private long stageStartedAt;
     private boolean autoEnterPip = false;
-    private boolean streamPageStopped;
+    boolean streamPageStopped;
     private boolean backgroundTransitionRequested;
     private String backgroundSession;
     private boolean activityResumed;
-    private final com.limelight.binding.input.MouseInputStats mouseInputStats =
+    final com.limelight.binding.input.MouseInputStats mouseInputStats =
             new com.limelight.binding.input.MouseInputStats();
-    private final com.limelight.binding.input.MouseInputStats touchInputStats =
+    final com.limelight.binding.input.MouseInputStats touchInputStats =
             new com.limelight.binding.input.MouseInputStats();
     private boolean surfaceCreated = false;
     private boolean attemptedConnection = false;
@@ -175,13 +182,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private NvApp app;
     private float desiredRefreshRate;
 
-    private InputCaptureProvider inputCaptureProvider;
+    InputCaptureProvider inputCaptureProvider;
     private final com.limelight.binding.input.RelativeMouseMotion relativeMouseMotion =
             new com.limelight.binding.input.RelativeMouseMotion();
     private int modifierFlags = 0;
     private boolean grabbedInput = true;
-    private boolean cursorVisible = false;
-    private boolean touchCursorAck, touchCursorActive, touchPointerKnown;
+    boolean cursorVisible = false;
+    boolean touchCursorAck, touchCursorActive, touchPointerKnown;
     private float touchPointerX = .5f, touchPointerY = .5f;
     private static final int SHAPE_SCROLL = 14;
     private static final int SHAPE_SCROLL_UP = 15;
@@ -192,11 +199,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private float scrollAnchorX = Float.NaN;
     private float scrollAnchorY = Float.NaN;
     private android.widget.ImageView touchCursor;
-    private final Handler cursorHandler = new Handler(Looper.getMainLooper());
-    private int cursorUpdateGeneration;
+    final Handler cursorHandler = new Handler(Looper.getMainLooper());
+    int cursorUpdateGeneration;
     private boolean waitingForAllModifiersUp = false;
     private int specialKeyCode = KeyEvent.KEYCODE_UNKNOWN;
-    private StreamView streamView;
+    StreamView streamView;
     private long lastAbsTouchUpTime = 0;
     private long lastAbsTouchDownTime = 0;
     private float lastAbsTouchUpX, lastAbsTouchUpY;
@@ -234,32 +241,54 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private long mousePressedAt;
     private float mousePressedX, mousePressedY;
     private static final int REQUEST_REMOTE_MIC = 48013;
-    private X509Certificate serverCert;
+    X509Certificate serverCert;
     private RemoteMicrophone remoteMic;
     private TextView micButton, micBadge, micDetail;
     private String micDevice, micMessage;
+    private String fallbackMicSessionId;
     private boolean micPermissionPending, micPermissionGranted;
     private View keyboardLayoutRoot;
     private ViewTreeObserver.OnGlobalLayoutListener keyboardLayoutListener;
 
-    private boolean isHidingOverlays;
+    boolean isHidingOverlays;
     private TextView notificationOverlayView;
     private int requestedNotificationOverlayVisibility = View.GONE;
     private int lastConnectionStatus = MoonBridge.CONN_STATUS_OKAY;
     private TextView touchModeMenuButton, touchpadSpeedMenuButton;
-    private TextView performanceOverlayView;
-    private ScrollView shortcutRail;
-    private GridLayout shortcutRailItems;
-    private View shortcutRailHandle;
-    private View shortcutRailTrigger;
-    private View streamMenuHandle;
-    private View streamOverlayScrim;
-    private LinearLayout streamMenuPanel;
+PerformanceOverlayView performanceOverlayView;
+    static final int HUD_MODE_OFF = 0;
+    static final int HUD_MODE_SIMPLE = 1;
+    static final int HUD_MODE_DETAILED = 2;
+    int hudMode = HUD_MODE_OFF;
+    private TextView gestureHintView;
+    private final Handler gestureHintHandler = new Handler(Looper.getMainLooper());
+    private final Runnable gestureHintHideRunnable = this::hideGestureHint;
+    private final Runnable gestureLongPressRunnable = this::onGestureLongPress;
+    private static final int GESTURE_HINT_NONE = 0;
+    private static final int GESTURE_HINT_DRAG = 1;
+    private static final int GESTURE_HINT_SCROLL = 2;
+    private static final int TRACKPAD_DRAG_HINT_DELAY_MS = 650;
+    private static final int DIRECT_LONG_PRESS_HINT_DELAY_MS = 520;
+    private int gestureHintMode = GESTURE_HINT_NONE;
+    private boolean gestureFingerDown;
+    private boolean gestureLongPressTriggered;
+    private boolean gestureMultiTouchActive;
+    private float gestureDownX, gestureDownY;
+    private boolean twoFingerScrollTracking;
+    private boolean twoFingerScrollShown;
+    private float twoFingerStartX, twoFingerStartY, twoFingerStartSpan;
+    ScrollView shortcutRail;
+    GridLayout shortcutRailItems;
+    View shortcutRailHandle;
+    View shortcutRailTrigger;
+    View streamMenuHandle;
+    View streamOverlayScrim;
+    LinearLayout streamMenuPanel;
     private View.OnLayoutChangeListener overlayDecorLayoutListener;
     private int lastResponsiveOverlayWidth;
     private int lastResponsiveOverlayHeight;
     private int lastResponsiveOverlaySmallestWidthDp;
-    private enum StreamMenuTab {
+    enum StreamMenuTab {
         SCREEN(R.string.stream_tab_screen, R.id.streamMenuScreenPage),
         INPUT(R.string.stream_tab_input, R.id.streamMenuInputPage),
         CONNECTION(R.string.stream_tab_connection, R.id.streamMenuConnectionPage),
@@ -274,15 +303,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
     }
 
-    private final TextView[] streamTabButtons = new TextView[StreamMenuTab.values().length];
-    private StreamMenuTab selectedStreamTab = StreamMenuTab.SCREEN;
+    final TextView[] streamTabButtons = new TextView[StreamMenuTab.values().length];
+    StreamMenuTab selectedStreamTab = StreamMenuTab.SCREEN;
     private ScrollView streamMenuScroll;
     private View streamMenuHeaderRow;
     private View streamMenuFooter;
-    private View streamMenuClose;
+    View streamMenuClose;
     private View streamMenuCompactClose;
     private View streamMenuCompactExit;
-    private View streamMenuExit;
+    View streamMenuExit;
     private TextView streamToastPill;
     private TextView streamQuickPerfTile;
     private TextView streamQuickTouchTile;
@@ -300,42 +329,60 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private TextView hostScreenOffMenuButton;
     private boolean hostScreenOffEnabled;
     private int hostScreenOffPollGen;
+    private static final String PREF_HOST_SCREEN_OFF = "piulink_host_screen_off";
     private TextView lockOnDisconnectMenuButton;
     private boolean lockOnDisconnectEnabled;
     private int lockOnDisconnectPollGen;
+    private static final String PREF_LOCK_ON_DISCONNECT = "piulink_lock_on_disconnect";
     private TextView virtualKeysMenuButton;
     private TextView virtualKeysEditMenuButton;
-    private com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
+    private TextView gameLookMenuButton;
+    com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
+    boolean gameLookMode;
+    private int gameLookPointerId = MotionEvent.INVALID_POINTER_ID;
+    private float gameLookLastX;
+    private float gameLookLastY;
+    private float gameLookAccumX;
+    private float gameLookAccumY;
+    private static final float GAME_LOOK_SENSITIVITY = 1.6f;
     private TextView performanceMenuButton;
+    private com.limelight.piulink.StreamHudSegmentedPicker hudSegmentedPicker;
+    private GameStreamBentoUiHelper.BentoFeatureTile hostScreenOffTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile lockOnDisconnectTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile localCursorTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile gameLookTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile pipTile;
+    private final TextView[] codecPills = new TextView[4];
+    private TextView codecTagView;
     private TextView pipMenuButton;
     private TextView backgroundDurationMenuButton;
-    private boolean streamMenuOpen;
+    boolean streamMenuOpen;
     private boolean consumeOverlayGesture;
-    private boolean shortcutRailOpen;
+    boolean shortcutRailOpen;
     private long suppressOverlayFallbackUntilMs;
-    private boolean television;
+    boolean television;
     private final TvStreamKeys tvKeys = new TvStreamKeys();
-    private AlertDialog tvReconnectDialog;
-    private int overlayHatDirection;
-    private int overlayHatYDirection;
-    private String activeShortcutRailAction;
-    private int activeShortcutRailKeyCode = KeyEvent.KEYCODE_UNKNOWN;
-    private byte activeShortcutRailModifiers;
+    AlertDialog tvReconnectDialog;
+    int overlayHatDirection;
+    int overlayHatYDirection;
+    String activeShortcutRailAction;
+    int activeShortcutRailKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+    byte activeShortcutRailModifiers;
 
     private MediaCodecDecoderRenderer decoderRenderer;
     private boolean reportedCrash;
 
     private final Handler autoBitrateHandler = new Handler(Looper.getMainLooper());
-    private final Handler reconnectHandler = new Handler(Looper.getMainLooper());
-    private DirectInviteTunnel.Recovery inviteRecovery;
-    private Thread inviteRecoveryWorker;
-    private static final String EXTRA_P2P_RECONNECT_ATTEMPT = "PiuLinkP2pReconnectAttempt";
+    final Handler reconnectHandler = new Handler(Looper.getMainLooper());
+    DirectInviteTunnel.Recovery inviteRecovery;
+    Thread inviteRecoveryWorker;
+    static final String EXTRA_P2P_RECONNECT_ATTEMPT = "PiuLinkP2pReconnectAttempt";
     private static final long P2P_RECONNECT_DELAY_MS = 1200;
     private static final long P2P_RECONNECT_RESET_MS = 30_000;
     private static final long CONTENT_ADAPTIVE_RETRY_MS = 750;
     private static final int CONTENT_ADAPTIVE_MAX_ATTEMPTS = 8;
     private AutoBitrateManager.Session autoBitrateSession;
-    private String inviteRouteStatus = "";
+    String inviteRouteStatus = "";
     private int connectionRouteLabel = R.string.route_address;
     private int lastRequestedNetworkBitrate;
     private int manualStreamBitrateKbps;
@@ -433,6 +480,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                                         "render_stalled", renderStalled,
                                         "decode_unit_age_ms", decodeAgeMs,
                                         "render_age_ms", renderAgeMs,
+                                        "submitted_age_ms", decoderRenderer.getLastSubmittedFrameAgeMs(),
+                                        "render_callback_observed", decoderRenderer.isRenderCallbackObserved(),
                                         "connected_for_ms", connectedForMs));
                     }
                     if (!receiveStalled && renderStalled) {
@@ -483,7 +532,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     public static final String EXTRA_CONFIRMED_SWITCH_FROM = "PiuLinkConfirmedSwitchFrom";
     public static final String EXTRA_SUPER_SCREEN = "PiuLinkSuperScreen";
     public static final String EXTRA_DISPLAY_PREPARATION = "PiuLinkDisplayPreparation";
-    private Intent replacementStreamIntent;
+    Intent replacementStreamIntent;
     public static final String EXTRA_STREAM_FPS = "PiuLinkStreamFps";
 
     public static volatile Game activeInstance = null;
@@ -543,6 +592,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         // Read the stream preferences
         prefConfig = PreferenceConfiguration.readPreferences(this);
+        hostScreenOffEnabled = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                .getBoolean(PREF_HOST_SCREEN_OFF, false);
+        lockOnDisconnectEnabled = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                .getBoolean(PREF_LOCK_ON_DISCONNECT, false);
         initialPrefWidth = prefConfig.width;
         initialPrefHeight = prefConfig.height;
         initialPrefFps = prefConfig.fps;
@@ -561,7 +614,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             LimeLog.info("Using selected stream frame rate " + streamFps + " FPS");
         }
         tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
-        // Enter landscape unless we're on a square screen
+        // Follow the negotiated desktop even on a landscape-native tablet.
         setPreferredOrientationForCurrentDisplay();
 
         if (prefConfig.stretchVideo || shouldIgnoreInsetsForResolution(prefConfig.width, prefConfig.height)) {
@@ -583,7 +636,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         layoutPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
         viewport.setKeepKeyboardZoom(layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
         applyCursorSize(StreamLayout.CURSOR_SIZE.read(layoutPrefs));
-        streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> drawTouchPointer());
+        streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> {
+            drawTouchPointer();
+            updatePerformanceOverlayGeometry();
+        });
         streamView.setOnGenericMotionListener(this);
         streamView.setOnKeyListener(this);
         streamView.setInputCallbacks(this);
@@ -656,6 +712,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         notificationOverlayView = findViewById(R.id.notificationOverlay);
 
         performanceOverlayView = findViewById(R.id.performanceOverlay);
+        gestureHintView = findViewById(R.id.streamGestureHint);
 
         inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(this, this);
 
@@ -702,7 +759,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         spinner.setMessage(getString(R.string.connection_progress_detail,
                 getString(connectionRouteLabel), getString(R.string.conn_establishing_msg)));
         if (com.limelight.computers.DirectInviteTunnel.isEndpoint(host) && NetHelper.isActiveNetworkVpn(this)) {
-            inviteRouteStatus = "\n" + getString(com.limelight.computers.DirectInviteTunnel.routeLabel(host));
+            inviteRouteStatus = getString(com.limelight.computers.DirectInviteTunnel.routeLabel(host));
         }
         prefConfig.preferAv1ForAuto = AutoCodecPolicy.preferAv1(host, prefConfig.width, prefConfig.height,
                 connMgr.isActiveNetworkMetered());
@@ -781,9 +838,26 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             }
         }
 
-        // Check if the user has enabled performance stats overlay
-        if (prefConfig.enablePerfOverlay) {
+// Restore 3-state HUD mode (off / simple / detailed)
+        String savedHudMode = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                .getString("hud_mode", null);
+        if ("detailed".equals(savedHudMode)) {
+            hudMode = HUD_MODE_DETAILED;
+        } else if ("simple".equals(savedHudMode)) {
+            hudMode = HUD_MODE_SIMPLE;
+        } else if ("off".equals(savedHudMode)) {
+            hudMode = HUD_MODE_OFF;
+        } else {
+            hudMode = prefConfig.enablePerfOverlay ? HUD_MODE_SIMPLE : HUD_MODE_OFF;
+        }
+        prefConfig.enablePerfOverlay = hudMode != HUD_MODE_OFF;
+        performanceOverlayView.setClickable(true);
+        performanceOverlayView.setOnClickListener(v -> cyclePerformanceOverlayMode());
+        if (hudMode != HUD_MODE_OFF) {
             performanceOverlayView.setVisibility(View.VISIBLE);
+            updatePerformanceOverlayGeometry();
+            startHudTicker();
+            refreshRustHudNow(false);
         }
 
         decoderRenderer = new MediaCodecDecoderRenderer(
@@ -913,8 +987,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         inputManager.registerInputDeviceListener(keyboardTranslator, null);
 
-        String sessionId = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
-        if (sessionId != null && serverCert != null) {
+        String sessionId = resolveMicrophoneSessionId();
+        if (serverCert != null) {
             inputHints = new com.limelight.piulink.SessionInputHints(this, host, sessionId, pcUuid, serverCert, prefConfig.requestedMicrophoneBackend,
                     new com.limelight.piulink.SessionInputHints.Listener() {
                         public boolean canShowKeyboard() { return UiHelper.isTouchscreenClient(Game.this) && canAutoShowKeyboard(); }
@@ -970,6 +1044,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             virtualController = new VirtualController(controllerHandler,
                     (FrameLayout)streamView.getParent(),
                     this);
+            virtualController.setRightStickMouseLook(prefConfig.oscRightStickMouseLook);
+            virtualController.setMouseLookListener((dx, dy) -> {
+                if (conn != null) {
+                    conn.sendMouseMove(dx, dy);
+                }
+            });
             virtualController.refreshLayout();
             virtualController.show();
         }
@@ -997,6 +1077,25 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void setPreferredOrientationForCurrentDisplay() {
+        if (layoutPrefs != null) {
+            int mode = StreamLayout.orientationMode(layoutPrefs);
+            if (mode == StreamLayout.ORIENTATION_SYSTEM_AUTO) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
+                return;
+            }
+            if (mode == StreamLayout.ORIENTATION_LANDSCAPE) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
+                return;
+            }
+            if (mode == StreamLayout.ORIENTATION_PORTRAIT) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
+                return;
+            }
+        }
+        if (PreferenceConfiguration.usePortraitStream(prefConfig.width, prefConfig.height, television)) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
+            return;
+        }
         Display display = getWindowManager().getDefaultDisplay();
 
         // For semi-square displays, we use more complex logic to determine which orientation to use (if any)
@@ -1030,7 +1129,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             }
         }
         else {
-            // For regular displays, we always request landscape
+            // Keep the regular landscape policy for wide streams and TVs.
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
         }
     }
@@ -1103,8 +1202,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     virtualKeyOverlay.setHiddenForSystem(false);
                 }
 
-                if (prefConfig.enablePerfOverlay) {
+                if (prefConfig.enablePerfOverlay && performanceOverlayView.hasRows()) {
                     performanceOverlayView.setVisibility(View.VISIBLE);
+                    updatePerformanceOverlayGeometry();
                 }
 
                 notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
@@ -1265,9 +1365,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         // We can't guarantee the state of modifiers keys which may have
         // lifted while focus was not on us. Clear the modifier state.
         if (!hasFocus) {
-            if (remoteMic != null) {
-                stopRemoteMicrophone();
-            }
+            // Keep remoteMic running across in-app dialogs / system volume HUD;
+            // onPause() / onStop() / onPictureInPictureModeChanged(true) still stop it when leaving Game.
             releaseForwardedKeys();
             if (virtualKeyOverlay != null) {
                 virtualKeyOverlay.releaseAllInputs();
@@ -1579,7 +1678,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     protected void onDestroy() {
+        stopHudTicker();
+        if (hudMode == HUD_MODE_DETAILED) {
+            LimeLog.infoEvent("stream.hud.detailed_log_stopped", "stream-hud",
+                    "串流结束，停止记录串流详细日志", null, null);
+        }
         dismissTvReconnect();
+        cancelActiveTouches();
+        gestureHintHandler.removeCallbacksAndMessages(null);
         if (streamView != null) streamView.removeCallbacks(panFrame);
         panFrameTime = 0;
         if (inputHints != null) { inputHints.close(); inputHints = null; }
@@ -1672,8 +1778,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamPageStopped = false;
         stopBackgroundStreamService();
 
-        if (prefConfig.keyboardInterceptor && !KeyInterceptorService.isServiceRunning) {
-            Toast.makeText(this, "Warning: Keyboard Interceptor is enabled in settings, but the Accessibility Service is not running. Please toggle it off/on in system Accessibility Settings.", Toast.LENGTH_LONG).show();
+        if (prefConfig.keyboardInterceptor && !KeyInterceptorService.isServiceRunning && !keyboardInterceptorWarningShown) {
+            keyboardInterceptorWarningShown = true;
+            Toast.makeText(this, "键盘拦截已开启，但系统无障碍服务未运行，请在系统无障碍设置中重新开启。", Toast.LENGTH_SHORT).show();
         }
 
         // Enable key filtering when stream begins
@@ -1985,15 +2092,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return mask;
     }
 
-    private synchronized void sendOwnedKey(int device, int source, int target, short wire, boolean down, byte flags, KeyEvent event) {
+    synchronized void sendOwnedKey(int device, int source, int target, short wire, boolean down, byte flags, KeyEvent event) {
         byte mod = com.limelight.piulink.KeyboardCustomization.modifier(target);
         boolean send = down ? keyOwners.press(device, source, wire, mod) : keyOwners.release(device, source, wire);
         if (send) sendTrackedKeyboardInput(wire, down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP,
                 event == null ? keyOwners.modifiers() : getModifierState(event), flags);
-    }
-
-    public boolean isInputGrabbed() {
-        return grabbedInput;
     }
 
     public boolean isSessionActive() {
@@ -2010,7 +2113,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         conn.sendKeyboardInput(key, direction, modifiers, flags);
     }
 
-    private synchronized void releaseForwardedKeys() {
+    synchronized void releaseForwardedKeys() {
         java.util.Map<Short, Byte> releases = forwardedKeys.releaseAll();
         if (conn != null && connected) {
             for (java.util.Map.Entry<Short, Byte> key : releases.entrySet())
@@ -2020,7 +2123,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         modifierFlags = 0;
     }
 
-    private void syncKeyboardOwner() {
+    void syncKeyboardOwner() {
         if (KeyInterceptorService.instance != null)
             KeyInterceptorService.instance.updateKeyFiltering(prefConfig != null &&
                     prefConfig.keyboardInterceptor && isSessionActive());
@@ -2070,27 +2173,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return handleKeyUp(event);
         }
         return false;
-    }
-
-    private boolean isKeyboardKey(int keyCode) {
-        // Exclude gamepad buttons
-        if (KeyEvent.isGamepadButton(keyCode)) return false;
-        if (keyCode >= KeyEvent.KEYCODE_DPAD_UP && keyCode <= KeyEvent.KEYCODE_DPAD_CENTER) return false;
-        
-        // Exclude system keys that the service does not consume
-        if (keyCode == KeyEvent.KEYCODE_POWER ||
-            keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
-            keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
-            keyCode == KeyEvent.KEYCODE_VOLUME_MUTE ||
-            keyCode == KeyEvent.KEYCODE_HOME) {
-            return false;
-        }
-        if (keyCode == KeyEvent.KEYCODE_BACK &&
-            (prefConfig == null || !prefConfig.externalKeyboardEscPassThrough)) {
-            return false;
-        }
-        
-        return true;
     }
 
     private boolean isExternalHardwareKeyboardEvent(KeyEvent event) {
@@ -2247,14 +2329,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return true;
         }
 
-        if (!television && !streamMenuOpen && !shortcutRailOpen && gamepadBack) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                suppressOverlayFallbackUntilMs = SystemClock.uptimeMillis() + 750;
-                onBackPressed();
-            }
-            return true;
-        }
-
         if (handleExternalKeyboardEscPassThrough(event)) {
             return true;
         }
@@ -2266,6 +2340,21 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (!shortcutRailOpen && !streamMenuOpen &&
                 handleStreamOverlayNavigation(keyCode, event)) {
             return true;
+        }
+
+        // Route hardware gamepad button/D-pad events directly to ControllerHandler during
+        // active gameplay so focus drifting onto an overlay/dock button never swallows them.
+        if (!television && !streamMenuOpen && !shortcutRailOpen && !leavingStream && !pcKeyboardVisible()
+                && canSendRemoteText()
+                && (event.getSource() & (InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK)) != 0
+                && ControllerHandler.isGameControllerDevice(event.getDevice())) {
+            int action = event.getAction();
+            if (action == KeyEvent.ACTION_DOWN && handleKeyDown(event)) {
+                return true;
+            }
+            if (action == KeyEvent.ACTION_UP && handleKeyUp(event)) {
+                return true;
+            }
         }
         return super.dispatchKeyEvent(event);
     }
@@ -2564,25 +2653,131 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }, 100);
     }
 
-    private boolean usesBottomShortcuts() {
+    boolean usesBottomShortcuts() {
         return !television && UiHelper.isTouchscreenClient(this);
     }
 
     private void setupBottomShortcuts(LinearLayout keyboardCard) {
         SharedPreferences prefs = layoutPrefs;
-        android.widget.Switch toggle = addStreamBentoSwitch(keyboardCard, R.string.drawer_shortcuts, StreamLayout.barEnabled(prefs));
-        boolean twoRows = prefs.getBoolean(StreamLayout.TWO_ROWS, false);
+        SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
         usePcKeyboard = prefs.getBoolean(StreamLayout.PC, false);
-        android.widget.Switch keyboard = addStreamBentoSwitch(keyboardCard, R.string.use_pc_keyboard, usePcKeyboard);
-        keyboard.setOnCheckedChangeListener((button, enabled) -> {
-            usePcKeyboard = enabled;
-            prefs.edit().putBoolean(StreamLayout.PC, enabled).apply();
-        });
         bottomShortcutBar = findViewById(R.id.bottomShortcutBar);
         bottomShortcutBar.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (bottom - top != oldBottom - oldTop) updateBottomShortcuts();
         });
+        bottomShortcutCollapsed = StreamLayout.barCollapsed(prefs);
+        rebuildBottomShortcuts();
+        bottomShortcutsEnabled = StreamLayout.barEnabled(prefs);
+        updateBottomShortcuts();
+
+        final GameStreamBentoUiHelper.BentoToggleChip[] kbChips = new GameStreamBentoUiHelper.BentoToggleChip[3];
+        kbChips[0] = new GameStreamBentoUiHelper.BentoToggleChip(
+                this, "⌨ 自动键盘", prefConfig.autoTextKeyboard, v -> {
+            boolean enabled = !kbChips[0].isActive();
+            kbChips[0].setActive(enabled);
+            prefConfig.autoTextKeyboard = enabled;
+            settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
+            showStreamToast(enabled ? "点文本框自动弹键盘 · 已开启" : "点文本框自动弹键盘 · 已关闭");
+        });
+        kbChips[1] = new GameStreamBentoUiHelper.BentoToggleChip(
+                this, "▤ 底部栏", bottomShortcutsEnabled, v -> {
+            boolean enabled = !kbChips[1].isActive();
+            kbChips[1].setActive(enabled);
+            prefs.edit().putBoolean(StreamLayout.BAR, enabled).apply();
+            bottomShortcutsEnabled = enabled;
+            if (enabled) {
+                bottomShortcutCollapsed = false;
+                prefs.edit().putBoolean(StreamLayout.BAR_COLLAPSED, false).apply();
+            }
+            updateBottomShortcuts();
+            showStreamToast(enabled ? "底部快捷键栏 · 已显示" : "底部快捷键栏 · 已隐藏");
+        });
+        kbChips[2] = new GameStreamBentoUiHelper.BentoToggleChip(
+                this, "⌨ PC键盘", usePcKeyboard, v -> {
+            boolean enabled = !kbChips[2].isActive();
+            kbChips[2].setActive(enabled);
+            usePcKeyboard = enabled;
+            prefs.edit().putBoolean(StreamLayout.PC, enabled).apply();
+            showStreamToast(enabled ? "已切换内置 PC 键盘" : "已切换系统输入法");
+        });
+        GameStreamBentoUiHelper.addChipRow(this, keyboardCard, "快捷开关", null, kbChips);
+    }
+
+    private boolean bottomShortcutCollapsed;
+    private byte bottomStickyModifiers;
+    private final List<android.widget.Button> bottomModifierChips = new ArrayList<>();
+    private TextView bottomShortcutExpandPill;
+    private final Handler edgeDimHandler = new Handler(Looper.getMainLooper());
+    private final Runnable edgeDimRunnable = this::applyEdgeHandleIdleDim;
+    private TextView orientationMenuButton;
+
+    private void rebuildBottomShortcuts() {
+        if (bottomShortcutBar == null) return;
+        boolean twoRows = layoutPrefs.getBoolean(StreamLayout.TWO_ROWS, false);
         bottomShortcutBar.removeAllViews();
+        bottomModifierChips.clear();
+
+        // Compact utility strip: collapse button, drag handle, sticky modifier chips, and '+' custom shortcut button.
+        android.widget.HorizontalScrollView chipScroll = new android.widget.HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout controlRow = new LinearLayout(this);
+        controlRow.setOrientation(LinearLayout.HORIZONTAL);
+        controlRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        chipScroll.addView(controlRow);
+
+        android.widget.Button collapseBtn = createBottomControlChip("⌄", "收起底部快捷栏");
+        collapseBtn.setOnClickListener(v -> {
+            bottomShortcutCollapsed = true;
+            layoutPrefs.edit().putBoolean(StreamLayout.BAR_COLLAPSED, true).apply();
+            updateBottomShortcuts();
+            showStreamToast("快捷栏已收起，点击底部小标可快速展开");
+        });
+        controlRow.addView(collapseBtn);
+
+        android.widget.Button dragBtn = createBottomControlChip("↕", "上下拖动快捷栏位置");
+        installBottomBarDragHandle(dragBtn);
+        controlRow.addView(dragBtn);
+
+        addBottomStickyModifierChip(controlRow, "Ctrl", KeyboardPacket.MODIFIER_CTRL);
+        addBottomStickyModifierChip(controlRow, "Alt", KeyboardPacket.MODIFIER_ALT);
+        addBottomStickyModifierChip(controlRow, "Shift", KeyboardPacket.MODIFIER_SHIFT);
+        addBottomStickyModifierChip(controlRow, "Win", KeyboardPacket.MODIFIER_META);
+
+        for (com.limelight.piulink.KeyboardCustomization.CustomShortcut custom : keySettings.customShortcuts()) {
+            android.widget.Button customBtn = createBottomControlChip(custom.displayLabel(), custom.displayLabel());
+            customBtn.setOnClickListener(v -> {
+                byte mergedMods = (byte) (custom.modifiers | bottomStickyModifiers);
+                sendTouchChord(custom.keyCode, mergedMods);
+                clearBottomStickyModifiers();
+            });
+            customBtn.setOnLongClickListener(v -> {
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("删除自定义快捷键")
+                        .setMessage("确定删除「" + custom.displayLabel() + "」吗？")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("删除", (d, w) -> {
+                            keySettings.removeCustomShortcut(custom.id);
+                            rebuildBottomShortcuts();
+                        })
+                        .show();
+                return true;
+            });
+            controlRow.addView(customBtn);
+        }
+
+        android.widget.Button addBtn = createBottomControlChip("+", "添加自定义快捷键");
+        addBtn.setOnClickListener(v -> com.limelight.piulink.StreamCustomShortcutDialog.show(this, (label, keyCode, mods) -> {
+            keySettings.addCustomShortcut(label, keyCode, mods);
+            rebuildBottomShortcuts();
+            showStreamToast("已添加自定义快捷键");
+        }));
+        controlRow.addView(addBtn);
+
+        LinearLayout.LayoutParams ctrlLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ctrlLp.bottomMargin = dpToPixels(2);
+        bottomShortcutBar.addView(chipScroll, ctrlLp);
+
         List<String> actions = keySettings.shortcutOrder();
         int perRow = twoRows ? (actions.size() + 1) / 2 : actions.size();
         for (int first = 0; first < actions.size(); first += perRow) {
@@ -2592,16 +2787,130 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 addBottomKey(row, actions.get(i), twoRows);
             }
         }
-        bottomShortcutsEnabled = toggle.isChecked();
-        updateBottomShortcuts();
-        toggle.setOnCheckedChangeListener((button, enabled) -> {
-            prefs.edit().putBoolean(StreamLayout.BAR, enabled).apply();
-            bottomShortcutsEnabled = enabled;
-            updateBottomShortcuts();
+        refreshBottomModifierChips();
+    }
+
+    private android.widget.Button createBottomControlChip(String text, String desc) {
+        android.widget.Button btn = new android.widget.Button(this);
+        btn.setText(text);
+        btn.setContentDescription(desc);
+        btn.setAllCaps(false);
+        btn.setTextSize(11f);
+        btn.setTextColor(android.graphics.Color.WHITE);
+        btn.setSingleLine(true);
+        btn.setMinWidth(0);
+        btn.setMinimumWidth(0);
+        btn.setMinHeight(0);
+        btn.setMinimumHeight(0);
+        btn.setPadding(dpToPixels(8), dpToPixels(2), dpToPixels(8), dpToPixels(2));
+        btn.setFocusable(false);
+        btn.setBackgroundTintList(null);
+        btn.setBackgroundResource(R.drawable.bg_bottom_shortcut_key);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dpToPixels(24));
+        lp.setMarginEnd(dpToPixels(4));
+        btn.setLayoutParams(lp);
+        return btn;
+    }
+
+    private void addBottomStickyModifierChip(LinearLayout row, String label, byte modBit) {
+        android.widget.Button chip = createBottomControlChip(label, label);
+        chip.setTag(modBit);
+        chip.setOnClickListener(v -> {
+            bottomStickyModifiers ^= modBit;
+            refreshBottomModifierChips();
+        });
+        bottomModifierChips.add(chip);
+        row.addView(chip);
+    }
+
+    private void refreshBottomModifierChips() {
+        for (android.widget.Button chip : bottomModifierChips) {
+            byte bit = (Byte) chip.getTag();
+            boolean active = (bottomStickyModifiers & bit) != 0;
+            chip.setSelected(active);
+            chip.setBackgroundTintList(active ? android.content.res.ColorStateList.valueOf(0xFF4ADE80) : null);
+            chip.setTextColor(active ? 0xFF0B1220 : android.graphics.Color.WHITE);
+        }
+    }
+
+    private void clearBottomStickyModifiers() {
+        if (bottomStickyModifiers != 0) {
+            bottomStickyModifiers = 0;
+            refreshBottomModifierChips();
+        }
+    }
+
+    private void installBottomBarDragHandle(View dragBtn) {
+        dragBtn.setOnTouchListener(new View.OnTouchListener() {
+            float startRawY;
+            int startBottomDp;
+            boolean dragging;
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                float density = getResources().getDisplayMetrics().density;
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startRawY = event.getRawY();
+                        startBottomDp = StreamLayout.BAR_BOTTOM.read(layoutPrefs);
+                        dragging = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dy = startRawY - event.getRawY();
+                        if (Math.abs(dy) > dpToPixels(4)) dragging = true;
+                        if (dragging) {
+                            int nextDp = Math.max(0, Math.min(96, startBottomDp + Math.round(dy / density)));
+                            StreamLayout.BAR_BOTTOM.write(layoutPrefs, nextDp);
+                            ViewGroup.LayoutParams raw = bottomShortcutBar.getLayoutParams();
+                            if (raw instanceof ViewGroup.MarginLayoutParams) {
+                                ((ViewGroup.MarginLayoutParams) raw).bottomMargin = dpToPixels(nextDp);
+                                bottomShortcutBar.setLayoutParams(raw);
+                            }
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        if (!dragging) {
+                            showStreamToast("按住 ↕ 上下拖动可调节快捷栏高度");
+                        }
+                        return true;
+                }
+                return false;
+            }
         });
     }
 
-    private SharedPreferences layoutPrefs;
+    private void ensureBottomShortcutExpandPill() {
+        if (bottomShortcutExpandPill != null || !(getWindow().getDecorView().findViewById(android.R.id.content) instanceof FrameLayout)) {
+            return;
+        }
+        FrameLayout content = (FrameLayout) getWindow().getDecorView().findViewById(android.R.id.content);
+        TextView pill = new TextView(this);
+        pill.setText("快捷键 ⌃");
+        pill.setTextSize(11f);
+        pill.setTextColor(0xE6FFFFFF);
+        pill.setGravity(android.view.Gravity.CENTER);
+        pill.setPadding(dpToPixels(10), dpToPixels(3), dpToPixels(10), dpToPixels(3));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0x88141821);
+        bg.setCornerRadius(dpToPixels(999));
+        bg.setStroke(Math.max(1, dpToPixels(1)), 0x44FFFFFF);
+        pill.setBackground(bg);
+        pill.setAlpha(0.55f);
+        pill.setOnClickListener(v -> {
+            bottomShortcutCollapsed = false;
+            layoutPrefs.edit().putBoolean(StreamLayout.BAR_COLLAPSED, false).apply();
+            updateBottomShortcuts();
+        });
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        lp.bottomMargin = dpToPixels(2);
+        content.addView(pill, lp);
+        bottomShortcutExpandPill = pill;
+    }
+
+    SharedPreferences layoutPrefs;
     private LinearLayout bottomShortcutBar;
     private boolean usePcKeyboard;
     private com.limelight.piulink.PcKeyboardView pcKeyboard;
@@ -2635,12 +2944,30 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void updateBottomShortcuts() {
         if (bottomShortcutBar != null) {
-            boolean visible = bottomShortcutsEnabled && !isHidingOverlays &&
-                    !(layoutPrefs.getBoolean(StreamLayout.HIDE_BAR, false) && (softwareKeyboardVisible || pcKeyboardVisible()));
-            bottomShortcutBar.setVisibility(visible ? View.VISIBLE : View.GONE);
+            boolean suppressedByKeyboard = layoutPrefs.getBoolean(StreamLayout.HIDE_BAR, false) && (softwareKeyboardVisible || pcKeyboardVisible());
+            boolean barActive = bottomShortcutsEnabled && !isHidingOverlays && !suppressedByKeyboard;
+            boolean barVisible = barActive && !bottomShortcutCollapsed;
+            int nextVisibility = barVisible ? View.VISIBLE : View.GONE;
+            boolean visibilityChanged = bottomShortcutBar.getVisibility() != nextVisibility;
+            bottomShortcutBar.setVisibility(nextVisibility);
+            if (barActive && bottomShortcutCollapsed) {
+                ensureBottomShortcutExpandPill();
+                if (bottomShortcutExpandPill != null) bottomShortcutExpandPill.setVisibility(View.VISIBLE);
+            } else if (bottomShortcutExpandPill != null) {
+                bottomShortcutExpandPill.setVisibility(View.GONE);
+            }
+            if (virtualController != null) {
+                int barHeight = barVisible
+                        ? (bottomShortcutBar.getHeight() > 0 ? bottomShortcutBar.getHeight() : dpToPixels(56))
+                        : 0;
+                virtualController.setBottomSafeClearance(barHeight);
+                if (visibilityChanged) {
+                    virtualController.refreshLayout();
+                }
+            }
             if (micBadge != null && !prefConfig.onscreenController) {
                 android.widget.FrameLayout.LayoutParams badge = (android.widget.FrameLayout.LayoutParams) micBadge.getLayoutParams();
-                int margin = dpToPixels(12) + (visible ? bottomShortcutBar.getHeight() + dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs)) : 0);
+                int margin = dpToPixels(12);
                 if (badge.bottomMargin != margin) {
                     badge.bottomMargin = margin;
                     micBadge.setLayoutParams(badge);
@@ -2668,7 +2995,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         key.setFocusable(false);
         key.setBackgroundTintList(null);
         key.setBackgroundResource(R.drawable.bg_bottom_shortcut_key);
-        key.setOnClickListener(v -> sendTouchChord(configured.getKeyCode(), configured.getModifiers()));
+        key.setOnClickListener(v -> {
+            sendTouchChord(configured.getKeyCode(), (byte) (configured.getModifiers() | bottomStickyModifiers));
+            clearBottomStickyModifiers();
+        });
         float naturalText = key.getPaint().measureText(label);
         int width = Math.max(dpToPixels(30), (int) Math.ceil(naturalText) + dpToPixels(10));
         // Distribute any width deficit across the keys in proportion to their labels.
@@ -2742,18 +3072,24 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             bottom = Math.min(bottom, visibleFrame.bottom - origin[1] + top);
         }
         int keyboardHeight = nowVisible ? Math.max(0, origin[1] + parent.getHeight() - visibleFrame.bottom) : 0;
+        View rootColumn = parent.getParent() instanceof View ? (View) parent.getParent() : parent;
+        int[] rootOrigin = new int[2];
+        rootColumn.getLocationOnScreen(rootOrigin);
+        int barLift = nowVisible ? Math.max(0, rootOrigin[1] + rootColumn.getHeight() - visibleFrame.bottom) : 0;
         if (pcKeyboardVisible()) {
             keyboardHeight = Math.max(keyboardHeight, pcKeyboard.getHeight());
+            barLift = Math.max(barLift, pcKeyboard.getHeight());
             bottom = Math.min(bottom, parent.getHeight() + top - keyboardHeight);
         }
         if (bottomShortcutBar != null) {
-            bottomShortcutBar.setTranslationY(-keyboardHeight);
+            bottomShortcutBar.setTranslationY(-barLift);
             updateBottomShortcuts();
         }
         viewport.layout(streamView.getWidth(), streamView.getHeight(), left, top,
                 parent.getWidth() + left, bottom, nowVisible || pcKeyboardVisible());
         applyViewport();
         if (!changed) return;
+        updatePointerTracking();
         if (!nowVisible) {
             streamView.setTextInputEnabled(false);
             if (grabbedInput) {
@@ -2790,23 +3126,148 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void applyTouchLayout(int width, int height) {
         if (bottomShortcutBar == null) return;
         sizePcKeyboard(width);
-        FrameLayout.LayoutParams bar = (FrameLayout.LayoutParams) bottomShortcutBar.getLayoutParams();
-        int margin = dpToPixels(4) + (width - dpToPixels(8)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200;
-        bar.leftMargin = bar.rightMargin = margin;
-        bar.bottomMargin = dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs));
-        bottomShortcutBar.setLayoutParams(bar);
+        ViewGroup.LayoutParams rawBarParams = bottomShortcutBar.getLayoutParams();
+        if (rawBarParams instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams bar = (ViewGroup.MarginLayoutParams) rawBarParams;
+            bar.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            bar.leftMargin = 0;
+            bar.rightMargin = 0;
+            bar.bottomMargin = dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs));
+            bottomShortcutBar.setLayoutParams(bar);
+        }
+        int barPadX = dpToPixels(6) + Math.max(0, (width - dpToPixels(12)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200);
+        int barPadTop = dpToPixels(3);
+        int barPadBottom = dpToPixels(2);
+        bottomShortcutBar.setPadding(barPadX, barPadTop, barPadX, barPadBottom);
         sizeEdgeControl(streamMenuHandle, StreamLayout.LEFT_WIDTH.read(layoutPrefs), StreamLayout.LEFT_HEIGHT.read(layoutPrefs),
                 StreamLayout.LEFT_Y.read(layoutPrefs), StreamLayout.LEFT_INSET.read(layoutPrefs), false, height);
+        installEdgeHandleDrag(streamMenuHandle, false, () -> setStreamMenuOpen(!streamMenuOpen, true));
+        if (!streamMenuOpen && !isHidingOverlays) {
+            streamMenuHandle.setVisibility(StreamLayout.leftHandleHidden(layoutPrefs) ? View.GONE : View.VISIBLE);
+        }
         LinearLayout dock = findViewById(R.id.streamQuickDock);
         if (dock == null) return;
         int buttonHeight = StreamLayout.RIGHT_HEIGHT.read(layoutPrefs);
         int buttonWidth = StreamLayout.RIGHT_WIDTH.read(layoutPrefs);
-        sizeEdgeControl(dock, buttonWidth, buttonHeight, StreamLayout.RIGHT_Y.read(layoutPrefs),
+        int itemCount = Math.max(1, dock.getChildCount());
+        int totalHeight = buttonHeight * itemCount;
+        int maxHeightDp = Math.max(buttonHeight, Math.round(height / getResources().getDisplayMetrics().density));
+        sizeEdgeControl(dock, buttonWidth, Math.min(totalHeight, maxHeightDp), StreamLayout.RIGHT_Y.read(layoutPrefs),
                 StreamLayout.RIGHT_INSET.read(layoutPrefs), true, height);
-        View keyboard = findViewById(R.id.quickStreamKeyboard);
-        keyboard.setLayoutParams(new LinearLayout.LayoutParams(-1, dpToPixels(buttonHeight)));
-        int padding = dpToPixels(Math.min(buttonHeight, buttonWidth) / 4);
-        keyboard.setPadding(padding, padding, padding, padding);
+        int padding = dpToPixels(Math.max(6, Math.min(buttonHeight, buttonWidth) / 4));
+        for (int i = 0; i < dock.getChildCount(); i++) {
+            View child = dock.getChildAt(i);
+            child.setLayoutParams(new LinearLayout.LayoutParams(-1, dpToPixels(buttonHeight)));
+            child.setPadding(padding, padding, padding, padding);
+            installRightDockChildDrag(child, dock);
+        }
+        scheduleEdgeHandleIdleDim();
+    }
+
+    private void scheduleEdgeHandleIdleDim() {
+        edgeDimHandler.removeCallbacks(edgeDimRunnable);
+        if (streamMenuHandle != null) streamMenuHandle.animate().alpha(1f).setDuration(120).start();
+        View dock = findViewById(R.id.streamQuickDock);
+        if (dock != null) dock.animate().alpha(1f).setDuration(120).start();
+        if (layoutPrefs != null && StreamLayout.handleAutoDim(layoutPrefs)) {
+            edgeDimHandler.postDelayed(edgeDimRunnable, 4000);
+        }
+    }
+
+    private void applyEdgeHandleIdleDim() {
+        if (layoutPrefs == null || !StreamLayout.handleAutoDim(layoutPrefs) || streamMenuOpen || shortcutRailOpen) return;
+        if (streamMenuHandle != null && streamMenuHandle.getVisibility() == View.VISIBLE) {
+            streamMenuHandle.animate().alpha(0.35f).setDuration(260).start();
+        }
+        View dock = findViewById(R.id.streamQuickDock);
+        if (dock != null && dock.getVisibility() == View.VISIBLE) {
+            dock.animate().alpha(0.35f).setDuration(260).start();
+        }
+    }
+
+    private void installEdgeHandleDrag(View handle, boolean isRight, Runnable onClick) {
+        if (handle == null) return;
+        int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        handle.setOnTouchListener(new View.OnTouchListener() {
+            float downRawY;
+            int startTopMargin;
+            boolean dragging;
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                View decor = getWindow().getDecorView();
+                int windowHeight = Math.max(1, decor.getHeight());
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        scheduleEdgeHandleIdleDim();
+                        downRawY = event.getRawY();
+                        startTopMargin = lp.topMargin;
+                        dragging = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dy = event.getRawY() - downRawY;
+                        if (!dragging && Math.abs(dy) > slop) dragging = true;
+                        if (dragging) {
+                            int maxTop = Math.max(1, windowHeight - v.getHeight());
+                            int nextTop = Math.max(0, Math.min(maxTop, Math.round(startTopMargin + dy)));
+                            lp.topMargin = nextTop;
+                            v.setLayoutParams(lp);
+                            int percent = Math.round(nextTop * 100f / maxTop);
+                            (isRight ? StreamLayout.RIGHT_Y : StreamLayout.LEFT_Y).write(layoutPrefs, percent);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        scheduleEdgeHandleIdleDim();
+                        if (!dragging && onClick != null) onClick.run();
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        scheduleEdgeHandleIdleDim();
+                        return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void installRightDockChildDrag(View child, View dockContainer) {
+        if (child == null || dockContainer == null) return;
+        int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        child.setOnTouchListener(new View.OnTouchListener() {
+            float downRawY;
+            int startTopMargin;
+            boolean dragging;
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                View decor = getWindow().getDecorView();
+                int windowHeight = Math.max(1, decor.getHeight());
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dockContainer.getLayoutParams();
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        scheduleEdgeHandleIdleDim();
+                        downRawY = event.getRawY();
+                        startTopMargin = lp.topMargin;
+                        dragging = false;
+                        return false;
+                    case MotionEvent.ACTION_MOVE:
+                        float dy = event.getRawY() - downRawY;
+                        if (!dragging && Math.abs(dy) > slop) dragging = true;
+                        if (dragging) {
+                            int maxTop = Math.max(1, windowHeight - dockContainer.getHeight());
+                            int nextTop = Math.max(0, Math.min(maxTop, Math.round(startTopMargin + dy)));
+                            lp.topMargin = nextTop;
+                            dockContainer.setLayoutParams(lp);
+                            StreamLayout.RIGHT_Y.write(layoutPrefs, Math.round(nextTop * 100f / maxTop));
+                            return true;
+                        }
+                        return false;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        scheduleEdgeHandleIdleDim();
+                        return dragging;
+                }
+                return false;
+            }
+        });
     }
 
     private void applyResponsiveStreamOverlayLayout() {
@@ -2819,29 +3280,29 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         lastResponsiveOverlayHeight = windowHeight;
         lastResponsiveOverlaySmallestWidthDp = getResources().getConfiguration().smallestScreenWidthDp;
         applyTouchLayout(windowWidth, windowHeight);
+        updateStreamGestureExclusionRects();
 
         if (performanceOverlayView != null) {
-            // Anchor to the window, not the video frame. A wide, content-height
-            // panel keeps the compact rows readable on phones and tablets.
+            // Anchor the card to the visible video frame instead of the window so it never
+            // starts inside a letterboxed black bar.
             FrameLayout.LayoutParams statsParams = (FrameLayout.LayoutParams)
                     performanceOverlayView.getLayoutParams();
             statsParams.gravity = android.view.Gravity.TOP | android.view.Gravity.LEFT;
-            statsParams.leftMargin = dpToPixels(12);
-            statsParams.topMargin = dpToPixels(12);
-            statsParams.width = Math.max(dpToPixels(240), windowWidth - dpToPixels(24));
+            statsParams.leftMargin = 0;
+            statsParams.topMargin = 0;
             statsParams.height = FrameLayout.LayoutParams.WRAP_CONTENT;
             performanceOverlayView.setLayoutParams(statsParams);
+            updatePerformanceOverlayGeometry();
         }
 
         boolean isTablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
         boolean compactPhoneLandscape = !isTablet && windowHeight < dpToPixels(480);
-        int drawerMargin = dpToPixels(isTablet ? 16 : 12);
-        int drawerVerticalMargin = compactPhoneLandscape ? dpToPixels(8) : drawerMargin;
-        float drawerRatio = isTablet ? 0.44f : (compactPhoneLandscape ? 0.56f : 0.46f);
-        int drawerMinWidth = dpToPixels(isTablet ? 380 : (compactPhoneLandscape ? 390 : 296));
-        int drawerMaxWidth = dpToPixels(isTablet ? 540 : (compactPhoneLandscape ? 500 : 440));
-        int drawerWidth = Math.min(Math.max(1, windowWidth - drawerMargin * 2),
-                clampPixels(Math.round(windowWidth * drawerRatio), drawerMinWidth, drawerMaxWidth));
+        int drawerMargin = dpToPixels(compactPhoneLandscape ? 10 : 16);
+        int drawerVerticalMargin = compactPhoneLandscape ? dpToPixels(8) : dpToPixels(16);
+        int targetDrawerWidth = isTablet
+                ? dpToPixels(356)
+                : Math.min(dpToPixels(340), Math.round(windowWidth * 0.88f));
+        int drawerWidth = Math.min(Math.max(1, windowWidth - drawerMargin * 2), targetDrawerWidth);
         int rightWidth = clampPixels(Math.round(windowWidth * 0.18f),
                 dpToPixels(150), dpToPixels(210));
         int verticalMargin = clampPixels(Math.round(windowHeight * 0.02f),
@@ -2867,11 +3328,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         shortcutRail.setLayoutParams(rightParams);
 
         if (compactPhoneLandscape) {
-            streamMenuPanel.setPadding(dpToPixels(10), dpToPixels(8), dpToPixels(10), dpToPixels(8));
+            streamMenuPanel.setPadding(dpToPixels(12), dpToPixels(10), dpToPixels(12), dpToPixels(10));
         } else {
-            int drawerInset = clampPixels(Math.round(drawerWidth * 0.045f),
-                    dpToPixels(14), dpToPixels(20));
-            streamMenuPanel.setPadding(drawerInset, dpToPixels(16), drawerInset, dpToPixels(14));
+            streamMenuPanel.setPadding(dpToPixels(16), dpToPixels(16), dpToPixels(16), dpToPixels(14));
         }
         // Plan 1: in phone landscape, collapse the heavy fixed header and footer into the single
         // floating tab capsule row so the scrollable Bento area gets maximum vertical room.
@@ -2888,39 +3347,38 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             streamMenuCompactClose.setVisibility(compactPhoneLandscape ? View.VISIBLE : View.GONE);
         }
         if (streamInputColumnsContainer != null && streamInputLeftCol != null && streamInputRightCol != null) {
-            boolean twoColInput = drawerWidth >= dpToPixels(370);
-            streamInputColumnsContainer.setOrientation(twoColInput ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+            streamInputColumnsContainer.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams leftLp = (LinearLayout.LayoutParams) streamInputLeftCol.getLayoutParams();
             LinearLayout.LayoutParams rightLp = (LinearLayout.LayoutParams) streamInputRightCol.getLayoutParams();
-            if (twoColInput) {
-                leftLp.width = 0;
-                leftLp.weight = 1f;
-                leftLp.setMarginEnd(dpToPixels(8));
-                rightLp.width = 0;
-                rightLp.weight = 1f;
-                rightLp.setMarginStart(0);
-            } else {
-                leftLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
-                leftLp.weight = 0f;
-                leftLp.setMarginEnd(0);
-                rightLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
-                rightLp.weight = 0f;
-                rightLp.setMarginStart(0);
-            }
+            leftLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            leftLp.weight = 0f;
+            leftLp.setMarginEnd(0);
+            rightLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            rightLp.weight = 0f;
+            rightLp.setMarginStart(0);
             streamInputLeftCol.setLayoutParams(leftLp);
             streamInputRightCol.setLayoutParams(rightLp);
         }
-        int quickTileHeight = dpToPixels(compactPhoneLandscape ? 44 : 56);
-        int quickTilePadTop = dpToPixels(compactPhoneLandscape ? 4 : 7);
-        int quickTilePadBottom = dpToPixels(compactPhoneLandscape ? 4 : 6);
+        int quickTileHeight = dpToPixels(compactPhoneLandscape ? 54 : 62);
+        int quickTilePadTop = dpToPixels(compactPhoneLandscape ? 6 : 8);
+        int quickTilePadBottom = dpToPixels(compactPhoneLandscape ? 5 : 7);
+        int quickIconSize = dpToPixels(compactPhoneLandscape ? 17 : 19);
         LinearLayout quickGrid = findViewById(R.id.streamMenuQuickGrid);
         if (quickGrid != null && quickGrid.getChildCount() > 0 && quickGrid.getChildAt(0) instanceof LinearLayout) {
             LinearLayout dockRow = (LinearLayout) quickGrid.getChildAt(0);
             for (int i = 0; i < dockRow.getChildCount(); i++) {
                 View tile = dockRow.getChildAt(i);
                 if (tile instanceof TextView) {
-                    ((TextView) tile).setMinHeight(quickTileHeight);
-                    tile.setPaddingRelative(dpToPixels(4), quickTilePadTop, dpToPixels(4), quickTilePadBottom);
+                    TextView tv = (TextView) tile;
+                    tv.setMinHeight(quickTileHeight);
+                    tv.setIncludeFontPadding(false);
+                    tv.setPaddingRelative(dpToPixels(2), quickTilePadTop, dpToPixels(2), quickTilePadBottom);
+                    android.graphics.drawable.Drawable[] ds = tv.getCompoundDrawablesRelative();
+                    if (ds.length > 1 && ds[1] != null) {
+                        ds[1].setBounds(0, 0, quickIconSize, quickIconSize);
+                        tv.setCompoundDrawablesRelative(ds[0], ds[1], ds[2], ds[3]);
+                    }
+                    tv.setCompoundDrawablePadding(dpToPixels(3));
                 }
                 ViewGroup.LayoutParams tlp = tile.getLayoutParams();
                 if (tlp != null && tlp.height != quickTileHeight) {
@@ -3024,8 +3482,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || width <= 0 || height <= 0 ||
                     (prefConfig.width == width && prefConfig.height == height)) return;
+            boolean orientationChanged = PreferenceConfiguration.usePortraitStream(prefConfig.width, prefConfig.height, television)
+                    != PreferenceConfiguration.usePortraitStream(width, height, television);
             prefConfig.width = width;
             prefConfig.height = height;
+            if (orientationChanged) setPreferredOrientationForCurrentDisplay();
             if (prefConfig.stretchVideo) streamView.getHolder().setFixedSize(width, height);
             else {
                 streamView.getHolder().setSizeFromLayout();
@@ -3046,7 +3507,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
     }
 
-    private void updatePointerTracking() {
+    void updatePointerTracking() {
         if (inputHints != null && UiHelper.isTouchscreenClient(this)) inputHints.trackViewport(softwareKeyboardVisible,
                 viewport.isZoomed() || (touchCursorAck && !touchPointerKnown));
     }
@@ -3084,7 +3545,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return SHAPE_SCROLL;
     }
 
-    private void refreshTouchCursorImage() {
+    void refreshTouchCursorImage() {
         if (touchCursor == null) return;
         int shape = displayedCursorShape();
         if (shape != touchCursorShape) {
@@ -3114,7 +3575,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
     }
 
+    void resetScrollCursorState() {
+        scrollCursorActive = false;
+        scrollAnchorX = Float.NaN;
+        scrollAnchorY = Float.NaN;
+        touchCursorShape = -1;
+    }
+
     private void drawTouchPointer() {
+        if (gameLookMode) {
+            if (touchCursor != null) touchCursor.setVisibility(View.GONE);
+            return;
+        }
         if (touchCursor == null || !touchCursorActive || !touchPointerKnown) return;
         int shape = displayedCursorShape();
         if (shape == 13) {
@@ -3138,7 +3610,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         touchCursor.setVisibility(View.VISIBLE);
     }
 
-    private void applyHostCursorShape(int shape) {
+    void applyHostCursorShape(int shape) {
         if (shape < 0) shape = 0;
         if (shape == hostCursorShape) return;
         hostCursorShape = shape;
@@ -3436,7 +3908,167 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         };
     }
 
-    private void hideTouchPointer() {
+    private void updateGestureHint(MotionEvent event) {
+        if (gestureHintView == null || prefConfig == null) return;
+        int action = event.getActionMasked();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+                gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
+                hideGestureHint();
+                gestureFingerDown = true;
+                gestureLongPressTriggered = false;
+                gestureMultiTouchActive = false;
+                twoFingerScrollTracking = false;
+                twoFingerScrollShown = false;
+                if (event.getPointerCount() == 1 && isFingerPointer(event, 0)) {
+                    gestureDownX = event.getX(0);
+                    gestureDownY = event.getY(0);
+                    gestureHintHandler.postDelayed(gestureLongPressRunnable,
+                            prefConfig.touchscreenTrackpad
+                                    ? TRACKPAD_DRAG_HINT_DELAY_MS
+                                    : DIRECT_LONG_PRESS_HINT_DELAY_MS);
+                }
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                if (gestureFingerDown) {
+                    gestureMultiTouchActive = true;
+                    gestureLongPressTriggered = false;
+                    gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+                    if (gestureHintMode == GESTURE_HINT_DRAG) hideGestureHint();
+                    if (event.getPointerCount() == 2 && isFingerPointer(event, 0)
+                            && isFingerPointer(event, 1)) {
+                        startTwoFingerScrollTracking(event);
+                    }
+                }
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (gestureFingerDown && !gestureMultiTouchActive && !gestureLongPressTriggered) {
+                    float dx = event.getX(0) - gestureDownX;
+                    float dy = event.getY(0) - gestureDownY;
+                    int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+                    if (Math.hypot(dx, dy) > Math.max(20f, slop * 2f)) {
+                        gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+                    }
+                }
+                if (twoFingerScrollTracking) updateTwoFingerScrollTracking(event);
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                if (twoFingerScrollTracking) {
+                    twoFingerScrollTracking = false;
+                    if (twoFingerScrollShown) scheduleGestureHintHide(320);
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+                boolean hadDragHint = gestureLongPressTriggered || gestureHintMode == GESTURE_HINT_DRAG;
+                boolean hadScrollHint = twoFingerScrollShown || gestureHintMode == GESTURE_HINT_SCROLL;
+                gestureFingerDown = false;
+                gestureLongPressTriggered = false;
+                gestureMultiTouchActive = false;
+                twoFingerScrollTracking = false;
+                twoFingerScrollShown = false;
+                if (hadDragHint || hadScrollHint) scheduleGestureHintHide(360);
+                break;
+        }
+    }
+
+    private static boolean isFingerPointer(MotionEvent event, int index) {
+        return index < event.getPointerCount()
+                && event.getToolType(index) == MotionEvent.TOOL_TYPE_FINGER;
+    }
+
+    private void onGestureLongPress() {
+        if (!gestureFingerDown || gestureMultiTouchActive || isHidingOverlays
+                || streamMenuOpen || shortcutRailOpen) return;
+        gestureLongPressTriggered = true;
+        showGestureHint(GESTURE_HINT_DRAG);
+    }
+
+    private void startTwoFingerScrollTracking(MotionEvent event) {
+        twoFingerScrollTracking = true;
+        twoFingerScrollShown = false;
+        twoFingerStartX = (event.getX(0) + event.getX(1)) * 0.5f;
+        twoFingerStartY = (event.getY(0) + event.getY(1)) * 0.5f;
+        twoFingerStartSpan = (float) Math.hypot(event.getX(1) - event.getX(0),
+                event.getY(1) - event.getY(0));
+    }
+
+    private void updateTwoFingerScrollTracking(MotionEvent event) {
+        if (event.getPointerCount() < 2) return;
+        float midX = (event.getX(0) + event.getX(1)) * 0.5f;
+        float midY = (event.getY(0) + event.getY(1)) * 0.5f;
+        float span = (float) Math.hypot(event.getX(1) - event.getX(0),
+                event.getY(1) - event.getY(0));
+        if (twoFingerScrollShown) return;
+        float dx = midX - twoFingerStartX;
+        float dy = midY - twoFingerStartY;
+        float travel = (float) Math.hypot(dx, dy);
+        float spanChange = Math.abs(span - twoFingerStartSpan);
+        int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+        if (travel < slop && spanChange < slop) return;
+        int kind = MoonBridge.rustPinchClassify(spanChange, travel, slop);
+        if (kind != 1) return;
+        if (!prefConfig.touchscreenTrackpad && viewport.isZoomed()) return;
+        if (Math.abs(dy) < slop * 0.6f || Math.abs(dy) <= Math.abs(dx)) return;
+        twoFingerScrollShown = true;
+        showGestureHint(GESTURE_HINT_SCROLL);
+    }
+
+    private void showGestureHint(int mode) {
+        if (gestureHintView == null || isHidingOverlays || streamMenuOpen || shortcutRailOpen) return;
+        gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
+        gestureHintMode = mode;
+        gestureHintView.animate().cancel();
+        gestureHintView.setText(mode == GESTURE_HINT_DRAG
+                ? R.string.stream_gesture_drag_hint
+                : R.string.stream_gesture_scroll_hint);
+        gestureHintView.setVisibility(View.VISIBLE);
+        gestureHintView.setAlpha(0f);
+        gestureHintView.bringToFront();
+        positionGestureHint();
+        gestureHintView.animate().alpha(1f).setDuration(90).start();
+    }
+
+    private void positionGestureHint() {
+        if (gestureHintView == null || streamView == null) return;
+        int margin = dpToPixels(10);
+        float x = streamView.getLeft() + margin;
+        float y = streamView.getTop() + margin;
+        if (performanceOverlayView != null && performanceOverlayView.getVisibility() == View.VISIBLE
+                && performanceOverlayView.getHeight() > 0) {
+            y += performanceOverlayView.getHeight() + dpToPixels(4);
+        }
+        gestureHintView.setX(Math.max(0f, x));
+        gestureHintView.setY(Math.max(0f, y));
+    }
+
+    private void scheduleGestureHintHide(long delayMs) {
+        gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
+        gestureHintHandler.postDelayed(gestureHintHideRunnable, delayMs);
+    }
+
+    private void hideGestureHint() {
+        gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
+        gestureHintMode = GESTURE_HINT_NONE;
+        if (gestureHintView != null) {
+            gestureHintView.animate().cancel();
+            gestureHintView.setVisibility(View.GONE);
+        }
+    }
+
+    private void cancelGestureHint() {
+        gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+        gestureFingerDown = false;
+        gestureLongPressTriggered = false;
+        gestureMultiTouchActive = false;
+        twoFingerScrollTracking = false;
+        twoFingerScrollShown = false;
+        hideGestureHint();
+    }
+
+    void hideTouchPointer() {
         touchCursorActive = false;
         touchPointerKnown = false;
         if (touchCursor != null) touchCursor.setVisibility(View.GONE);
@@ -3470,7 +4102,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         updateScrollCursorShape();
         drawTouchPointer();
         conn.sendMousePosition((short)Math.round(touchPointerX * 32766), (short)Math.round(touchPointerY * 32766), (short)32767, (short)32767);
-        if (viewport.isZoomed() && !pinching && !softwareKeyboardVisible) {
+        if (viewport.isZoomed() && !pinching) {
             lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
             viewport.position(touchPointerX, touchPointerY, false);
             animatePointerPan(true);
@@ -3478,7 +4110,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void viewportRelative(int dx, int dy, boolean relativeToView) {
-        if (!viewport.isZoomed() || softwareKeyboardVisible || pinching) return;
+        if (!viewport.isZoomed() || pinching) return;
         int width = relativeToView ? streamView.getWidth() : prefConfig.width;
         int height = relativeToView ? streamView.getHeight() : prefConfig.height;
         if (width > 0 && height > 0 && viewport.movePointer(dx / (float)width, dy / (float)height)) {
@@ -3488,7 +4120,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void viewportAbsolute(int x, int y) {
-        if (!viewport.isZoomed() || softwareKeyboardVisible || pinching || streamView.getWidth() == 0 || streamView.getHeight() == 0) return;
+        if (!viewport.isZoomed() || pinching || streamView.getWidth() == 0 || streamView.getHeight() == 0) return;
         viewport.position(x / (float)streamView.getWidth(), y / (float)streamView.getHeight(), false);
         lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
         animatePointerPan(true);
@@ -3520,6 +4152,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void cancelActiveTouches() {
+        cancelGestureHint();
+        resetGameLookTouch();
         for (TouchContext context : touchContextMap) {
             if (context == null) continue;
             context.cancelTouch();
@@ -3528,17 +4162,213 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (inputHints != null) inputHints.cancelTap();
     }
 
+    private void resetGameLookTouch() {
+        gameLookPointerId = MotionEvent.INVALID_POINTER_ID;
+        gameLookAccumX = 0f;
+        gameLookAccumY = 0f;
+    }
+
+    private void setVirtualGamepadEnabled(boolean enabled) {
+        prefConfig.onscreenController = enabled;
+        android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                .edit()
+                .putBoolean("checkbox_show_onscreen_controls", enabled)
+                .apply();
+        if (enabled) {
+            if (virtualController == null && streamView != null && streamView.getParent() instanceof FrameLayout) {
+                virtualController = new VirtualController(controllerHandler,
+                        (FrameLayout) streamView.getParent(),
+                        this);
+                virtualController.setRightStickMouseLook(prefConfig.oscRightStickMouseLook);
+                virtualController.setMouseLookListener((dx, dy) -> {
+                    if (conn != null) {
+                        conn.sendMouseMove(dx, dy);
+                    }
+                });
+            }
+            if (virtualController != null) {
+                int barHeight = (bottomShortcutBar != null && bottomShortcutBar.getVisibility() == View.VISIBLE)
+                        ? bottomShortcutBar.getHeight() : 0;
+                virtualController.setBottomSafeClearance(barHeight);
+                virtualController.refreshLayout();
+                virtualController.show();
+            }
+            showStreamToast("虚拟手柄 · 已开启");
+        } else {
+            if (virtualController != null) {
+                virtualController.hide();
+            }
+            showStreamToast("虚拟手柄 · 已关闭");
+        }
+    }
+
+    void setGameLookMode(boolean enabled) {
+        if (this.gameLookMode == enabled) return;
+        this.gameLookMode = enabled;
+        cancelActiveTouches();
+        if (touchCursor != null) {
+            if (enabled) {
+                touchCursor.setVisibility(View.GONE);
+            } else {
+                drawTouchPointer();
+            }
+        }
+        showStreamToast(getString(enabled ? R.string.stream_toast_game_look_on : R.string.stream_toast_game_look_off));
+        refreshRightDock();
+        updateStreamMenuSettingStates();
+    }
+
+    private boolean handleGameLookTouch(MotionEvent event) {
+        int action = event.getActionMasked();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (gameLookPointerId == MotionEvent.INVALID_POINTER_ID) {
+                    int idx = event.getActionIndex();
+                    gameLookPointerId = event.getPointerId(idx);
+                    gameLookLastX = event.getX(idx);
+                    gameLookLastY = event.getY(idx);
+                    gameLookAccumX = 0f;
+                    gameLookAccumY = 0f;
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (gameLookPointerId == MotionEvent.INVALID_POINTER_ID) return true;
+                int idx = event.findPointerIndex(gameLookPointerId);
+                if (idx < 0) {
+                    resetGameLookTouch();
+                    return true;
+                }
+                float totalDx = 0f;
+                float totalDy = 0f;
+                for (int i = 0; i < event.getHistorySize(); i++) {
+                    float hx = event.getHistoricalX(idx, i);
+                    float hy = event.getHistoricalY(idx, i);
+                    totalDx += hx - gameLookLastX;
+                    totalDy += hy - gameLookLastY;
+                    gameLookLastX = hx;
+                    gameLookLastY = hy;
+                }
+                float curX = event.getX(idx);
+                float curY = event.getY(idx);
+                totalDx += curX - gameLookLastX;
+                totalDy += curY - gameLookLastY;
+                gameLookLastX = curX;
+                gameLookLastY = curY;
+
+                gameLookAccumX += totalDx * GAME_LOOK_SENSITIVITY;
+                gameLookAccumY += totalDy * GAME_LOOK_SENSITIVITY;
+                int sendX = Math.round(gameLookAccumX);
+                int sendY = Math.round(gameLookAccumY);
+                if ((sendX != 0 || sendY != 0) && conn != null) {
+                    gameLookAccumX -= sendX;
+                    gameLookAccumY -= sendY;
+                    sendX = Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, sendX));
+                    sendY = Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, sendY));
+                    conn.sendMouseMove((short) sendX, (short) sendY);
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_POINTER_UP: {
+                int idx = event.getActionIndex();
+                if (event.getPointerId(idx) == gameLookPointerId) {
+                    resetGameLookTouch();
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                resetGameLookTouch();
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    void refreshRightDock() {
+        LinearLayout dock = findViewById(R.id.streamQuickDock);
+        if (dock != null) {
+            populateRightDock(dock);
+            boolean showRightDock = StreamLayout.rightDockEnabled(layoutPrefs);
+            if (usesBottomShortcuts()) {
+                dock.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
+            } else {
+                boolean railAvailable = prefConfig.shortcutRailEnabled
+                        && !ShortcutRailConfiguration.orderedSelection(prefConfig.shortcutRailActions).isEmpty();
+                dock.setVisibility(showRightDock && railAvailable && !shortcutRailOpen ? View.VISIBLE : View.GONE);
+            }
+        }
+    }
+
+    private boolean directTwoFingerScrolling;
+    private boolean threeFingerPanning;
+    private float threeFingerMidX;
+    private float threeFingerMidY;
+
+    private void updateStreamGestureExclusionRects() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || streamView == null) return;
+        int w = streamView.getWidth();
+        int h = streamView.getHeight();
+        if (w <= 0 || h <= 0) return;
+        int exclW = Math.min(w, dpToPixels(200));
+        int exclH = Math.min(h, dpToPixels(200));
+        // Protect the bottom-right taskbar/tray corner from Android system edge-back gestures.
+        android.graphics.Rect bottomRight = new android.graphics.Rect(w - exclW, h - exclH, w, h);
+        streamView.setSystemGestureExclusionRects(java.util.Collections.singletonList(bottomRight));
+    }
+
     private boolean handlePinch(View view, MotionEvent e) {
+        if (!prefConfig.touchscreenTrackpad && prefConfig.nativeMultiTouch) {
+            return false;
+        }
         int action = e.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) pendingPinch = pinching = false;
+        if (action == MotionEvent.ACTION_DOWN) {
+            pendingPinch = pinching = directTwoFingerScrolling = threeFingerPanning = false;
+        }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            boolean consumed = pinching || (!prefConfig.touchscreenTrackpad && pendingPinch);
-            pendingPinch = pinching = false;
+            boolean consumed = pinching || directTwoFingerScrolling || threeFingerPanning
+                    || (!prefConfig.touchscreenTrackpad && pendingPinch);
+            pendingPinch = pinching = directTwoFingerScrolling = threeFingerPanning = false;
             return consumed;
+        }
+        // Trackpad mode: 3-finger drag pans the zoomed canvas (leaving 2-finger drag free for scrolling).
+        if (prefConfig.touchscreenTrackpad && viewport.isZoomed() && e.getPointerCount() == 3) {
+            float ratio = view == streamView ? viewport.scale : 1f;
+            float offsetX = view == streamView ? viewport.x : view.getX() - streamView.getLeft();
+            float offsetY = view == streamView ? viewport.y : view.getY() - streamView.getTop();
+            float mx3 = (e.getX(0) + e.getX(1) + e.getX(2)) / 3f * ratio + offsetX;
+            float my3 = (e.getY(0) + e.getY(1) + e.getY(2)) / 3f * ratio + offsetY;
+            if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                cancelActiveTouches();
+                pendingPinch = pinching = false;
+                threeFingerPanning = true;
+                threeFingerMidX = mx3;
+                threeFingerMidY = my3;
+                return true;
+            } else if (action == MotionEvent.ACTION_MOVE && threeFingerPanning) {
+                viewport.pan(mx3 - threeFingerMidX, my3 - threeFingerMidY);
+                applyViewport();
+                threeFingerMidX = mx3;
+                threeFingerMidY = my3;
+                return true;
+            } else if (action == MotionEvent.ACTION_POINTER_UP && threeFingerPanning) {
+                threeFingerPanning = false;
+                return true;
+            }
+        }
+        if (threeFingerPanning) {
+            if (action == MotionEvent.ACTION_POINTER_UP) threeFingerPanning = false;
+            return true;
         }
         if (action == MotionEvent.ACTION_POINTER_UP && !pinching && prefConfig.touchscreenTrackpad) {
             pendingPinch = false;
             return false;
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP && directTwoFingerScrolling) {
+            directTwoFingerScrolling = false;
+            pendingPinch = false;
+            return true;
         }
         if (action == MotionEvent.ACTION_POINTER_UP && pinching && e.getPointerCount() == 3) {
             int upIdx = e.getActionIndex();
@@ -3561,7 +4391,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         if (e.getPointerCount() != 2 || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER ||
                 e.getToolType(1) != MotionEvent.TOOL_TYPE_FINGER) {
-            return pinching || (!prefConfig.touchscreenTrackpad && pendingPinch);
+            return pinching || directTwoFingerScrolling || (!prefConfig.touchscreenTrackpad && pendingPinch);
         }
 
         float ratio = view == streamView ? viewport.scale : 1f;
@@ -3574,14 +4404,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             pinchSpan = span;
             pinchMidX = mx;
             pinchMidY = my;
-            if (pinching) return true;
+            if (pinching || directTwoFingerScrolling) return true;
             pendingPinch = true;
             if (!prefConfig.touchscreenTrackpad) {
                 cancelActiveTouches();
                 return true;
             }
             return false;
-        } else if (action == MotionEvent.ACTION_MOVE && (pendingPinch || pinching)) {
+        } else if (action == MotionEvent.ACTION_MOVE && (pendingPinch || pinching || directTwoFingerScrolling)) {
             if (pendingPinch) {
                 float change = Math.abs(span - pinchSpan);
                 double travel = Math.hypot(mx - pinchMidX, my - pinchMidY);
@@ -3593,141 +4423,66 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         pendingPinch = false;
                         return false;
                     }
-                    return true;
+                    if (!viewport.isZoomed()) {
+                        // Direct-touch mode when not zoomed: 2-finger drag emits vertical & horizontal scroll wheel.
+                        pendingPinch = false;
+                        directTwoFingerScrolling = true;
+                        pinchMidX = mx;
+                        pinchMidY = my;
+                        return true;
+                    }
                 }
                 if (prefConfig.touchscreenTrackpad) cancelActiveTouches();
                 pendingPinch = false;
                 pinching = true;
             }
+            if (directTwoFingerScrolling) {
+                if (conn != null) {
+                    float dy = my - pinchMidY;
+                    float dx = mx - pinchMidX;
+                    int scrollV = Math.round(dy * 2.6f);
+                    int scrollH = Math.round(-dx * 2.6f);
+                    if (scrollV != 0) conn.sendMouseHighResScroll((short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, scrollV)));
+                    if (scrollH != 0) conn.sendMouseHighResHScroll((short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, scrollH)));
+                }
+                pinchSpan = span;
+                pinchMidX = mx;
+                pinchMidY = my;
+                return true;
+            }
             if (pinchSpan > 0 && span > 0) {
                 viewport.pinch(span / pinchSpan, mx, my);
-                applyViewport();
             }
+            if (!prefConfig.touchscreenTrackpad && viewport.isZoomed()) {
+                viewport.pan(mx - pinchMidX, my - pinchMidY);
+            }
+            applyViewport();
             pinchSpan = span;
             pinchMidX = mx;
             pinchMidY = my;
             return true;
         }
-        return pinching || (!prefConfig.touchscreenTrackpad && pendingPinch);
+        return pinching || directTwoFingerScrolling || (!prefConfig.touchscreenTrackpad && pendingPinch);
     }
 
-    private int dpToPixels(float dp) {
+    int dpToPixels(float dp) {
         return Math.round(dp * getResources().getDisplayMetrics().density);
     }
 
+    private void populateRightDock(LinearLayout dock) {
+        shortcutRailController.populateRightDock(dock);
+    }
+
+    private void executeRightDockItem(com.limelight.piulink.StreamRightDockConfig.Item item) {
+        shortcutRailController.executeRightDockItem(item);
+    }
+
+    private void sendRightDockChord(int keyCode, byte modifiers) {
+        shortcutRailController.sendRightDockChord(keyCode, modifiers);
+    }
+
     private void setupShortcutRail() {
-        shortcutRail = findViewById(R.id.shortcutRail);
-        shortcutRailItems = findViewById(R.id.shortcutRailItems);
-        shortcutRailTrigger = findViewById(R.id.shortcutRailHandle);
-        View dock = findViewById(R.id.streamQuickDock);
-        shortcutRailHandle = dock != null ? dock : shortcutRailTrigger;
-        if (dock != null) {
-            dock.findViewById(R.id.quickStreamKeyboard).setOnClickListener(v -> {
-                if (connected && !leavingStream) toggleKeyboard();
-            });
-        }
-
-        if (usesBottomShortcuts()) {
-            shortcutRail.setVisibility(View.GONE);
-            shortcutRailTrigger.setVisibility(View.GONE);
-            if (dock != null) dock.setVisibility(View.VISIBLE);
-            return;
-        }
-
-        java.util.Set<String> migratedActions = ShortcutRailConfiguration
-                .migrateLegacyDefaults(prefConfig.shortcutRailActions);
-        if (!migratedActions.equals(prefConfig.shortcutRailActions)) {
-            prefConfig.shortcutRailActions = migratedActions;
-            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                    .putStringSet("multiselect_shortcut_rail_actions", migratedActions).apply();
-        }
-        List<String> actions = ShortcutRailConfiguration.orderedSelection(migratedActions);
-        if (!prefConfig.shortcutRailEnabled || actions.isEmpty()) {
-            shortcutRail.setVisibility(View.GONE);
-            shortcutRailHandle.setVisibility(View.GONE);
-            return;
-        }
-
-        shortcutRailItems.removeAllViews();
-        // A pinned overlay keeps focus away from the streamed desktop. The right rail is
-        // now intentionally transient, so remove the obsolete persisted pin state.
-        android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                .remove("shortcut_rail_pinned").apply();
-        for (String action : actions) {
-            TextView button = addShortcutRailButton(
-                    getShortcutRailGlyph(action),
-                    getShortcutRailDescription(action),
-                    ShortcutRailConfiguration.KEYBOARD.equals(action)
-                            ? view -> {
-                                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                                toggleKeyboard();
-                                setShortcutRailOpen(false, true);
-                            }
-                            : null,
-                    false);
-            ShortcutChord custom = keySettings.chord(action), original = ShortcutChord.forAction(action);
-            if (custom != null && (custom.getKeyCode() != original.getKeyCode() || custom.getModifiers() != original.getModifiers())) {
-                String label = com.limelight.piulink.KeyboardCustomization.label(custom);
-                button.setText(label);
-                button.setContentDescription(label);
-            }
-            if (!ShortcutRailConfiguration.KEYBOARD.equals(action)) {
-                button.setOnClickListener(view -> {
-                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                    beginShortcutRailChord(action);
-                    view.postDelayed(() -> {
-                        releaseShortcutRailChord(action);
-                        setShortcutRailOpen(false, true);
-                        streamView.requestFocus();
-                    }, 80);
-                });
-                button.setOnKeyListener((view, keyCode, event) -> {
-                    if (isRemoteDpadEvent(event) && keyCode == KeyEvent.KEYCODE_DPAD_LEFT &&
-                            event.getAction() == KeyEvent.ACTION_DOWN) {
-                        releaseActiveShortcutRailChord();
-                        setShortcutRailOpen(false, true);
-                        streamView.requestFocus();
-                        return true;
-                    }
-                    if (keyCode != KeyEvent.KEYCODE_DPAD_CENTER &&
-                            keyCode != KeyEvent.KEYCODE_ENTER &&
-                            keyCode != KeyEvent.KEYCODE_NUMPAD_ENTER) {
-                        return false;
-                    }
-                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                        if (event.getRepeatCount() == 0) {
-                            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                            beginShortcutRailChord(action);
-                            view.setPressed(true);
-                        }
-                        return true;
-                    }
-                    if (event.getAction() == KeyEvent.ACTION_UP) {
-                        releaseShortcutRailChord(action);
-                        view.setPressed(false);
-                        setShortcutRailOpen(false, true);
-                        streamView.requestFocus();
-                        return true;
-                    }
-                    return false;
-                });
-            }
-        }
-
-        // The rail replaces vendor-reserved three-finger gestures. Keep it open when a
-        // stream starts so Task view and Show desktop are immediately discoverable.
-        shortcutRailOpen = false;
-        shortcutRail.setVisibility(View.GONE);
-        shortcutRailHandle.setVisibility(View.VISIBLE);
-        shortcutRailTrigger.setOnClickListener(view -> {
-            setShortcutRailOpen(!shortcutRailOpen, true);
-            if (shortcutRailOpen) {
-                focusFirstShortcutRailButton();
-            }
-            else {
-                streamView.requestFocus();
-            }
-        });
+        shortcutRailController.setupShortcutRail();
     }
 
     // Keep the Game activity preference file so existing per-host choices survive upgrades.
@@ -3741,12 +4496,27 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 .putBoolean("auto_microphone:" + hostId, enabled).apply();
     }
 
-    private void clickMicrophone() {
+    void clickMicrophone() {
         if (remoteMic != null || micPermissionPending) demandMuted = true;
         else if (hostUsingMicrophone) {
             demandCapture = true;
         }
         toggleRemoteMicrophone();
+    }
+
+    private String resolveMicrophoneSessionId() {
+        String prep = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
+        if (prep != null && !prep.trim().isEmpty()) {
+            try {
+                java.util.UUID.fromString(prep.trim());
+                return prep.trim();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        if (fallbackMicSessionId == null) {
+            fallbackMicSessionId = java.util.UUID.randomUUID().toString();
+        }
+        return fallbackMicSessionId;
     }
 
     private void toggleRemoteMicrophone() {
@@ -3758,8 +4528,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             showMicMessage(R.string.mic_host_unavailable);
             return;
         }
-        if (!connected || !activityResumed || leavingStream || serverCert == null ||
-                getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION) == null) {
+        if (!connected || !activityResumed || leavingStream || serverCert == null) {
             showMicMessage(R.string.mic_session_required);
             return;
         }
@@ -3822,7 +4591,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         String micHost = getIntent().getStringExtra(EXTRA_HOST);
         int micPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(this, getIntent().getStringExtra(EXTRA_PC_UUID), micHost);
         remoteMic = new RemoteMicrophone(this, micHost, micPort,
-                getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION), serverCert, prefConfig.requestedMicrophoneBackend, new RemoteMicrophone.Listener() {
+                resolveMicrophoneSessionId(), serverCert, prefConfig.requestedMicrophoneBackend, new RemoteMicrophone.Listener() {
             public void onReady(RemoteMicrophone source, String device, String backend) {
                 runOnUiThread(() -> {
                     if (source != remoteMic) return;
@@ -3867,7 +4636,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 ? !Boolean.FALSE.equals(hostMicrophoneSupported) : Boolean.TRUE.equals(hostMicrophoneSupported);
     }
 
-    private void updateMicControls() {
+    void updateMicControls() {
         if (micButton == null) return;
         int label = micPermissionPending ? R.string.mic_wait_permission : remoteMic == null ? R.string.mic_enable
                 : micDevice == null ? R.string.mic_connecting : R.string.mic_mute;
@@ -3903,13 +4672,23 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamMenuHandle = findViewById(R.id.streamMenuHandle);
         streamToastPill = findViewById(R.id.streamToastPill);
 
-        TextView hotBadge = findViewById(R.id.streamMenuHotBadge);
-        if (hotBadge != null) {
-            android.graphics.drawable.GradientDrawable badgeBg = new android.graphics.drawable.GradientDrawable();
-            badgeBg.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_ok_bg));
-            badgeBg.setCornerRadius(dpToPixels(999));
-            hotBadge.setBackground(badgeBg);
-            hotBadge.setPadding(dpToPixels(8), dpToPixels(2), dpToPixels(8), dpToPixels(2));
+        TextView titleView = findViewById(R.id.streamMenuTitle);
+        if (titleView != null && pcName != null && !pcName.trim().isEmpty()) {
+            titleView.setText(pcName.trim());
+        }
+        View statusDot = findViewById(R.id.streamMenuStatusDot);
+        if (statusDot != null) {
+            android.graphics.drawable.GradientDrawable dot = new android.graphics.drawable.GradientDrawable();
+            dot.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            dot.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_ok));
+            statusDot.setBackground(dot);
+        }
+        if (streamMenuClose != null) {
+            android.graphics.drawable.GradientDrawable closeBg = new android.graphics.drawable.GradientDrawable();
+            closeBg.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_control));
+            closeBg.setCornerRadius(dpToPixels(999));
+            closeBg.setStroke(Math.max(1, dpToPixels(1)), ContextCompat.getColor(this, R.color.plan_b_stream_hairline));
+            streamMenuClose.setBackground(closeBg);
         }
 
         // The Plan B drawer floats on the physical right while its content follows reading order.
@@ -3920,11 +4699,56 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         LinearLayout screen = streamMenuPage(StreamMenuTab.SCREEN);
         streamDisplayContent = findViewById(R.id.streamMenuDisplayContent);
+        addCodecPickerCard(screen);
+        hostScreenOffTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this,
+                "隐私屏",
+                "熄灭主机屏幕",
+                hostScreenOffEnabled,
+                false,
+                com.limelight.piulink.StreamHelpPopover.PRIVACY_SCREEN,
+                v -> setHostScreenOffEnabled(!hostScreenOffEnabled));
+        hostScreenOffMenuButton = null;
+        GameStreamBentoUiHelper.addFeatureTilePair(this, screen, hostScreenOffTile, null, 0, 0, 6);
+
         LinearLayout screenOptionsCard = createStreamBentoSection(screen, R.string.stream_section_display_options);
-        hostScreenOffMenuButton = addStreamBentoSwitch(screenOptionsCard, R.string.stream_host_screen_off, hostScreenOffEnabled);
-        hostScreenOffMenuButton.setOnClickListener(v -> setHostScreenOffEnabled(!hostScreenOffEnabled));
-        lockOnDisconnectMenuButton = addStreamBentoSwitch(screenOptionsCard, R.string.stream_lock_on_disconnect, lockOnDisconnectEnabled);
-        lockOnDisconnectMenuButton.setOnClickListener(v -> setLockOnDisconnectEnabled(!lockOnDisconnectEnabled));
+        if (!television) {
+            orientationMenuButton = addStreamBentoRow(screenOptionsCard, R.drawable.ic_computer,
+                    R.string.stream_orientation_title, true, view -> showOrientationPickerDialog());
+            refreshOrientationMenuLabel();
+
+            final GameStreamBentoUiHelper.BentoToggleChip[] overlayChips = new GameStreamBentoUiHelper.BentoToggleChip[3];
+            overlayChips[0] = new GameStreamBentoUiHelper.BentoToggleChip(
+                    this, "◐ 自动变暗", StreamLayout.handleAutoDim(layoutPrefs), v -> {
+                boolean next = !overlayChips[0].isActive();
+                overlayChips[0].setActive(next);
+                layoutPrefs.edit().putBoolean(StreamLayout.HANDLE_AUTO_DIM, next).apply();
+                scheduleEdgeHandleIdleDim();
+                showStreamToast(next ? "闲置自动变暗 · 已开启" : "闲置自动变暗 · 已关闭");
+            });
+            overlayChips[1] = new GameStreamBentoUiHelper.BentoToggleChip(
+                    this, "◉ 左悬浮球", !StreamLayout.leftHandleHidden(layoutPrefs), v -> {
+                boolean visible = !overlayChips[1].isActive();
+                overlayChips[1].setActive(visible);
+                boolean hidden = !visible;
+                layoutPrefs.edit().putBoolean(StreamLayout.LEFT_HANDLE_HIDDEN, hidden).apply();
+                if (!streamMenuOpen && streamMenuHandle != null) {
+                    streamMenuHandle.setVisibility(hidden ? View.GONE : View.VISIBLE);
+                }
+                if (hidden) showStreamToast("左侧悬浮球已隐藏，按返回键可随时打开菜单");
+                else showStreamToast("左侧悬浮球 · 已显示");
+            });
+            overlayChips[2] = new GameStreamBentoUiHelper.BentoToggleChip(
+                    this, "▤ 右快捷栏", StreamLayout.rightDockEnabled(layoutPrefs), v -> {
+                boolean visible = !overlayChips[2].isActive();
+                overlayChips[2].setActive(visible);
+                layoutPrefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, visible).apply();
+                restoreShortcutRailVisibility();
+                showStreamToast(visible ? "右侧快捷栏 · 已显示" : "右侧快捷栏 · 已隐藏");
+            });
+            GameStreamBentoUiHelper.addChipRow(this, screenOptionsCard, "界面浮层",
+                    com.limelight.piulink.StreamHelpPopover.OVERLAY_UI, overlayChips);
+        }
         if (television) {
             TextView display = addStreamBentoRow(screenOptionsCard, R.drawable.ic_computer, R.string.quick_switch_screen,
                     true, view -> revealStreamMonitors());
@@ -3946,20 +4770,78 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Left Bento Column: Pointer & Touch (with direct 1-tap Trackpad / Direct Touch segmented pill)
-        streamPointerBentoCard = createStreamBentoSection(streamInputLeftCol, R.string.stream_section_pointer_touch);
+        streamPointerBentoCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, streamInputLeftCol, R.string.stream_section_pointer_touch,
+                com.limelight.piulink.StreamHelpPopover.TOUCH_MODE);
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
             addTouchModeSegmentedRow(streamPointerBentoCard);
+        }
+        localCursorTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "本地光标", "低延迟跟手指针", prefConfig.localCursor, true,
+                com.limelight.piulink.StreamHelpPopover.LOCAL_CURSOR,
+                v -> setLocalCursorEnabled(!prefConfig.localCursor));
+        localCursorMenuButton = null;
+        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
+            gameLookTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                    this, "3D 视角", "相对锁鼠转视角", gameLookMode, true,
+                    com.limelight.piulink.StreamHelpPopover.GAME_LOOK,
+                    v -> setGameLookMode(!gameLookMode));
+            gameLookMenuButton = null;
+            GameStreamBentoUiHelper.addFeatureTilePair(this, streamPointerBentoCard,
+                    localCursorTile, gameLookTile, 12, 2, 8);
+            addStreamBentoRow(streamPointerBentoCard, R.drawable.ic_settings_touch,
+                    R.string.stream_gesture_guide_title, true,
+                    view -> com.limelight.piulink.StreamGesturesGuideDialog.show(this, prefConfig.touchscreenTrackpad));
             touchpadSpeedMenuButton = addStreamBentoRow(streamPointerBentoCard, R.drawable.ic_stream_cursor,
                     R.string.touchpad_pointer_speed, true, view -> showTouchpadSpeedDialog());
-        }
-        localCursorMenuButton = addStreamBentoSwitch(streamPointerBentoCard, R.string.title_checkbox_local_cursor, prefConfig.localCursor);
-        localCursorMenuButton.setOnClickListener(v -> setLocalCursorEnabled(!prefConfig.localCursor));
-        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
             refreshTouchModeLabel();
+        } else {
+            GameStreamBentoUiHelper.addFeatureTilePair(this, streamPointerBentoCard,
+                    localCursorTile, null, 12, 8, 8);
+        }
+        if (UiHelper.isTouchscreenClient(this)) {
+            LinearLayout oscCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                    this, streamInputLeftCol, R.string.stream_section_osc_gamepad,
+                    com.limelight.piulink.StreamHelpPopover.GAMEPAD);
+            android.widget.Switch oscSwitch = addStreamBentoSwitch(oscCard, R.string.stream_section_osc_gamepad,
+                    prefConfig.onscreenController && virtualController != null);
+            oscSwitch.setOnCheckedChangeListener((button, enabled) -> setVirtualGamepadEnabled(enabled));
+            addStreamBentoRow(oscCard, R.drawable.ic_settings, R.string.stream_osc_edit_layout, false, view -> {
+                if (!prefConfig.onscreenController || virtualController == null) {
+                    setVirtualGamepadEnabled(true);
+                    oscSwitch.setChecked(true);
+                }
+                setStreamMenuOpen(false, false);
+                if (virtualController != null) {
+                    virtualController.startEditingLayout();
+                }
+            });
+            addStreamBentoRow(oscCard, R.drawable.ic_settings_touch, R.string.stream_osc_reset_layout, false, view -> {
+                setStreamMenuOpen(false, false);
+                if (virtualController != null) {
+                    virtualController.resetLayout();
+                } else {
+                    com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader.resetProfile(this);
+                    showStreamToast("已重置虚拟手柄位置");
+                }
+            });
         }
 
-        // Right Bento Column Top: Keyboard & Shortcuts merged into one clean card
-        LinearLayout keyboardCard = createStreamBentoSection(streamInputRightCol, R.string.stream_section_keyboard);
+        // Right Bento Column Top: Keyboard, Tools & Shortcuts merged into one clean card
+        LinearLayout keyboardCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, streamInputRightCol, R.string.stream_section_keyboard,
+                com.limelight.piulink.StreamHelpPopover.AUTO_KEYBOARD);
+        android.widget.Switch keepKeyboardZoomSwitch = addStreamBentoSwitch(keyboardCard,
+                R.string.stream_keep_keyboard_zoom,
+                layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
+        keepKeyboardZoomSwitch.setOnCheckedChangeListener((button, enabled) -> {
+            layoutPrefs.edit().putBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, enabled).apply();
+            viewport.setKeepKeyboardZoom(enabled);
+            applyViewport();
+        });
+        if (usesBottomShortcuts()) {
+            setupBottomShortcuts(keyboardCard);
+        }
         addInputQuickActionPair(keyboardCard);
         addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.stream_send_ctrl_alt_del,
                 false, view -> sendCtrlAltDel());
@@ -3975,31 +4857,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
                 }
             });
-            virtualKeysEditMenuButton = addStreamBentoRow(keyboardCard, R.drawable.ic_settings,
-                    R.string.menu_edit_virtual_keys, true, view -> {
-                        setStreamMenuOpen(false, false);
-                        if (virtualKeyOverlay != null) {
-                            virtualKeyOverlay.setEditMode(true);
-                            updateStreamMenuSettingStates();
-                        }
-                    });
-        }
-        if (usesBottomShortcuts()) {
-            SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
-            addStreamBentoSwitch(keyboardCard, R.string.auto_input_title, prefConfig.autoTextKeyboard)
-                    .setOnCheckedChangeListener((button, enabled) -> {
-                        prefConfig.autoTextKeyboard = enabled;
-                        settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
-                    });
-            android.widget.Switch keepKeyboardZoomSwitch = addStreamBentoSwitch(keyboardCard,
-                    R.string.stream_keep_keyboard_zoom,
-                    layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
-            keepKeyboardZoomSwitch.setOnCheckedChangeListener((button, enabled) -> {
-                layoutPrefs.edit().putBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, enabled).apply();
-                viewport.setKeepKeyboardZoom(enabled);
-                applyViewport();
-            });
-            setupBottomShortcuts(keyboardCard);
         }
 
         micBadge = findViewById(R.id.remoteMicBadge);
@@ -4020,40 +4877,88 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             showStreamMenu();
         });
         // Right Bento Column Bottom: Voice Input (with status detail neatly inside the card)
-        LinearLayout voiceCard = createStreamBentoSection(streamInputRightCol, R.string.stream_section_voice);
+        LinearLayout voiceCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, streamInputRightCol, R.string.stream_section_voice,
+                com.limelight.piulink.StreamHelpPopover.MIC);
         micButton = addStreamBentoSwitch(voiceCard, R.string.stream_mic_toggle, remoteMic != null);
         micButton.setOnClickListener(v -> { clickMicrophone(); updateMicControls(); });
         input.removeView(micDetail);
         micDetail.setTextSize(12.5f);
-        micDetail.setPaddingRelative(dpToPixels(14), 0, dpToPixels(14), dpToPixels(10));
+        micDetail.setSingleLine(false);
+        micDetail.setMaxLines(2);
+        micDetail.setPaddingRelative(dpToPixels(14), dpToPixels(2), dpToPixels(14), dpToPixels(14));
         voiceCard.addView(micDetail);
+        if (voiceCard.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            ((LinearLayout.LayoutParams) voiceCard.getLayoutParams()).bottomMargin = dpToPixels(20);
+        }
 
         LinearLayout connection = streamMenuPage(StreamMenuTab.CONNECTION);
         LinearLayout networkCard = createStreamBentoSection(connection, R.string.stream_section_network);
-        performanceMenuButton = addStreamBentoSwitch(networkCard, R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
-        performanceMenuButton.setOnClickListener(v -> setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
-        android.widget.Switch warnings = addStreamBentoSwitch(networkCard, R.string.stream_network_warnings, !prefConfig.disableWarnings);
-        warnings.setOnCheckedChangeListener((button, enabled) -> {
-            prefConfig.disableWarnings = !enabled;
-            layoutPrefs.edit().putBoolean("checkbox_disable_warnings", !enabled).apply();
-            updateConnectionWarning();
-            showStreamToast(getString(enabled ? R.string.stream_toast_warnings_on : R.string.stream_toast_warnings_off));
-        });
+        hudSegmentedPicker = new com.limelight.piulink.StreamHudSegmentedPicker(
+                this, networkCard, hudMode, this::setHudMode);
+        performanceMenuButton = null;
         String peer = getIntent().getStringExtra(EXTRA_HOST);
         if (NetHelper.isActiveNetworkVpn(this) && com.limelight.computers.DirectInviteTunnel.isEndpoint(peer)) {
             addStreamBentoRow(networkCard, R.drawable.ic_private_network, R.string.invite_vpn_choice_title, true,
                     v -> com.limelight.piulink.InviteVpnChoice.chooseInStream(this, () ->
                             Toast.makeText(this, R.string.invite_vpn_next_session, Toast.LENGTH_LONG).show()));
         }
-        LinearLayout bitrateCard = createStreamBentoSection(connection, R.string.stream_section_bitrate);
+
+        // 2-column Bento Feature Tiles: 弱网提醒 + 丢包保画质
+        final GameStreamBentoUiHelper.BentoFeatureTile[] connTiles = new GameStreamBentoUiHelper.BentoFeatureTile[2];
+        connTiles[0] = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "弱网提醒", "高丢包时横幅提示", !prefConfig.disableWarnings, false,
+                com.limelight.piulink.StreamHelpPopover.NET_WARN, v -> {
+            boolean enabled = !connTiles[0].isActive();
+            connTiles[0].setActive(enabled);
+            prefConfig.disableWarnings = !enabled;
+            layoutPrefs.edit().putBoolean("checkbox_disable_warnings", !enabled).apply();
+            updateConnectionWarning();
+            showStreamToast(getString(enabled ? R.string.stream_toast_warnings_on : R.string.stream_toast_warnings_off));
+        });
+        boolean holdQuality = "quality".equals(prefConfig.autoBitrateMode);
+        connTiles[1] = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "丢包保画质", "避免文字突然发糊", holdQuality, false,
+                com.limelight.piulink.StreamHelpPopover.HOLD_QUALITY, v -> {
+            boolean enabled = !connTiles[1].isActive();
+            connTiles[1].setActive(enabled);
+            String mode = enabled ? "quality" : "balanced";
+            prefConfig.autoBitrateMode = mode;
+            PreferenceConfiguration.setAutomaticBitrateMode(this, mode);
+            showStreamToast(enabled ? "丢包优先保画质 · 已开启" : "已切回均衡码率策略");
+        });
+        GameStreamBentoUiHelper.addFeatureTilePair(this, connection, connTiles[0], connTiles[1], 0, 0, 10);
+
+        LinearLayout bitrateCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, connection, R.string.stream_section_bitrate,
+                com.limelight.piulink.StreamHelpPopover.BITRATE);
         setupAdvancedStreamSettings(bitrateCard);
 
         LinearLayout session = streamMenuPage(StreamMenuTab.SESSION);
+        pipTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "自动画中画", "切后台自动缩成小窗", prefConfig.enablePip, false,
+                com.limelight.piulink.StreamHelpPopover.PIP,
+                v -> setPipEnabled(!prefConfig.enablePip));
+        pipMenuButton = null;
+        lockOnDisconnectTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "断连锁主机", "退出时自动 Win+L", lockOnDisconnectEnabled, false,
+                com.limelight.piulink.StreamHelpPopover.LOCK_DISCONNECT,
+                v -> setLockOnDisconnectEnabled(!lockOnDisconnectEnabled));
+        lockOnDisconnectMenuButton = null;
+        GameStreamBentoUiHelper.addFeatureTilePair(this, session, pipTile, lockOnDisconnectTile, 0, 4, 10);
+
         LinearLayout sessionCard = createStreamBentoSection(session, R.string.stream_section_session_pip);
-        pipMenuButton = addStreamBentoRow(sessionCard, R.drawable.ic_stream_pip, R.string.menu_auto_pip, false, view ->
-                setPipEnabled(!prefConfig.enablePip));
-        backgroundDurationMenuButton = addStreamBentoRow(sessionCard, R.drawable.ic_stream_clock,
-                R.string.background_stream_duration, true, view -> showBackgroundDurationDialog());
+        if (!television) {
+            addStreamBentoRow(sessionCard, R.drawable.ic_computer, R.string.stream_file_transfer_title, true, view -> {
+                setStreamMenuOpen(false, false);
+                openInStreamFileTransfer();
+            });
+        }
+        backgroundDurationMenuButton = GameStreamBentoUiHelper.addRowWithHelp(
+                this, sessionCard, R.drawable.ic_stream_clock,
+                R.string.background_stream_duration, true,
+                com.limelight.piulink.StreamHelpPopover.BG_KEEP,
+                view -> showBackgroundDurationDialog());
         addStreamBentoRow(sessionCard, R.drawable.ic_stream_minimize, R.string.menu_enter_pip, true, view -> {
             setStreamMenuOpen(false, false);
             enterBackgroundFromMenu();
@@ -4066,16 +4971,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamMenuExit = addStreamFooterExitPill(findViewById(R.id.streamMenuFooter), exitListener);
         if (streamMenuCompactExit != null) {
             android.graphics.drawable.GradientDrawable exitBg = new android.graphics.drawable.GradientDrawable();
-            exitBg.setColor(0x28FF5A5F);
+            exitBg.setColor(0x2ECF5F55);
             exitBg.setCornerRadius(dpToPixels(999));
-            exitBg.setStroke(Math.max(1, dpToPixels(1)), 0x55FF5A5F);
+            exitBg.setStroke(Math.max(1, dpToPixels(1)), 0x5CF87171);
             streamMenuCompactExit.setBackground(exitBg);
             streamMenuCompactExit.setOnClickListener(exitListener);
         }
         updateStreamMenuSettingStates();
         selectStreamMenuTab(StreamMenuTab.SCREEN, false);
         streamMenuPanel.setVisibility(View.GONE);
-        streamMenuHandle.setVisibility(View.VISIBLE);
+        streamMenuHandle.setVisibility(StreamLayout.leftHandleHidden(layoutPrefs) ? View.GONE : View.VISIBLE);
         streamMenuHandle.setOnClickListener(view -> setStreamMenuOpen(!streamMenuOpen, true));
         View.OnClickListener closeListener = view -> {
             setStreamMenuOpen(false, true);
@@ -4091,12 +4996,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (television && !UiHelper.isTouchscreenClient(this)) {
             return;
         }
+        FrameLayout stage = findViewById(R.id.streamVideoStage);
         FrameLayout layer = findViewById(R.id.virtualKeysLayer);
-        if (layer == null) {
+        if (stage == null || layer == null) {
             return;
         }
+        // Keep the full-screen anchor GONE and mount controls directly in streamVideoStage
+        // so ViewGroup touch splitting lets a second finger swipe StreamView while holding the joystick.
+        layer.setVisibility(View.GONE);
         virtualKeyOverlay = new com.limelight.piulink.virtualkeys.VirtualKeyOverlayController(
                 this,
+                stage,
                 layer,
                 new com.limelight.piulink.virtualkeys.VirtualKeyInputDispatcher.Sink() {
                     @Override
@@ -4142,14 +5052,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             quickSwitchCapture(0, 0);
         });
         streamQuickPerfTile = createStreamQuickTile(R.drawable.ic_stream_stats, R.string.stream_quick_tile_perf, view ->
-                setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
+                cyclePerformanceOverlayMode());
         streamQuickTouchTile = createStreamQuickTile(R.drawable.ic_settings_touch,
                 prefConfig.touchscreenTrackpad ? R.string.stream_quick_tile_touch_trackpad : R.string.stream_quick_tile_touch_direct,
                 view -> setTouchMode(!prefConfig.touchscreenTrackpad));
 
         TextView[] tiles = {keyboardTile, displayTile, streamQuickPerfTile, streamQuickTouchTile};
         for (int i = 0; i < tiles.length; i++) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dpToPixels(56), 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dpToPixels(62), 1f);
             if (i < tiles.length - 1) lp.setMarginEnd(gap);
             dockRow.addView(tiles[i], lp);
         }
@@ -4164,19 +5074,24 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         tile.setText(labelRes);
         tile.setTextSize(11.5f);
         tile.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        tile.setMaxLines(1);
         tile.setSingleLine(true);
+        tile.setIncludeFontPadding(false);
         tile.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        if (Build.VERSION.SDK_INT >= 26) {
+            tile.setAutoSizeTextTypeUniformWithConfiguration(8, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        }
         tile.setGravity(android.view.Gravity.CENTER);
-        tile.setMinHeight(dpToPixels(56));
-        tile.setPaddingRelative(dpToPixels(4), dpToPixels(7), dpToPixels(4), dpToPixels(6));
+        tile.setMinHeight(dpToPixels(62));
+        tile.setPaddingRelative(dpToPixels(2), dpToPixels(8), dpToPixels(2), dpToPixels(7));
         tile.setBackgroundResource(R.drawable.bg_stream_quick_tile);
         tile.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
         android.graphics.drawable.Drawable icon = getDrawable(iconRes).mutate();
-        int iconSize = dpToPixels(20);
+        int iconSize = dpToPixels(19);
         icon.setBounds(0, 0, iconSize, iconSize);
         icon.setTint(ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
         tile.setCompoundDrawablesRelative(null, icon, null, null);
-        tile.setCompoundDrawablePadding(dpToPixels(4));
+        tile.setCompoundDrawablePadding(dpToPixels(3));
         tile.setClickable(true);
         tile.setFocusable(true);
         tile.setFocusableInTouchMode(false);
@@ -4185,20 +5100,275 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return tile;
     }
 
+    private void showOrientationPickerDialog() {
+        String[] labels = {
+                "自动旋转（跟随重力感应）",
+                "横屏模式",
+                "竖屏模式",
+                "跟随电脑画面比例（默认）"
+        };
+        int current = StreamLayout.orientationMode(layoutPrefs);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("屏幕方向")
+                .setSingleChoiceItems(labels, Math.max(0, Math.min(3, current)), (dialog, which) -> {
+                    layoutPrefs.edit().putInt(StreamLayout.ORIENTATION_MODE, which).apply();
+                    setPreferredOrientationForCurrentDisplay();
+                    refreshOrientationMenuLabel();
+                    showStreamToast("屏幕方向：" + labels[which]);
+                    dialog.dismiss();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void refreshOrientationMenuLabel() {
+        if (orientationMenuButton == null || layoutPrefs == null) return;
+        String suffix;
+        switch (StreamLayout.orientationMode(layoutPrefs)) {
+            case StreamLayout.ORIENTATION_SYSTEM_AUTO: suffix = "自动旋转"; break;
+            case StreamLayout.ORIENTATION_LANDSCAPE: suffix = "横屏"; break;
+            case StreamLayout.ORIENTATION_PORTRAIT: suffix = "竖屏"; break;
+            default: suffix = "跟随桌面"; break;
+        }
+        orientationMenuButton.setText(getString(R.string.stream_orientation_title) + " · " + suffix);
+    }
+
+    private static final int REQUEST_IN_STREAM_UPLOAD_FILE = 4109;
+
+    private ComputerDetails buildCurrentTransferComputer() {
+        String uuid = getIntent().getStringExtra(EXTRA_PC_UUID);
+        String hostAddr = getIntent().getStringExtra(EXTRA_HOST);
+        int port = getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
+        ComputerDetails computer = null;
+        if (uuid != null && !uuid.isEmpty()) {
+            com.limelight.computers.ComputerDatabaseManager db = new com.limelight.computers.ComputerDatabaseManager(this);
+            try {
+                computer = db.getComputerByUUID(uuid);
+            } finally {
+                db.close();
+            }
+        }
+        if (computer == null) {
+            computer = new ComputerDetails();
+            computer.uuid = uuid;
+            computer.name = pcName;
+        }
+        if (computer.serverCert == null && serverCert != null) {
+            computer.serverCert = serverCert;
+        }
+        if (hostAddr != null && !hostAddr.isEmpty()) {
+            computer.activeAddress = new ComputerDetails.AddressTuple(hostAddr, port);
+        }
+        return computer;
+    }
+
+    private void openInStreamFileTransfer() {
+        String hostAddr = getIntent().getStringExtra(EXTRA_HOST);
+        if (hostAddr == null || hostAddr.isEmpty()) {
+            showStreamToast("当前连接地址不可用");
+            return;
+        }
+        ComputerDetails computer = buildCurrentTransferComputer();
+        com.limelight.piulink.transfer.StreamFileTransferDialog.show(this, hostAddr, computer, () -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            try {
+                startActivityForResult(pick, REQUEST_IN_STREAM_UPLOAD_FILE);
+            } catch (Exception e) {
+                showStreamToast("无法打开系统文件选择器");
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_IN_STREAM_UPLOAD_FILE || resultCode != RESULT_OK || data == null) return;
+        List<android.net.Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                android.net.Uri u = data.getClipData().getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+
+        String hostAddr = getIntent().getStringExtra(EXTRA_HOST);
+        ComputerDetails computer = buildCurrentTransferComputer();
+        showStreamToast("开始上传 " + uris.size() + " 个文件到电脑...");
+        new Thread(() -> {
+            int sent = 0;
+            try (com.limelight.piulink.transfer.FileTransferClient client =
+                         new com.limelight.piulink.transfer.FileTransferClient(this, hostAddr)) {
+                client.prepareForSending(computer, () -> runOnUiThread(() -> showStreamToast("请在电脑端确认文件传输授权")));
+                for (android.net.Uri uri : uris) {
+                    String name = "file.bin";
+                    long size = -1;
+                    try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                        if (c != null && c.moveToFirst()) {
+                            int nameIdx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                            int sizeIdx = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                            if (nameIdx >= 0 && !c.isNull(nameIdx)) name = c.getString(nameIdx);
+                            if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx);
+                        }
+                    }
+                    if (size < 0) {
+                        try (android.content.res.AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                            if (afd != null) size = afd.getLength();
+                        }
+                    }
+                    if (size < 0) throw new java.io.IOException("无法读取文件大小：" + name);
+                    final String fileName = name;
+                    try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new java.io.IOException("无法读取文件：" + fileName);
+                        client.send(fileName, size, in, null);
+                    }
+                    sent++;
+                }
+                final int totalSent = sent;
+                runOnUiThread(() -> showStreamToast("已发送 " + totalSent + " 个文件到电脑 Downloads/PiuLink"));
+            } catch (Exception e) {
+                runOnUiThread(() -> showStreamToast("文件上传失败：" + e.getMessage()));
+            }
+        }, "in-stream-file-upload").start();
+    }
+
+    private void addCodecPickerCard(LinearLayout parent) {
+        float density = getResources().getDisplayMetrics().density;
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundResource(R.drawable.bg_stream_bento_card);
+        card.setPadding(dpToPixels(12), dpToPixels(10), dpToPixels(12), dpToPixels(10));
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        headerRow.setPadding(dpToPixels(2), 0, dpToPixels(2), dpToPixels(7));
+
+        TextView label = new TextView(this);
+        label.setText("解码方式");
+        label.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
+        label.setTextSize(12f);
+        label.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        headerRow.addView(label, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView helpBadge = com.limelight.piulink.StreamHelpPopover.createBadge(
+                this, com.limelight.piulink.StreamHelpPopover.CODEC);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dpToPixels(18), dpToPixels(18));
+        badgeLp.setMarginStart(dpToPixels(6));
+        headerRow.addView(helpBadge, badgeLp);
+
+        View spacer = new View(this);
+        headerRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        codecTagView = new TextView(this);
+        codecTagView.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_ok));
+        codecTagView.setTextSize(11f);
+        codecTagView.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        headerRow.addView(codecTagView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        card.addView(headerRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setPadding(dpToPixels(3), dpToPixels(3), dpToPixels(3), dpToPixels(3));
+        track.setBackground(GameStreamBentoUiHelper.createInsetTrackDrawable(density, 11f));
+
+        final String[] labels = {"自动", "AV1", "HEVC", "H.264"};
+        final String[] prefValues = {"auto", "forceav1", "forceh265", "neverh265"};
+        final PreferenceConfiguration.FormatOption[] options = {
+                PreferenceConfiguration.FormatOption.AUTO,
+                PreferenceConfiguration.FormatOption.FORCE_AV1,
+                PreferenceConfiguration.FormatOption.FORCE_HEVC,
+                PreferenceConfiguration.FormatOption.FORCE_H264
+        };
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            TextView pill = new TextView(this);
+            pill.setText(labels[i]);
+            pill.setTextSize(12f);
+            pill.setSingleLine(true);
+            pill.setGravity(android.view.Gravity.CENTER);
+            pill.setClickable(true);
+            pill.setFocusable(true);
+            pill.setFocusableInTouchMode(false);
+            com.limelight.utils.FluidMotion.installPressSpring(pill, 0.96f);
+            pill.setOnClickListener(v -> {
+                prefConfig.videoFormat = options[idx];
+                android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                        .edit()
+                        .putString("video_format", prefValues[idx])
+                        .apply();
+                syncCodecPickerSelection();
+                showStreamToast("解码方式已设为 " + labels[idx] + "，下次重连生效");
+            });
+            codecPills[i] = pill;
+            track.addView(pill, new LinearLayout.LayoutParams(0, dpToPixels(30), 1f));
+        }
+
+        card.addView(track, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.bottomMargin = dpToPixels(10);
+        parent.addView(card, cardLp);
+        syncCodecPickerSelection();
+    }
+
+    private void syncCodecPickerSelection() {
+        float density = getResources().getDisplayMetrics().density;
+        int selectedIdx = 0;
+        if (prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_AV1) selectedIdx = 1;
+        else if (prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_HEVC) selectedIdx = 2;
+        else if (prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_H264) selectedIdx = 3;
+
+        int muted = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
+        for (int i = 0; i < codecPills.length; i++) {
+            TextView pill = codecPills[i];
+            if (pill == null) continue;
+            boolean active = (i == selectedIdx);
+            pill.setSelected(active);
+            if (active) {
+                pill.setTextColor(0xFF0D2024);
+                pill.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD));
+                pill.setBackground(GameStreamBentoUiHelper.createGlacierPillDrawable(density, 8f));
+            } else {
+                pill.setTextColor(muted);
+                pill.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+                pill.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            }
+        }
+        if (codecTagView != null) {
+            String[] tags = {"自动优选 · 硬解", "AV1 · 硬件解码", "HEVC · 硬件解码", "H.264 · 硬件解码"};
+            codecTagView.setText(tags[selectedIdx]);
+        }
+    }
+
     private void updateQuickTileVisual(TextView tile, boolean active) {
         if (tile == null) return;
         tile.setSelected(active);
-        int accent = ContextCompat.getColor(this, R.color.plan_b_stream_accent);
-        tile.setTextColor(active ? accent : ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
+        tile.setTextColor(active ? 0xFFAEE3EC
+                : ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
         android.graphics.drawable.Drawable[] drawables = tile.getCompoundDrawablesRelative();
         if (drawables.length > 1 && drawables[1] != null) {
-            drawables[1].mutate().setTint(active ? accent
+            drawables[1].mutate().setTint(active ? 0xFFAEE3EC
                     : ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
         }
     }
 
     private void updateStreamQuickTiles() {
-        updateQuickTileVisual(streamQuickPerfTile, prefConfig.enablePerfOverlay);
+        if (streamQuickPerfTile != null) {
+            streamQuickPerfTile.setText(hudMode == 2 ? "HUD·详" : hudMode == 1 ? "HUD·简" : "HUD·关");
+            updateQuickTileVisual(streamQuickPerfTile, hudMode > 0);
+        }
         if (streamQuickTouchTile != null) {
             boolean trackpad = prefConfig.touchscreenTrackpad;
             streamQuickTouchTile.setText(trackpad
@@ -4210,23 +5380,20 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void setupStreamMenuTabs(LinearLayout tabs) {
         float density = getResources().getDisplayMetrics().density;
-        android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
-        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_bento_card));
-        track.setCornerRadius(999f * density);
-        track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_bento_rim));
-        tabs.setBackground(track);
+        tabs.setBackground(GameStreamBentoUiHelper.createInsetTrackDrawable(density, 12f));
         int pad = dpToPixels(3);
         tabs.setPadding(pad, pad, pad, pad);
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             TextView button = new TextView(this);
             button.setText(tab.label);
-            button.setTextSize(13.5f);
+            button.setTextSize(13f);
             button.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
             button.setSingleLine(true);
+            button.setEllipsize(android.text.TextUtils.TruncateAt.END);
             button.setGravity(android.view.Gravity.CENTER);
-            button.setMinHeight(dpToPixels(38));
-            button.setMinWidth(dpToPixels(52));
-            button.setPaddingRelative(dpToPixels(10), dpToPixels(4), dpToPixels(10), dpToPixels(4));
+            button.setMinHeight(dpToPixels(34));
+            button.setMinWidth(0);
+            button.setPaddingRelative(dpToPixels(4), dpToPixels(4), dpToPixels(4), dpToPixels(4));
             button.setFocusable(true);
             com.limelight.utils.FluidMotion.installPressSpring(button, 0.96f);
             button.setOnClickListener(view -> selectStreamMenuTab(tab, false));
@@ -4241,7 +5408,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 }
             });
             streamTabButtons[tab.ordinal()] = button;
-            tabs.addView(button, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            tabs.addView(button, new LinearLayout.LayoutParams(0, dpToPixels(34), 1f));
         }
         tabs.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override
@@ -4255,27 +5422,24 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         });
     }
 
-    private LinearLayout streamMenuPage(StreamMenuTab tab) {
+    LinearLayout streamMenuPage(StreamMenuTab tab) {
         return streamMenuPanel.findViewById(tab.page);
     }
 
-    private void selectStreamMenuTab(StreamMenuTab selected, boolean focus) {
+    void selectStreamMenuTab(StreamMenuTab selected, boolean focus) {
         boolean changed = selected != selectedStreamTab;
         selectedStreamTab = selected;
         float density = getResources().getDisplayMetrics().density;
-        int accentColor = ContextCompat.getColor(this, R.color.plan_b_stream_accent);
-        int onAccentColor = ContextCompat.getColor(this, R.color.plan_b_stream_on_accent);
         int mutedColor = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             boolean active = tab == selected;
             TextView button = streamTabButtons[tab.ordinal()];
             button.setSelected(active);
-            button.setTextColor(active ? onAccentColor : mutedColor);
+            button.setTextColor(active ? 0xFF0D2024 : mutedColor);
+            button.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                    active ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL));
             if (active) {
-                android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
-                pill.setColor(accentColor);
-                pill.setCornerRadius(999f * density);
-                button.setBackground(pill);
+                button.setBackground(GameStreamBentoUiHelper.createGlacierPillDrawable(density, 9f));
             } else {
                 button.setBackgroundColor(android.graphics.Color.TRANSPARENT);
             }
@@ -4286,7 +5450,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (streamMenuOpen) revealStreamMenuTab(focus);
     }
 
-    private void revealStreamMenuTab(boolean focus) {
+    void revealStreamMenuTab(boolean focus) {
         TextView button = streamTabButtons[selectedStreamTab.ordinal()];
         if (focus && button.isShown()) button.requestFocus();
         button.post(() -> {
@@ -4312,17 +5476,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         });
     }
 
-    private void showTouchModeDialog() {
-        CharSequence[] choices = {getText(R.string.stream_touch_trackpad_choice), getText(R.string.stream_touch_direct_choice)};
-        TouchDialog.positionOnStreamLeft(new TouchDialog(this)
-                .setTitle(R.string.stream_touch_mode)
-                .setSingleChoiceItems(choices, prefConfig.touchscreenTrackpad ? 0 : 1, (dialog, which) -> {
-                    setTouchMode(which == 0);
-                    dialog.dismiss();
-                }).setNegativeButton(android.R.string.cancel, null).show(), this);
-    }
-
-    private void setTouchMode(boolean trackpad) {
+    void setTouchMode(boolean trackpad) {
         if (prefConfig.touchscreenTrackpad == trackpad) return;
         layoutPrefs.edit().putBoolean("checkbox_touchscreen_trackpad", trackpad).apply();
         applyTouchMode(trackpad);
@@ -4351,11 +5505,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.HORIZONTAL);
         container.setPadding(dpToPixels(3), dpToPixels(3), dpToPixels(3), dpToPixels(3));
-        android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
-        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_bento_card));
-        track.setCornerRadius(999f * density);
-        track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_bento_rim));
-        container.setBackground(track);
+        container.setBackground(GameStreamBentoUiHelper.createInsetTrackDrawable(density, 11f));
 
         touchModeTrackpadPill = createSegmentPill(R.string.stream_touch_trackpad, v -> setTouchMode(true));
         touchModeDirectPill = createSegmentPill(R.string.stream_touch_direct, v -> setTouchMode(false));
@@ -4364,7 +5514,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dpToPixels(12), dpToPixels(8), dpToPixels(12), dpToPixels(6));
+        lp.setMargins(dpToPixels(12), dpToPixels(10), dpToPixels(12), dpToPixels(8));
         card.addView(container, lp);
     }
 
@@ -4383,25 +5533,57 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void addInputQuickActionPair(LinearLayout card) {
-        LinearLayout pairRow = new LinearLayout(this);
-        pairRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
         TextView kbBtn = createCompactActionChip(R.drawable.ic_stream_keyboard, R.string.shortcut_action_keyboard, v -> {
             setStreamMenuOpen(false, false);
             toggleKeyboard();
         });
-        TextView clipBtn = createCompactActionChip(R.drawable.ic_stream_keyboard, R.string.stream_send_clipboard, v -> {
+        TextView clipBtn = createCompactActionChip(R.drawable.ic_stream_keyboard, R.string.stream_tool_clipboard, v -> {
             setStreamMenuOpen(false, false);
             sendClipboardTextToHost();
         });
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
-        leftLp.setMarginEnd(dpToPixels(6));
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
-        pairRow.addView(kbBtn, leftLp);
-        pairRow.addView(clipBtn, rightLp);
+        LinearLayout.LayoutParams leftLp1 = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
+        leftLp1.setMarginEnd(dpToPixels(7));
+        row1.addView(kbBtn, leftLp1);
+        row1.addView(clipBtn, new LinearLayout.LayoutParams(0, dpToPixels(38), 1f));
+        grid.addView(row1, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        if (!television || UiHelper.isTouchscreenClient(this)) {
+            LinearLayout row2 = new LinearLayout(this);
+            row2.setOrientation(LinearLayout.HORIZONTAL);
+            TextView rightDockBtn = createCompactActionChip(R.drawable.ic_settings, R.string.stream_tool_right_dock, v -> {
+                setStreamMenuOpen(false, false);
+                com.limelight.piulink.StreamRightDockEditor.show(this, () -> {
+                    refreshRightDock();
+                    applyResponsiveStreamOverlayLayout();
+                });
+            });
+            virtualKeysEditMenuButton = createCompactActionChip(R.drawable.ic_settings_touch, R.string.stream_tool_wasd_layout, v -> {
+                setStreamMenuOpen(false, false);
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.setEditMode(true);
+                    updateStreamMenuSettingStates();
+                }
+            });
+            LinearLayout.LayoutParams leftLp2 = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
+            leftLp2.setMarginEnd(dpToPixels(7));
+            row2.addView(rightDockBtn, leftLp2);
+            row2.addView(virtualKeysEditMenuButton, new LinearLayout.LayoutParams(0, dpToPixels(38), 1f));
+            LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            row2Lp.topMargin = dpToPixels(7);
+            grid.addView(row2, row2Lp);
+        }
+
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dpToPixels(12), dpToPixels(8), dpToPixels(12), dpToPixels(6));
-        card.addView(pairRow, lp);
+        lp.setMargins(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(8));
+        card.addView(grid, lp);
     }
 
     private TextView createCompactActionChip(int iconRes, int labelRes, View.OnClickListener listener) {
@@ -4431,20 +5613,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void refreshTouchModeLabel() {
         boolean trackpad = prefConfig.touchscreenTrackpad;
         float density = getResources().getDisplayMetrics().density;
-        int accent = ContextCompat.getColor(this, R.color.plan_b_stream_accent);
-        int onAccent = ContextCompat.getColor(this, R.color.plan_b_stream_on_accent);
         int muted = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
         if (touchModeTrackpadPill != null && touchModeDirectPill != null) {
             TextView[] pills = {touchModeTrackpadPill, touchModeDirectPill};
             boolean[] states = {trackpad, !trackpad};
             for (int i = 0; i < 2; i++) {
                 pills[i].setSelected(states[i]);
-                pills[i].setTextColor(states[i] ? onAccent : muted);
+                pills[i].setTextColor(states[i] ? 0xFF0D2024 : muted);
+                pills[i].setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                        states[i] ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL));
                 if (states[i]) {
-                    android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-                    bg.setColor(accent);
-                    bg.setCornerRadius(999f * density);
-                    pills[i].setBackground(bg);
+                    pills[i].setBackground(GameStreamBentoUiHelper.createGlacierPillDrawable(density, 8f));
                 } else {
                     pills[i].setBackgroundColor(android.graphics.Color.TRANSPARENT);
                 }
@@ -4585,162 +5764,33 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }, 200);
     }
 
-    private void showStreamMenu() {
+    void showStreamMenu() {
         setStreamMenuOpen(true, true);
     }
 
     private LinearLayout createStreamBentoSection(LinearLayout page, int headerResource) {
-        TextView header = new TextView(this);
-        header.setText(headerResource);
-        header.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_accent));
-        header.setTextSize(11.5f);
-        header.setLetterSpacing(0.04f);
-        header.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        header.setPaddingRelative(dpToPixels(4), page.getChildCount() == 0 ? dpToPixels(2) : dpToPixels(8),
-                dpToPixels(4), dpToPixels(6));
-        if (Build.VERSION.SDK_INT >= 28) header.setAccessibilityHeading(true);
-        page.addView(header, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.bg_stream_bento_card);
-        card.setClipToOutline(true);
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cardLp.bottomMargin = dpToPixels(10);
-        page.addView(card, cardLp);
-        return card;
+        return GameStreamBentoUiHelper.createSection(this, page, headerResource);
     }
 
     private void addStreamBentoDivider(LinearLayout card) {
-        View divider = new View(this);
-        divider.setTag("bento_divider");
-        divider.setBackgroundColor(ContextCompat.getColor(this, R.color.plan_b_stream_bento_divider));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dpToPixels(1)));
-        lp.setMarginStart(dpToPixels(14));
-        lp.setMarginEnd(dpToPixels(14));
-        card.addView(divider, lp);
+        GameStreamBentoUiHelper.addDivider(this, card);
     }
 
     private void syncBentoCardDividers(LinearLayout card) {
-        if (card == null) return;
-        boolean seenVisibleRow = false;
-        View pendingDivider = null;
-        for (int i = 0; i < card.getChildCount(); i++) {
-            View child = card.getChildAt(i);
-            if ("bento_divider".equals(child.getTag())) {
-                child.setVisibility(View.GONE);
-                pendingDivider = child;
-            } else if (child.getVisibility() == View.VISIBLE) {
-                if (seenVisibleRow && pendingDivider != null) {
-                    pendingDivider.setVisibility(View.VISIBLE);
-                }
-                seenVisibleRow = true;
-                pendingDivider = null;
-            }
-        }
+        GameStreamBentoUiHelper.syncCardDividers(card);
     }
 
     private TextView addStreamBentoRow(LinearLayout card, int iconResource, int textResource,
                                        boolean showChevron, View.OnClickListener clickListener) {
-        if (card.getChildCount() > 0) addStreamBentoDivider(card);
-        TextView button = new TextView(this);
-        button.setText(textResource);
-        android.graphics.drawable.Drawable icon = getDrawable(iconResource).mutate();
-        int iconSize = dpToPixels(20);
-        icon.setBounds(0, 0, iconSize, iconSize);
-        icon.setTint(ContextCompat.getColor(this, R.color.plan_b_stream_accent));
-        android.graphics.drawable.Drawable chevron = null;
-        if (showChevron) {
-            chevron = getDrawable(R.drawable.ic_section_next).mutate();
-            int chevronSize = dpToPixels(12);
-            chevron.setBounds(0, 0, chevronSize, chevronSize);
-            chevron.setTint(0x80B8CBD9);
-        }
-        button.setCompoundDrawablesRelative(icon, null, chevron, null);
-        button.setCompoundDrawablePadding(dpToPixels(12));
-        button.setContentDescription(getString(textResource));
-        button.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
-        button.setTextSize(14.5f);
-        button.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        button.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
-        button.setBackgroundResource(television ? R.drawable.bg_tv_rail_button : R.drawable.bg_stream_bento_row);
-        button.setClickable(true);
-        button.setFocusable(true);
-        button.setFocusableInTouchMode(false);
-        button.setDefaultFocusHighlightEnabled(false);
-        button.setPaddingRelative(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(10));
-        button.setMinHeight(dpToPixels(48));
-        button.setOnClickListener(clickListener);
-        card.addView(button, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        return button;
+        return GameStreamBentoUiHelper.addRow(this, card, iconResource, textResource, showChevron, clickListener);
     }
 
     private android.widget.Switch addStreamBentoSwitch(LinearLayout card, int label, boolean checked) {
-        if (card.getChildCount() > 0) addStreamBentoDivider(card);
-        android.widget.Switch toggle = new android.widget.Switch(this);
-        toggle.setText(label);
-        toggle.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
-        toggle.setTextSize(14.5f);
-        toggle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        toggle.setMinHeight(dpToPixels(48));
-        toggle.setChecked(checked);
-        toggle.setShowText(false);
-        toggle.setThumbDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
-        toggle.setTrackDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
-        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_stream_capsule_switch, 0);
-        toggle.setCompoundDrawablePadding(dpToPixels(12));
-        toggle.setFocusable(true);
-        toggle.setFocusableInTouchMode(false);
-        toggle.setDefaultFocusHighlightEnabled(false);
-        toggle.setBackgroundResource(television ? R.drawable.bg_tv_rail_button : R.drawable.bg_stream_bento_row);
-        toggle.setPaddingRelative(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(10));
-        com.limelight.utils.FluidMotion.installPressSpring(toggle, 0.99f);
-        card.addView(toggle, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        return toggle;
+        return GameStreamBentoUiHelper.addSwitch(this, card, label, checked);
     }
 
     private View addStreamFooterExitPill(LinearLayout footer, View.OnClickListener clickListener) {
-        LinearLayout pill = new LinearLayout(this);
-        pill.setOrientation(LinearLayout.HORIZONTAL);
-        pill.setGravity(android.view.Gravity.CENTER);
-        pill.setBackgroundResource(television ? R.drawable.bg_tv_rail_button : R.drawable.bg_stream_danger_button);
-        pill.setClickable(true);
-        pill.setFocusable(true);
-        pill.setFocusableInTouchMode(false);
-        pill.setDefaultFocusHighlightEnabled(false);
-        pill.setMinimumHeight(dpToPixels(44));
-        pill.setPaddingRelative(dpToPixels(16), dpToPixels(0), dpToPixels(16), dpToPixels(0));
-        pill.setContentDescription(getString(R.string.stream_tab_exit));
-        com.limelight.utils.FluidMotion.installPressSpring(pill, 0.97f);
-        pill.setOnClickListener(clickListener);
-
-        int roseText = ContextCompat.getColor(this, R.color.plan_b_stream_danger_pill_text);
-        android.widget.ImageView iconView = new android.widget.ImageView(this);
-        android.graphics.drawable.Drawable icon = getDrawable(R.drawable.ic_stream_disconnect).mutate();
-        icon.setTint(roseText);
-        iconView.setImageDrawable(icon);
-        iconView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dpToPixels(18), dpToPixels(18));
-        iconLp.setMarginEnd(dpToPixels(8));
-        pill.addView(iconView, iconLp);
-
-        TextView label = new TextView(this);
-        label.setText(R.string.stream_tab_exit);
-        label.setTextColor(roseText);
-        label.setTextSize(14.5f);
-        label.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        label.setSingleLine(true);
-        pill.addView(label, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        footer.addView(pill, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dpToPixels(44)));
-        return pill;
+        return GameStreamBentoUiHelper.addFooterExitPill(this, footer, clickListener);
     }
 
     private void attachStreamDisplayControls() {
@@ -4829,175 +5879,24 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return null;
     }
 
-    private void showTvReconnect(boolean automatic, int retryMessage) {
-        if (leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
-        AlertDialog dialog = new TouchDialog(this)
-                .setTitle(R.string.tv_connection_lost)
-                .setMessage(getString(R.string.tv_reconnect_host, getIntent().getStringExtra(EXTRA_PC_NAME)))
-                .setNegativeButton(R.string.tv_return_to_library, (d, which) -> cancelTvReconnect())
-                .setPositiveButton(R.string.screen_retry_connection, null)
-                .setOnCancelListener(d -> cancelTvReconnect()).create();
-        tvReconnectDialog = dialog;
-        boolean shown = com.limelight.utils.ReminderPreferences.showProgress(this, dialog,
-                getText(R.string.tv_connection_lost), R.string.tv_connection_lost);
-        if (shown) {
-            View retry = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            retry.setVisibility(View.GONE);
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
-            retry.setOnClickListener(v -> {
-                retry.setVisibility(View.GONE);
-                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
-                waitForTvNetwork(dialog, SystemClock.elapsedRealtime());
-            });
-        }
-        stopConnection(() -> {
-            if (tvReconnectDialog != dialog || isFinishing() || isDestroyed()) return;
-            if (automatic) {
-                long started = SystemClock.elapsedRealtime();
-                reconnectHandler.postDelayed(() -> waitForTvNetwork(dialog, started), P2P_RECONNECT_DELAY_MS);
-            } else {
-                offerTvRetry(dialog, retryMessage);
-            }
-        });
-    }
-
-    private void waitForTvNetwork(AlertDialog dialog, long started) {
-        if (tvReconnectDialog != dialog || leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
-        android.net.ConnectivityManager network = getSystemService(android.net.ConnectivityManager.class);
-        boolean online = network != null && network.getActiveNetwork() != null;
-        switch (P2pReconnectPolicy.tvNetworkStep(online, SystemClock.elapsedRealtime() - started)) {
-            case CONNECT:
-                dismissTvReconnect();
-                prepareReplacementStream(1);
-                break;
-            case WAIT:
-                dialog.setMessage(getString(R.string.tv_network_wait));
-                reconnectHandler.postDelayed(() -> waitForTvNetwork(dialog, started), 500);
-                break;
-            case OFFER_RETRY:
-                offerTvRetry(dialog, R.string.tv_network_timeout);
-                break;
-        }
-    }
-
-    private void offerTvRetry(AlertDialog dialog, int message) {
-        if (!dialog.isShowing()) {
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-            cancelTvReconnect();
-            return;
-        }
-        dialog.setMessage(getString(message));
-        View retry = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        retry.setVisibility(View.VISIBLE);
-        retry.requestFocus();
+    private void showTvReconnect(boolean automatic, int retryMessage, int reconnectAttempt) {
+        reconnectController.showTvReconnect(automatic, retryMessage, reconnectAttempt);
     }
 
     private void dismissTvReconnect() {
-        if (tvReconnectDialog != null) {
-            tvReconnectDialog.dismiss();
-            tvReconnectDialog = null;
-        }
-    }
-
-    private void cancelTvReconnect() {
-        leavingStream = true;
-        reconnectHandler.removeCallbacksAndMessages(null);
-        dismissTvReconnect();
-        finish();
+        reconnectController.dismissTvReconnect();
     }
 
     private void prepareReplacementStream(int attempt) {
-        if (leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
-        if (inviteRecovery == null) {
-            prepareReplacementDisplay(attempt);
-        } else {
-            recoverInviteStream(attempt, SystemClock.elapsedRealtime());
-        }
-    }
-
-    private void recoverInviteStream(int attempt, long started) {
-        if (leavingStream || streamPageStopped || isFinishing() || isDestroyed() || inviteRecoveryWorker != null) return;
-        boolean online = DirectInviteTunnel.recoveryNetworkReady(this);
-        switch (P2pReconnectPolicy.tvNetworkStep(online, SystemClock.elapsedRealtime() - started)) {
-            case WAIT:
-                reconnectHandler.postDelayed(() -> recoverInviteStream(attempt, started), 500);
-                return;
-            case OFFER_RETRY:
-                offerInviteRecoveryRetry(attempt);
-                return;
-            case CONNECT:
-                break;
-        }
-        inviteRecoveryWorker = new Thread(() -> {
-            final Thread worker = Thread.currentThread();
-            boolean ready = false;
-            try {
-                inviteRecovery.reconnect(getApplicationContext(), serverCert);
-                ready = true;
-            } catch (InterruptedException cancelled) {
-                worker.interrupt();
-            } catch (java.io.IOException failure) {
-                LimeLog.warning("PiuLink stream tunnel recovery failed: " + failure.getClass().getSimpleName());
-            }
-            final boolean recovered = ready;
-            runOnUiThread(() -> {
-                if (inviteRecoveryWorker != worker) return;
-                inviteRecoveryWorker = null;
-                if (worker.isInterrupted() || leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
-                if (recovered) prepareReplacementDisplay(attempt);
-                else offerInviteRecoveryRetry(attempt);
-            });
-        }, "PiuLink stream tunnel recovery");
-        inviteRecoveryWorker.start();
-    }
-
-    private void offerInviteRecoveryRetry(int attempt) {
-        new TouchDialog(this)
-                .setTitle(R.string.conn_terminated_title)
-                .setMessage(R.string.p2p_recovery_failed)
-                .setNeutralButton(R.string.diag_upload, (dialog, which) -> {
-                    startActivity(new Intent(this, com.limelight.preferences.LogActivity.class));
-                    cancelTvReconnect();
-                })
-                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelTvReconnect())
-                .setPositiveButton(R.string.screen_retry_connection, (dialog, which) -> prepareReplacementStream(attempt))
-                .setOnCancelListener(dialog -> cancelTvReconnect())
-                .show();
-    }
-
-    private void prepareReplacementDisplay(int attempt) {
-        com.limelight.piulink.MonitorSelection.connectDefault(this, getIntent().getStringExtra(EXTRA_PC_UUID),
-                getIntent().getStringExtra(EXTRA_HOST), getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
-                (index, w, h, fps, id) -> replacePreparedStream(attempt, w, h, fps, id));
+        reconnectController.prepareReplacementStream(attempt);
     }
 
     private void replacePreparedStream(int attempt, int width, int height, int fps, String requestId) {
-        replacePreparedStream(attempt, width, height, fps, requestId, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false));
+        reconnectController.replacePreparedStream(attempt, width, height, fps, requestId);
     }
 
     private void replacePreparedStream(int attempt, int width, int height, int fps, String requestId, boolean superScreen) {
-        if (attempt > 0 && !superScreen) {
-            PreferenceConfiguration currentPrefs = PreferenceConfiguration.readPreferences(this);
-            if ((currentPrefs.width != initialPrefWidth ||
-                    currentPrefs.height != initialPrefHeight ||
-                    currentPrefs.fps != initialPrefFps) &&
-                    currentPrefs.width > 0 && currentPrefs.height > 0) {
-                width = currentPrefs.width;
-                height = currentPrefs.height;
-                if (currentPrefs.fps > 0) {
-                    fps = currentPrefs.fps;
-                }
-            }
-        }
-        Intent replacement = new Intent(getIntent()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        replacement.putExtra(EXTRA_SUPER_SCREEN, superScreen);
-        replacement.putExtra(EXTRA_STREAM_WIDTH, width);
-        replacement.putExtra(EXTRA_STREAM_HEIGHT, height);
-        replacement.putExtra(EXTRA_STREAM_FPS, fps);
-        replacement.putExtra(EXTRA_DISPLAY_PREPARATION, requestId);
-        replacement.putExtra(EXTRA_P2P_RECONNECT_ATTEMPT, attempt);
-        replacementStreamIntent = replacement;
-        finish();
+        reconnectController.replacePreparedStream(attempt, width, height, fps, requestId, superScreen);
     }
 
     private void setHostScreenOffEnabled(boolean enabled) {
@@ -5016,12 +5915,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int ack = (connected && conn != null) ? conn.getHostScreenOffState() : -1;
         if (ack == 2) {
             hostScreenOffEnabled = true;
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putBoolean(PREF_HOST_SCREEN_OFF, true).apply();
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_host_screen_off));
             return;
         }
         if (ack == 1) {
             hostScreenOffEnabled = false;
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putBoolean(PREF_HOST_SCREEN_OFF, false).apply();
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_host_screen_on));
             return;
@@ -5053,12 +5956,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int ack = (connected && conn != null) ? conn.getLockOnDisconnectState() : -1;
         if (ack == 2) {
             lockOnDisconnectEnabled = true;
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putBoolean(PREF_LOCK_ON_DISCONNECT, true).apply();
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_on));
             return;
         }
         if (ack == 1) {
             lockOnDisconnectEnabled = false;
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putBoolean(PREF_LOCK_ON_DISCONNECT, false).apply();
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_off));
             return;
@@ -5099,13 +6006,56 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         showStreamToast(getString(enabled ? R.string.stream_toast_cursor_on : R.string.stream_toast_cursor_off));
     }
 
+private String hudModeKey(int mode) {
+        return GameHudController.modeKey(mode);
+    }
+
+    private String hudModeLabel(int mode) {
+        return GameHudController.modeLabel(mode);
+    }
+
+    void updatePerformanceOverlayGeometry() {
+        if (performanceOverlayView == null || streamView == null) return;
+        int margin = dpToPixels(10);
+        int videoWidth = streamView.getWidth() > 0 ? streamView.getWidth() : streamView.getMeasuredWidth();
+        int available = videoWidth > 0 ? Math.max(dpToPixels(180), videoWidth - margin * 2) : dpToPixels(420);
+        int width = Math.min(dpToPixels(460), available);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) performanceOverlayView.getLayoutParams();
+        if (lp.width != width) {
+            lp.width = width;
+            performanceOverlayView.setLayoutParams(lp);
+        }
+        float x = streamView.getLeft() + margin;
+        float y = streamView.getTop() + margin;
+        performanceOverlayView.setX(Math.max(0f, x));
+        performanceOverlayView.setY(Math.max(0f, y));
+        if (gestureHintView != null && gestureHintView.getVisibility() == View.VISIBLE) {
+            positionGestureHint();
+        }
+    }
+
+    void cyclePerformanceOverlayMode() {
+        hudController.cycleMode();
+    }
+
     private void setPerformanceOverlayEnabled(boolean enabled) {
-        prefConfig.enablePerfOverlay = enabled;
-        android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                .putBoolean("checkbox_enable_perf_overlay", enabled).apply();
-        performanceOverlayView.setVisibility(enabled ? View.VISIBLE : View.GONE);
-        updateStreamMenuSettingStates();
-        showStreamToast(getString(enabled ? R.string.stream_toast_perf_on : R.string.stream_toast_perf_off));
+        hudController.setEnabled(enabled);
+    }
+
+    private void setHudMode(int newMode) {
+        hudController.setMode(newMode);
+    }
+
+    private void startHudTicker() {
+        hudController.startTicker();
+    }
+
+    private void stopHudTicker() {
+        hudController.stopTicker();
+    }
+
+    private void refreshRustHudNow(boolean allowLog) {
+        hudController.refreshRustHudNow(allowLog);
     }
 
     private void setPipEnabled(boolean enabled) {
@@ -5120,31 +6070,51 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         showStreamToast(getString(enabled ? R.string.stream_toast_pip_on : R.string.stream_toast_pip_off));
     }
 
-    private void updateStreamMenuSettingStates() {
-        if (hostScreenOffMenuButton instanceof android.widget.Switch)
+    void updateStreamMenuSettingStates() {
+        if (hostScreenOffTile != null) {
+            hostScreenOffTile.setActive(hostScreenOffEnabled);
+        } else if (hostScreenOffMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)hostScreenOffMenuButton).setChecked(hostScreenOffEnabled);
         else updateBooleanMenuButton(hostScreenOffMenuButton,
                 R.string.stream_host_screen_off, hostScreenOffEnabled);
-        if (lockOnDisconnectMenuButton instanceof android.widget.Switch)
+        if (lockOnDisconnectTile != null) {
+            lockOnDisconnectTile.setActive(lockOnDisconnectEnabled);
+        } else if (lockOnDisconnectMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)lockOnDisconnectMenuButton).setChecked(lockOnDisconnectEnabled);
         else updateBooleanMenuButton(lockOnDisconnectMenuButton,
                 R.string.stream_lock_on_disconnect, lockOnDisconnectEnabled);
-        if (localCursorMenuButton instanceof android.widget.Switch)
+        if (localCursorTile != null) {
+            localCursorTile.setActive(prefConfig.localCursor);
+        } else if (localCursorMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)localCursorMenuButton).setChecked(prefConfig.localCursor);
         else updateBooleanMenuButton(localCursorMenuButton,
                 R.string.title_checkbox_local_cursor, prefConfig.localCursor);
+        if (gameLookTile != null) {
+            gameLookTile.setActive(gameLookMode);
+        } else if (gameLookMenuButton instanceof android.widget.Switch)
+            ((android.widget.Switch)gameLookMenuButton).setChecked(gameLookMode);
+        else updateBooleanMenuButton(gameLookMenuButton,
+                R.string.stream_tool_game_look, gameLookMode);
         if (virtualKeyOverlay != null) {
             if (virtualKeysMenuButton instanceof android.widget.Switch)
                 ((android.widget.Switch)virtualKeysMenuButton).setChecked(virtualKeyOverlay.isEnabled());
             else updateBooleanMenuButton(virtualKeysMenuButton,
                     R.string.menu_virtual_keys, virtualKeyOverlay.isEnabled());
         }
-        if (performanceMenuButton instanceof android.widget.Switch)
-            ((android.widget.Switch)performanceMenuButton).setChecked(prefConfig.enablePerfOverlay);
-        else updateBooleanMenuButton(performanceMenuButton,
-                R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
-        updateBooleanMenuButton(pipMenuButton,
-                R.string.menu_auto_pip, prefConfig.enablePip);
+        if (hudSegmentedPicker != null) {
+            hudSegmentedPicker.syncSelection(hudMode);
+        }
+        if (performanceMenuButton != null) {
+            String perfLabel = getString(R.string.title_enable_perf_overlay) + " · " + hudModeLabel(hudMode);
+            performanceMenuButton.setText(perfLabel);
+            performanceMenuButton.setContentDescription(perfLabel);
+        }
+        if (pipTile != null) {
+            pipTile.setActive(prefConfig.enablePip);
+        } else {
+            updateBooleanMenuButton(pipMenuButton,
+                    R.string.menu_auto_pip, prefConfig.enablePip);
+        }
         updateStreamQuickTiles();
         if (backgroundDurationMenuButton != null) {
             SharedPreferences preferences = android.preference.PreferenceManager
@@ -5167,7 +6137,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         button.setSelected(enabled);
     }
 
-    private void setStreamMenuOpen(boolean open, boolean animate) {
+    void setStreamMenuOpen(boolean open, boolean animate) {
         if (isHidingOverlays || streamMenuPanel == null || streamMenuHandle == null || open == streamMenuOpen) return;
         streamMenuPanel.animate().cancel();
         streamMenuOpen = open;
@@ -5202,19 +6172,25 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     .setInterpolator(drawerEase).withEndAction(() -> {
                         streamMenuPanel.setVisibility(View.GONE);
                         streamMenuPanel.setTranslationX(0);
-                        if (!isHidingOverlays) streamMenuHandle.setVisibility(View.VISIBLE);
+                        if (!isHidingOverlays && !StreamLayout.leftHandleHidden(layoutPrefs)) {
+                            streamMenuHandle.setVisibility(View.VISIBLE);
+                            scheduleEdgeHandleIdleDim();
+                        }
                     }).start();
         }
         else {
             streamMenuPanel.setVisibility(View.GONE);
             streamMenuPanel.setTranslationX(0);
-            if (!isHidingOverlays) streamMenuHandle.setVisibility(View.VISIBLE);
+            if (!isHidingOverlays && !StreamLayout.leftHandleHidden(layoutPrefs)) {
+                streamMenuHandle.setVisibility(View.VISIBLE);
+                scheduleEdgeHandleIdleDim();
+            }
         }
         updateStreamOverlayScrim();
     }
 
     /** Plan B non-blocking 2.2s top toast pill for live hot-apply feedback. */
-    private void showStreamToast(CharSequence message) {
+    void showStreamToast(CharSequence message) {
         if (streamToastPill == null || message == null || message.length() == 0 || isFinishing() || isDestroyed()) {
             return;
         }
@@ -5250,7 +6226,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 .start();
     }
 
-    private void enterBackgroundFromMenu() {
+    void enterBackgroundFromMenu() {
         if (!connected || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             Toast.makeText(this, R.string.background_stream_unavailable, Toast.LENGTH_SHORT).show();
             return;
@@ -5268,7 +6244,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
     }
 
-    private void disconnectFromStreamMenu() {
+    void disconnectFromStreamMenu() {
         if (leavingStream) return;
         leavingStream = true;
         stopBackgroundStreamService();
@@ -5351,796 +6327,64 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 }).show(), this);
     }
 
-    private TextView addShortcutRailButton(String label,
-                                           int contentDescriptionResource,
-                                           View.OnClickListener clickListener,
-                                           boolean compact) {
-        TextView button = new TextView(this);
-        button.setText(label);
-        button.setTextColor(0xFFFFFFFF);
-        button.setTextSize(14f);
-        button.setSingleLine(true);
-        button.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        button.setGravity(android.view.Gravity.CENTER);
-        button.setContentDescription(getString(contentDescriptionResource));
-        button.setBackgroundResource(R.drawable.bg_tv_rail_button);
-        button.setClickable(true);
-        button.setFocusable(true);
-        // Avoid the first tap being used only to reclaim focus after the user touches
-        // the streamed desktop. D-pad navigation still works outside touch mode.
-        button.setFocusableInTouchMode(false);
-        button.setDefaultFocusHighlightEnabled(false);
-        button.setOnClickListener(clickListener);
-        button.setPadding(dpToPixels(8), dpToPixels(2), dpToPixels(8), dpToPixels(2));
-
-        GridLayout.LayoutParams params = new GridLayout.LayoutParams();
-        params.width = 0;
-        params.height = dpToPixels(48);
-        params.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, compact ? 2 : 1, 1f);
-        int gap = dpToPixels(3);
-        params.setMargins(gap, gap, gap, gap);
-        shortcutRailItems.addView(button, params);
-        return button;
-    }
-
-    private void focusFirstShortcutRailButton() {
-        if (shortcutRailItems == null || shortcutRailItems.getChildCount() == 0) {
-            return;
-        }
-        View firstButton = shortcutRailItems.getChildAt(0);
-        firstButton.post(() -> {
-            firstButton.requestFocus();
-            shortcutRail.smoothScrollTo(0, firstButton.getTop());
-        });
-    }
-
     private void moveOverlayFocus(int direction) {
-        if (streamMenuOpen) {
-            ArrayList<View> order = new ArrayList<>();
-            order.add(streamMenuClose);
-            order.add(streamTabButtons[selectedStreamTab.ordinal()]);
-            streamMenuPage(selectedStreamTab).addFocusables(order, View.FOCUS_DOWN, View.FOCUSABLES_ALL);
-            order.add(streamMenuExit);
-            for (int i = order.size() - 1; i >= 0; i--) {
-                View candidate = order.get(i);
-                if (!candidate.isShown() || !candidate.isEnabled()) order.remove(i);
-            }
-            int current = order.indexOf(getCurrentFocus());
-            if (current < 0) {
-                revealStreamMenuTab(true);
-                return;
-            }
-            View next = order.get(Math.max(0, Math.min(order.size() - 1, current + direction)));
-            focusStreamMenuView(next);
-            return;
-        }
-
-        if (!shortcutRailOpen || shortcutRailItems == null || shortcutRailItems.getChildCount() == 0) return;
-        View focused = getCurrentFocus();
-        int current = shortcutRailItems.indexOfChild(focused);
-        int position = current < 0 ? 0 :
-                Math.max(0, Math.min(shortcutRailItems.getChildCount() - 1, current + direction));
-        View next = shortcutRailItems.getChildAt(position);
-        next.requestFocus();
-        if (shortcutRail != null) shortcutRail.smoothScrollTo(0, next.getTop());
-        LimeLog.info("Moved overlay focus to index=" + position);
+        shortcutRailController.moveOverlayFocus(direction);
     }
 
     private void moveStreamMenuHorizontal(int direction) {
-        View focused = getCurrentFocus();
-        TextView selected = streamTabButtons[selectedStreamTab.ordinal()];
-        if (focused == selected) {
-            int keyOffset = streamMenuPanel.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? -direction : direction;
-            int next = selectedStreamTab.ordinal() + keyOffset;
-            if (next >= 0 && next < streamTabButtons.length) {
-                selectStreamMenuTab(StreamMenuTab.values()[next], true);
-            }
-            return;
-        }
-
-        LinearLayout page = streamMenuPage(selectedStreamTab);
-        if (page.hasFocus()) {
-            int focusDirection = direction < 0 ? View.FOCUS_LEFT : View.FOCUS_RIGHT;
-            View sibling = FocusFinder.getInstance().findNextFocus(page, focused, focusDirection);
-            if (sibling != null && sibling.isEnabled()) {
-                focusStreamMenuView(sibling);
-                return;
-            }
-        }
-        revealStreamMenuTab(true);
-    }
-
-    private void focusStreamMenuView(View view) {
-        view.requestFocus();
-        view.requestRectangleOnScreen(new Rect(0, 0, view.getWidth(), view.getHeight()));
+        shortcutRailController.moveStreamMenuHorizontal(direction);
     }
 
     private boolean isRemoteDpadEvent(KeyEvent event) {
-        int source = event.getSource();
-        if (television && TvStreamKeys.controller(inputSources(event))) return false;
-        return (source & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD &&
-                (source & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD &&
-                (source & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK;
+        return shortcutRailController.isRemoteDpadEvent(event);
     }
 
     private boolean handleStreamOverlayNavigation(int keyCode, KeyEvent event) {
-        if (keyCode != KeyEvent.KEYCODE_DPAD_LEFT && keyCode != KeyEvent.KEYCODE_DPAD_RIGHT) {
-            return false;
-        }
-
-        if (!isRemoteDpadEvent(event)) {
-            return false;
-        }
-
-        // The stream owns focus and forwards gamepad D-pad events to the host. Only a TV
-        // remote may use these directions for PiuLink's visible edge affordances.
-        if (event.getAction() == KeyEvent.ACTION_UP || event.getRepeatCount() > 0) {
-            return true;
-        }
-        if (event.getAction() != KeyEvent.ACTION_DOWN) {
-            return false;
-        }
-
-        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && streamMenuHandle != null &&
-                !isHidingOverlays) {
-            LimeLog.info("Opening stream menu from DPAD left: device=" +
-                    event.getDeviceId() + " source=" + event.getSource());
-            showStreamMenu();
-            return true;
-        }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && shortcutRail != null &&
-                shortcutRailItems != null && shortcutRailItems.getChildCount() > 0 &&
-                !isHidingOverlays) {
-            LimeLog.info("Opening shortcut rail from DPAD right: device=" +
-                    event.getDeviceId() + " source=" + event.getSource());
-            if (!shortcutRailOpen) {
-                setShortcutRailOpen(true, true);
-            }
-            focusFirstShortcutRailButton();
-            return true;
-        }
-        return false;
+        return shortcutRailController.handleStreamOverlayNavigation(keyCode, event);
     }
 
     private boolean handleStreamOverlayMotionNavigation(MotionEvent event) {
-        if ((event.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) == 0 ||
-                event.getActionMasked() != MotionEvent.ACTION_MOVE) {
-            return false;
-        }
-
-        float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
-        float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
-        int direction = hatX <= -0.5f ? -1 : hatX >= 0.5f ? 1 : 0;
-        int verticalDirection = hatY <= -0.5f ? -1 : hatY >= 0.5f ? 1 : 0;
-        if (streamMenuOpen || shortcutRailOpen) {
-            int previousVerticalDirection = overlayHatYDirection;
-            if (verticalDirection != overlayHatYDirection) {
-                overlayHatYDirection = verticalDirection;
-                if (verticalDirection != 0) {
-                    moveOverlayFocus(verticalDirection);
-                    return true;
-                }
-            }
-            if (hatY != 0 || previousVerticalDirection != 0) return true;
-        }
-        if (streamMenuOpen) {
-            int previousDirection = overlayHatDirection;
-            overlayHatDirection = direction;
-            if (direction != 0 && direction != previousDirection) moveStreamMenuHorizontal(direction);
-            return hatX != 0 || previousDirection != 0;
-        }
-        if (shortcutRailOpen || isHidingOverlays) {
-            if (overlayHatDirection != 0 && direction == 0) {
-                overlayHatDirection = 0;
-                return true;
-            }
-            return false;
-        }
-
-        // With no overlay open, every controller HAT direction belongs to the streamed game.
-        // Reset overlay-only tracking and let ControllerHandler forward this event unchanged.
-        overlayHatDirection = 0;
-        overlayHatYDirection = 0;
-        return false;
-    }
-
-    private String getShortcutRailGlyph(String action) {
-        switch (action) {
-            case ShortcutRailConfiguration.WINDOW_NEXT:
-                return getString(R.string.shortcut_label_window_next);
-            case ShortcutRailConfiguration.WINDOW_PREVIOUS:
-                return getString(R.string.shortcut_label_window_previous);
-            case ShortcutRailConfiguration.TASK_VIEW:
-                return getString(R.string.shortcut_label_task_view);
-            case ShortcutRailConfiguration.SHOW_DESKTOP:
-                return getString(R.string.shortcut_label_show_desktop);
-            case ShortcutRailConfiguration.CLOSE_WINDOW:
-                return getString(R.string.shortcut_label_close_window);
-            case ShortcutRailConfiguration.TASK_MANAGER:
-                return getString(R.string.shortcut_label_task_manager);
-            case ShortcutRailConfiguration.COPY:
-                return getString(R.string.shortcut_label_copy);
-            case ShortcutRailConfiguration.PASTE:
-                return getString(R.string.shortcut_label_paste);
-            case ShortcutRailConfiguration.UNDO:
-                return getString(R.string.shortcut_label_undo);
-            case ShortcutRailConfiguration.ESCAPE:
-                return "Esc";
-            case ShortcutRailConfiguration.KEYBOARD:
-                return getString(R.string.shortcut_label_keyboard);
-            default:
-                return "?";
-        }
-    }
-
-    private int getShortcutRailDescription(String action) {
-        switch (action) {
-            case ShortcutRailConfiguration.WINDOW_NEXT:
-                return R.string.shortcut_action_window_next;
-            case ShortcutRailConfiguration.WINDOW_PREVIOUS:
-                return R.string.shortcut_action_window_previous;
-            case ShortcutRailConfiguration.TASK_VIEW:
-                return R.string.shortcut_action_task_view;
-            case ShortcutRailConfiguration.SHOW_DESKTOP:
-                return R.string.shortcut_action_show_desktop;
-            case ShortcutRailConfiguration.CLOSE_WINDOW:
-                return R.string.shortcut_action_close_window;
-            case ShortcutRailConfiguration.TASK_MANAGER:
-                return R.string.shortcut_action_task_manager;
-            case ShortcutRailConfiguration.COPY:
-                return R.string.shortcut_action_copy;
-            case ShortcutRailConfiguration.PASTE:
-                return R.string.shortcut_action_paste;
-            case ShortcutRailConfiguration.UNDO:
-                return R.string.shortcut_action_undo;
-            case ShortcutRailConfiguration.ESCAPE:
-                return R.string.shortcut_action_escape;
-            case ShortcutRailConfiguration.KEYBOARD:
-                return R.string.shortcut_action_keyboard;
-            default:
-                return R.string.title_shortcut_rail_actions;
-        }
-    }
-
-    private int getShortcutRailKeyCode(String action) {
-        ShortcutChord chord = keySettings.chord(action);
-        return chord == null ? KeyEvent.KEYCODE_UNKNOWN : chord.getKeyCode();
-    }
-
-    private byte getShortcutRailModifiers(String action) {
-        ShortcutChord chord = keySettings.chord(action);
-        return chord == null ? 0 : chord.getModifiers();
-    }
-
-    private void beginShortcutRailChord(String action) {
-        releaseActiveShortcutRailChord();
-        int keyCode = getShortcutRailKeyCode(action);
-        if (keyCode == KeyEvent.KEYCODE_UNKNOWN || conn == null || keyboardTranslator == null) {
-            LimeLog.warning("Unable to map shortcut rail action: " + action);
-            return;
-        }
-
-        byte modifiers = getShortcutRailModifiers(action);
-        sendShortcutModifiers(RAIL_KEYS, modifiers, true);
-        if (!sendTranslatedShortcutKey(RAIL_KEYS, keyCode, KeyboardPacket.KEY_DOWN)) {
-            sendShortcutModifiers(RAIL_KEYS, modifiers, false);
-            return;
-        }
-
-        activeShortcutRailAction = action;
-        activeShortcutRailKeyCode = keyCode;
-        activeShortcutRailModifiers = modifiers;
-    }
-
-    private void releaseShortcutRailChord(String action) {
-        if (action.equals(activeShortcutRailAction)) {
-            releaseActiveShortcutRailChord();
-        }
+        return shortcutRailController.handleStreamOverlayMotionNavigation(event);
     }
 
     private void releaseActiveShortcutRailChord() {
-        if (activeShortcutRailKeyCode == KeyEvent.KEYCODE_UNKNOWN) {
-            return;
-        }
-
-        if (conn != null && keyboardTranslator != null) {
-            sendTranslatedShortcutKey(RAIL_KEYS, activeShortcutRailKeyCode, KeyboardPacket.KEY_UP);
-            sendShortcutModifiers(RAIL_KEYS, activeShortcutRailModifiers, false);
-        }
-        activeShortcutRailAction = null;
-        activeShortcutRailKeyCode = KeyEvent.KEYCODE_UNKNOWN;
-        activeShortcutRailModifiers = 0;
+        shortcutRailController.releaseActiveShortcutRailChord();
     }
 
     private void sendShortcutModifiers(int owner, byte modifiers, boolean down) {
-        int[] keyCodes = {
-                KeyEvent.KEYCODE_CTRL_LEFT,
-                KeyEvent.KEYCODE_SHIFT_LEFT,
-                KeyEvent.KEYCODE_ALT_LEFT,
-                KeyEvent.KEYCODE_META_LEFT
-        };
-        byte[] masks = {
-                KeyboardPacket.MODIFIER_CTRL,
-                KeyboardPacket.MODIFIER_SHIFT,
-                KeyboardPacket.MODIFIER_ALT,
-                KeyboardPacket.MODIFIER_META
-        };
-
-        if (down) {
-            for (int index = 0; index < keyCodes.length; index++) {
-                if ((modifiers & masks[index]) != 0) {
-                    sendTranslatedShortcutKey(owner, keyCodes[index], KeyboardPacket.KEY_DOWN);
-                }
-            }
-        }
-        else {
-            for (int index = keyCodes.length - 1; index >= 0; index--) {
-                if ((modifiers & masks[index]) != 0) {
-                    sendTranslatedShortcutKey(owner, keyCodes[index], KeyboardPacket.KEY_UP);
-                }
-            }
-        }
+        shortcutRailController.sendShortcutModifiers(owner, modifiers, down);
     }
 
     private boolean sendTranslatedShortcutKey(int owner, int androidKeyCode, byte direction) {
-        short translated = keyboardTranslator.translate(androidKeyCode, -1);
-        if (translated == 0) {
-            LimeLog.warning("Unable to map shortcut key: " + androidKeyCode);
-            return false;
-        }
-        sendOwnedKey(owner, androidKeyCode, androidKeyCode, translated, direction == KeyboardPacket.KEY_DOWN, (byte)0, null);
-        return true;
+        return shortcutRailController.sendTranslatedShortcutKey(owner, androidKeyCode, direction);
     }
-
-    private static final int CURSOR_SEND_MAX_RETRIES = 50;
-    private static final int CURSOR_HANDSHAKE_MAX_RETRIES = 20;
 
     private void updateLocalCursor(boolean enabled) {
-        int generation = ++cursorUpdateGeneration;
-        cursorHandler.removeCallbacksAndMessages(null);
-        scrollCursorActive = false;
-        scrollAnchorX = Float.NaN;
-        scrollAnchorY = Float.NaN;
-        touchCursorShape = -1;
-        touchCursorAck = false;
-        hideTouchPointer();
-        updatePointerTracking();
-        cursorVisible = false;
-        applyHostCursorShape(0);
-        refreshTouchCursorImage();
-        inputCaptureProvider.hideCursor();
-        if (!connected || conn == null || !conn.supportsPiuLinkControl()) return;
-        sendHostCursorMode(conn, enabled, generation, 0, 0);
-    }
-
-    private void sendHostCursorMode(NvConnection session, boolean enabled, int generation, int attempt, int handshakeAttempt) {
-        if (generation != cursorUpdateGeneration || !connected || session != conn) return;
-        if (session.setHostCursorHidden(enabled)) {
-            requestCursorMode(session, enabled, generation, 0, handshakeAttempt);
-        } else if (attempt < CURSOR_SEND_MAX_RETRIES) {
-            cursorHandler.postDelayed(
-                    () -> sendHostCursorMode(session, enabled, generation, attempt + 1, handshakeAttempt), 100);
-        }
-    }
-
-    private void requestCursorMode(NvConnection session, boolean enabled, int generation, int poll, int handshakeAttempt) {
-        if (generation != cursorUpdateGeneration || !connected || session != conn) return;
-        int ack = session.getHostCursorMode();
-        if (ack == (enabled ? 1 : 2)) {
-            cursorVisible = enabled;
-            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
-                    "PiuLink local cursor " + (enabled ? "enabled" : "disabled"), ack);
-            if (enabled) {
-                touchCursorAck = prefConfig.touchscreenTrackpad;
-                touchCursorActive = touchCursorAck;
-                if (touchCursorActive) updatePointerTracking();
-                else inputCaptureProvider.showCursor();
-                applyHostCursorShape(session.getHostCursorShape());
-                cursorHandler.postDelayed(() -> monitorHostCursor(session, generation), 50);
-            }
-            return;
-        }
-        if (ack == 0 || poll >= 24) {
-            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
-                    "PiuLink local cursor did not receive confirmation", ack);
-            if (handshakeAttempt < CURSOR_HANDSHAKE_MAX_RETRIES) {
-                // The previous stream session or native control channel may still be settling;
-                // retry instead of silently leaving the saved local-cursor setting disabled.
-                long delay = ack == 0 ? 500 : 150;
-                cursorHandler.postDelayed(
-                        () -> sendHostCursorMode(session, enabled, generation, 0, handshakeAttempt + 1), delay);
-                return;
-            }
-            // An unacknowledged hide may have taken effect. Restore the remote cursor explicitly.
-            if (enabled) session.setHostCursorHidden(false);
-            return;
-        }
-        cursorHandler.postDelayed(
-                () -> requestCursorMode(session, enabled, generation, poll + 1, handshakeAttempt), 100);
-    }
-
-    private void monitorHostCursor(NvConnection session, int generation) {
-        if (generation != cursorUpdateGeneration || !connected || session != conn) return;
-        if (session.getHostCursorMode() != 1) {
-            // The Host restores its captured cursor if another streaming client joins.
-            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
-                    "PiuLink local cursor released by Host", 2);
-            touchCursorAck = false;
-            hideTouchPointer();
-            updatePointerTracking();
-            cursorVisible = false;
-            applyHostCursorShape(0);
-            inputCaptureProvider.hideCursor();
-            return;
-        }
-        applyHostCursorShape(session.getHostCursorShape());
-        cursorHandler.postDelayed(() -> monitorHostCursor(session, generation), 50);
+        localCursorController.updateLocalCursor(enabled);
     }
 
     private void restoreHostCursorCapture() {
-        ++cursorUpdateGeneration;
-        cursorHandler.removeCallbacksAndMessages(null);
-        scrollCursorActive = false;
-        scrollAnchorX = Float.NaN;
-        scrollAnchorY = Float.NaN;
-        touchCursorShape = -1;
-        touchCursorAck = false;
-        hideTouchPointer();
-        updatePointerTracking();
-        cursorVisible = false;
-        if (conn != null) conn.setHostCursorHidden(false);
+        localCursorController.restoreHostCursorCapture();
     }
 
     private void setShortcutRailOpen(boolean open, boolean animate) {
-        if (usesBottomShortcuts()) return;
-        if (!prefConfig.shortcutRailEnabled || isHidingOverlays ||
-                shortcutRail == null || shortcutRailHandle == null) {
-            return;
-        }
-
-        shortcutRail.animate().cancel();
-        shortcutRailHandle.animate().cancel();
-        if (open && streamMenuOpen) setStreamMenuOpen(false, false);
-        shortcutRailOpen = open;
-        if (open) {
-            releaseForwardedKeys();
-            if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
-            streamView.invalidateInputSession();
-        }
-        syncKeyboardOwner();
-        int travel = shortcutRail.getWidth() > 0 ? shortcutRail.getWidth() : dpToPixels(190);
-        if (open) {
-            shortcutRailHandle.setVisibility(View.GONE);
-            shortcutRail.setVisibility(View.VISIBLE);
-            shortcutRail.setTranslationX(animate ? travel : 0);
-            shortcutRail.animate()
-                    .translationX(0)
-                    .setDuration(animate ? 180 : 0)
-                    .setInterpolator(new DecelerateInterpolator())
-                    .start();
-        }
-        else if (animate && shortcutRail.getVisibility() == View.VISIBLE) {
-            shortcutRail.animate()
-                    .translationX(travel)
-                    .setDuration(160)
-                    .setInterpolator(new DecelerateInterpolator())
-                    .withEndAction(() -> {
-                        shortcutRail.setVisibility(View.GONE);
-                        shortcutRail.setTranslationX(0);
-                        if (!isHidingOverlays) {
-                            shortcutRailHandle.setVisibility(View.VISIBLE);
-                        }
-                    })
-                    .start();
-        }
-        else {
-            shortcutRail.setVisibility(View.GONE);
-            shortcutRail.setTranslationX(0);
-            shortcutRailHandle.setVisibility(View.VISIBLE);
-        }
-        updateStreamOverlayScrim();
+        shortcutRailController.setShortcutRailOpen(open, animate);
     }
 
     private void updateStreamOverlayScrim() {
-
-        updateMicControls();
-        if (streamOverlayScrim != null) {
-            streamOverlayScrim.setVisibility(streamMenuOpen || shortcutRailOpen
-                    ? View.VISIBLE : View.GONE);
-        }
+        shortcutRailController.updateStreamOverlayScrim();
     }
 
     private void restoreShortcutRailVisibility() {
-        if (usesBottomShortcuts()) {
-            View dock = findViewById(R.id.streamQuickDock);
-            if (dock != null) dock.setVisibility(View.VISIBLE);
-            return;
-        }
-        if (shortcutRail == null || shortcutRailHandle == null ||
-                !prefConfig.shortcutRailEnabled ||
-                ShortcutRailConfiguration.orderedSelection(prefConfig.shortcutRailActions).isEmpty()) {
-            return;
-        }
-
-        shortcutRail.setVisibility(shortcutRailOpen ? View.VISIBLE : View.GONE);
-        shortcutRail.setTranslationX(0);
-        shortcutRailHandle.setVisibility(shortcutRailOpen ? View.GONE : View.VISIBLE);
-    }
-
-    private byte getLiTouchTypeFromEvent(MotionEvent event) {
-        switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-            case MotionEvent.ACTION_POINTER_DOWN:
-                return MoonBridge.LI_TOUCH_EVENT_DOWN;
-
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_POINTER_UP:
-                if ((event.getFlags() & MotionEvent.FLAG_CANCELED) != 0) {
-                    return MoonBridge.LI_TOUCH_EVENT_CANCEL;
-                }
-                else {
-                    return MoonBridge.LI_TOUCH_EVENT_UP;
-                }
-
-            case MotionEvent.ACTION_MOVE:
-                return MoonBridge.LI_TOUCH_EVENT_MOVE;
-
-            case MotionEvent.ACTION_CANCEL:
-                // ACTION_CANCEL applies to *all* pointers in the gesture, so it maps to CANCEL_ALL
-                // rather than CANCEL. For a single pointer cancellation, that's indicated via
-                // FLAG_CANCELED on a ACTION_POINTER_UP.
-                // https://developer.android.com/develop/ui/views/touch-and-input/gestures/multi
-                return MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL;
-
-            case MotionEvent.ACTION_HOVER_ENTER:
-            case MotionEvent.ACTION_HOVER_MOVE:
-                return MoonBridge.LI_TOUCH_EVENT_HOVER;
-
-            case MotionEvent.ACTION_HOVER_EXIT:
-                return MoonBridge.LI_TOUCH_EVENT_HOVER_LEAVE;
-
-            case MotionEvent.ACTION_BUTTON_PRESS:
-            case MotionEvent.ACTION_BUTTON_RELEASE:
-                return MoonBridge.LI_TOUCH_EVENT_BUTTON_ONLY;
-
-            default:
-               return -1;
-        }
-    }
-
-    private float[] getStreamViewRelativeNormalizedXY(View view, MotionEvent event, int pointerIndex) {
-        float normalizedX = event.getX(pointerIndex);
-        float normalizedY = event.getY(pointerIndex);
-
-        // For the containing background view, we must subtract the origin
-        // of the StreamView to get video-relative coordinates.
-        if (view != streamView) {
-            normalizedX = (normalizedX + view.getX() - streamView.getX()) / streamView.getScaleX();
-            normalizedY = (normalizedY + view.getY() - streamView.getY()) / streamView.getScaleY();
-        }
-
-        normalizedX = Math.max(normalizedX, 0.0f);
-        normalizedY = Math.max(normalizedY, 0.0f);
-
-        normalizedX = Math.min(normalizedX, streamView.getWidth());
-        normalizedY = Math.min(normalizedY, streamView.getHeight());
-
-        normalizedX /= streamView.getWidth();
-        normalizedY /= streamView.getHeight();
-
-        return new float[] { normalizedX, normalizedY };
-    }
-
-    private static float normalizeValueInRange(float value, InputDevice.MotionRange range) {
-        return (value - range.getMin()) / range.getRange();
-    }
-
-    private static float getPressureOrDistance(MotionEvent event, int pointerIndex) {
-        InputDevice dev = event.getDevice();
-        switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_HOVER_ENTER:
-            case MotionEvent.ACTION_HOVER_MOVE:
-            case MotionEvent.ACTION_HOVER_EXIT:
-                // Hover events report distance
-                if (dev != null) {
-                    InputDevice.MotionRange distanceRange = dev.getMotionRange(MotionEvent.AXIS_DISTANCE, event.getSource());
-                    if (distanceRange != null) {
-                        return normalizeValueInRange(event.getAxisValue(MotionEvent.AXIS_DISTANCE, pointerIndex), distanceRange);
-                    }
-                }
-                return 0.0f;
-
-            default:
-                // Other events report pressure
-                return event.getPressure(pointerIndex);
-        }
-    }
-
-    private static short getRotationDegrees(MotionEvent event, int pointerIndex) {
-        InputDevice dev = event.getDevice();
-        if (dev != null) {
-            if (dev.getMotionRange(MotionEvent.AXIS_ORIENTATION, event.getSource()) != null) {
-                short rotationDegrees = (short) Math.toDegrees(event.getOrientation(pointerIndex));
-                if (rotationDegrees < 0) {
-                    rotationDegrees += 360;
-                }
-                return rotationDegrees;
-            }
-        }
-        return MoonBridge.LI_ROT_UNKNOWN;
-    }
-
-    private static float[] polarToCartesian(float r, float theta) {
-        return new float[] { (float)(r * Math.cos(theta)), (float)(r * Math.sin(theta)) };
-    }
-
-    private static float cartesianToR(float[] point) {
-        return (float)Math.sqrt(Math.pow(point[0], 2) + Math.pow(point[1], 2));
-    }
-
-    private float[] getStreamViewNormalizedContactArea(MotionEvent event, int pointerIndex) {
-        float orientation;
-
-        // If the orientation is unknown, we'll just assume it's at a 45 degree angle and scale it by
-        // X and Y scaling factors evenly.
-        if (event.getDevice() == null || event.getDevice().getMotionRange(MotionEvent.AXIS_ORIENTATION, event.getSource()) == null) {
-            orientation = (float)(Math.PI / 4);
-        }
-        else {
-            orientation = event.getOrientation(pointerIndex);
-        }
-
-        float contactAreaMajor, contactAreaMinor;
-        switch (event.getActionMasked()) {
-            // Hover events report the tool size
-            case MotionEvent.ACTION_HOVER_ENTER:
-            case MotionEvent.ACTION_HOVER_MOVE:
-            case MotionEvent.ACTION_HOVER_EXIT:
-                contactAreaMajor = event.getToolMajor(pointerIndex);
-                contactAreaMinor = event.getToolMinor(pointerIndex);
-                break;
-
-            // Other events report contact area
-            default:
-                contactAreaMajor = event.getTouchMajor(pointerIndex);
-                contactAreaMinor = event.getTouchMinor(pointerIndex);
-                break;
-        }
-
-        // The contact area major axis is parallel to the orientation, so we simply convert
-        // polar to cartesian coordinates using the orientation as theta.
-        float[] contactAreaMajorCartesian = polarToCartesian(contactAreaMajor, orientation);
-
-        // The contact area minor axis is perpendicular to the contact area major axis (and thus
-        // the orientation), so rotate the orientation angle by 90 degrees.
-        float[] contactAreaMinorCartesian = polarToCartesian(contactAreaMinor, (float)(orientation + (Math.PI / 2)));
-
-        // Normalize the contact area to the stream view size
-        contactAreaMajorCartesian[0] = Math.min(Math.abs(contactAreaMajorCartesian[0]), streamView.getWidth()) / streamView.getWidth();
-        contactAreaMinorCartesian[0] = Math.min(Math.abs(contactAreaMinorCartesian[0]), streamView.getWidth()) / streamView.getWidth();
-        contactAreaMajorCartesian[1] = Math.min(Math.abs(contactAreaMajorCartesian[1]), streamView.getHeight()) / streamView.getHeight();
-        contactAreaMinorCartesian[1] = Math.min(Math.abs(contactAreaMinorCartesian[1]), streamView.getHeight()) / streamView.getHeight();
-
-        // Convert the normalized values back into polar coordinates
-        return new float[] { cartesianToR(contactAreaMajorCartesian), cartesianToR(contactAreaMinorCartesian) };
-    }
-
-    private boolean sendPenEventForPointer(View view, MotionEvent event, byte eventType, byte toolType, int pointerIndex) {
-        byte penButtons = 0;
-        if ((event.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
-            penButtons |= MoonBridge.LI_PEN_BUTTON_PRIMARY;
-        }
-        if ((event.getButtonState() & MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) {
-            penButtons |= MoonBridge.LI_PEN_BUTTON_SECONDARY;
-        }
-
-        byte tiltDegrees = MoonBridge.LI_TILT_UNKNOWN;
-        InputDevice dev = event.getDevice();
-        if (dev != null) {
-            if (dev.getMotionRange(MotionEvent.AXIS_TILT, event.getSource()) != null) {
-                tiltDegrees = (byte)Math.toDegrees(event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex));
-            }
-        }
-
-        float[] normalizedCoords = getStreamViewRelativeNormalizedXY(view, event, pointerIndex);
-        float[] normalizedContactArea = getStreamViewNormalizedContactArea(event, pointerIndex);
-        return conn.sendPenEvent(eventType, toolType, penButtons,
-                normalizedCoords[0], normalizedCoords[1],
-                getPressureOrDistance(event, pointerIndex),
-                normalizedContactArea[0], normalizedContactArea[1],
-                getRotationDegrees(event, pointerIndex), tiltDegrees) != MoonBridge.LI_ERR_UNSUPPORTED;
-    }
-
-    private static byte convertToolTypeToStylusToolType(MotionEvent event, int pointerIndex) {
-        switch (event.getToolType(pointerIndex)) {
-            case MotionEvent.TOOL_TYPE_ERASER:
-                return MoonBridge.LI_TOOL_TYPE_ERASER;
-            case MotionEvent.TOOL_TYPE_STYLUS:
-                return MoonBridge.LI_TOOL_TYPE_PEN;
-            default:
-                return MoonBridge.LI_TOOL_TYPE_UNKNOWN;
-        }
+        shortcutRailController.restoreShortcutRailVisibility();
     }
 
     private boolean trySendPenEvent(View view, MotionEvent event) {
-        byte eventType = getLiTouchTypeFromEvent(event);
-        if (eventType < 0) {
-            return false;
-        }
-
-        if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            // Move events may impact all active pointers
-            boolean handledStylusEvent = false;
-            for (int i = 0; i < event.getPointerCount(); i++) {
-                byte toolType = convertToolTypeToStylusToolType(event, i);
-                if (toolType == MoonBridge.LI_TOOL_TYPE_UNKNOWN) {
-                    // Not a stylus pointer, so skip it
-                    continue;
-                }
-                else {
-                    // This pointer is a stylus, so we'll report that we handled this event
-                    handledStylusEvent = true;
-                }
-
-                if (!sendPenEventForPointer(view, event, eventType, toolType, i)) {
-                    // Pen events aren't supported by the host
-                    return false;
-                }
-            }
-            return handledStylusEvent;
-        }
-        else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-            // Cancel impacts all active pointers
-            return conn.sendPenEvent(MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL, MoonBridge.LI_TOOL_TYPE_UNKNOWN, (byte)0,
-                    0, 0, 0, 0, 0,
-                    MoonBridge.LI_ROT_UNKNOWN, MoonBridge.LI_TILT_UNKNOWN) != MoonBridge.LI_ERR_UNSUPPORTED;
-        }
-        else {
-            // Up, Down, and Hover events are specific to the action index
-            byte toolType = convertToolTypeToStylusToolType(event, event.getActionIndex());
-            if (toolType == MoonBridge.LI_TOOL_TYPE_UNKNOWN) {
-                // Not a stylus event
-                return false;
-            }
-            return sendPenEventForPointer(view, event, eventType, toolType, event.getActionIndex());
-        }
-    }
-
-    private boolean sendTouchEventForPointer(View view, MotionEvent event, byte eventType, int pointerIndex) {
-        float[] normalizedCoords = getStreamViewRelativeNormalizedXY(view, event, pointerIndex);
-        float[] normalizedContactArea = getStreamViewNormalizedContactArea(event, pointerIndex);
-        return conn.sendTouchEvent(eventType, event.getPointerId(pointerIndex),
-                normalizedCoords[0], normalizedCoords[1],
-                getPressureOrDistance(event, pointerIndex),
-                normalizedContactArea[0], normalizedContactArea[1],
-                getRotationDegrees(event, pointerIndex)) != MoonBridge.LI_ERR_UNSUPPORTED;
+        return GameTouchAndPenHelper.trySendPenEvent(streamView, conn, view, event);
     }
 
     private boolean trySendTouchEvent(View view, MotionEvent event) {
-        byte eventType = getLiTouchTypeFromEvent(event);
-        if (eventType < 0) {
-            return false;
-        }
-
-        if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            // Move events may impact all active pointers
-            for (int i = 0; i < event.getPointerCount(); i++) {
-                if (!sendTouchEventForPointer(view, event, eventType, i)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-            // Cancel impacts all active pointers
-            return conn.sendTouchEvent(MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL, 0,
-                    0, 0, 0, 0, 0,
-                    MoonBridge.LI_ROT_UNKNOWN) != MoonBridge.LI_ERR_UNSUPPORTED;
-        }
-        else {
-            // Up, Down, and Hover events are specific to the action index
-            return sendTouchEventForPointer(view, event, eventType, event.getActionIndex());
-        }
+        return GameTouchAndPenHelper.trySendTouchEvent(streamView, conn, view, event);
     }
 
     // Returns true if the event was consumed
@@ -6401,13 +6645,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 int eventX = (int)(event.getX(actionIndex) + xOffset);
                 int eventY = (int)(event.getY(actionIndex) + yOffset);
 
-                // TODO: Re-enable native touch when have a better solution for handling
-                // cancelled touches from Android system gestures.
-                /*if (!prefConfig.touchscreenTrackpad && trySendTouchEvent(view, event)) {
-                    // If this host supports touch events and absolute touch is enabled,
+                if (!prefConfig.touchscreenTrackpad && prefConfig.nativeMultiTouch && trySendTouchEvent(view, event)) {
+                    // If this host supports touch events and native multi-touch is enabled,
                     // send it directly as a touch event.
                     return true;
-                }*/
+                }
 
                 TouchContext context = getTouchContext(actionIndex);
                 if (context == null) {
@@ -6565,6 +6807,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouch(View view, MotionEvent event) {
+        updateGestureHint(event);
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
             // Tell the OS not to buffer input events for us
             //
@@ -6574,6 +6817,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         }
 
+        if (gameLookMode && event.getPointerCount() > 0
+                && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+                && (virtualKeyOverlay == null || !virtualKeyOverlay.isEditMode())
+                && (virtualController == null
+                    || (virtualController.getControllerMode() != VirtualController.ControllerMode.MoveButtons
+                        && virtualController.getControllerMode() != VirtualController.ControllerMode.ResizeButtons))) {
+            return handleGameLookTouch(event);
+        }
         if (handlePinch(view, event)) return true;
         if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
                 (viewport.scale != 1f || viewport.x != 0f || viewport.y != 0f)) {
@@ -6610,12 +6861,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         if (action == MotionEvent.ACTION_DOWN) {
             boolean openRight = !isHidingOverlays && containsRawPoint(shortcutRailTrigger, event.getRawX(), event.getRawY());
-            boolean openLeft = !isHidingOverlays && containsRawPoint(streamMenuHandle, event.getRawX(), event.getRawY());
+            boolean touchLeftHandle = !isHidingOverlays && containsRawPoint(streamMenuHandle, event.getRawX(), event.getRawY());
             if (openRight) {
                 setShortcutRailOpen(!shortcutRailOpen, true);
-            } else if (openLeft) {
-                setStreamMenuOpen(!streamMenuOpen, true);
-            } else if (streamMenuOpen && containsRawPoint(findViewById(R.id.quickStreamKeyboard), event.getRawX(), event.getRawY())) {
+            } else if (touchLeftHandle) {
+                // Let streamMenuHandle's OnTouchListener handle both vertical drag and tap-to-open.
+                return super.dispatchTouchEvent(event);
+            } else if (streamMenuOpen && containsRawPoint(findViewById(R.id.streamQuickDock), event.getRawX(), event.getRawY())) {
                 // The visible dock remains actionable even while the opposite menu is open.
                 setStreamMenuOpen(false, false);
                 return super.dispatchTouchEvent(event);
@@ -6673,13 +6925,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         stopConnection(null);
     }
 
-    private void stopConnection(Runnable afterStopped) {
+    void stopConnection(Runnable afterStopped) {
         stopConnection(afterStopped, false);
     }
 
-    private boolean leavingStream;
+    boolean leavingStream;
 
-    private static int inputSources(KeyEvent event) {
+    static int inputSources(KeyEvent event) {
         InputDevice device = event.getDevice();
         return event.getSource() | (device == null ? 0 : device.getSources());
     }
@@ -6851,8 +7103,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             serverMessage = hostErr.getErrorMessage();
         }
         String reason = DiagnosticReport.connectionReason(failure);
-        DiagnosticReport.connection(this, "stream", reason, code);
-        int detail = code == 403 ? R.string.stream_launch_rejected_403 : switch (reason) {
+        String failureDetail = serverMessage != null && !serverMessage.isEmpty()
+                ? "http=" + code + " " + serverMessage
+                : (failure != null ? failure.getMessage() : null);
+        DiagnosticReport.connection(this, "stream", reason, code,
+                failure != null ? failure.getClass().getSimpleName() : null, failureDetail);
+        int mapped403Detail = code == 403 ? resolveHttp403DetailRes(serverMessage) : 0;
+        int detail = code == 403
+                ? (mapped403Detail != 0 ? mapped403Detail : R.string.stream_launch_rejected_403)
+                : switch (reason) {
             case "rejected" -> R.string.stream_launch_rejected;
             case "unreachable" -> R.string.stream_launch_disconnected;
             case "timeout" -> R.string.stream_launch_timeout;
@@ -6861,12 +7120,57 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             default -> R.string.stream_launch_unconfirmed;
         };
         String detailText = getString(detail);
-        if (serverMessage != null && !serverMessage.trim().isEmpty()) {
+        if (mapped403Detail != 0) {
+            // Structured 403 reason is already mapped to a targeted user-facing action;
+            // do not append the generic re-pair hint.
+            if (serverMessage != null && !serverMessage.trim().isEmpty()) {
+                detailText = detailText + "\n\n(" + serverMessage.trim() + ")";
+            }
+        } else if (serverMessage != null && !serverMessage.trim().isEmpty()) {
             detailText = serverMessage.trim() + "\n\n" + detailText;
         } else if (code != 403 && failure != null && failure.getMessage() != null && !failure.getMessage().trim().isEmpty()) {
             detailText = failure.getMessage().trim() + "\n\n" + detailText;
         }
-        showStageFailure(appName, 0, code, detailText);
+        if (code == 403 && mapped403Detail == R.string.stream_launch_rejected_403_unauthenticated) {
+            String pcUuid = getIntent().getStringExtra(EXTRA_PC_UUID);
+            com.limelight.computers.ComputerManagerService.clearPairingForComputer(pcUuid);
+        }
+        int actionLabelRes = 0;
+        Runnable onAction = null;
+        if (code == 403 && (mapped403Detail == R.string.stream_launch_rejected_403_unauthenticated || mapped403Detail == 0)) {
+            final String pcUuid = getIntent().getStringExtra(EXTRA_PC_UUID);
+            if (pcUuid != null && !pcUuid.trim().isEmpty()) {
+                actionLabelRes = R.string.re_pair_computer;
+                onAction = () -> {
+                    com.limelight.computers.ComputerManagerService.clearPairingForComputer(pcUuid);
+                    PcView.requestRepair(pcUuid);
+                };
+            }
+        }
+        showStageFailure(appName, 0, code, detailText, actionLabelRes, onAction);
+    }
+
+    private static int resolveHttp403DetailRes(String serverMessage) {
+        if (serverMessage == null) {
+            return 0;
+        }
+        String lower = serverMessage.trim().toLowerCase(java.util.Locale.ROOT);
+        if (lower.isEmpty()) {
+            return 0;
+        }
+        if (lower.contains("not authenticated") || lower.contains("unauthenticated")) {
+            return R.string.stream_launch_rejected_403_unauthenticated;
+        }
+        if (lower.contains("launch permit and display preparation") || lower.contains("launch_gate_not_ready")) {
+            return R.string.stream_launch_rejected_403_gate_not_ready;
+        }
+        if (lower.contains("launch permit") || lower.contains("launch_permit_missing")) {
+            return R.string.stream_launch_rejected_403_permit_missing;
+        }
+        if (lower.contains("display preparation") || lower.contains("display_not_prepared")) {
+            return R.string.stream_launch_rejected_403_display_not_prepared;
+        }
+        return 0;
     }
 
     @Override
@@ -6876,6 +7180,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void showStageFailure(String stage, int portFlags, int errorCode, String detail) {
+        showStageFailure(stage, portFlags, errorCode, detail, 0, null);
+    }
+
+    private void showStageFailure(String stage, int portFlags, int errorCode, String detail,
+                                  int actionLabelRes, Runnable onAction) {
         // Perform a connection test if the failure could be due to a blocked port
         // This does network I/O, so don't do it on the main thread.
         final boolean privatePeerPath = NetHelper.isActiveNetworkVpn(this) ||
@@ -6901,7 +7210,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
                     if (television && privatePeerPath && errorCode == -1 && "RTSP handshake".equals(stage)) {
                         int priorAttempts = getIntent().getIntExtra(EXTRA_P2P_RECONNECT_ATTEMPT, 0);
-                        showTvReconnect(priorAttempts == 0, R.string.tv_handshake_retry);
+                        showTvReconnect(priorAttempts == 0, R.string.tv_handshake_retry, priorAttempts);
                         return;
                     }
 
@@ -6937,7 +7246,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         dialogText += "\n\n" + getResources().getString(R.string.nettest_text_blocked);
                     }
 
-                    Dialog.displayDialog(Game.this, R.string.conn_error_title, dialogText, true);
+                    if (actionLabelRes != 0 && onAction != null) {
+                        Dialog.displayDialogWithAction(Game.this, R.string.conn_error_title, dialogText,
+                                actionLabelRes, onAction, true);
+                    } else {
+                        Dialog.displayDialog(Game.this, R.string.conn_error_title, dialogText, true);
+                    }
                 }
             }
         });
@@ -6982,7 +7296,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     if (television && (automatic || P2pReconnectPolicy.offerManualTvRetry(errorCode, privatePeerPath, reconnectAttempt, exiting))) {
                         displayedFailureDialog = true;
                         LimeLog.warning("TV stream interrupted: " + errorCode + ", automatic retry=" + automatic);
-                        showTvReconnect(automatic, R.string.tv_network_timeout);
+                        showTvReconnect(automatic, R.string.tv_network_timeout, reconnectAttempt);
                         return;
                     }
                     if (automatic) {
@@ -7118,6 +7432,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                             onVideoSizeRendered(w, h);
                             onLiveCaptureChanged(w, h);
                         });
+                if (com.limelight.piulink.PiuLinkRustBridge.nativeGetNdkDecodedFrames() > 0) {
+                    firstVideoFrameRendered = true;
+                    if (spinner != null) {
+                        spinner.dismiss();
+                        spinner = null;
+                    }
+                }
                 if (spinner != null && !firstVideoFrameRendered)
                     spinner.setMessage(getString(R.string.connection_waiting_first_frame));
                 com.limelight.utils.ReminderNotifications.show(Game.this, R.string.reminder_stream_connected,
@@ -7125,6 +7446,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         connection + "\n" + getString(R.string.device_connection_warning), false);
 
                 if (television) TvLastSession.connected(Game.this, getIntent());
+                else com.limelight.piulink.StreamEntryGuideOverlay.showIfFirstTime(
+                        Game.this, prefConfig != null && prefConfig.touchscreenTrackpad);
                 hostMicrophoneSupported = null;
                 microphoneStatusChecked = false;
                 updateInputHints();
@@ -7137,6 +7460,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 contentAdaptiveControlTimedOut = false;
                 autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);
                 autoBitrateHandler.post(contentAdaptiveControlRetry);
+                if (hostScreenOffEnabled && conn != null && conn.supportsPiuLinkControl()) {
+                    conn.setHostScreenOff(true);
+                }
+                if (lockOnDisconnectEnabled && conn != null && conn.supportsPiuLinkControl()) {
+                    conn.setLockOnDisconnect(true);
+                }
                 updatePipAutoEnter();
                 // A recovered stream that remains stable earns one future roaming retry.
                 reconnectHandler.postDelayed(() -> getIntent().putExtra(
@@ -7252,10 +7581,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             // Update GameManager state to indicate we're "loading" while connecting
             UiHelper.notifyStreamConnecting(Game.this);
 
+            com.limelight.piulink.PiuLinkRustBridge.setNdkFirstFrameListener(this::onFirstVideoFrameRendered);
+            com.limelight.piulink.PiuLinkRustBridge.nativeAttachStreamSurface(holder.getSurface());
             decoderRenderer.setRenderTarget(holder);
             connecting = true;
             conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
                     decoderRenderer, Game.this);
+        } else if (connected || connecting) {
+            com.limelight.piulink.PiuLinkRustBridge.setNdkFirstFrameListener(this::onFirstVideoFrameRendered);
+            com.limelight.piulink.PiuLinkRustBridge.nativeAttachStreamSurface(holder.getSurface());
+            decoderRenderer.setRenderTarget(holder);
         }
     }
 
@@ -7306,7 +7641,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         surfaceCreated = false;
 
         if (attemptedConnection) {
+            if (backgroundSession != null && !leavingStream && !isFinishing()) {
+                // BackgroundStreamService keeps the session alive across Activity stop;
+                // detach the destroyed surface without tearing down NvConnection.
+                com.limelight.piulink.PiuLinkRustBridge.nativeDetachStreamSurface();
+                decoderRenderer.setRenderTarget(null);
+                return;
+            }
             // Let the decoder know immediately that the surface is gone
+            com.limelight.piulink.PiuLinkRustBridge.nativeDetachStreamSurface();
             decoderRenderer.prepareForStop();
 
             if (connecting || connected) {
@@ -7318,6 +7661,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void mouseMove(int deltaX, int deltaY) {
+        if (conn == null) {
+            return;
+        }
         conn.sendMouseMove((short) deltaX, (short) deltaY);
     }
 
@@ -7347,6 +7693,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return;
         }
 
+        if (conn == null) {
+            return;
+        }
         if (down) {
             conn.sendMouseButtonDown(buttonIndex);
         }
@@ -7357,11 +7706,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void mouseVScroll(byte amount) {
+        if (conn == null) {
+            return;
+        }
         conn.sendMouseScroll(amount);
     }
 
     @Override
     public void mouseHScroll(byte amount) {
+        if (conn == null) {
+            return;
+        }
         conn.sendMouseHScroll(amount);
     }
 
@@ -7396,17 +7751,27 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     @Override
-    public void onPerfUpdate(final String text) {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
+public void onPerfUpdate(final PerformanceOverlayData data) {
+        if (com.limelight.piulink.PiuLinkRustBridge.nativeIsNdkVideoActive()) {
+            return;
+        }
+        runOnUiThread(() -> {
+            if (hudMode == HUD_MODE_OFF) return;
+            List<PerformanceOverlayData.Row> rows = new ArrayList<>(data.rows);
+            rows.addAll(buildEnginePerformanceRows());
+            List<String> footers = new ArrayList<>();
+            if (!inviteRouteStatus.isEmpty()) footers.add(inviteRouteStatus);
+            if (hudMode == HUD_MODE_DETAILED) {
                 String mouseStats = mouseInputStats.takeSummary(android.os.SystemClock.uptimeMillis());
                 String touchStats = touchInputStats.takeSummary(android.os.SystemClock.uptimeMillis())
                         .replace("Mouse input:", "Touch input:");
-                String engineStats = buildEnginePerformanceStatus();
-                performanceOverlayView.setText(text + engineStats + inviteRouteStatus +
-                        (mouseStats.isEmpty() ? "" : "\n" + mouseStats) +
-                        (touchStats.isEmpty() ? "" : "\n" + touchStats));
+                if (!mouseStats.isEmpty()) footers.add(mouseStats);
+                if (!touchStats.isEmpty()) footers.add(touchStats);
+            }
+            performanceOverlayView.setRows(rows, footers);
+            if (prefConfig.enablePerfOverlay && !isHidingOverlays) {
+                performanceOverlayView.setVisibility(View.VISIBLE);
+                updatePerformanceOverlayGeometry();
             }
         });
     }
@@ -7433,13 +7798,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
     }
 
-    private String buildEnginePerformanceStatus() {
+    private List<PerformanceOverlayData.Row> buildEnginePerformanceRows() {
+        List<PerformanceOverlayData.Row> rows = new ArrayList<>();
         NvConnection connection = conn;
         int ceilingKbps = autoBitrateSession != null
                 ? autoBitrateSession.getSelectedKbps() : prefConfig.bitrate;
+        String rateLabel = getString(R.string.perf_row_rate);
         if (connection == null || !connection.supportsPiuLinkControl()) {
-            return "\n" + getString(R.string.perf_compact_rate_unsupported,
-                    ceilingKbps / 1000f);
+            rows.add(new PerformanceOverlayData.Row(
+                    rateLabel,
+                    getString(R.string.perf_rate_unsupported_value, ceilingKbps / 1000f),
+                    getString(R.string.perf_rate_unsupported_detail)));
+            return rows;
         }
 
         int appliedKbps = connection.getAppliedLiveBitrate();
@@ -7463,46 +7833,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 : getString(R.string.perf_compact_collecting);
         String networkMode = getString(autoBitrateSession == null || manualStreamBitrateKbps > 0 ? R.string.perf_rate_manual :
                 appliedKbps > 0 ? R.string.perf_rate_auto : R.string.perf_rate_startup_only);
-        return "\n" + getString(R.string.perf_compact_rate,
-                historyMbps, ceilingKbps / 1000f, hostTarget) +
-                "\n" + getString(R.string.perf_compact_ceiling,
-                networkMode, adaptive);
-    }
-
-    private String buildNetworkPathStatus() {
-        NetworkPathClassifier.Path path = NetworkPathClassifier.classify(
-                getIntent().getStringExtra(EXTRA_HOST));
-        switch (path) {
-            case IPV4_DIRECT:
-                return getString(R.string.perf_overlay_network_path_ipv4);
-            case IPV6_DIRECT:
-                return getString(R.string.perf_overlay_network_path_ipv6);
-            case TAILSCALE_MANAGED:
-                return getString(R.string.perf_overlay_network_path_tailscale);
-            default:
-                return getString(R.string.perf_overlay_network_path_unknown);
-        }
-    }
-
-    private String getActiveVideoCodecDescription() {
-        int format = decoderRenderer != null ? decoderRenderer.getActiveVideoFormat() : 0;
-        String codec;
-        if ((format & MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0) {
-            codec = "AV1";
-        }
-        else if ((format & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0) {
-            codec = "HEVC/H.265";
-        }
-        else if ((format & MoonBridge.VIDEO_FORMAT_MASK_H264) != 0) {
-            codec = "H.264/AVC";
-        }
-        else {
-            codec = "Unknown";
-        }
-        if ((format & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
-            codec += " 10-bit HDR";
-        }
-        return codec;
+        rows.add(new PerformanceOverlayData.Row(
+                rateLabel,
+                getString(R.string.perf_rate_value, historyMbps),
+                getString(R.string.perf_rate_detail, ceilingKbps / 1000f, hostTarget)));
+        rows.add(new PerformanceOverlayData.Row(
+                getString(R.string.perf_row_mode),
+                networkMode,
+                getString(R.string.perf_mode_detail, adaptive)));
+        return rows;
     }
 
     @Override

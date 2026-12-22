@@ -9,13 +9,11 @@ use windows_sys::Win32::System::{
 };
 
 const CAPTURE_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW;
-#[allow(dead_code)]
 pub(crate) const INPUT_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS
     | DESKTOP_WRITEOBJECTS
     | DESKTOP_CREATEWINDOW
     | DESKTOP_JOURNALPLAYBACK;
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyncStatus {
     Same,
@@ -92,19 +90,12 @@ impl Binding {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn follow_input(&mut self) {
         if self.sync_input_with_access(CAPTURE_DESKTOP_ACCESS) == SyncStatus::AccessDenied {
             let _ = self.sync_input_with_access(DESKTOP_READOBJECTS);
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn follow_input_with_access(&mut self, access: u32) -> bool {
-        matches!(self.sync_input_with_access(access), SyncStatus::Switched)
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn sync_input_with_access(&mut self, access: u32) -> SyncStatus {
         // Use the caller's own desktop access and leave hook and
         // inheritance flags clear.
@@ -155,7 +146,6 @@ impl Drop for Binding {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn is_running_as_system() -> bool {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Security::{

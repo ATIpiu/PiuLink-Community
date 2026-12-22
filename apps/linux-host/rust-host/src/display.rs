@@ -24,6 +24,8 @@ const DISPLAY_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(4);
 pub enum DisplayBackend {
     X11,
     Niri,
+    Mutter,
+    DrmVirtual,
     Headless,
 }
 
@@ -100,7 +102,9 @@ pub fn build_companion_inventory(
 
     let mut virtual_resolutions = Vec::new();
     let mut virtual_refresh_rates = Vec::new();
+    let mut has_virtual = false;
     for d in displays.iter().filter(|d| d.is_virtual) {
+        has_virtual = true;
         let res = Resolution {
             width: d.width,
             height: d.height,
@@ -108,9 +112,30 @@ pub fn build_companion_inventory(
         if !virtual_resolutions.contains(&res) {
             virtual_resolutions.push(res);
         }
+        for m in &d.modes {
+            let mres = Resolution {
+                width: m.width,
+                height: m.height,
+            };
+            if !virtual_resolutions.contains(&mres) {
+                virtual_resolutions.push(mres);
+            }
+            if (30..=480).contains(&m.fps) && !virtual_refresh_rates.contains(&m.fps) {
+                virtual_refresh_rates.push(m.fps);
+            }
+        }
         if (30..=480).contains(&d.refresh_rate) && !virtual_refresh_rates.contains(&d.refresh_rate) {
             virtual_refresh_rates.push(d.refresh_rate);
         }
+    }
+    let vkms_ready = vkms_module_available();
+    if virtual_resolutions.is_empty() && vkms_ready {
+        for (w, h) in [(1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160)] {
+            virtual_resolutions.push(Resolution { width: w, height: h });
+        }
+    }
+    if virtual_refresh_rates.is_empty() && (has_virtual || vkms_ready) {
+        virtual_refresh_rates.extend([60, 120]);
     }
 
     let companion_displays = displays
@@ -119,10 +144,10 @@ pub fn build_companion_inventory(
         .collect();
 
     CompanionInventory {
-        exclusive_display: false,
-        supports_session_displays: false,
+        exclusive_display: has_virtual,
+        supports_session_displays: has_virtual || vkms_ready,
         supports_session_output_keys: true,
-        supports_virtual_desktop_resize: false,
+        supports_virtual_desktop_resize: has_virtual || vkms_ready,
         supports_window_gathering: false,
         supports_display_scaling: false,
         virtual_resolutions,
@@ -460,7 +485,7 @@ pub fn plan_display_selection(
 
     let mut plans = Vec::new();
     match target.backend {
-        DisplayBackend::X11 | DisplayBackend::Headless => {
+        DisplayBackend::X11 | DisplayBackend::Headless | DisplayBackend::Mutter | DisplayBackend::DrmVirtual => {
             let mut args = vec![
                 "--output".to_string(),
                 target.connector.clone(),
@@ -568,9 +593,12 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Outpu
     })
 }
 
-/// Discovers live displays on Linux via Niri or X11, falling back to a safe synthetic
-/// display when running headless or in non-Linux test environments.
+/// Discovers live displays on Linux via Niri, GNOME Mutter (Wayland), or X11,
+/// merges any active kernel DRM virtual displays (`vkms` / `Virtual-*`), and
+/// falls back to a safe synthetic display only when no real outputs exist.
 pub fn detect_displays_or_fallback() -> Vec<LinuxDisplay> {
+    let mut displays = Vec::new();
+
     if std::env::var("PIULINK_CAPTURE_BACKEND").ok().as_deref() == Some("niri")
         || std::env::var_os("NIRI_SOCKET").is_some()
     {
@@ -582,7 +610,7 @@ pub fn detect_displays_or_fallback() -> Vec<LinuxDisplay> {
                     let configured = std::env::var("PIULINK_OUTPUT_NAME").ok();
                     if let Ok(parsed) = parse_niri_outputs_json(&raw, configured.as_deref()) {
                         if !parsed.is_empty() {
-                            return parsed;
+                            displays = parsed;
                         }
                     }
                 }
@@ -590,7 +618,14 @@ pub fn detect_displays_or_fallback() -> Vec<LinuxDisplay> {
         }
     }
 
-    if std::env::var_os("DISPLAY").is_some() {
+    if displays.is_empty() {
+        let mutter = detect_mutter_displays();
+        if !mutter.is_empty() {
+            displays = mutter;
+        }
+    }
+
+    if displays.is_empty() && std::env::var_os("DISPLAY").is_some() {
         let mut cmd = Command::new("xrandr");
         cmd.arg("--query").env("LC_ALL", "C");
         if let Some(output) = run_command_with_timeout(cmd, DISPLAY_SUBPROCESS_TIMEOUT) {
@@ -600,14 +635,488 @@ pub fn detect_displays_or_fallback() -> Vec<LinuxDisplay> {
                         std::env::var("PIULINK_SESSION_MODE").ok().as_deref() == Some("headless");
                     let parsed = parse_xrandr_query(&raw, headless);
                     if !parsed.is_empty() {
-                        return parsed;
+                        displays = parsed;
                     }
                 }
             }
         }
     }
 
-    vec![fallback_virtual_display()]
+    let drm_virtual = detect_drm_virtual_displays();
+    for mut vd in drm_virtual {
+        if !displays
+            .iter()
+            .any(|d| d.connector.eq_ignore_ascii_case(&vd.connector) || d.device_id == vd.device_id)
+        {
+            vd.capture_index = displays.len() as u32;
+            vd.capture_output = vd.capture_index.to_string();
+            if displays.is_empty() {
+                vd.is_primary = true;
+            }
+            displays.push(vd);
+        }
+    }
+
+    if displays.is_empty() {
+        vec![fallback_virtual_display()]
+    } else {
+        displays
+    }
+}
+
+/// Resolves the session D-Bus address (preferring `DBUS_SESSION_BUS_ADDRESS`,
+/// falling back to `unix:path=/run/user/<uid>/bus`).
+fn resolve_session_dbus_address() -> Option<String> {
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        if !addr.trim().is_empty() {
+            return Some(addr);
+        }
+    }
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let bus = PathBuf::from(runtime_dir).join("bus");
+        if bus.exists() {
+            return Some(format!("unix:path={}", bus.display()));
+        }
+    }
+    if let Ok(uid_raw) = fs::read_to_string("/proc/self/loginuid") {
+        let uid = uid_raw.trim();
+        if !uid.is_empty() && uid != "4294967295" {
+            let bus = PathBuf::from(format!("/run/user/{uid}/bus"));
+            if bus.exists() {
+                return Some(format!("unix:path={}", bus.display()));
+            }
+        }
+    }
+    None
+}
+
+/// Parses monitor connector + current mode from `org.gnome.Mutter.DisplayConfig.GetCurrentState`
+/// GVariant text output.
+pub fn parse_mutter_display_state(raw: &str) -> Vec<LinuxDisplay> {
+    let mut displays = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    let mut next_x = 0i32;
+
+    while let Some(rel) = raw[idx..].find("(('") {
+        let start = idx + rel + 3;
+        let Some(end_rel) = raw[start..].find('\'') else {
+            break;
+        };
+        let connector = raw[start..start + end_rel].trim();
+        idx = start + end_rel + 1;
+        if connector.is_empty()
+            || !(connector.starts_with("eDP")
+                || connector.starts_with("DP-")
+                || connector.starts_with("HDMI")
+                || connector.starts_with("DVI")
+                || connector.starts_with("VGA")
+                || connector.starts_with("Virtual")
+                || connector.starts_with("Meta"))
+        {
+            continue;
+        }
+        let chunk_end = raw[idx..]
+            .find("(('")
+            .map(|p| idx + p)
+            .unwrap_or(bytes.len());
+        let chunk = &raw[idx..chunk_end];
+
+        let mut cur_w = 0u32;
+        let mut cur_h = 0u32;
+        let mut cur_fps = 60u32;
+        let mut modes = Vec::new();
+
+        let mut mpos = 0usize;
+        while let Some(mrel) = chunk[mpos..].find("('") {
+            let mstart = mpos + mrel + 2;
+            let Some(mend_rel) = chunk[mstart..].find('\'') else {
+                break;
+            };
+            let mode_id = &chunk[mstart..mstart + mend_rel];
+            mpos = mstart + mend_rel + 1;
+            if let Some((res_part, rate_part)) = mode_id.split_once('@') {
+                if let Some((w_s, h_s)) = res_part.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
+                        let fps = rate_part
+                            .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                            .parse::<f64>()
+                            .map(|f| f.round() as u32)
+                            .unwrap_or(60)
+                            .clamp(30, 480);
+                        let m = DisplayMode {
+                            width: w,
+                            height: h,
+                            fps,
+                        };
+                        if !modes.contains(&m) {
+                            modes.push(m);
+                        }
+                        let mut after_end = chunk.len().min(mpos + 220);
+                        while after_end > mpos && !chunk.is_char_boundary(after_end) {
+                            after_end -= 1;
+                        }
+                        let after = &chunk[mpos..after_end];
+                        if after.contains("'is-current': <true>") {
+                            cur_w = w;
+                            cur_h = h;
+                            cur_fps = fps;
+                        } else if cur_w == 0 {
+                            cur_w = w;
+                            cur_h = h;
+                            cur_fps = fps;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cur_w >= 100 && cur_h >= 100 {
+            let is_virtual = connector.starts_with("Virtual") || connector.starts_with("Meta");
+            let capture_index = displays.len() as u32;
+            displays.push(LinuxDisplay {
+                capture_index,
+                capture_output: capture_index.to_string(),
+                device_id: format!("linux-mutter-{connector}"),
+                name: if is_virtual {
+                    format!("PiuLink 超级屏 ({connector})")
+                } else {
+                    connector.to_string()
+                },
+                connector: connector.to_string(),
+                backend: DisplayBackend::Mutter,
+                is_primary: capture_index == 0,
+                is_virtual,
+                width: cur_w,
+                height: cur_h,
+                refresh_rate: cur_fps,
+                bounds: DisplayBounds {
+                    x: next_x,
+                    y: 0,
+                    width: cur_w,
+                    height: cur_h,
+                },
+                modes,
+            });
+            next_x += cur_w as i32;
+        }
+    }
+    displays
+}
+
+/// Discovers monitors from GNOME Mutter's `DisplayConfig` D-Bus interface on Wayland.
+pub fn detect_mutter_displays() -> Vec<LinuxDisplay> {
+    let mut cmd = Command::new("gdbus");
+    cmd.args([
+        "call",
+        "--session",
+        "--dest",
+        "org.gnome.Mutter.DisplayConfig",
+        "--object-path",
+        "/org/gnome/Mutter/DisplayConfig",
+        "--method",
+        "org.gnome.Mutter.DisplayConfig.GetCurrentState",
+    ]);
+    if let Some(addr) = resolve_session_dbus_address() {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+    }
+    let Some(output) = run_command_with_timeout(cmd, DISPLAY_SUBPROCESS_TIMEOUT) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_mutter_display_state(&raw)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VirtualDisplayPref {
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+fn virtual_display_pref_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("piulink-host").join("virtual-display.json"))
+}
+
+fn load_virtual_display_pref() -> VirtualDisplayPref {
+    virtual_display_pref_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<VirtualDisplayPref>(&s).ok())
+        .unwrap_or(VirtualDisplayPref {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        })
+}
+
+fn save_virtual_display_pref(pref: &VirtualDisplayPref) {
+    if let Some(p) = virtual_display_pref_path() {
+        if let Ok(bytes) = serde_json::to_vec_pretty(pref) {
+            let _ = write_atomic_private(&p, &bytes);
+        }
+    }
+}
+
+/// Scans `/sys/class/drm/card*-Virtual-*` connectors created by Linux `vkms` (or `evdi`).
+pub fn detect_drm_virtual_displays() -> Vec<LinuxDisplay> {
+    let drm_dir = Path::new("/sys/class/drm");
+    let Ok(entries) = fs::read_dir(drm_dir) else {
+        return Vec::new();
+    };
+    let pref = load_virtual_display_pref();
+    let mut results = Vec::new();
+    let mut connectors: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.contains("-Virtual-") {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    connectors.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (entry_name, path) in connectors {
+        let status = fs::read_to_string(path.join("status"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if status != "connected" {
+            continue;
+        }
+        let connector = entry_name
+            .split_once('-')
+            .map(|(_, c)| c.to_string())
+            .unwrap_or_else(|| entry_name.clone());
+        let raw_modes = fs::read_to_string(path.join("modes")).unwrap_or_default();
+        let mut modes = Vec::new();
+        for line in raw_modes.lines() {
+            let trimmed = line.trim();
+            if let Some((w_s, h_s)) = trimmed.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
+                    if w >= 640 && h >= 480 {
+                        let m = DisplayMode {
+                            width: w,
+                            height: h,
+                            fps: pref.fps.clamp(30, 240),
+                        };
+                        if !modes.contains(&m) {
+                            modes.push(m);
+                        }
+                    }
+                }
+            }
+        }
+        let chosen_mode = modes
+            .iter()
+            .find(|m| m.width == pref.width && m.height == pref.height)
+            .cloned()
+            .or_else(|| modes.iter().find(|m| m.width == 1920 && m.height == 1080).cloned())
+            .or_else(|| modes.first().cloned())
+            .unwrap_or(DisplayMode {
+                width: pref.width,
+                height: pref.height,
+                fps: pref.fps,
+            });
+        if modes.is_empty() {
+            modes.push(chosen_mode.clone());
+        }
+        let idx = results.len() as u32;
+        results.push(LinuxDisplay {
+            capture_index: idx,
+            capture_output: idx.to_string(),
+            device_id: format!("linux-vkms-{connector}"),
+            name: format!("PiuLink 超级屏 ({connector})"),
+            connector,
+            backend: DisplayBackend::DrmVirtual,
+            is_primary: false,
+            is_virtual: true,
+            width: chosen_mode.width,
+            height: chosen_mode.height,
+            refresh_rate: chosen_mode.fps,
+            bounds: DisplayBounds {
+                x: 0,
+                y: 0,
+                width: chosen_mode.width,
+                height: chosen_mode.height,
+            },
+            modes,
+        });
+    }
+    results
+}
+
+pub fn vkms_module_loaded() -> bool {
+    Path::new("/sys/module/vkms").exists()
+}
+
+pub fn vkms_module_available() -> bool {
+    if vkms_module_loaded() {
+        return true;
+    }
+    let mut cmd = Command::new("modinfo");
+    cmd.arg("vkms");
+    run_command_with_timeout(cmd, Duration::from_secs(2))
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn run_privileged_modprobe(args: &[&str]) -> Result<()> {
+    let is_root = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .map(|euid| euid == "0")
+        })
+        .unwrap_or(false);
+
+    if is_root {
+        let mut cmd = Command::new("modprobe");
+        cmd.args(args);
+        let out = run_command_with_timeout(cmd, Duration::from_secs(5))
+            .ok_or_else(|| anyhow::anyhow!("modprobe timed out"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        bail!(
+            "modprobe {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let mut sudo_cmd = Command::new("sudo");
+    sudo_cmd.arg("-n").arg("modprobe").args(args);
+    if let Some(out) = run_command_with_timeout(sudo_cmd, Duration::from_secs(5)) {
+        if out.status.success() {
+            return Ok(());
+        }
+    }
+
+    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let mut pk_cmd = Command::new("pkexec");
+        pk_cmd.arg("modprobe").args(args);
+        if let Some(out) = run_command_with_timeout(pk_cmd, Duration::from_secs(25)) {
+            if out.status.success() {
+                return Ok(());
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !err.is_empty() {
+                bail!("pkexec modprobe 失败：{err}");
+            }
+        }
+    }
+
+    bail!(
+        "加载/卸载 Linux 内核虚拟屏模块 (vkms) 需要管理员权限。请在终端执行一次 `sudo modprobe {}` 或配置 sudoers 免密权限后重试。",
+        args.join(" ")
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VirtualDisplayStatus {
+    pub available: bool,
+    pub active: bool,
+    pub module_loaded: bool,
+    pub backend: String,
+    pub preferred_width: u32,
+    pub preferred_height: u32,
+    pub preferred_fps: u32,
+    pub displays: Vec<LinuxDisplay>,
+    pub message: String,
+}
+
+pub fn virtual_display_status() -> VirtualDisplayStatus {
+    let available = vkms_module_available();
+    let module_loaded = vkms_module_loaded();
+    let displays = detect_drm_virtual_displays();
+    let active = !displays.is_empty();
+    let pref = load_virtual_display_pref();
+    let message = if active {
+        format!(
+            "Linux 内核虚拟屏 (VKMS) 已就绪：{} 块虚拟屏运行中（目标 {}×{} @ {}Hz）",
+            displays.len(),
+            pref.width,
+            pref.height,
+            pref.fps
+        )
+    } else if available {
+        "VKMS 内核虚拟屏驱动已就绪，点击「创建虚拟屏」即可挂载超级屏。".to_string()
+    } else {
+        "当前内核未检测到 vkms 虚拟屏模块，可安装 linux-modules-extra 后启用。".to_string()
+    };
+    VirtualDisplayStatus {
+        available,
+        active,
+        module_loaded,
+        backend: "vkms".to_string(),
+        preferred_width: pref.width,
+        preferred_height: pref.height,
+        preferred_fps: pref.fps,
+        displays,
+        message,
+    }
+}
+
+pub fn create_virtual_display(width: u32, height: u32, fps: u32) -> Result<VirtualDisplayStatus> {
+    if !vkms_module_available() {
+        bail!("当前 Linux 内核未安装 vkms 虚拟屏驱动模块（modinfo vkms 失败）");
+    }
+    let pref = VirtualDisplayPref {
+        width: width.clamp(640, 7680),
+        height: height.clamp(480, 4320),
+        fps: fps.clamp(30, 240),
+    };
+    save_virtual_display_pref(&pref);
+
+    if !vkms_module_loaded() {
+        run_privileged_modprobe(&["vkms"])?;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !detect_drm_virtual_displays().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    let status = virtual_display_status();
+    if !status.active {
+        bail!("vkms 模块已加载，但未检测到 /sys/class/drm/card*-Virtual-* 连接器");
+    }
+    Ok(status)
+}
+
+pub fn remove_virtual_display() -> Result<VirtualDisplayStatus> {
+    if vkms_module_loaded() {
+        run_privileged_modprobe(&["-r", "vkms"])?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if detect_drm_virtual_displays().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+    Ok(virtual_display_status())
 }
 
 pub fn fallback_virtual_display() -> LinuxDisplay {
@@ -645,6 +1154,8 @@ pub fn fallback_virtual_display() -> LinuxDisplay {
 }
 
 /// Persistent display restore journal for `repair-desktop` crash recovery.
+pub const MAX_FAULT_ATTEMPTS: u32 = 3;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplayJournalEntry {
@@ -653,6 +1164,8 @@ pub struct DisplayJournalEntry {
     pub backend: DisplayBackend,
     pub previous_displays: Vec<LinuxDisplay>,
     pub restore_commands: Vec<DisplayCommandPlan>,
+    #[serde(default)]
+    pub fault_attempts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,6 +1182,35 @@ pub struct DisplayRestoreJournal {
     path: PathBuf,
 }
 
+struct JournalLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for JournalLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn is_pid_dead(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return true;
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return false;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 impl DisplayRestoreJournal {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -678,11 +1220,113 @@ impl DisplayRestoreJournal {
         &self.path
     }
 
-    pub fn begin_session(
+    fn lock_path(&self) -> PathBuf {
+        let mut p = self.path.as_os_str().to_os_string();
+        p.push(".lock");
+        PathBuf::from(p)
+    }
+
+    fn acquire_lock(&self) -> Result<JournalLockGuard> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create display journal dir {}", parent.display()))?;
+            }
+        }
+        let lock_path = self.lock_path();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    let _ = write!(file, "{}", std::process::id());
+                    return Ok(JournalLockGuard { lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = match fs::read_to_string(&lock_path) {
+                        Ok(contents) => match contents.trim().parse::<u32>() {
+                            Ok(pid) => is_pid_dead(pid),
+                            Err(_) => fs::metadata(&lock_path)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|age| age > Duration::from_secs(60)),
+                        },
+                        Err(_) => false,
+                    };
+                    if stale {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "timed out waiting for display journal lock {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("acquire display journal lock {}", lock_path.display())
+                    });
+                }
+            }
+        }
+    }
+
+    fn save_unlocked(&self, entry: &DisplayJournalEntry) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(entry).context("serialize display journal")?;
+        write_atomic_private(&self.path, &bytes)
+    }
+
+    fn clear_unlocked(&self) -> Result<()> {
+        if self.path.exists() {
+            fs::remove_file(&self.path)
+                .with_context(|| format!("remove display journal {}", self.path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn archive_fault_unlocked(&self, entry: &DisplayJournalEntry) -> Result<PathBuf> {
+        let safe_id: String = entry
+            .session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let file_name = format!(
+            "display-recovery-fault-{}.json",
+            if safe_id.is_empty() {
+                "unknown"
+            } else {
+                &safe_id
+            }
+        );
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let archive_path = parent.join(file_name);
+        let bytes = serde_json::to_vec_pretty(entry).context("serialize fault display journal")?;
+        write_atomic_private(&archive_path, &bytes)?;
+        self.clear_unlocked()?;
+        Ok(archive_path)
+    }
+
+    pub fn begin_session_if_missing(
         &self,
         backend: DisplayBackend,
         previous_displays: Vec<LinuxDisplay>,
     ) -> Result<DisplayJournalEntry> {
+        let _lock = self.acquire_lock()?;
+        if let Some(existing) = self.load_pending() {
+            return Ok(existing);
+        }
         let restore_commands = plan_restore_commands(backend, &previous_displays);
         let entry = DisplayJournalEntry {
             session_id: Uuid::new_v4().to_string(),
@@ -690,10 +1334,18 @@ impl DisplayRestoreJournal {
             backend,
             previous_displays,
             restore_commands,
+            fault_attempts: 0,
         };
-        let bytes = serde_json::to_vec_pretty(&entry).context("serialize display journal")?;
-        write_atomic_private(&self.path, &bytes)?;
+        self.save_unlocked(&entry)?;
         Ok(entry)
+    }
+
+    pub fn begin_session(
+        &self,
+        backend: DisplayBackend,
+        previous_displays: Vec<LinuxDisplay>,
+    ) -> Result<DisplayJournalEntry> {
+        self.begin_session_if_missing(backend, previous_displays)
     }
 
     pub fn load_pending(&self) -> Option<DisplayJournalEntry> {
@@ -702,18 +1354,16 @@ impl DisplayRestoreJournal {
     }
 
     pub fn clear(&self) -> Result<()> {
-        if self.path.exists() {
-            fs::remove_file(&self.path)
-                .with_context(|| format!("remove display journal {}", self.path.display()))?;
-        }
-        Ok(())
+        let _lock = self.acquire_lock()?;
+        self.clear_unlocked()
     }
 
     pub fn repair_desktop_with<F>(&self, mut runner: F) -> Result<RepairDesktopReport>
     where
         F: FnMut(&DisplayCommandPlan) -> Result<()>,
     {
-        let Some(entry) = self.load_pending() else {
+        let _lock = self.acquire_lock()?;
+        let Some(mut entry) = self.load_pending() else {
             return Ok(RepairDesktopReport {
                 had_pending_journal: false,
                 restored_session_id: None,
@@ -725,16 +1375,40 @@ impl DisplayRestoreJournal {
         let session_id = entry.session_id.clone();
         let commands = entry.restore_commands.clone();
         for cmd in &commands {
-            runner(cmd).with_context(|| {
-                format!(
-                    "display restore command failed (journal retained at {}): {} {}",
-                    self.path.display(),
-                    cmd.program,
-                    cmd.args.join(" ")
-                )
-            })?;
+            if let Err(err) = runner(cmd) {
+                entry.fault_attempts = entry.fault_attempts.saturating_add(1);
+                if entry.fault_attempts >= MAX_FAULT_ATTEMPTS {
+                    let archive_note = match self.archive_fault_unlocked(&entry) {
+                        Ok(path) => format!("journal archived to {}", path.display()),
+                        Err(archive_err) => {
+                            let _ = self.save_unlocked(&entry);
+                            format!("failed to archive journal: {archive_err}")
+                        }
+                    };
+                    return Err(err).with_context(|| {
+                        format!(
+                            "display restore command failed after {} attempts ({archive_note}): {} {}",
+                            entry.fault_attempts,
+                            cmd.program,
+                            cmd.args.join(" ")
+                        )
+                    });
+                } else {
+                    let _ = self.save_unlocked(&entry);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "display restore command failed (attempt {}/{}, journal retained at {}): {} {}",
+                            entry.fault_attempts,
+                            MAX_FAULT_ATTEMPTS,
+                            self.path.display(),
+                            cmd.program,
+                            cmd.args.join(" ")
+                        )
+                    });
+                }
+            }
         }
-        self.clear()?;
+        self.clear_unlocked()?;
         Ok(RepairDesktopReport {
             had_pending_journal: true,
             restored_session_id: Some(session_id.clone()),
@@ -800,7 +1474,7 @@ pub fn plan_restore_commands(
 ) -> Vec<DisplayCommandPlan> {
     let mut commands = Vec::new();
     match backend {
-        DisplayBackend::X11 | DisplayBackend::Headless => {
+        DisplayBackend::X11 | DisplayBackend::Headless | DisplayBackend::Mutter | DisplayBackend::DrmVirtual => {
             if !displays.is_empty() {
                 let mut args = Vec::new();
                 for d in displays {

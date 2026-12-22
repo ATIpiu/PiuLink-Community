@@ -94,6 +94,146 @@ fn native_queue_overflow_requests_one_idr_during_client_cooldown() {
 }
 
 #[test]
+fn b203_refresh_native_candidate_overflow_re_requests_idr_and_switches() {
+    use super::source::{CaptureChild, MockPipe};
+    use std::sync::{Arc, Mutex};
+
+    let make_frame = |index, key| EncodedFrame {
+        data: vec![index as u8],
+        key,
+        recovered: false,
+        native_index: Some(index),
+        skipped_before: 0,
+        pts: None,
+        rate_ack: None,
+        target_update: None,
+    };
+
+    let make_capture = |source: DesktopSource, frames: crate::capture_queue::Receiver| {
+        let pipe_buf = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture {
+            child: CaptureChild::Mock(MockPipe(Arc::clone(&pipe_buf))),
+            last_sent: None,
+            rate_request: None,
+            desktop: None,
+            shared: None,
+            hardware: None,
+            cursor_visible: true,
+            secure_desktop: false,
+            source,
+            output_id: Some("DISPLAY-1".into()),
+            hdr: None,
+            first: None,
+            clock: None,
+            frames,
+        };
+        (capture, pipe_buf)
+    };
+
+    let native = DesktopSource::Native {
+        method: "wgc",
+        index: 0,
+        monitor: 0,
+    };
+    let (_active_tx, active_rx) = crate::capture_queue::channel(2);
+    let (mut active, _) = make_capture(native.clone(), active_rx);
+
+    let (cand_tx, cand_rx) = crate::capture_queue::channel(2);
+    let (candidate, cand_stdin) = make_capture(native, cand_rx);
+
+    let mut refresh = Refresh {
+        pending: Some(candidate),
+        attempted: Some(Instant::now()),
+        ..Refresh::default()
+    };
+
+    // Candidate produces initial keyframe + 2 interframes while consumer is briefly paused,
+    // overflowing the 2-frame queue (30fps capacity).
+    assert!(cand_tx.push(make_frame(0, true)));
+    assert!(cand_tx.push(make_frame(1, false)));
+    assert!(cand_tx.push(make_frame(2, false)));
+
+    // Polling must detect the overflowed candidate queue and actively re-request an IDR.
+    refresh.poll(&mut active);
+    assert_eq!(
+        *cand_stdin.lock().unwrap(),
+        b"idr\n",
+        "B203: overflowed native candidate encoder must be sent an IDR request"
+    );
+
+    // Once the candidate emits the new IDR, polling must switch active to the candidate.
+    assert!(cand_tx.push(make_frame(3, true)));
+    refresh.poll(&mut active);
+    assert!(refresh.pending.is_none());
+    assert_eq!(active.first.as_ref().and_then(|f| f.native_index), Some(3));
+}
+
+#[test]
+fn b203_refresh_non_native_candidate_overflow_retains_initial_keyframe() {
+    use super::source::{CaptureChild, MockPipe};
+    use std::sync::{Arc, Mutex};
+
+    let make_frame = |index, key| EncodedFrame {
+        data: vec![index as u8],
+        key,
+        recovered: false,
+        native_index: Some(index),
+        skipped_before: 0,
+        pts: None,
+        rate_ack: None,
+        target_update: None,
+    };
+
+    let make_capture = |source: DesktopSource, frames: crate::capture_queue::Receiver| Capture {
+        child: CaptureChild::Mock(MockPipe(Arc::new(Mutex::new(Vec::new())))),
+        last_sent: None,
+        rate_request: None,
+        desktop: None,
+        shared: None,
+        hardware: None,
+        cursor_visible: true,
+        secure_desktop: false,
+        source,
+        output_id: Some("DISPLAY-1".into()),
+        hdr: None,
+        first: None,
+        clock: None,
+        frames,
+    };
+
+    let wgc = DesktopSource::GraphicsCapture {
+        index: 0,
+        monitor: 0,
+        color: WgcMode::Sdr,
+    };
+    let (_active_tx, active_rx) = crate::capture_queue::channel(2);
+    let mut active = make_capture(wgc.clone(), active_rx);
+
+    let (cand_tx, cand_rx) = crate::capture_queue::channel(2);
+    let candidate = make_capture(wgc, cand_rx);
+
+    let mut refresh = Refresh {
+        attempted: Some(Instant::now()),
+        ..Refresh::default()
+    };
+    refresh.install_pending(candidate);
+
+    // Candidate produces initial keyframe + 2 interframes before poll runs (overflowing cap=2).
+    assert!(cand_tx.push(make_frame(0, true)));
+    assert!(cand_tx.push(make_frame(1, false)));
+    assert!(cand_tx.push(make_frame(2, false)));
+
+    refresh.poll(&mut active);
+    assert!(
+        refresh.pending.is_none(),
+        "B203: non-native candidate must retain its unread initial keyframe across overflow"
+    );
+    let switched = active.first.as_ref().expect("switched keyframe missing");
+    assert!(switched.key);
+    assert_eq!(switched.native_index, Some(0));
+}
+
+#[test]
 fn video_payload_matches_contiguous_frame_at_shard_boundaries() {
     let header = [1, 2, 3, 4, 5, 6, 7, 8];
     let access_unit = [9, 10, 11, 12, 13, 14, 15, 16, 17];
@@ -118,12 +258,40 @@ fn announce_failure_statuses_are_typed_and_keep_unsupported_at_461() {
         400
     );
     assert_eq!(
+        super::announce_failure_reason(&anyhow::Error::new(AnnounceFailure::BadRequest)),
+        "bad_request"
+    );
+    assert_eq!(
         super::announce_failure_code(&anyhow::Error::new(AnnounceFailure::Forbidden)),
         403
     );
     assert_eq!(
-        super::announce_failure_code(&anyhow::anyhow!("unsupported codec")),
+        super::announce_failure_reason(&anyhow::Error::new(AnnounceFailure::Forbidden)),
+        "encryption_required"
+    );
+    assert_eq!(
+        super::announce_failure_code(&anyhow::anyhow!("unsupported video codec (offer=1)")),
         461
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("unsupported video codec (offer=1)")),
+        "unsupported_codec"
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("unsupported 10-bit video mode (hdr=1)")),
+        "unsupported_hdr_10bit"
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("unsupported chroma sampling mode (chroma=1)")),
+        "unsupported_chroma_444"
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("unsupported audio channel count (channels=6)")),
+        "unsupported_audio_channels"
+    );
+    assert_eq!(
+        super::announce_failure_reason(&anyhow::anyhow!("announced mode differs from launch")),
+        "launch_mode_mismatch"
     );
 }
 

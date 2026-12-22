@@ -323,6 +323,7 @@ impl Session {
         }
         let initial = self.capture_state.lock().unwrap().output;
         let mut current_display = initial.display;
+        let mut last_keyframe_request: Option<Instant> = None;
         let mut display_power = display_power::IdleDisplay::new();
         let mut capture = CaptureWorker::start_with_cursor(
             &self.capture,
@@ -426,7 +427,9 @@ impl Session {
                 acquire_display_power,
             );
             if self.control.take_keyframe_request() && !first_frame {
-                capture.request_keyframe();
+                if maybe_request_keyframe(&mut last_keyframe_request, Instant::now()) {
+                    capture.request_keyframe();
+                }
             }
             if let Some(hidden) = self.control.take_cursor_change() {
                 capture.set_cursor_visible(!hidden);
@@ -448,16 +451,22 @@ impl Session {
                     }
                     let timestamp = (epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u32;
                     let packets = packetizer.packetize(&frame, timestamp)?;
-                    let sent = send_video(&packets, &self.stop, false, |packet| {
+                    let outcome = send_video_frame(&packets, &self.stop, false, |packet| {
                         self.video.socket().send_to(packet, target)
                     })?;
-                    if first_frame && sent {
+                    if first_frame && outcome.sent_any && !outcome.dropped {
                         self.capture_state.lock().unwrap().streaming = true;
                         println!("Streaming to {target}");
                         if !self.control.connected() {
                             eprintln!("Waiting for authenticated control.");
                         }
                         first_frame = false;
+                    }
+                    if outcome.dropped
+                        && !self.stop.load(Ordering::Acquire)
+                        && maybe_request_keyframe(&mut last_keyframe_request, Instant::now())
+                    {
+                        capture.request_keyframe();
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -604,12 +613,43 @@ impl Session {
     }
 }
 
+const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
+
+fn maybe_request_keyframe(last_request: &mut Option<Instant>, now: Instant) -> bool {
+    let allowed = last_request
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= KEYFRAME_REQUEST_COOLDOWN);
+    if allowed {
+        *last_request = Some(now);
+    }
+    allowed
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VideoSendOutcome {
+    pub(super) sent_any: bool,
+    pub(super) dropped: bool,
+}
+
 pub(super) fn send_video(
     packets: &[Vec<u8>],
     stop: &AtomicBool,
     require_complete: bool,
-    mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+    send: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> io::Result<bool> {
+    let outcome = send_video_frame(packets, stop, require_complete, send)?;
+    Ok(if require_complete {
+        outcome.sent_any && !outcome.dropped
+    } else {
+        outcome.sent_any
+    })
+}
+
+pub(super) fn send_video_frame(
+    packets: &[Vec<u8>],
+    stop: &AtomicBool,
+    require_complete: bool,
+    mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+) -> io::Result<VideoSendOutcome> {
     const BATCH_SIZE: usize = 16;
     const WOULD_BLOCK_RETRIES: usize = 32;
     const MAX_FRAME_RETRY_BUDGET: Duration = Duration::from_millis(12);
@@ -621,10 +661,13 @@ pub(super) fn send_video(
         0
     };
     let retry_deadline = Instant::now() + MAX_FRAME_RETRY_BUDGET;
-    let mut sent = false;
+    let mut sent_any = false;
     for (batch_idx, batch) in packets.chunks(BATCH_SIZE).enumerate() {
         if stop.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(VideoSendOutcome {
+                sent_any: false,
+                dropped: true,
+            });
         }
         if batch_idx > 0 && pace_us > 0 {
             thread::sleep(Duration::from_micros(pace_us));
@@ -634,7 +677,7 @@ pub(super) fn send_video(
             loop {
                 match send(packet) {
                     Ok(bytes) if bytes == packet.len() => {
-                        sent = true;
+                        sent_any = true;
                         break;
                     }
                     Ok(_) => {
@@ -645,20 +688,34 @@ pub(super) fn send_video(
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                         if stop.load(Ordering::Acquire) {
-                            return Ok(false);
+                            return Ok(VideoSendOutcome {
+                                sent_any: false,
+                                dropped: true,
+                            });
                         }
                         continue;
                     }
                     Err(error) if crate::control::is_transient_udp_error(&error) => {
                         if require_complete {
-                            return Ok(false);
+                            return Ok(VideoSendOutcome {
+                                sent_any: false,
+                                dropped: true,
+                            });
                         }
                         attempts += 1;
-                        if attempts >= WOULD_BLOCK_RETRIES
-                            || Instant::now() >= retry_deadline
-                            || stop.load(Ordering::Acquire)
-                        {
-                            break;
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(VideoSendOutcome {
+                                sent_any: false,
+                                dropped: true,
+                            });
+                        }
+                        if attempts >= WOULD_BLOCK_RETRIES || Instant::now() >= retry_deadline {
+                            // Abort remaining shards of this corrupted frame immediately so
+                            // the caller can trigger immediate keyframe recovery.
+                            return Ok(VideoSendOutcome {
+                                sent_any,
+                                dropped: true,
+                            });
                         }
                         thread::sleep(Duration::from_micros(150));
                     }
@@ -667,5 +724,49 @@ pub(super) fn send_video(
             }
         }
     }
-    Ok(sent)
+    Ok(VideoSendOutcome {
+        sent_any,
+        dropped: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_video_frame_aborts_remaining_shards_immediately_after_drop() {
+        let stop = AtomicBool::new(false);
+        let packets = vec![vec![1u8; 64], vec![2u8; 64], vec![3u8; 64], vec![4u8; 64]];
+        let mut seen_first_bytes = Vec::new();
+
+        let outcome = send_video_frame(&packets, &stop, false, |pkt| {
+            seen_first_bytes.push(pkt[0]);
+            if pkt[0] == 1 {
+                Ok(pkt.len())
+            } else {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        })
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            VideoSendOutcome {
+                sent_any: true,
+                dropped: true,
+            }
+        );
+        // Must never attempt shard 3 or shard 4 once shard 2 exhausts retry budget.
+        assert!(seen_first_bytes.iter().all(|&b| b == 1 || b == 2));
+    }
+
+    #[test]
+    fn keyframe_recovery_cooldown_throttles_bursts_to_250ms() {
+        let t0 = Instant::now();
+        let mut last = None;
+        assert!(maybe_request_keyframe(&mut last, t0));
+        assert!(!maybe_request_keyframe(&mut last, t0 + Duration::from_millis(249)));
+        assert!(maybe_request_keyframe(&mut last, t0 + Duration::from_millis(250)));
+    }
 }

@@ -43,6 +43,7 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
         bytes: vec![128; 16 * 8 * 3 / 2],
         format: PictureFormat::Nv12,
         bitmap: OnceLock::new(),
+        gpu_frame: None,
     }));
     mouse_move();
     assert!(matches!(received.try_recv(), Ok(Input::Position { .. })));
@@ -115,8 +116,13 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
     assert!(!state.controls.stats.load(Ordering::Relaxed));
     chord(window.0, b'S');
     assert!(state.controls.stats.load(Ordering::Relaxed));
+    assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Simple);
+    chord(window.0, b'S');
+    assert!(state.controls.stats.load(Ordering::Relaxed));
+    assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Detailed);
     chord(window.0, b'S');
     assert!(!state.controls.stats.load(Ordering::Relaxed));
+    assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Off);
 
     received.try_iter().for_each(drop);
     assert!(!state.pointer_lock_requested());

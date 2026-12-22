@@ -1,5 +1,5 @@
 use crate::{recovery, video_cipher::VideoCipher, video_header, BitrateSample, Codec};
-use std::{array, time::Duration};
+use std::{array, collections::VecDeque, time::Duration};
 
 const RTP: usize = 12;
 const NV: usize = 16;
@@ -8,6 +8,7 @@ const PREFIX: usize = RTP + NV + EXTENSION;
 const ENCRYPTION: usize = 32;
 const MAX_DATAGRAM: usize = 4096;
 const MAX_BLOCKS: usize = 4;
+const MAX_REASSEMBLY_FRAMES: usize = 4;
 const END: u8 = 2;
 const START: u8 = 4;
 
@@ -67,14 +68,13 @@ fn percent(part: u64, total: u64) -> Option<f32> {
 }
 
 /// Emits access units from the encrypted GameStream RTP stream. The socket must be
-/// restricted to the authenticated peer. A two-frame window absorbs cross-frame UDP
+/// restricted to the authenticated peer. A four-frame window absorbs cross-frame UDP
 /// reordering without triggering spurious IDR stalls.
 pub struct VideoReceiver {
     cipher: Option<VideoCipher>,
     version: [i32; 4],
     shard_size: usize,
-    frame: Option<Frame>,
-    next_frame: Option<Frame>,
+    frames: VecDeque<Frame>,
     completed: Option<u32>,
     needs_keyframe: bool,
     bitrate: VideoRateMetrics,
@@ -103,8 +103,7 @@ impl VideoReceiver {
             cipher: key.and_then(|key| VideoCipher::new(key)),
             version,
             shard_size,
-            frame: None,
-            next_frame: None,
+            frames: VecDeque::with_capacity(MAX_REASSEMBLY_FRAMES),
             completed: None,
             needs_keyframe: true,
             bitrate: VideoRateMetrics::default(),
@@ -118,22 +117,21 @@ impl VideoReceiver {
     }
 
     pub(crate) fn latest_seen_frame(&self) -> Option<u32> {
-        self.next_frame
-            .as_ref()
-            .or(self.frame.as_ref())
+        self.frames
+            .back()
             .map(|frame| frame.number)
             .or(self.completed)
     }
 
     pub fn pending_frame_number(&self) -> Option<u32> {
-        self.frame.as_ref().map(|frame| frame.number)
+        self.frames.front().map(|frame| frame.number)
     }
 
     /// Drains the head frame if it became ready while waiting behind a previous frame.
     pub fn pop_ready(&mut self) -> Option<ReceiveEvent> {
         if self
-            .frame
-            .as_mut()
+            .frames
+            .front_mut()
             .is_some_and(|frame| frame.ready(self.shard_size))
         {
             Some(self.emit_head_frame())
@@ -143,12 +141,7 @@ impl VideoReceiver {
     }
 
     pub fn expire_pending(&mut self) -> bool {
-        if let Some(dropped) = self.frame.take() {
-            self.bitrate_frame(dropped.number, true);
-            self.frame = self.next_frame.take();
-            self.needs_keyframe = true;
-            true
-        } else if let Some(dropped) = self.next_frame.take() {
+        if let Some(dropped) = self.frames.pop_front() {
             self.bitrate_frame(dropped.number, true);
             self.needs_keyframe = true;
             true
@@ -159,10 +152,9 @@ impl VideoReceiver {
 
     fn emit_head_frame(&mut self) -> ReceiveEvent {
         let frame = self
-            .frame
-            .take()
+            .frames
+            .pop_front()
             .expect("the assembled frame still belongs to the receiver");
-        self.frame = self.next_frame.take();
         if let Some(previous) = self.completed {
             if frame.number != previous.wrapping_add(1) {
                 self.needs_keyframe = true;
@@ -231,78 +223,53 @@ impl VideoReceiver {
             return ReceiveEvent::Discarded;
         }
         let mut loss = false;
-        let inserted = if self
-            .frame
-            .as_ref()
-            .is_some_and(|frame| frame.number == packet.number)
+        let inserted = if let Some(existing) = self
+            .frames
+            .iter_mut()
+            .find(|frame| frame.number == packet.number)
         {
-            self.frame.as_mut().unwrap().insert(packet, clear)
-        } else if self
-            .next_frame
-            .as_ref()
-            .is_some_and(|frame| frame.number == packet.number)
-        {
-            self.next_frame.as_mut().unwrap().insert(packet, clear)
+            existing.insert(packet, clear)
         } else {
-            match (self.frame.as_ref(), self.next_frame.as_ref()) {
-                (None, _) => {
+            if self.frames.len() == MAX_REASSEMBLY_FRAMES
+                && ahead(self.frames[0].number, packet.number)
+            {
+                return ReceiveEvent::Discarded;
+            }
+            let packet_number = packet.number;
+            let mut new_frame = Frame::new(&packet);
+            if !new_frame.insert(packet, clear) {
+                false
+            } else {
+                if self.frames.is_empty() {
                     if let Some(previous) = self.completed {
-                        let gap = packet.number.wrapping_sub(previous);
-                        if gap > 2 {
+                        let gap = packet_number.wrapping_sub(previous);
+                        if gap > MAX_REASSEMBLY_FRAMES as u32 {
                             self.needs_keyframe = true;
                             loss = true;
                         }
                     }
-                    let mut frame = Frame::new(&packet);
-                    let ok = frame.insert(packet, clear);
-                    self.frame = Some(frame);
-                    ok
-                }
-                (Some(cur), None) => {
-                    if ahead(packet.number, cur.number) {
-                        let mut next = Frame::new(&packet);
-                        let ok = next.insert(packet, clear);
-                        self.next_frame = Some(next);
-                        ok
-                    } else {
-                        // Out-of-order earlier frame arrived while a newer frame is buffered.
-                        let mut older = Frame::new(&packet);
-                        let ok = older.insert(packet, clear);
-                        self.next_frame = self.frame.take();
-                        self.frame = Some(older);
-                        ok
+                } else if self.frames.len() == MAX_REASSEMBLY_FRAMES {
+                    if let Some(dropped) = self.frames.pop_front() {
+                        self.bitrate_frame(dropped.number, true);
                     }
-                }
-                (Some(cur), Some(nxt)) => {
-                    if ahead(cur.number, packet.number) {
-                        return ReceiveEvent::Discarded;
-                    }
-                    let dropped_number = cur.number;
-                    let next_is_ahead = ahead(nxt.number, packet.number);
-                    self.bitrate_frame(dropped_number, true);
                     self.needs_keyframe = true;
                     loss = true;
-                    if next_is_ahead {
-                        let mut mid = Frame::new(&packet);
-                        let ok = mid.insert(packet, clear);
-                        self.frame = Some(mid);
-                        ok
-                    } else {
-                        let mut newest = Frame::new(&packet);
-                        let ok = newest.insert(packet, clear);
-                        self.frame = self.next_frame.take();
-                        self.next_frame = Some(newest);
-                        ok
-                    }
                 }
+                let idx = self
+                    .frames
+                    .iter()
+                    .position(|frame| ahead(frame.number, packet_number))
+                    .unwrap_or(self.frames.len());
+                self.frames.insert(idx, new_frame);
+                true
             }
         };
         if !inserted {
             return ReceiveEvent::Discarded;
         }
         if self
-            .frame
-            .as_mut()
+            .frames
+            .front_mut()
             .is_some_and(|frame| frame.ready(self.shard_size))
         {
             return self.emit_head_frame();
@@ -343,6 +310,10 @@ impl Shard {
         } else {
             RTP
         };
+        let expected_size = max_size - ((RTP + EXTENSION) - header);
+        if packet.len() > expected_size {
+            return None;
+        }
         let nv = packet.get(header..header + NV)?;
         let fec = u32::from_le_bytes(nv[12..16].try_into().ok()?);
         let index = ((fec >> 12) & 0x3ff) as usize;
@@ -363,7 +334,7 @@ impl Shard {
             let last_source = index + 1 == sources;
             if (nv[8] & START != 0) != (index == 0)
                 || (nv[8] & END != 0) != last_source
-                || (packet.len() != max_size && !(block == last && last_source))
+                || (packet.len() != expected_size && !(block == last && last_source))
             {
                 return None;
             }
@@ -554,6 +525,82 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn four_slot_window_recovers_three_frame_out_of_order_fec_and_evicts_on_fifth_frame() {
+        let mut receiver = VideoReceiver::new(Some(&KEY), PACKET_SIZE, VERSION).unwrap();
+        let mut cipher = VideoCipher::new(&KEY).unwrap();
+
+        // Frame 1: initial IDR completes cleanly.
+        let mut f1 = packetize(b"idr-1", 1, true, &mut cipher);
+        assert!(matches!(receiver.push(&mut f1[0]), ReceiveEvent::Frame(u) if u.number == 1 && u.keyframe));
+
+        // Frames 2, 3, 4: three consecutive multi-shard P-frames (90 bytes -> 2 source + 1 parity shard).
+        let p2_bytes: Vec<u8> = (0..90u8).map(|i| i.wrapping_add(10)).collect();
+        let p3_bytes: Vec<u8> = (0..90u8).map(|i| i.wrapping_add(20)).collect();
+        let p4_bytes: Vec<u8> = (0..90u8).map(|i| i.wrapping_add(30)).collect();
+        let mut f2 = packetize(&p2_bytes, 2, false, &mut cipher);
+        let mut f3 = packetize(&p3_bytes, 3, false, &mut cipher);
+        let mut f4 = packetize(&p4_bytes, 4, false, &mut cipher);
+        assert_eq!(f2.len(), 3);
+
+        // Interleave packets across N=2, N+1=3, N+2=4 while Frame 2 dropped shard 0
+        // and awaits its FEC parity shard f2[2].
+        assert_eq!(receiver.push(&mut f2[1]), ReceiveEvent::Pending);
+        assert_eq!(receiver.push(&mut f3[0]), ReceiveEvent::Pending);
+        assert_eq!(receiver.push(&mut f4[0]), ReceiveEvent::Pending);
+        assert_eq!(receiver.push(&mut f3[1]), ReceiveEvent::Pending);
+        assert_eq!(receiver.push(&mut f4[1]), ReceiveEvent::Pending);
+        assert_eq!(receiver.pending_frame_number(), Some(2));
+        assert_eq!(receiver.latest_seen_frame(), Some(4));
+
+        // Late FEC parity shard f2[2] recovers Frame 2 and drains Frames 3 and 4 without NeedKeyframe!
+        match receiver.push(&mut f2[2]) {
+            ReceiveEvent::Frame(u) => {
+                assert_eq!(u.number, 2);
+                assert!(!u.keyframe);
+                assert_eq!(u.bytes, p2_bytes);
+            }
+            other => panic!("expected recovered frame 2, got {other:?}"),
+        }
+        match receiver.pop_ready() {
+            Some(ReceiveEvent::Frame(u)) => {
+                assert_eq!(u.number, 3);
+                assert_eq!(u.bytes, p3_bytes);
+            }
+            other => panic!("expected drained frame 3, got {other:?}"),
+        }
+        match receiver.pop_ready() {
+            Some(ReceiveEvent::Frame(u)) => {
+                assert_eq!(u.number, 4);
+                assert_eq!(u.bytes, p4_bytes);
+            }
+            other => panic!("expected drained frame 4, got {other:?}"),
+        }
+        assert!(receiver.pop_ready().is_none());
+
+        let metrics_ok = receiver.take_bitrate_metrics();
+        assert_eq!(metrics_ok.assembled_units, 4);
+        assert_eq!(metrics_ok.expected_frames, 4);
+        assert_eq!(metrics_ok.unrecovered_frames, 0);
+        assert_eq!(metrics_ok.recovered_source_shards, 1);
+
+        // Now push 4 incomplete frames (Frames 5, 6, 7, 8) filling all 4 window slots -> Pending.
+        for num in 5..=8u32 {
+            let mut f = packetize(&vec![num as u8; 90], num, false, &mut cipher);
+            assert_eq!(receiver.push(&mut f[0]), ReceiveEvent::Pending);
+        }
+        assert_eq!(receiver.pending_frame_number(), Some(5));
+        assert_eq!(receiver.latest_seen_frame(), Some(8));
+
+        // 5th incomplete Frame 9 overflows the 4-frame window, evicts Frame 5, and emits NeedKeyframe.
+        let mut f9 = packetize(&[9u8; 90], 9, false, &mut cipher);
+        assert_eq!(receiver.push(&mut f9[0]), ReceiveEvent::NeedKeyframe);
+        assert_eq!(receiver.pending_frame_number(), Some(6));
+        assert_eq!(receiver.latest_seen_frame(), Some(9));
+        let metrics_overflow = receiver.take_bitrate_metrics();
+        assert_eq!(metrics_overflow.unrecovered_frames, 1);
+    }
+
     pub(crate) fn packetize(data: &[u8], frame: u32, idr: bool, cipher: &mut VideoCipher) -> Vec<Vec<u8>> {
         let mut header = [0; 8];
         assert!(pl_write_header(
@@ -652,9 +699,10 @@ impl Frame {
     }
 
     fn ready(&mut self, size: usize) -> bool {
+        let wire_size = size.saturating_sub(PREFIX.saturating_sub(self.payload_at));
         self.blocks[..=self.last]
             .iter_mut()
-            .all(|block| block.as_mut().is_some_and(|block| block.complete(size)))
+            .all(|block| block.as_mut().is_some_and(|block| block.complete(wire_size)))
     }
 
     fn sources_used(&self) -> (u64, u64) {

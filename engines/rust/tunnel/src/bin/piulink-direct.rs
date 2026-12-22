@@ -1,10 +1,11 @@
 use piulink_tunnel::{
-    updates, Config, InputConfig, Role, Stats, TunnelSession, DESKTOP_FILE_RECEIVE_PORT,
+    assist_p2p, updates, Config, InputConfig, Role, Stats, TunnelSession,
+    DESKTOP_FILE_RECEIVE_PORT,
 };
 use serde::Serialize;
 use std::{
     env,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     process,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -82,6 +83,9 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args_os()
         .map(|a| a.into_string().map_err(|_| "invalid UTF-8 CLI argument".to_string()))
         .collect::<Result<_, _>>()?;
+    if args.get(1).map(String::as_str) == Some("--assist-p2p") {
+        return run_assist_p2p();
+    }
     if args.get(1).map(String::as_str) == Some("update") {
         let sub = &args[2..];
         match sub.first().map(String::as_str) {
@@ -309,4 +313,63 @@ fn read_one_json_object<R: Read>(reader: &mut R, limit: usize, out: &mut Vec<u8>
     } else {
         Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete JSON input"))
     }
+}
+
+fn run_assist_p2p() -> Result<(), String> {
+    let secret_b64 = assist_p2p::random_secret_b64();
+    let (peer_tx, peer_rx) = tokio::sync::oneshot::channel::<assist_p2p::PeerOffer>();
+    let (offer_tx, offer_rx) = mpsc::channel::<Result<assist_p2p::LocalOffer, String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<assist_p2p::AssistP2pReady, String>>();
+
+    let mut handle = assist_p2p::start_source_session(
+        secret_b64,
+        peer_rx,
+        move |res| {
+            let _ = offer_tx.send(res);
+        },
+        move |res| {
+            let _ = ready_tx.send(res);
+        },
+    )?;
+
+    let offer = offer_rx
+        .recv_timeout(Duration::from_secs(6))
+        .map_err(|_| "timed out gathering local P2P candidates".to_string())??;
+    let offer_json = serde_json::json!({
+        "type": "offer",
+        "candidates": offer.candidates,
+        "fingerprint": offer.fingerprint,
+        "secret": offer.secret,
+    });
+    println!("{offer_json}");
+    let _ = io::stdout().flush();
+
+    let mut stdin = io::BufReader::new(io::stdin());
+    let mut line = String::new();
+    let n = stdin
+        .read_line(&mut line)
+        .map_err(|e| format!("read peer offer from stdin: {e}"))?;
+    if n == 0 {
+        return Err("stdin closed before peer offer".into());
+    }
+    let peer_offer: assist_p2p::PeerOffer =
+        serde_json::from_str(line.trim()).map_err(|e| format!("parse peer offer: {e}"))?;
+    let _ = peer_tx.send(peer_offer);
+
+    let ready = ready_rx
+        .recv_timeout(Duration::from_secs(12))
+        .map_err(|_| "P2P tunnel establishment timed out".to_string())??;
+    let ready_json = serde_json::json!({
+        "type": "ready",
+        "localPort": ready.local_port,
+        "peer": ready.peer,
+    });
+    println!("{ready_json}");
+    let _ = io::stdout().flush();
+
+    // Keep running until parent closes stdin.
+    let mut sink = [0u8; 256];
+    while matches!(stdin.read(&mut sink), Ok(k) if k > 0) {}
+    handle.stop();
+    Ok(())
 }

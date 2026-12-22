@@ -127,10 +127,10 @@ public class MoonBridge {
 
     public static final byte LI_BATTERY_PERCENTAGE_UNKNOWN = (byte)0xFF;
 
-    private static AudioRenderer audioRenderer;
-    private static VideoDecoderRenderer videoRenderer;
-    private static NvConnectionListener connectionListener;
-    private static Runnable nativeStreamReady;
+    private static volatile AudioRenderer audioRenderer;
+    private static volatile VideoDecoderRenderer videoRenderer;
+    private static volatile NvConnectionListener connectionListener;
+    private static volatile Runnable nativeStreamReady;
 
     static {
         System.loadLibrary("moonlight-core");
@@ -253,63 +253,76 @@ public class MoonBridge {
     }
 
     public static void bridgeArCleanup() {
-        if (audioRenderer != null) {
-            audioRenderer.cleanup();
+        AudioRenderer renderer = audioRenderer;
+        if (renderer != null) {
+            renderer.cleanup();
         }
     }
 
     public static void bridgeArPlaySample(short[] pcmData) {
-        if (audioRenderer != null) {
-            audioRenderer.playDecodedAudio(pcmData);
+        AudioRenderer renderer = audioRenderer;
+        if (renderer != null) {
+            renderer.playDecodedAudio(pcmData);
         }
     }
 
     public static void bridgeClStageStarting(int stage) {
-        if (connectionListener != null) {
-            connectionListener.stageStarting(getStageName(stage));
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) {
+            listener.stageStarting(getStageName(stage));
         }
     }
 
     public static void bridgeClStageComplete(int stage) {
-        if (connectionListener != null) {
-            connectionListener.stageComplete(getStageName(stage));
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) {
+            listener.stageComplete(getStageName(stage));
         }
     }
 
     public static void bridgeClStageFailed(int stage, int errorCode) {
-        if (connectionListener != null) {
-            connectionListener.stageFailed(getStageName(stage), getPortFlagsFromStage(stage), errorCode);
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) {
+            listener.stageFailed(getStageName(stage), getPortFlagsFromStage(stage), errorCode);
         }
     }
 
     public static void bridgeClConnectionStarted() {
-        if (connectionListener != null) {
-            nativeStreamReady.run();
-            connectionListener.connectionStarted();
+        NvConnectionListener listener = connectionListener;
+        Runnable ready = nativeStreamReady;
+        if (listener != null) {
+            if (ready != null) {
+                ready.run();
+            }
+            listener.connectionStarted();
         }
     }
 
     public static void bridgeClConnectionTerminated(int errorCode) {
-        if (connectionListener != null) {
-            connectionListener.connectionTerminated(errorCode);
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) {
+            listener.connectionTerminated(errorCode);
         }
     }
 
     public static void bridgeClRumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) {
-        if (connectionListener != null) {
-            connectionListener.rumble(controllerNumber, lowFreqMotor, highFreqMotor);
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) {
+            listener.rumble(controllerNumber, lowFreqMotor, highFreqMotor);
         }
     }
 
     public static void bridgeClConnectionStatusUpdate(int connectionStatus) {
-        if (connectionListener != null) {
-            connectionListener.connectionStatusUpdate(connectionStatus);
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) {
+            listener.connectionStatusUpdate(connectionStatus);
         }
     }
 
     public static void bridgeClSetHdrMode(boolean enabled, byte[] hdrMetadata) {
-        if (connectionListener != null) {
-            connectionListener.setHdrMode(enabled, hdrMetadata);
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) {
+            listener.setHdrMode(enabled, hdrMetadata);
         }
     }
 

@@ -60,6 +60,42 @@
 @property (nonatomic, copy, readonly) NSString *outputKey;
 @property (nonatomic, readonly) NSInteger width, height, frameRate;
 @property (nonatomic, copy, readonly) NSDictionary *physicalDesktop;
+@property (nonatomic, readonly) BOOL virtualExtensionAvailable;
+@property (nonatomic, readonly) BOOL virtualExtensionActive;
+@property (nonatomic, readonly) BOOL virtualExtensionCapture;
+@end
+
+@interface PLRemoteFileRoot : NSObject
+@property (nonatomic, copy, readonly) NSString *label;
+@property (nonatomic, copy, readonly) NSString *path;
+@property (nonatomic, copy, readonly) NSString *kind;
+@end
+
+@interface PLRemoteFileEntry : NSObject
+@property (nonatomic, copy, readonly) NSString *name;
+@property (nonatomic, copy, readonly) NSString *path;
+@property (nonatomic, readonly) BOOL isDirectory;
+@property (nonatomic, readonly) uint64_t size;
+@property (nonatomic, readonly) uint64_t modifiedMs;
+@end
+
+@interface PLRemoteDirectoryListing : NSObject
+@property (nonatomic, copy, readonly) NSString *path;
+@property (nonatomic, copy, readonly) NSString *parent;
+@property (nonatomic, copy, readonly) NSArray<PLRemoteFileEntry *> *entries;
+@property (nonatomic, readonly) BOOL truncated;
+@end
+
+@interface PLRemoteFileBrowser : NSObject
+- (instancetype)initWithAddress:(NSString *)address port:(uint16_t)port pin:(NSString *)pin
+    certificate:(NSData *)certificate key:(NSData *)key;
+- (NSArray<PLRemoteFileRoot *> *)listRoots:(NSError **)error;
+- (PLRemoteDirectoryListing *)listDirectory:(NSString *)remotePath error:(NSError **)error;
+- (BOOL)downloadRemoteFile:(NSString *)remotePath
+                    toPath:(NSString *)localPath
+                  progress:(NSProgress *)progress
+                  onUpdate:(void (^)(uint64_t received, uint64_t total))onUpdate
+                     error:(NSError **)error;
 @end
 
 @interface PLLiveMacDisplays : NSObject
@@ -69,6 +105,7 @@
 - (NSArray<PLLiveMacOutput *> *)capture:(NSString *)key from:(NSString *)current error:(NSError **)error;
 - (PLWindowsSuperScreenState *)windowsSuperScreen:(NSError **)error;
 - (PLWindowsSuperScreenState *)switchWindowsSuperScreen:(BOOL)enabled error:(NSError **)error;
+- (PLWindowsSuperScreenState *)switchWindowsVirtualExtension:(BOOL)enabled error:(NSError **)error;
 - (PLWindowsSuperScreenState *)resizeWindowsPhysicalDisplay:(NSString *)output
     mode:(NSDictionary *)mode error:(NSError **)error;
 - (PLWindowsSuperScreenState *)changeWindowsStreamFrameRate:(NSInteger)fps

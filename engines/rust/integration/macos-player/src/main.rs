@@ -15,6 +15,8 @@ use piulink_macos_player::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_KEY, EV_MOUSE_ABS,
         EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_SCROLL, EV_TOOLBAR, TOOLBAR_DISCONNECT,
         TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR, TOOLBAR_MOUSE_CAPTURE,
+        TOOLBAR_SHORTCUT_ALT_TAB, TOOLBAR_SHORTCUT_CAD, TOOLBAR_SHORTCUT_TASKMGR,
+        TOOLBAR_SHORTCUT_WIN_D, TOOLBAR_VIEW_ONLY,
     },
 };
 use serde::Serialize;
@@ -72,6 +74,21 @@ fn print_help() {
            Ctrl+Alt+Shift+F            Toggle fullscreen\n\
            Ctrl+Alt+Shift+Z            Toggle relative mouse capture"
     );
+}
+
+fn format_simple_hud_text(
+    bridge: &MacPlatformBridge,
+    cfg: &PlayerConfig,
+    fps: f64,
+    mbps: f64,
+    rtt_ms: i32,
+) -> String {
+    let (w, h) = bridge.dimensions();
+    let codec = bridge.codec_short();
+    format!(
+        "{codec} · {w}×{h} · {fps:.0}/{} FPS · {mbps:.1} Mbps · RTT {rtt_ms} ms",
+        cfg.fps
+    )
 }
 
 fn format_hud_text(
@@ -172,7 +189,23 @@ fn build_start_params(cfg: &PlayerConfig) -> StartParams {
     }
 }
 
-fn run_session(cfg: PlayerConfig) -> ExitCode {
+fn send_shortcut_chord(modifiers: i32, keycode: i32) {
+    let vk = keycode as i16;
+    let mods = modifiers as i8;
+    session::send_keyboard_input(vk, 0x03, mods, 0);
+    thread::sleep(Duration::from_millis(25));
+    session::send_keyboard_input(vk, 0x04, 0, 0);
+}
+
+fn format_toolbar_status(width: u32, height: u32, fps: u16, view_only: bool) -> String {
+    if view_only {
+        format!("{width}×{height}@{fps} · 只看")
+    } else {
+        format!("{width}×{height}@{fps}")
+    }
+}
+
+fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let mut ipc = cfg
         .ipc_socket
         .as_deref()
@@ -208,6 +241,13 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
     let win_handle = window.as_ref().map_or(0, NativeWindow::raw_handle);
     let bridge = Arc::new(MacPlatformBridge::new(cfg.headless, win_handle));
+    struct WindowHandleGuard(Arc<MacPlatformBridge>);
+    impl Drop for WindowHandleGuard {
+        fn drop(&mut self) {
+            self.0.clear_window_handle();
+        }
+    }
+    let _window_guard = WindowHandleGuard(Arc::clone(&bridge));
     if !register_platform_bridge(
         Arc::clone(&bridge) as Arc<dyn piulink_client_engine::platform::ClientPlatformBridge>,
     ) {
@@ -221,9 +261,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             phase: "connecting".to_string(),
             first_frame: false,
             fps: 0.0,
+            received_mbps: 0.0,
             decoded_frames: 0,
             audio_packets: 0,
             rtt_ms: 0,
+            session_id: cfg.session_id.clone(),
         });
     }
 
@@ -248,7 +290,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
     let started = Instant::now();
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-    let mut show_stats = cfg.show_performance_overlay;
+    let mut hud_mode: u8 = if cfg.show_performance_overlay { 1 } else { 0 };
+    let mut view_only = false;
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
     let mut last_video_bytes = 0u64;
@@ -262,6 +305,9 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
     // In desktop mouse mode, hide the remote host cursor so only the pixel-aligned Mac cursor is drawn.
     if let Some(ref win) = window {
+        win.set_toolbar_status(&format_toolbar_status(
+            cfg.width, cfg.height, cfg.fps, view_only,
+        ));
         if !win.is_mouse_captured() {
             let _ = session::send_piulink_control(2, 1);
             host_cursor_hidden_sent = true;
@@ -286,9 +332,37 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             for cmd in ipc_bridge.poll_commands() {
                 match cmd {
                     IpcCommand::SetBitrateKbps(kbps) => {
+                        cfg.bitrate_kbps = kbps as u32;
                         let _ = session::send_piulink_control(1, kbps);
                     }
-                    IpcCommand::SetDisplay(_idx) => {}
+                    IpcCommand::SetDisplay(idx) => {
+                        let _ = session::send_piulink_control(3, idx);
+                    }
+                    IpcCommand::SetMode { width, height, fps } => {
+                        cfg.width = width;
+                        cfg.height = height;
+                        cfg.fps = fps as u16;
+                        session::request_idr();
+                        if let Some(ref win) = window {
+                            win.set_toolbar_status(&format_toolbar_status(
+                                cfg.width, cfg.height, cfg.fps, view_only,
+                            ));
+                        }
+                    }
+                    IpcCommand::ToggleViewOnly => {
+                        view_only = !view_only;
+                        if let Some(ref win) = window {
+                            win.set_view_only(view_only);
+                            win.set_toolbar_status(&format_toolbar_status(
+                                cfg.width, cfg.height, cfg.fps, view_only,
+                            ));
+                        }
+                    }
+                    IpcCommand::SendShortcut { modifiers, keycode } => {
+                        if !view_only {
+                            send_shortcut_chord(modifiers, keycode);
+                        }
+                    }
                     IpcCommand::Stop => stop_requested = true,
                 }
             }
@@ -333,19 +407,23 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 match hk {
                                     PlayerHotkey::Quit => quit = true,
                                     PlayerHotkey::ToggleStats => {
-                                        show_stats = !show_stats;
-                                        if show_stats {
-                                            let hud = format_hud_text(
-                                                &bridge,
-                                                &cfg,
-                                                measured_fps,
-                                                measured_mbps,
-                                                current_rtt_ms(),
-                                                win.is_mouse_captured(),
-                                            );
-                                            win.set_hud(Some(&hud));
-                                        } else {
-                                            win.set_hud(None);
+                                        hud_mode = (hud_mode + 1) % 3;
+                                        let rtt = current_rtt_ms();
+                                        match hud_mode {
+                                            1 => {
+                                                let hud = format_simple_hud_text(&bridge, &cfg, measured_fps, measured_mbps, rtt);
+                                                win.set_hud(Some(&hud));
+                                                win.show_toast("性能浮层 · 简洁模式（再按切详细）", 2.0);
+                                            }
+                                            2 => {
+                                                let hud = format_hud_text(&bridge, &cfg, measured_fps, measured_mbps, rtt, win.is_mouse_captured());
+                                                win.set_hud(Some(&hud));
+                                                win.show_toast("性能浮层 · 详细模式（全链路延迟）", 2.2);
+                                            }
+                                            _ => {
+                                                win.set_hud(None);
+                                                win.show_toast("性能浮层 · 已关闭", 1.8);
+                                            }
                                         }
                                     }
                                     PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
@@ -354,38 +432,51 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                         let hide = !win.is_mouse_captured();
                                         let _ = session::send_piulink_control(2, if hide { 1 } else { 0 });
                                         host_cursor_hidden_sent = hide;
+                                        if hide {
+                                            win.show_toast("已切换桌面直达鼠标", 2.0);
+                                        }
                                     }
                                 }
                                 continue;
                             }
                         }
-                        if let Some(vk) = mac_keycode_to_moonlight_vk(keycode) {
-                            let action = if is_down { 0x03i8 } else { 0x04i8 };
-                            session::send_keyboard_input(vk, action, mods as i8, 0);
+                        if !view_only {
+                            if let Some(vk) = mac_keycode_to_moonlight_vk(keycode) {
+                                let action = if is_down { 0x03i8 } else { 0x04i8 };
+                                session::send_keyboard_input(vk, action, mods as i8, 0);
+                            }
                         }
                     }
                     EV_MOUSE_BUTTON => {
-                        let button = ev.a as i8;
-                        let action = if ev.b != 0 { 0x07i8 } else { 0x08i8 };
-                        session::send_mouse_button(action, button);
+                        if !view_only {
+                            let button = ev.a as i8;
+                            let action = if ev.b != 0 { 0x07i8 } else { 0x08i8 };
+                            session::send_mouse_button(action, button);
+                        }
                     }
                     EV_MOUSE_ABS => {
-                        session::send_mouse_position(
-                            ev.a as i16,
-                            ev.b as i16,
-                            ev.c as i16,
-                            ev.d as i16,
-                        );
+                        if !view_only {
+                            session::send_mouse_position(
+                                ev.a as i16,
+                                ev.b as i16,
+                                ev.c as i16,
+                                ev.d as i16,
+                            );
+                        }
                     }
                     EV_MOUSE_REL => {
-                        session::send_mouse_move(ev.a as i16, ev.b as i16);
+                        if !view_only {
+                            session::send_mouse_move(ev.a as i16, ev.b as i16);
+                        }
                     }
                     EV_SCROLL => {
-                        if ev.b != 0 {
-                            session::send_high_res_scroll(ev.b.clamp(-32000, 32000) as i16);
-                        }
-                        if ev.a != 0 {
-                            session::send_high_res_hscroll(ev.a.clamp(-32000, 32000) as i16);
+                        if !view_only {
+                            if ev.b != 0 {
+                                session::send_high_res_scroll(ev.b.clamp(-32000, 32000) as i16);
+                            }
+                            if ev.a != 0 {
+                                session::send_high_res_hscroll(ev.a.clamp(-32000, 32000) as i16);
+                            }
                         }
                     }
                     EV_TOOLBAR => match ev.a {
@@ -397,25 +488,68 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             host_cursor_hidden_sent = hide;
                         }
                         TOOLBAR_HUD => {
-                            show_stats = !show_stats;
-                            if show_stats {
-                                let hud = format_hud_text(
-                                    &bridge,
-                                    &cfg,
-                                    measured_fps,
-                                    measured_mbps,
-                                    current_rtt_ms(),
-                                    win.is_mouse_captured(),
-                                );
-                                win.set_hud(Some(&hud));
-                            } else {
-                                win.set_hud(None);
+                            hud_mode = (hud_mode + 1) % 3;
+                            let rtt = current_rtt_ms();
+                            match hud_mode {
+                                1 => {
+                                    let hud = format_simple_hud_text(&bridge, &cfg, measured_fps, measured_mbps, rtt);
+                                    win.set_hud(Some(&hud));
+                                    win.show_toast("性能浮层 · 简洁模式（再按切详细）", 2.0);
+                                }
+                                2 => {
+                                    let hud = format_hud_text(&bridge, &cfg, measured_fps, measured_mbps, rtt, win.is_mouse_captured());
+                                    win.set_hud(Some(&hud));
+                                    win.show_toast("性能浮层 · 详细模式（全链路延迟）", 2.2);
+                                }
+                                _ => {
+                                    win.set_hud(None);
+                                    win.show_toast("性能浮层 · 已关闭", 1.8);
+                                }
                             }
                         }
                         TOOLBAR_IDR => {
                             session::request_idr();
+                            win.show_toast("已请求刷新关键帧", 1.6);
                         }
                         TOOLBAR_DISCONNECT => quit = true,
+                        TOOLBAR_VIEW_ONLY => {
+                            view_only = !view_only;
+                            win.set_view_only(view_only);
+                            win.show_toast(
+                                if view_only {
+                                    "只看模式 · 已开启（键鼠已暂停转发）"
+                                } else {
+                                    "只看模式 · 已关闭"
+                                },
+                                2.2,
+                            );
+                            let (bw, bh) = bridge.dimensions();
+                            let w = if bw > 0 { bw as u32 } else { cfg.width };
+                            let h = if bh > 0 { bh as u32 } else { cfg.height };
+                            win.set_toolbar_status(&format_toolbar_status(
+                                w, h, cfg.fps, view_only,
+                            ));
+                        }
+                        TOOLBAR_SHORTCUT_CAD => {
+                            if !view_only {
+                                send_shortcut_chord(0x02 | 0x04, 0x2E); // Ctrl+Alt+Del
+                            }
+                        }
+                        TOOLBAR_SHORTCUT_WIN_D => {
+                            if !view_only {
+                                send_shortcut_chord(0x08, 0x44); // Win+D
+                            }
+                        }
+                        TOOLBAR_SHORTCUT_ALT_TAB => {
+                            if !view_only {
+                                send_shortcut_chord(0x04, 0x09); // Alt+Tab
+                            }
+                        }
+                        TOOLBAR_SHORTCUT_TASKMGR => {
+                            if !view_only {
+                                send_shortcut_chord(0x02 | 0x01, 0x1B); // Ctrl+Shift+Esc
+                            }
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -443,18 +577,20 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             }
 
             // Poll connected macOS GameControllers
-            for gp in poll_gamepads(cfg.swap_gamepad_buttons) {
-                session::send_multi_controller(
-                    gp.slot,
-                    gp.active_mask,
-                    gp.button_flags,
-                    gp.lt,
-                    gp.rt,
-                    gp.lx,
-                    gp.ly,
-                    gp.rx,
-                    gp.ry,
-                );
+            if !view_only {
+                for gp in poll_gamepads(cfg.swap_gamepad_buttons) {
+                    session::send_multi_controller(
+                        gp.slot,
+                        gp.active_mask,
+                        gp.button_flags,
+                        gp.lt,
+                        gp.rt,
+                        gp.lx,
+                        gp.ly,
+                        gp.rx,
+                        gp.ry,
+                    );
+                }
             }
         }
 
@@ -473,8 +609,15 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             last_video_bytes = cur_bytes;
             last_fps_tick = now;
 
-            if show_stats {
-                if let Some(ref win) = window {
+            if let Some(ref win) = window {
+                let (bw, bh) = bridge.dimensions();
+                let w = if bw > 0 { bw as u32 } else { cfg.width };
+                let h = if bh > 0 { bh as u32 } else { cfg.height };
+                win.set_toolbar_status(&format_toolbar_status(w, h, cfg.fps, view_only));
+                if hud_mode == 1 {
+                    let hud = format_simple_hud_text(&bridge, &cfg, measured_fps, measured_mbps, current_rtt_ms());
+                    win.set_hud(Some(&hud));
+                } else if hud_mode == 2 {
                     let hud = format_hud_text(
                         &bridge,
                         &cfg,
@@ -505,9 +648,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     },
                     first_frame: send_first,
                     fps: measured_fps,
+                    received_mbps: measured_mbps,
                     decoded_frames: decoded,
                     audio_packets: bridge.audio_packets_played(),
                     rtt_ms: current_rtt_ms(),
+                    session_id: cfg.session_id.clone(),
                 });
             }
         }
@@ -609,7 +754,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("PiuLinkStream: access-authorize failed: {err}");
+                    eprintln!("PiuLinkStream: access-authorize failed: {err:#}");
                     ExitCode::FAILURE
                 }
             }

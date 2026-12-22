@@ -122,7 +122,7 @@ impl BitrateController {
     }
 
     pub fn set_fps(&mut self, fps: u32) {
-        if (15..=240).contains(&fps) {
+        if (15..=480).contains(&fps) {
             self.fps = fps;
             if let Some(policy) = &mut self.policy {
                 policy.set_fps(fps);

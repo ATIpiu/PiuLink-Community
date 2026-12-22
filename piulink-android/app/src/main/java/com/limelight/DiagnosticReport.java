@@ -3,6 +3,9 @@ package com.limelight;
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.util.AtomicFile;
 
@@ -26,28 +29,35 @@ import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
-import okhttp3.MediaType;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
-
 /** Constructs a report from selected diagnostics. Never serialize the original log record. */
 public final class DiagnosticReport {
     private static final String URL = "https://47.93.41.226:8443/piulink/v1/diagnostics";
     private static final long MIN_VALID_TIMESTAMP = 946684800L;
     private static final long MAX_VALID_TIMESTAMP = 4102444800L;
     private static final int MAX_EVENTS = 96;
-    private static final int MAX_PAYLOAD_BYTES = 16384;
+    private static final int MAX_PAYLOAD_BYTES = 32768;
+    private static final int LEGACY_MAX_PAYLOAD_BYTES = 16384;
+    private static final int MAX_DETAIL_LENGTH = 240;
     private static final Pattern VERSION = Pattern.compile("[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,5}");
     private static final Pattern SYMBOL = Pattern.compile("[A-Za-z_$][A-Za-z0-9_.$]{0,158}");
+    private static final Pattern SCRUB_URL = Pattern.compile("(?i)\\b(?:https?|piulink|rtsp|ws|wss)://[^\\s\"'<>]+");
+    private static final Pattern SCRUB_SECRET = Pattern.compile("(?i)\\b(password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)\\s*([:=])\\s*[^\\s,;\"'&]+");
+    private static final Pattern SCRUB_BEARER = Pattern.compile("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{8,}");
+    private static final Pattern SCRUB_IPV4 = Pattern.compile("\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?\\b");
+    private static final Pattern SCRUB_IPV6 = Pattern.compile("(?i)\\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\\]?(?::\\d{1,5})?");
+    private static final Pattern SCRUB_PATH = Pattern.compile("(?i)(?:[a-z]:[/\\\\]users[/\\\\]|/Users/|/home/|/data/user/\\d+/|/storage/emulated/\\d+/)[^\\s\"'<>]+");
     private static final Set<String> ALLOWED_EVENTS = new HashSet<>(Arrays.asList(
-            "diag.start",
+            "diag.snapshot", "diag.start",
             "legacy.debug", "legacy.error", "legacy.message", "legacy.severe", "legacy.warning",
+            "p2p.connected", "p2p.ice_failed", "p2p.relay_fallback", "p2p.stun_failed",
+            "pair.completed", "pair.failed", "pair.rejected", "pair.started",
             "stream.android.cursor_mode", "stream.android.decoder_recovery",
             "stream.android.hdr_mode", "stream.android.surface_state",
             "stream.android.video_format", "stream.android.video_resumed",
             "stream.android.video_stalled", "stream.android.video_transfer",
+            "stream.decode_failed", "stream.encode_failed", "stream.ended",
+            "stream.error", "stream.first_frame",
+            "stream.start",
             "transfer.android.authorized", "transfer.android.batch_completed",
             "transfer.android.batch_failed", "transfer.android.batch_started",
             "transfer.android.cleanup_failed", "transfer.android.committed",
@@ -71,8 +81,36 @@ public final class DiagnosticReport {
     ));
     private static final Set<String> ALLOWED_REASONS = new HashSet<>(Arrays.asList(
             "timeout", "dns", "refused", "tls", "unreachable",
-            "rejected", "offline", "invalid", "protocol", "unknown"
+            "rejected", "offline", "invalid", "protocol", "unknown",
+            "cancelled", "permission", "busy", "unsupported", "codec",
+            "display", "audio", "service", "nat", "proxy", "crash", "not_installed"
     ));
+    static String sanitizeDetail(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String s = SCRUB_URL.matcher(raw).replaceAll("[url]");
+        s = SCRUB_BEARER.matcher(s).replaceAll("Bearer [redacted]");
+        s = SCRUB_SECRET.matcher(s).replaceAll("$1$2[redacted]");
+        s = SCRUB_PATH.matcher(s).replaceAll("[path]");
+        s = SCRUB_IPV4.matcher(s).replaceAll("[ip]");
+        s = SCRUB_IPV6.matcher(s).replaceAll("[ip]");
+        StringBuilder out = new StringBuilder(Math.min(s.length(), MAX_DETAIL_LENGTH));
+        boolean lastSpace = false;
+        for (int i = 0; i < s.length() && out.length() < MAX_DETAIL_LENGTH; i++) {
+            char c = s.charAt(i);
+            if (Character.isWhitespace(c)) {
+                if (!lastSpace && out.length() > 0) {
+                    out.append(' ');
+                    lastSpace = true;
+                }
+                continue;
+            }
+            if (Character.isISOControl(c)) continue;
+            out.append(c);
+            lastSpace = false;
+        }
+        String res = out.toString().trim();
+        return res.isEmpty() ? null : res;
+    }
     private static boolean isValidTimestamp(long time) {
         return time >= MIN_VALID_TIMESTAMP && time <= MAX_VALID_TIMESTAMP;
     }
@@ -146,13 +184,16 @@ public final class DiagnosticReport {
         String level = event.optString("level", "");
         if ("error".equals(level) || "warning".equals(level)) return true;
         String code = event.optString("code", "");
-        return code.startsWith("connect.")
+        if ("transfer.android.pair_refresh_failed".equals(code) && "info".equals(level)) return false;
+        return "diag.snapshot".equals(code)
+                || code.startsWith("connect.")
                 || code.startsWith("crash.")
                 || code.startsWith("exit.")
                 || code.endsWith(".error")
                 || code.endsWith("_failed")
                 || code.endsWith(".failed")
                 || code.endsWith("_unhandled")
+                || "pair.rejected".equals(code)
                 || "legacy.severe".equals(code)
                 || "legacy.error".equals(code)
                 || "legacy.warning".equals(code)
@@ -200,8 +241,8 @@ public final class DiagnosticReport {
                         }
                         JSONObject event = entry(ts, code);
                         String rawLevel = local.optString("level", "");
-                        if (code.equals("transfer.android.pair_refresh_failed") && "INFO".equals(rawLevel)) {
-                            event.put("level", "warning");
+                        if (code.equals("transfer.android.pair_refresh_failed") && "INFO".equalsIgnoreCase(rawLevel)) {
+                            event.put("level", "info");
                         } else if ("ERROR".equalsIgnoreCase(rawLevel) || "SEVERE".equalsIgnoreCase(rawLevel)) {
                             event.put("level", "error");
                         } else if ("WARN".equalsIgnoreCase(rawLevel) || "WARNING".equalsIgnoreCase(rawLevel)) {
@@ -220,6 +261,32 @@ public final class DiagnosticReport {
                             Integer state = playbackState(code, local.optJSONObject("fields"));
                             if (state != null) event.put("value", state);
                         }
+                        if (isPriorityEvent(event) || !"legacy.message".equals(code)) {
+                            StringBuilder detailBuf = new StringBuilder();
+                            String mod = local.optString("module", "").trim();
+                            if (!mod.isEmpty() && !"legacy".equals(mod)) {
+                                detailBuf.append('[').append(mod).append("] ");
+                            }
+                            String msg = local.optString("message", "").trim();
+                            if (!msg.isEmpty()) detailBuf.append(msg);
+                            JSONObject exc = local.optJSONObject("exception");
+                            if (exc != null) {
+                                String excType = exc.optString("type", "").trim();
+                                if (!excType.isEmpty() && SYMBOL.matcher(excType).matches()
+                                        && ("legacy.error".equals(code) || "legacy.severe".equals(code)
+                                        || "legacy.warning".equals(code) || code.endsWith("_failed")
+                                        || code.endsWith(".failed") || code.startsWith("stream."))) {
+                                    event.put("symbol", excType);
+                                }
+                                String excMsg = exc.optString("message", "").trim();
+                                if (!excMsg.isEmpty()) {
+                                    if (detailBuf.length() > 0) detailBuf.append(" ex=");
+                                    detailBuf.append(excMsg);
+                                }
+                            }
+                            String cleanDetail = sanitizeDetail(detailBuf.toString());
+                            if (cleanDetail != null) event.put("detail", cleanDetail);
+                        }
                         if (isPriorityEvent(event)) {
                             priorityIndices.add(recent.size());
                         }
@@ -229,18 +296,25 @@ public final class DiagnosticReport {
             } catch (java.io.FileNotFoundException ignored) { }
         }
         TreeSet<Integer> selected = new TreeSet<>();
-        int maxRecent = 36;
-        // 1) Reserve up to 24 newest ERROR/WARN/failure events first.
-        for (int i = priorityIndices.size() - 1; i >= 0 && selected.size() < 24; i--) {
+        int maxRecent = 44;
+        // 1) Reserve up to 30 newest ERROR/WARN/failure events first.
+        for (int i = priorityIndices.size() - 1; i >= 0 && selected.size() < 30; i--) {
             selected.add(priorityIndices.get(i));
         }
-        // 2) Add meaningful milestones up to 30 total.
+        // 2) Add meaningful milestones up to 40 total.
         ArrayList<Integer> milestoneList = new ArrayList<>(milestones.values());
-        for (int i = milestoneList.size() - 1; i >= 0 && selected.size() < 30; i--) {
+        for (int i = milestoneList.size() - 1; i >= 0 && selected.size() < 40; i--) {
             selected.add(milestoneList.get(i));
         }
-        // 3) Fill remaining slots up to 36 with newest context events.
+        // 3) Fill remaining slots up to 44 with at most 4 newest routine legacy.message events.
+        int routineAdded = 0;
         for (int i = recent.size() - 1; i >= 0 && selected.size() < maxRecent; i--) {
+            if (selected.contains(i)) continue;
+            String c = recent.get(i).optString("code", "");
+            if ("legacy.message".equals(c)) {
+                if (routineAdded >= 4) continue;
+                routineAdded++;
+            }
             selected.add(i);
         }
         for (int index : selected) rows.put(recent.get(index));
@@ -299,13 +373,33 @@ public final class DiagnosticReport {
 
     // Keep the last eight failures separately so routine polling cannot bury a failed attempt.
     public static synchronized void connection(Context ctx, String stage, String reason, int value) {
+        connection(ctx, stage, reason, value, null, null);
+    }
+
+    public static synchronized void connection(Context ctx, String stage, String reason, int value, Throwable failure) {
+        String sym = failure != null ? failure.getClass().getSimpleName() : null;
+        String msg = failure != null ? failure.getMessage() : null;
+        if ((msg == null || msg.isEmpty()) && failure != null && failure.getCause() != null) {
+            msg = failure.getCause().getClass().getSimpleName() + ": " + failure.getCause().getMessage();
+        }
+        connection(ctx, stage, reason, value, sym, msg);
+    }
+
+    public static synchronized void connection(Context ctx, String stage, String reason, int value, String symbol, String detail) {
         try {
             String code = "connect." + stage;
             if (!ALLOWED_CONNECT_CODES.contains(code)) return;
             android.content.SharedPreferences prefs = ctx.getSharedPreferences("diagnostic-connections", Context.MODE_PRIVATE);
             JSONArray rows = new JSONArray(prefs.getString("recent", "[]"));
-            while (rows.length() >= 8) rows.remove(0);
-            rows.put(entry(System.currentTimeMillis()/1000, code).put("reason", normalizeReason(reason)).put("value", value));
+            while (rows.length() >= 12) rows.remove(0);
+            JSONObject ev = entry(System.currentTimeMillis()/1000, code)
+                    .put("level", "error")
+                    .put("reason", normalizeReason(reason))
+                    .put("value", value);
+            if (symbol != null && SYMBOL.matcher(symbol).matches()) ev.put("symbol", symbol);
+            String cleanDetail = sanitizeDetail(detail);
+            if (cleanDetail != null) ev.put("detail", cleanDetail);
+            rows.put(ev);
             prefs.edit().putString("recent", rows.toString()).apply();
         } catch (Exception ignored) { }
     }
@@ -385,7 +479,7 @@ public final class DiagnosticReport {
 
     static void appendSanitizedConnections(JSONArray stored, JSONArray rows) {
         if (stored == null) return;
-        int start = Math.max(0, stored.length() - 8);
+        int start = Math.max(0, stored.length() - 12);
         for (int i = start; i < stored.length(); i++) {
             JSONObject item = stored.optJSONObject(i);
             if (item == null) continue;
@@ -394,9 +488,18 @@ public final class DiagnosticReport {
             if (!ALLOWED_CONNECT_CODES.contains(code) || !isValidTimestamp(time)) continue;
             try {
                 JSONObject clean = entry(time, code)
+                        .put("level", "error")
                         .put("reason", normalizeReason(item.optString("reason", "")));
                 if (item.has("value") && item.opt("value") instanceof Number) {
                     clean.put("value", item.optInt("value"));
+                }
+                String sym = item.optString("symbol", "");
+                if (!sym.isEmpty() && SYMBOL.matcher(sym).matches()) {
+                    clean.put("symbol", sym);
+                }
+                String cleanDetail = sanitizeDetail(item.optString("detail", ""));
+                if (cleanDetail != null) {
+                    clean.put("detail", cleanDetail);
                 }
                 rows.put(clean);
             } catch (Exception ignored) { }
@@ -430,14 +533,23 @@ public final class DiagnosticReport {
         }
     }
 
-    private static OkHttpClient createHttpClient(boolean direct) {
-        OkHttpClient.Builder builder = new OkHttpClient.Builder()
-                .callTimeout(18, TimeUnit.SECONDS)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .retryOnConnectionFailure(true);
-        if (direct) builder.proxy(Proxy.NO_PROXY);
-        return builder.build();
+    private static String networkSummary(Context ctx) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return "unknown";
+            Network active = cm.getActiveNetwork();
+            if (active == null) return "none";
+            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+            if (caps == null) return "unknown";
+            ArrayList<String> tags = new ArrayList<>();
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) tags.add("wifi");
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) tags.add("cellular");
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) tags.add("ethernet");
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) tags.add("vpn");
+            return tags.isEmpty() ? "other" : String.join("+", tags);
+        } catch (Throwable ignored) {
+            return "unknown";
+        }
     }
 
     public static String upload(Context ctx, String description) throws Exception {
@@ -478,35 +590,168 @@ public final class DiagnosticReport {
                 }
             }
         }
-        JSONObject report = buildReport(BuildConfig.VERSION_NAME, description, rows);
-        byte[] payload = report.toString().getBytes(StandardCharsets.UTF_8);
-        if (payload.length > MAX_PAYLOAD_BYTES) throw new java.io.IOException("诊断摘要超出大小限制");
-        Request request = new Request.Builder().url(URL).post(RequestBody.create(
-                MediaType.get("application/json"), payload)).build();
-        java.io.IOException lastError = null;
-        boolean[] attempts = { true, false };
-        for (int i = 0; i < attempts.length; i++) {
-            OkHttpClient http = createHttpClient(attempts[i]);
-            try (Response response = http.newCall(request).execute()) {
-                int code = response.code();
-                if (i + 1 < attempts.length && (code == 502 || code == 503 || code == 504)) {
-                    lastError = new java.io.IOException("服务器暂时不可用（HTTP " + code + "）");
-                    continue;
-                }
-                if (code == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
-                if (code != 201 || response.body() == null)
-                    throw new java.io.IOException("服务器未确认接收（HTTP " + code + "）");
-                String id = response.body().source().readUtf8(20);
-                if (!id.matches("[a-f0-9]{20}")) throw new java.io.IOException("报告编号无效");
-                return id;
-            } catch (java.io.IOException ex) {
-                if (i + 1 < attempts.length) {
-                    lastError = ex;
-                    continue;
-                }
-                throw ex;
+        int priorityCount = 0;
+        String lastErr = "none";
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject ev = rows.optJSONObject(i);
+            if (ev != null && isPriorityEvent(ev)) {
+                priorityCount++;
+                StringBuilder sb = new StringBuilder(ev.optString("code", ""));
+                String r = ev.optString("reason", "");
+                if (!r.isEmpty()) sb.append(" reason=").append(r);
+                String d = ev.optString("detail", "");
+                if (!d.isEmpty()) sb.append(" ").append(d.length() > 100 ? d.substring(0, 100) : d);
+                lastErr = sb.toString();
             }
         }
-        throw lastError != null ? lastError : new java.io.IOException("无法连接诊断服务器");
+        long nowSec = System.currentTimeMillis() / 1000;
+        if (isValidTimestamp(nowSec)) {
+            JSONObject snap = entry(nowSec, "diag.snapshot").put("level", "info");
+            String snapDetail = sanitizeDetail("net=" + networkSummary(ctx)
+                    + " events=" + rows.length() + " priority=" + priorityCount
+                    + " last_err=(" + lastErr + ")");
+            if (snapDetail != null) snap.put("detail", snapDetail);
+            rows.put(snap);
+        }
+        JSONObject report = buildReport(BuildConfig.VERSION_NAME, description, rows);
+        String receiptId = uploadReport(URL, report);
+        triggerJointHostUploadAsync(ctx, receiptId);
+        return receiptId;
+    }
+
+    /**
+     * Joint diagnostic upload: if any paired host is online and reachable via Companion mTLS,
+     * send a lightweight `POST /v1/diagnostics/upload` signal carrying the same correlationId
+     * so both client and host diagnostics are uploaded together.
+     */
+    private static void triggerJointHostUploadAsync(Context ctx, String receiptId) {
+        if (ctx == null || receiptId == null || receiptId.isEmpty()) return;
+        final Context appCtx = ctx.getApplicationContext();
+        Thread t = new Thread(() -> {
+            com.limelight.computers.ComputerDatabaseManager db = null;
+            try {
+                db = new com.limelight.computers.ComputerDatabaseManager(appCtx);
+                java.util.List<com.limelight.nvstream.http.ComputerDetails> pcs = db.getAllComputers();
+                for (com.limelight.nvstream.http.ComputerDetails pc : pcs) {
+                    if (pc == null || pc.serverCert == null) continue;
+                    com.limelight.nvstream.http.ComputerDetails.AddressTuple addr =
+                            pc.activeAddress != null ? pc.activeAddress
+                                    : (pc.localAddress != null ? pc.localAddress : pc.manualAddress);
+                    if (addr == null || addr.address == null || addr.address.trim().isEmpty()) continue;
+                    String cleanHost = com.limelight.utils.NetHelper.stripIpv6Zone(addr.address);
+                    int port = com.limelight.piulink.access.DeviceAccessFlow.companionPort(appCtx, pc.uuid, cleanHost);
+                    try {
+                        JSONObject body = new JSONObject();
+                        body.put("correlationId", receiptId);
+                        body.put("clientPlatform", "android");
+                        body.put("clientReportId", receiptId);
+                        body.put("reason", "user_diagnostic_upload");
+
+                        JSONObject rpc = new JSONObject();
+                        rpc.put("host", cleanHost);
+                        rpc.put("port", port);
+                        rpc.put("method", "POST");
+                        rpc.put("path", "/v1/diagnostics/upload");
+                        rpc.put("body", body.toString());
+                        rpc.put("contentType", "application/json");
+                        rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
+                                pc.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+
+                        JSONObject res = com.limelight.piulink.PiuLinkRustBridge.invoke("companionHttpsRequest", rpc);
+                        if (res.optInt("status", 0) == 200) {
+                            LimeLog.infoEvent("diag.joint_upload", "diagnostics",
+                                    "主机端已收到联合日志上传信号: correlation=" + receiptId, null, null);
+                            break;
+                        }
+                    } catch (Exception ignored) {
+                        // Host offline or older host without /v1/diagnostics/upload; skip quietly.
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (db != null) {
+                    try { db.close(); } catch (Exception ignored) { }
+                }
+            }
+        }, "PiuLink-JointDiagUpload");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static final class LegacyFallbackRequiredException extends java.io.IOException {
+        LegacyFallbackRequiredException(String detail) {
+            super(detail != null && !detail.isEmpty()
+                    ? "服务器未确认接收（HTTP 400：" + detail + "）"
+                    : "服务器未确认接收（HTTP 400）");
+        }
+    }
+
+    static JSONObject toLegacyReport(JSONObject report) throws Exception {
+        JSONObject legacy = new JSONObject(report.toString());
+        JSONArray events = legacy.optJSONArray("events");
+        if (events != null) {
+            for (int i = 0; i < events.length(); i++) {
+                JSONObject ev = events.optJSONObject(i);
+                if (ev != null) ev.remove("detail");
+            }
+            while (events.length() > 1
+                    && legacy.toString().getBytes(StandardCharsets.UTF_8).length > LEGACY_MAX_PAYLOAD_BYTES) {
+                removeLowestPriority(events);
+            }
+        }
+        return legacy;
+    }
+
+    static String uploadReport(String endpoint, JSONObject report) throws Exception {
+        byte[] payload = report.toString().getBytes(StandardCharsets.UTF_8);
+        if (payload.length > MAX_PAYLOAD_BYTES) throw new java.io.IOException("诊断摘要超出大小限制");
+        try {
+            return executeUpload(endpoint, payload);
+        } catch (LegacyFallbackRequiredException ex) {
+            JSONObject legacyReport = toLegacyReport(report);
+            byte[] legacyPayload = legacyReport.toString().getBytes(StandardCharsets.UTF_8);
+            if (legacyPayload.length > LEGACY_MAX_PAYLOAD_BYTES) {
+                throw new java.io.IOException("诊断摘要超出大小限制");
+            }
+            try {
+                return executeUpload(endpoint, legacyPayload);
+            } catch (LegacyFallbackRequiredException legacyEx) {
+                throw new java.io.IOException(legacyEx.getMessage(), legacyEx);
+            }
+        }
+    }
+
+    private static String executeUpload(String endpoint, byte[] payload) throws java.io.IOException {
+        try {
+            org.json.JSONObject rpc = new org.json.JSONObject();
+            rpc.put("url", endpoint);
+            rpc.put("method", "POST");
+            rpc.put("contentType", "application/json");
+            rpc.put("body", new String(payload, StandardCharsets.UTF_8));
+            rpc.put("timeoutMs", 15000);
+            rpc.put("followRedirects", false);
+            String raw = com.limelight.piulink.PiuLinkRustBridge.invoke("publicHttpsRequest", rpc.toString());
+            org.json.JSONObject resp = new org.json.JSONObject(raw);
+            if (!resp.optBoolean("ok", false)) {
+                throw new java.io.IOException(resp.optString("error", "Rust diagnostic upload failed"));
+            }
+            org.json.JSONObject data = resp.optJSONObject("data");
+            int code = data != null ? data.optInt("status", 0) : 0;
+            String body = data != null ? data.optString("body", "") : "";
+            if (code == 400 || (code == 413 && payload.length > LEGACY_MAX_PAYLOAD_BYTES)) {
+                String detail = body.trim();
+                if (detail.length() > 200) detail = detail.substring(0, 200);
+                throw new LegacyFallbackRequiredException(detail);
+            }
+            if (code == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
+            if (code != 201) throw new java.io.IOException("服务器未确认接收（HTTP " + code + "）");
+            String id = body.length() >= 20 ? body.substring(0, 20) : body.trim();
+            if (!id.matches("[a-f0-9]{20}")) throw new java.io.IOException("报告编号无效");
+            return id;
+        } catch (java.io.IOException ioEx) {
+            throw ioEx;
+        } catch (Exception e) {
+            throw new java.io.IOException(e.getMessage(), e);
+        }
     }
 }

@@ -72,11 +72,11 @@ UMask=0077
 WantedBy=default.target
 """
 
-DEB_DEPENDS = "libc6"
+DEB_DEPENDS = "libc6 (>= 2.31)"
 DEB_RECOMMENDS = (
     "libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, "
     "libavcodec62 | libavcodec61 | libavcodec60 | libavcodec-extra, "
-    "libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, "
+    "libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, pulseaudio-utils, "
     "libx11-6, libxtst6, libva2, fonts-noto-cjk | fonts-wqy-microhei"
 )
 

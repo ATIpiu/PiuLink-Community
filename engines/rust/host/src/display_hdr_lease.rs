@@ -5,12 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, Write},
-    os::windows::ffi::OsStrExt,
-    path::{Path, PathBuf},
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    io,
+    path::PathBuf,
 };
 
 const SCHEMA: u32 = 1;
@@ -39,8 +35,13 @@ impl HdrLease {
         self.still_applied_with(&WindowsHdr)
     }
 
-    pub(crate) fn restore(self) -> Result<()> {
+    pub(crate) fn restore(&self) -> Result<()> {
         self.recovery.restore(Some(&self.generation), &WindowsHdr)
+    }
+
+    #[cfg(test)]
+    fn restore_with(&self, devices: &impl Display) -> Result<()> {
+        self.recovery.restore(Some(&self.generation), devices)
     }
 
     pub(crate) fn recover_pending() -> Result<()> {
@@ -239,12 +240,7 @@ struct Recovery {
 
 impl Recovery {
     fn path() -> Result<PathBuf> {
-        Ok(
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LocalAppData")?)
-                .join("PiuLink")
-                .join("DisplayRecovery")
-                .join("hdr.json"),
-        )
+        Ok(crate::display_persistence::recovery_dir()?.join("hdr.json"))
     }
 
     fn lock(path: PathBuf) -> Result<Self> {
@@ -273,12 +269,7 @@ impl Recovery {
     }
 
     fn record(&self, journal: &Journal) -> Result<()> {
-        let mut staged = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
-        serde_json::to_writer(&mut staged, journal)?;
-        staged.flush()?;
-        staged.as_file().sync_all()?;
-        let staged = staged.into_temp_path();
-        ensure_rename(&staged, &self.path)
+        crate::display_persistence::write_atomic_json(&self.path, journal)
     }
 
     fn restore(&self, owner: Option<&str>, devices: &impl Display) -> Result<()> {
@@ -290,7 +281,7 @@ impl Recovery {
             owner.is_none_or(|expected| expected == record.generation),
             "the active HDR recovery generation changed"
         );
-        self.restore_record(record, devices, owner.is_none())
+        self.restore_record(record, devices, true)
     }
 
     fn restore_record(&self, mut record: Journal, devices: &impl Display, defer_missing: bool) -> Result<()> {
@@ -323,28 +314,6 @@ impl Recovery {
         fs::remove_file(&self.path)?;
         Ok(())
     }
-}
-
-fn ensure_rename(source: &Path, destination: &Path) -> Result<()> {
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>()
-    };
-    let source = wide(source);
-    let destination = wide(destination);
-    if unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error()).context("publishing HDR recovery record");
-    }
-    Ok(())
 }
 
 trait Display {
@@ -613,10 +582,10 @@ mod tests {
         display.attach("B-replacement", 74, Some(true));
         assert!(!lease.still_applied_with(&display));
         let lease_generation = lease.generation.clone();
-        assert!(lease
+        lease
             .recovery
             .restore(Some(&lease_generation), &display)
-            .is_err());
+            .unwrap();
         assert_eq!(display.stored("A"), Some(false));
         assert_eq!(display.stored("B-replacement"), Some(true));
         drop(lease);
@@ -660,5 +629,56 @@ mod tests {
         assert!(HdrLease::apply_with(display.lock(), display.targets(), true, &display).is_err());
         assert_eq!(fs::read(&display.path).unwrap(), original);
         assert!(display.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn failed_restore_keeps_lease_lock_and_allows_retry_to_complete() {
+        let display = Fixture::new();
+        let lease = HdrLease::apply_with(display.lock(), display.targets(), true, &display)
+            .unwrap()
+            .unwrap();
+        // Simulate a transient HDR query failure on attached monitor B so restore fails.
+        display.attach("B", 74, None);
+        assert!(lease.restore_with(&display).is_err());
+        // Lease must still hold the exclusive lock while retained for retry.
+        assert!(Recovery::lock(display.path.clone()).is_err());
+        assert_eq!(display.stored("A"), Some(false));
+        assert!(display.path.exists());
+
+        // Restore HDR capability on monitor B and retry restore on the same lease.
+        display.attach("B", 99, Some(true));
+        lease.restore_with(&display).unwrap();
+        assert_eq!(display.stored("B"), Some(false));
+        assert!(!display.path.exists());
+
+        // Dropping the lease after successful restore releases the exclusive lock.
+        drop(lease);
+        assert!(Recovery::lock(display.path.clone()).is_ok());
+    }
+
+    #[test]
+    fn missing_monitor_defers_and_releases_lock_on_session_end() {
+        let display = Fixture::new();
+        let lease = HdrLease::apply_with(display.lock(), display.targets(), true, &display)
+            .unwrap()
+            .unwrap();
+        // Unplug monitor B (e.g. cable disconnect or KVM switch) before session ends.
+        display.devices.borrow_mut().remove("B");
+        lease.restore_with(&display).unwrap();
+        assert_eq!(display.stored("A"), Some(false));
+        assert!(display.path.exists());
+        let pending = display.load();
+        assert_eq!(pending.entries.len(), 1);
+        assert_eq!(pending.entries[0].monitor_path, "B");
+
+        // Session end drops the lease and releases the exclusive lock immediately.
+        drop(lease);
+        assert!(Recovery::lock(display.path.clone()).is_ok());
+
+        // When monitor B returns later, deferred recovery completes and removes hdr.json.
+        display.attach("B", 99, Some(true));
+        display.lock().restore(None, &display).unwrap();
+        assert_eq!(display.stored("B"), Some(false));
+        assert!(!display.path.exists());
     }
 }

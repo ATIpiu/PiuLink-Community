@@ -277,6 +277,23 @@ pub fn format_invite_link(
     Ok(format!("{service_base}join#{room}.{host_id_d}"))
 }
 
+/// Formats an invite link with Device Access & `hostKey` SPKI pinning:
+/// `<serviceBase>join#<room>.<hostId>.<hostKey>.<accessSecret>.`
+pub fn format_invite_link_with_host_key(
+    host_id: &str,
+    owner_token: &str,
+    service_url: &str,
+    host_key: &str,
+) -> Result<String> {
+    let normalized_key = host_key.trim().to_ascii_uppercase();
+    if normalized_key.len() != 64 || !normalized_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid hostKey for invite link (expected 64 hex chars)");
+    }
+    let base = format_invite_link(host_id, owner_token, service_url)?;
+    let access_secret = compute_invite_access_secret(owner_token, host_id)?;
+    Ok(format!("{base}.{normalized_key}.{access_secret}."))
+}
+
 pub struct InviteManager;
 
 impl InviteManager {
@@ -292,16 +309,29 @@ impl InviteManager {
             .first()
             .cloned()
             .unwrap_or_else(|| data.invite.service_url.clone());
+        let link = if active {
+            data.invite
+                .owner_token
+                .as_deref()
+                .and_then(|owner_token| {
+                    format_invite_link_with_host_key(
+                        &data.host_id,
+                        owner_token,
+                        &service_url,
+                        &data.host_fingerprint,
+                    )
+                    .ok()
+                })
+                .or_else(|| data.invite.last_link.clone())
+        } else {
+            None
+        };
         InviteStatusReport {
             enabled: active,
             allow_public_direct: has_password && data.allow_public_direct,
             service_url,
             service_urls,
-            link: if active {
-                data.invite.last_link.clone()
-            } else {
-                None
-            },
+            link,
             http_port: data.configured_http_port(),
             custom_port: data.custom_port,
         }
@@ -311,9 +341,15 @@ impl InviteManager {
         let normalized = normalize_service_urls(raw)?;
         let primary = normalized[0].clone();
         let host_id = store.host_id().to_string();
+        let host_fp = store.host_fingerprint().to_string();
         let regenerated_link = if store.data().invite.enabled {
             if let Some(ref owner_token) = store.data().invite.owner_token {
-                Some(format_invite_link(&host_id, owner_token, &primary)?)
+                Some(format_invite_link_with_host_key(
+                    &host_id,
+                    owner_token,
+                    &primary,
+                    &host_fp,
+                )?)
             } else {
                 None
             }
@@ -355,7 +391,7 @@ impl InviteManager {
         let custom_port = store.data().custom_port;
         let fp = store.host_fingerprint().to_string();
         let host_id = store.host_id().to_string();
-        let link = format_invite_link(&host_id, &owner_token, &service_url)?;
+        let link = format_invite_link_with_host_key(&host_id, &owner_token, &service_url, &fp)?;
 
         let inv = &mut store.data_mut().invite;
         inv.enabled = true;
@@ -762,5 +798,53 @@ mod tests {
             ]
         );
         assert!(normalize_service_urls("http://insecure.example.com/piulink/").is_err());
+    }
+
+    #[test]
+    fn invite_host_key_matches_stream_host_pem_and_updates_on_rotation() {
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine as _;
+
+        let dir = std::env::temp_dir().join(format!("piulink-invite-cert-sync-{}", Uuid::new_v4()));
+        let paths = XdgPaths::from_root(dir.clone());
+        let mut store = HostStateStore::open(paths.clone()).unwrap();
+        store
+            .set_access_password_hash(Some(crate::host_state::hash_access_password("Secret123!")))
+            .unwrap();
+        store.set_allow_public_direct(true).unwrap();
+
+        let (link, _) = InviteManager::enable(&mut store).unwrap();
+        let frag = link.split_once("join#").unwrap().1;
+        let parts: Vec<&str> = frag.split('.').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[2], store.host_fingerprint());
+
+        // Direct invite RSA identity must match the exact same certificate SPKI fingerprint.
+        let (cert_b64, _) = crate::direct_invite::load_or_create_direct_rsa_identity(&paths).unwrap();
+        let cert_der = BASE64_STANDARD.decode(cert_b64).unwrap();
+        let direct_fp = crate::host_state::compute_spki_sha256_fingerprint(&cert_der).unwrap();
+        assert_eq!(direct_fp, store.host_fingerprint());
+
+        // Rotate sunshine_dir/host.pem and host-key.pem, then re-open HostStateStore.
+        let rotated = crate::host_state::generate_host_tls_identity().unwrap();
+        assert_ne!(rotated.fingerprint, direct_fp);
+        crate::host_state::write_atomic_private(
+            &paths.stream_host_cert_file(),
+            rotated.cert_pem.as_bytes(),
+        )
+        .unwrap();
+        crate::host_state::write_atomic_private(
+            &paths.stream_host_key_file(),
+            rotated.key_pem.as_bytes(),
+        )
+        .unwrap();
+
+        let reopened = HostStateStore::open(paths.clone()).unwrap();
+        assert_eq!(reopened.host_fingerprint(), rotated.fingerprint);
+        let status_link = InviteManager::status(&reopened).link.unwrap();
+        let rotated_parts: Vec<&str> = status_link.split_once("join#").unwrap().1.split('.').collect();
+        assert_eq!(rotated_parts[2], rotated.fingerprint);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

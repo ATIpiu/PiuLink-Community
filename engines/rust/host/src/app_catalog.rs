@@ -174,8 +174,8 @@ fn global_preparation(config: &str) -> Result<Vec<Preparation>> {
 impl Catalog {
     pub fn open(profile: &Path, engine: PathBuf, installed: bool) -> Result<Self> {
         let path = profile.join("apps.json");
-        let config = profile.join("sunshine.conf");
-        let legacy = engine.join("config/sunshine.conf");
+        let config = profile.join("host.conf");
+        let legacy = engine.join("config/host.conf");
         if installed && !config.try_exists()? && legacy.try_exists()? {
             let mut file = tempfile::NamedTempFile::new_in(profile)?;
             std::io::copy(&mut fs::File::open(legacy)?, &mut file)?;
@@ -217,9 +217,20 @@ impl Catalog {
         })
     }
 
+    pub fn auto_unlock_enabled(&self) -> bool {
+        if let Some(env_enabled) = crate::auto_unlock::env_toggle() {
+            return env_enabled;
+        }
+        let path = self.path.with_file_name("host-prefs.json");
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| crate::auto_unlock::parse_prefs_auto_unlock_enabled(&raw))
+            .unwrap_or(true)
+    }
+
     pub fn current_video(&self) -> Arc<crate::engine_config::VideoSettings> {
         let mut cached = self.video_cache.lock().unwrap();
-        let config_path = self.path.with_file_name("sunshine.conf");
+        let config_path = self.path.with_file_name("host.conf");
         let data = match fs::read(&config_path) {
             Ok(data) => data,
             Err(_) => return Arc::clone(&cached.1),
@@ -233,7 +244,7 @@ impl Catalog {
     }
 
     pub fn configuration(&self) -> Result<Value> {
-        let data = read_settings(&self.path.with_file_name("sunshine.conf"))?;
+        let data = read_settings(&self.path.with_file_name("host.conf"))?;
         let mut response = serde_json::to_value(crate::engine_config::options(&data))?;
         response["status"] = json!(true);
         response["platform"] = json!("windows");
@@ -242,7 +253,7 @@ impl Catalog {
     }
 
     pub fn configured_bind(&self) -> Result<crate::listener::Bind> {
-        crate::listener::Bind::configured(&read_settings(&self.path.with_file_name("sunshine.conf"))?)
+        crate::listener::Bind::configured(&read_settings(&self.path.with_file_name("host.conf"))?)
     }
 
     pub fn save_configuration(&self, data: &Value) -> Result<()> {
@@ -257,7 +268,7 @@ impl Catalog {
         let mut file = tempfile::NamedTempFile::new_in(profile)?;
         file.write_all(settings.as_bytes())?;
         file.as_file().sync_all()?;
-        file.persist(profile.join("sunshine.conf"))?;
+        file.persist(profile.join("host.conf"))?;
         *self.video_cache.lock().unwrap() = (settings.as_bytes().to_vec(), Arc::new(video));
         Ok(())
     }
@@ -608,11 +619,11 @@ mod tests {
         let profile = temp.path().join("profile");
         fs::create_dir_all(engine.join("config")).unwrap();
         fs::create_dir(&profile).unwrap();
-        let legacy = engine.join("config/sunshine.conf");
+        let legacy = engine.join("config/host.conf");
         fs::write(&legacy, r#"global_prep_cmd = [{"do":"test"}]"#).unwrap();
         let catalog = Catalog::open(&profile, engine.clone(), true).unwrap();
         assert_eq!(catalog.applications()[0].plan.prep[0].run, "test");
-        let settings = profile.join("sunshine.conf");
+        let settings = profile.join("host.conf");
         assert_eq!(fs::read(&legacy).unwrap(), fs::read(&settings).unwrap());
         fs::write(&settings, "global_prep_cmd = [{").unwrap();
         assert!(Catalog::open(&profile, engine.clone(), true).is_err());
@@ -627,13 +638,38 @@ mod tests {
     }
 
     #[test]
+    fn auto_unlock_enabled_reads_live_host_preferences_and_defaults_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = temp.path().join("engine");
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&engine).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let catalog = Catalog::open(&profile, engine, false).unwrap();
+        assert!(catalog.auto_unlock_enabled());
+
+        let prefs = profile.join("host-prefs.json");
+        fs::write(&prefs, r#"{"autoUnlockEnabled":false}"#).unwrap();
+        assert!(!catalog.auto_unlock_enabled());
+        fs::write(&prefs, r#"{"autoUnlockEnabled":true}"#).unwrap();
+        assert!(catalog.auto_unlock_enabled());
+        fs::write(&prefs, r#"{"autoUnlockAgent":false}"#).unwrap();
+        assert!(!catalog.auto_unlock_enabled());
+        fs::write(&prefs, r#"{"autoUnlockEnabled":true,"autoUnlockAgent":false}"#).unwrap();
+        assert!(catalog.auto_unlock_enabled());
+        fs::write(&prefs, r#"{"sessionGuardian":false}"#).unwrap();
+        assert!(catalog.auto_unlock_enabled());
+        fs::remove_file(&prefs).unwrap();
+        assert!(catalog.auto_unlock_enabled());
+    }
+
+    #[test]
     fn current_video_reloads_when_sunshine_conf_changes_on_disk() {
         let temp = tempfile::tempdir().unwrap();
         let engine = temp.path().join("engine");
         let profile = temp.path().join("profile");
         fs::create_dir_all(&engine).unwrap();
         fs::create_dir_all(&profile).unwrap();
-        let conf = profile.join("sunshine.conf");
+        let conf = profile.join("host.conf");
         fs::write(&conf, "capture = 自动 (推荐)\nencoder = nvenc\n").unwrap();
         let catalog = Catalog::open(&profile, engine, false).unwrap();
         let initial = catalog.current_video();

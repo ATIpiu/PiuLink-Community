@@ -30,7 +30,9 @@ const ENDPOINT: &str = "https://47.93.41.226:8443/piulink/v1/diagnostics";
 const MIN_VALID_TIMESTAMP: i64 = 946_684_800;
 const MAX_VALID_TIMESTAMP: i64 = 4_102_444_800;
 const MAX_EVENTS: usize = 96;
-const MAX_PAYLOAD_BYTES: usize = 16384;
+const MAX_PAYLOAD_BYTES: usize = 32768;
+const LEGACY_MAX_PAYLOAD_BYTES: usize = 16384;
+const MAX_DETAIL_CHARS: usize = 240;
 
 static LAST_CLEANUP_SECS: AtomicU64 = AtomicU64::new(0);
 static BREADCRUMBS: OnceLock<Mutex<VecDeque<(i64, String, String)>>> = OnceLock::new();
@@ -273,6 +275,8 @@ struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     build: Option<String>,
 }
 
@@ -288,6 +292,7 @@ impl Event {
             status: None,
             elapsed_ms: None,
             symbol: None,
+            detail: None,
             build: None,
         }
     }
@@ -315,31 +320,64 @@ fn normalize_level(raw: &str) -> Option<&'static str> {
 
 fn allows_reason_code(code: &str) -> bool {
     code.starts_with("connect.")
-        || code == "app.error"
-        || code == "web.error"
+        || code.starts_with("stream.")
+        || code.starts_with("pair.")
+        || code.starts_with("p2p.")
+        || code.starts_with("host.")
+        || code.starts_with("engine.")
+        || code.starts_with("display.")
+        || matches!(
+            code,
+            "app.error" | "web.error" | "legacy.error" | "legacy.severe" | "legacy.warning" | "diag.snapshot"
+        )
         || code.ends_with("_failed")
         || code.ends_with(".failed")
 }
 
 fn allows_symbol_code(code: &str) -> bool {
-    code == "crash.frame"
-        || code == "crash.exception"
-        || code == "app.error"
-        || code.starts_with("connect.")
+    matches!(
+        code,
+        "crash.frame"
+            | "crash.exception"
+            | "app.error"
+            | "web.error"
+            | "legacy.error"
+            | "legacy.severe"
+            | "legacy.warning"
+            | "diag.snapshot"
+    ) || code.starts_with("connect.")
+        || code.starts_with("stream.")
+        || code.starts_with("pair.")
+        || code.starts_with("p2p.")
+        || code.starts_with("host.")
+        || code.starts_with("engine.")
+        || code.starts_with("display.")
         || code.ends_with("_failed")
         || code.ends_with(".failed")
 }
 
+fn is_priority_event_fields(level: Option<&str>, code: &str) -> bool {
+    matches!(level, Some("error" | "warning"))
+        || code == "diag.snapshot"
+        || code.starts_with("connect.")
+        || code.starts_with("crash.")
+        || code.starts_with("exit.")
+        || code.ends_with(".error")
+        || code.ends_with("_failed")
+        || code.ends_with(".failed")
+        || code.ends_with("_unhandled")
+        || code == "legacy.severe"
+        || code == "legacy.error"
+}
+
 fn is_priority_event(event: &Event) -> bool {
-    matches!(event.level.as_deref(), Some("error" | "warning"))
-        || event.code.starts_with("connect.")
-        || event.code.starts_with("crash.")
-        || event.code.starts_with("exit.")
-        || event.code.ends_with(".error")
-        || event.code.ends_with("_failed")
-        || event.code.ends_with(".failed")
-        || event.code.ends_with("_unhandled")
-        || event.code == "legacy.severe"
+    is_priority_event_fields(event.level.as_deref(), &event.code)
+}
+
+fn is_priority_event_value(event: &serde_json::Value) -> bool {
+    let level = event.get("level").and_then(|v| v.as_str());
+    let code = event.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    is_priority_event_fields(level, code)
 }
 
 fn select_priority_window(mut events: Vec<Event>, max_len: usize) -> Vec<Event> {
@@ -363,22 +401,78 @@ fn classify_reason(detail: &str) -> Option<String> {
         ("timed out", "timeout"),
         ("超时", "timeout"),
         ("rejected", "rejected"),
+        ("401", "rejected"),
+        ("403", "rejected"),
         ("拒绝", "rejected"),
         ("offline", "offline"),
+        ("404", "offline"),
         ("离线", "offline"),
         ("unreachable", "unreachable"),
         ("不可达", "unreachable"),
         ("refused", "refused"),
         ("tls", "tls"),
         ("cert", "tls"),
+        ("ssl", "tls"),
         ("证书", "tls"),
         ("dns", "dns"),
+        ("codec", "codec"),
+        ("d3d11", "codec"),
+        ("decode", "codec"),
+        ("nvdec", "codec"),
+        ("display", "display"),
+        ("monitor", "display"),
+        ("audio", "audio"),
+        ("service", "service"),
+        ("503", "service"),
+        ("暂不可用", "service"),
+        ("not installed", "not_installed"),
+        ("没有安装", "not_installed"),
+        ("未安装", "not_installed"),
+        ("nat", "nat"),
+        ("ice", "nat"),
+        ("stun", "nat"),
+        ("proxy", "proxy"),
+        ("permission", "permission"),
+        ("denied", "permission"),
+        ("cancel", "cancelled"),
+        ("busy", "busy"),
+        ("0xc000", "crash"),
+        ("crash", "crash"),
         ("protocol", "protocol"),
         ("invalid", "invalid"),
         ("unknown", "unknown"),
     ] {
         if lower.contains(needle) {
             return Some(reason.to_owned());
+        }
+    }
+    None
+}
+
+fn sanitize_event_detail(raw: &str) -> Option<String> {
+    let scrubbed = sanitize_app_only_description(&raw.replace("\r\n", " ").replace(['\r', '\n', '\t'], " "));
+    let collapsed = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = collapsed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DETAIL_CHARS)
+        .collect();
+    let trimmed = clipped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn extract_status(detail: &str) -> Option<u16> {
+    for token in detail.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '=');
+        if let Some(raw) = cleaned
+            .strip_prefix("status=")
+            .or_else(|| cleaned.strip_prefix("http="))
+        {
+            if let Ok(code) = raw.parse::<u16>() {
+                if (100..=599).contains(&code) {
+                    return Some(code);
+                }
+            }
         }
     }
     None
@@ -402,6 +496,14 @@ fn extract_elapsed_ms(detail: &str) -> Option<u32> {
 }
 
 fn extract_symbol(detail: &str) -> Option<String> {
+    for token in detail.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'));
+        if let Some(stage) = trimmed.strip_prefix("stage=") {
+            if symbol(stage) {
+                return Some(stage.to_owned());
+            }
+        }
+    }
     for token in detail.split_whitespace() {
         let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'));
         if trimmed.starts_with("s_") && symbol(trimmed) {
@@ -450,9 +552,11 @@ fn project(line: &str) -> Option<Event> {
             event.reason = classify_reason(detail);
         }
         event.elapsed_ms = extract_elapsed_ms(detail);
+        event.status = extract_status(detail);
         if allows_symbol_code(&event.code) {
             event.symbol = extract_symbol(detail);
         }
+        event.detail = sanitize_event_detail(detail);
     }
     Some(event)
 }
@@ -499,6 +603,7 @@ fn collect() -> Result<Vec<Event>, String> {
                         && prev.level == event.level
                         && prev.reason == event.reason
                         && prev.symbol == event.symbol
+                        && prev.detail == event.detail
                     {
                         prev.time = event.time;
                         prev.value = Some(prev.value.unwrap_or(1).saturating_add(1));
@@ -509,7 +614,35 @@ fn collect() -> Result<Vec<Event>, String> {
             }
         }
     }
+    let total_scanned = all_recent.len();
+    let error_scanned = all_recent.iter().filter(|e| is_priority_event(e)).count();
+    let last_error_hint = all_recent
+        .iter()
+        .rev()
+        .find(|e| is_priority_event(e))
+        .map(|e| {
+            let mut s = e.code.clone();
+            if let Some(r) = &e.reason {
+                s.push_str(" reason=");
+                s.push_str(r);
+            }
+            if let Some(d) = &e.detail {
+                s.push_str(" ");
+                s.push_str(&d.chars().take(120).collect::<String>());
+            }
+            s
+        })
+        .unwrap_or_else(|| "none".into());
     let mut events = select_priority_window(all_recent, MAX_RECENT_EVENTS);
+    let now_ts = OffsetDateTime::now_utc().unix_timestamp();
+    if valid_timestamp(now_ts) {
+        let mut snap = Event::basic(now_ts, "diag.snapshot".into());
+        snap.level = Some("info".into());
+        snap.detail = sanitize_event_detail(&format!(
+            "scanned={total_scanned} priority={error_scanned} last_err=({last_error_hint})"
+        ));
+        events.push(snap);
+    }
     let connections = existing_events(&directory.join("diagnostic-connections.json"), 4096);
     let limit = connections.len().saturating_sub(8);
     for item in connections.into_iter().skip(limit) {
@@ -526,6 +659,18 @@ fn collect() -> Result<Vec<Event>, String> {
                     | "invalid"
                     | "protocol"
                     | "rejected"
+                    | "cancelled"
+                    | "permission"
+                    | "busy"
+                    | "unsupported"
+                    | "codec"
+                    | "display"
+                    | "audio"
+                    | "service"
+                    | "nat"
+                    | "proxy"
+                    | "crash"
+                    | "not_installed"
             )
         }) else {
             continue;
@@ -781,47 +926,102 @@ fn build_upload_agent(direct: bool) -> ureq::Agent {
     builder.build().into()
 }
 
-fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, String> {
-    let data = serde_json::to_vec(payload).map_err(|_| "无法生成诊断摘要。")?;
-    if data.len() > MAX_PAYLOAD_BYTES {
-        return Err("摘要超出上传大小限制。".into());
+fn legacy_compatible_payload(payload: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let mut legacy = payload.clone();
+    let mut events = legacy
+        .get_mut("events")
+        .and_then(|v| v.as_array_mut())
+        .map(std::mem::take);
+    if let Some(ref mut list) = events {
+        for ev in list.iter_mut() {
+            if let Some(obj) = ev.as_object_mut() {
+                obj.remove("detail");
+            }
+        }
     }
+    loop {
+        if let Some(list) = events.as_ref() {
+            if let Some(slot) = legacy.get_mut("events") {
+                *slot = serde_json::Value::Array(list.clone());
+            }
+        }
+        let bytes = serde_json::to_vec(&legacy).map_err(|_| "无法生成诊断摘要。")?;
+        if bytes.len() <= LEGACY_MAX_PAYLOAD_BYTES {
+            return Ok(bytes);
+        }
+        let Some(ref mut list) = events else {
+            return Err("摘要超出上传大小限制。".into());
+        };
+        if list.len() <= 1 {
+            return Err("摘要超出上传大小限制。".into());
+        }
+        if let Some(idx) = list.iter().position(|e| !is_priority_event_value(e)) {
+            list.remove(idx);
+        } else {
+            list.remove(0);
+        }
+    }
+}
+
+fn send_payload(
+    data: &[u8],
+    endpoint: &str,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
     // Prefer direct connection to the Alibaba Cloud IP endpoint (bypassing stale local proxies),
     // and fall back to environment proxy if direct access fails.
-    let mut last_err = None;
+    let mut errors = Vec::new();
     let mut response = None;
     for direct in [true, false] {
         let http = build_upload_agent(direct);
         match http
             .post(endpoint)
             .header("Content-Type", "application/json")
-            .send(data.as_slice())
+            .send(data)
         {
             Ok(resp) if direct && matches!(resp.status().as_u16(), 502 | 503 | 504) => {
                 response = Some(resp);
                 continue;
             }
-            Ok(resp) => {
-                response = Some(resp);
-                last_err = None;
-                break;
-            }
+            Ok(resp) => return Ok(resp),
             Err(err) => {
-                last_err = Some(err);
+                let label = if direct { "direct" } else { "proxy" };
+                errors.push(format!("{label}: {err}"));
             }
         }
     }
-    let mut response = match response {
-        Some(resp) if last_err.is_none() => resp,
-        Some(resp) => resp,
-        None => {
-            let err = last_err.expect("attempt failed without error");
-            return Err(format!("无法连接诊断服务器（{err}）。"));
-        }
-    };
+    match response {
+        Some(resp) => Ok(resp),
+        None => Err(format!("无法连接诊断服务器（{}）。", errors.join("; "))),
+    }
+}
+
+fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, String> {
+    let data = serde_json::to_vec(payload).map_err(|_| "无法生成诊断摘要。")?;
+    if data.len() > MAX_PAYLOAD_BYTES {
+        return Err("摘要超出上传大小限制。".into());
+    }
+    let mut response = send_payload(data.as_slice(), endpoint)?;
+    let status = response.status().as_u16();
+    if status == 400 || (status == 413 && data.len() > LEGACY_MAX_PAYLOAD_BYTES) {
+        let legacy_data = legacy_compatible_payload(payload)?;
+        response = send_payload(legacy_data.as_slice(), endpoint)?;
+    }
     match response.status().as_u16() {
         429 => return Err("提交过于频繁，请稍后重试。".into()),
         201 => {}
+        400 => {
+            let mut body = String::new();
+            let _ = response
+                .body_mut()
+                .as_reader()
+                .take(256)
+                .read_to_string(&mut body);
+            let detail = body.trim().replace(['\r', '\n'], " ");
+            if detail.is_empty() {
+                return Err("诊断服务器返回 HTTP 400，请稍后重试。".into());
+            }
+            return Err(format!("诊断服务器返回 HTTP 400（{detail}），请稍后重试。"));
+        }
         status => return Err(format!("诊断服务器返回 HTTP {status}，请稍后重试。")),
     }
     let mut receipt = String::new();
@@ -1025,5 +1225,217 @@ mod tests {
         assert!(!dir.join("piulink-client-20261214-rust-00.jsonl").exists());
         assert!(dir.join("piulink-client-20261216-rust-00.jsonl").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_compatible_payload_strips_detail_and_caps_16kib_preserving_scrubbed_description() {
+        let mut events = Vec::new();
+        for i in 0..160 {
+            events.push(serde_json::json!({
+                "time": 1765850000 + i,
+                "code": if i == 0 { "connect.p2p" } else { "app.event" },
+                "level": if i == 0 { "error" } else { "info" },
+                "reason": if i == 0 { serde_json::json!("timeout") } else { serde_json::Value::Null },
+                "symbol": format!("com.example.VeryLongSymbolNameForLegacyBudgetTrimmingTestCase_{i:03}"),
+                "detail": "x".repeat(200),
+            }));
+        }
+        let scrubbed_desc = sanitize_app_only_description("connect 192.168.1.40 failed");
+        let payload = serde_json::json!({
+            "schema": 1,
+            "platform": "windows-client",
+            "version": "0.3.394",
+            "description": scrubbed_desc,
+            "events": events,
+        });
+        assert!(serde_json::to_vec(&payload).unwrap().len() > LEGACY_MAX_PAYLOAD_BYTES);
+
+        let legacy_bytes = legacy_compatible_payload(&payload).unwrap();
+        assert!(legacy_bytes.len() <= LEGACY_MAX_PAYLOAD_BYTES);
+        let legacy: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert_eq!(legacy["description"], serde_json::json!("connect [ip] failed"));
+        let out_events = legacy["events"].as_array().unwrap();
+        assert!(!out_events.is_empty());
+        assert!(out_events.iter().all(|e| e.get("detail").is_none()));
+        assert_eq!(out_events[0]["code"], "connect.p2p");
+    }
+
+    #[test]
+    fn upload_retries_once_with_legacy_payload_on_400() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let mut events = Vec::new();
+        for i in 0..70 {
+            events.push(serde_json::json!({
+                "time": 1765850000 + i,
+                "code": "connect.p2p",
+                "level": "error",
+                "reason": "timeout",
+                "detail": format!("detail_{i}_{}", "d".repeat(200)),
+            }));
+        }
+        let payload = serde_json::json!({
+            "schema": 1,
+            "platform": "windows-client",
+            "version": "0.3.394",
+            "description": "connect [ip]",
+            "events": events,
+        });
+        let raw_len = serde_json::to_vec(&payload).unwrap().len();
+        assert!(raw_len > LEGACY_MAX_PAYLOAD_BYTES && raw_len <= MAX_PAYLOAD_BYTES);
+
+        let fixture = std::thread::spawn(move || {
+            let mut seen_bodies = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("Content-Length") {
+                            length = value.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                seen_bodies.push(bytes);
+                if attempt == 0 {
+                    stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").unwrap();
+                } else {
+                    stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 20\r\n\r\n11223344556677889900").unwrap();
+                }
+            }
+            seen_bodies
+        });
+        assert_eq!(upload_value(&payload, &endpoint).unwrap(), "11223344556677889900");
+        let bodies = fixture.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].len() > LEGACY_MAX_PAYLOAD_BYTES);
+        assert!(bodies[1].len() <= LEGACY_MAX_PAYLOAD_BYTES);
+        let retry_json: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        assert!(retry_json["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e.get("detail").is_none()));
+    }
+
+    #[test]
+    fn upload_retries_once_with_legacy_payload_on_413_for_large_report() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let mut events = Vec::new();
+        for i in 0..70 {
+            events.push(serde_json::json!({
+                "time": 1765850000 + i,
+                "code": "connect.p2p",
+                "level": "error",
+                "reason": "timeout",
+                "detail": format!("detail_{i}_{}", "d".repeat(200)),
+            }));
+        }
+        let payload = serde_json::json!({
+            "schema": 1,
+            "platform": "windows-client",
+            "version": "0.3.404",
+            "description": "connect [ip]",
+            "events": events,
+        });
+        let raw_len = serde_json::to_vec(&payload).unwrap().len();
+        assert!(raw_len > LEGACY_MAX_PAYLOAD_BYTES && raw_len <= MAX_PAYLOAD_BYTES);
+
+        let fixture = std::thread::spawn(move || {
+            let mut seen_bodies = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("Content-Length") {
+                            length = value.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                seen_bodies.push(bytes);
+                if attempt == 0 {
+                    stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n").unwrap();
+                } else {
+                    stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 20\r\n\r\n11223344556677889900").unwrap();
+                }
+            }
+            seen_bodies
+        });
+        assert_eq!(upload_value(&payload, &endpoint).unwrap(), "11223344556677889900");
+        let bodies = fixture.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].len() > LEGACY_MAX_PAYLOAD_BYTES);
+        assert!(bodies[1].len() <= LEGACY_MAX_PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn upload_does_not_retry_400_more_than_once() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let payload = serde_json::json!({
+            "schema": 1,
+            "platform": "windows-client",
+            "version": "0.3.394",
+            "events": [{"time": 1765850000, "code": "app.start", "detail": "hello"}],
+        });
+        let fixture = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("Content-Length") {
+                            length = value.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        let err = upload_value(&payload, &endpoint).unwrap_err();
+        assert!(err.contains("HTTP 400"));
+        fixture.join().unwrap();
+    }
+
+    #[test]
+    fn extract_symbol_prefers_stage_token_over_session_id() {
+        assert_eq!(
+            extract_symbol("s_deadbeef ms=3021 stage=tcp_connect host: timed out").as_deref(),
+            Some("tcp_connect")
+        );
+        assert_eq!(
+            extract_symbol("s_deadbeef ms=5120 stage=http_headers host: timed out").as_deref(),
+            Some("http_headers")
+        );
+        assert_eq!(
+            extract_symbol("s_deadbeef ms=900 host: timed out").as_deref(),
+            Some("s_deadbeef")
+        );
     }
 }

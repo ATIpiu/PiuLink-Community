@@ -1,4 +1,4 @@
-import { bundleManager, common } from '@kit.AbilityKit';
+import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { checkRelease, HapRelease, HapResult, prepareRelease, mib } from '../service/ReleaseUpdate';
 
@@ -9,12 +9,29 @@ struct UpdatePage {
   @State private verified?: HapResult = undefined;
   @State private busy: boolean = false;
   @State private status: string = '';
+  @State private isDarkMode: boolean = false;
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
 
   aboutToAppear(): void {
+    try {
+      this.isDarkMode = this.ctx()?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch (_e) {
+      this.isDarkMode = false;
+    }
     this.installed = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
     this.check();
   }
+
+  private cBg(): string { return this.isDarkMode ? '#0E1420' : '#F5F7FB'; }
+  private cPaper(): string { return this.isDarkMode ? '#181F2E' : '#FFFFFF'; }
+  private cSoft(): string { return this.isDarkMode ? '#222C3E' : '#F1F4F9'; }
+  private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
+  private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
+  private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
+  private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
+  private cMint(): string { return this.isDarkMode ? '#13392F' : '#E2F6ED'; }
 
   private async check(): Promise<void> {
     if (this.busy) return;
@@ -58,29 +75,106 @@ struct UpdatePage {
       try { await fs.copyFile(result.path, target.fd); }
       finally { fs.closeSync(target); }
       this.status = 'HAP 已保存。请使用原签名工具覆盖安装以保留配对。';
-    } catch (e) { this.status = '保存未完成，可再次选择保存位置。'; }
+    } catch (e) { this.status = '保存未完成：' + ((e as Error).message || '未知错误') + '，可再次选择保存位置。'; }
     finally { this.busy = false; }
   }
 
   build() {
     NavDestination() {
       Scroll() {
-        Column({ space: 16 }) {
-          Text('PiuLink ' + this.installed).fontSize(20).fontWeight(FontWeight.Medium)
-          Text(this.status).fontSize(16)
-          if (this.busy) { LoadingProgress().width(28).height(28) }
-          if (this.verified) {
-            Button('保存 HAP').enabled(!this.busy).onClick(() => { this.save(); })
-          } else if (this.offer) {
-            Text('完整包 ' + mib(this.offer.bytes) + ' MiB。可复用已安装的 HAP、下载缓存或手动选择的旧包。')
-              .fontSize(14).opacity(0.72)
-            Button('下载更新').enabled(!this.busy).onClick(() => { this.download(false); })
-            Button('选择旧 HAP').enabled(!this.busy).onClick(() => { this.download(true); })
-          } else if (!this.busy) {
-            Button('重新检查').onClick(() => { this.check(); })
+        Column({ space: 14 }) {
+          Column({ space: 12 }) {
+            Row({ space: 10 }) {
+              Text('PiuLink')
+                .fontSize(20)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.cText())
+              Text('v' + this.installed)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.offer ? this.cBlue() : this.cLive())
+                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                .borderRadius(7)
+                .backgroundColor(this.offer ? this.cTint() : this.cMint())
+            }
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: 10 }) {
+              if (this.busy) {
+                LoadingProgress().width(20).height(20).color('#3261E7')
+              }
+              Text(this.status)
+                .fontSize(14.5)
+                .fontColor(this.cSub())
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            if (this.verified) {
+              Button('保存 HAP')
+                .width('100%')
+                .height(44)
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(12)
+                .backgroundColor('#3261E7')
+                .fontColor('#FFFFFF')
+                .enabled(!this.busy)
+                .onClick(() => { this.save(); })
+            } else if (this.offer) {
+              Text('完整包 ' + mib(this.offer.bytes) + ' MiB。可复用已安装的 HAP、下载缓存或手动选择的旧包。')
+                .fontSize(12.5)
+                .fontColor(this.cSub())
+                .lineHeight(19)
+              Button('下载更新')
+                .width('100%')
+                .height(44)
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(12)
+                .backgroundColor('#3261E7')
+                .fontColor('#FFFFFF')
+                .enabled(!this.busy)
+                .onClick(() => { this.download(false); })
+              Button('选择旧 HAP')
+                .width('100%')
+                .height(42)
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(12)
+                .backgroundColor(this.cSoft())
+                .fontColor(this.cText())
+                .border({ width: 1, color: this.cLine() })
+                .enabled(!this.busy)
+                .onClick(() => { this.download(true); })
+            } else if (!this.busy) {
+              Button('重新检查')
+                .width('100%')
+                .height(42)
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(12)
+                .backgroundColor(this.cTint())
+                .fontColor(this.cBlue())
+                .onClick(() => { this.check(); })
+            }
           }
-        }.alignItems(HorizontalAlign.Start).padding(24).width('100%')
-      }.align(Alignment.TopStart).width('100%').height('100%')
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding(18)
+          .backgroundColor(this.cPaper())
+          .borderRadius(16)
+          .border({ width: 1, color: this.cLine() })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .padding(16)
+        .width('100%')
+      }
+      .align(Alignment.TopStart)
+      .width('100%')
+      .height('100%')
+      .backgroundColor(this.cBg())
     }.title('检查更新')
   }
 }

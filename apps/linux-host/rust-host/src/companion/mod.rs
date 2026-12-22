@@ -18,10 +18,13 @@
 
 mod approvals;
 mod auth;
+mod clipboard;
 mod device_access;
+mod files;
 mod lease;
 mod routes;
 mod server;
+mod terminal;
 mod transport;
 
 #[cfg(test)]
@@ -78,6 +81,7 @@ pub struct CompanionServerConfig {
     pub microphone_state_path: Option<PathBuf>,
     pub host_state_path: Option<PathBuf>,
     pub sunshine_state_path: Option<PathBuf>,
+    pub local_approval_token: Option<String>,
 }
 
 type LeaseCell = Arc<Mutex<Option<ActiveDisplayLease>>>;

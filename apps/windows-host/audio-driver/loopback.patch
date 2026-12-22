@@ -52,12 +52,13 @@ diff --git a/audio/simpleaudiosample/Source/Inc/common.h b/audio/simpleaudiosamp
 index 2d2db7d..7b8bfa1 100644
 --- a/audio/simpleaudiosample/Source/Inc/common.h
 +++ b/audio/simpleaudiosample/Source/Inc/common.h
-@@ -253,6 +253,9 @@ DECLARE_INTERFACE_(IAdapterCommon, IUnknown)
+@@ -253,6 +253,10 @@ DECLARE_INTERFACE_(IAdapterCommon, IUnknown)
          _In_  PDEVICE_OBJECT      DeviceObject 
      ) PURE;
  
 +    STDMETHOD_(void, TransferMicrophone)(BOOLEAN capture, PBYTE data, ULONG bytes) PURE;
 +    STDMETHOD_(void, ResetMicrophone)() PURE;
++    STDMETHOD_(void, SetMicrophonePinActive)(BOOLEAN capture, BOOLEAN active) PURE;
 +
      STDMETHOD_(PDEVICE_OBJECT,  GetDeviceObject)
      (
@@ -74,45 +75,73 @@ index 7c19130..4da2e0d 100644
  #include "definitions.h"
  #include "hw.h"
  #include "savedata.h"
-@@ -38,6 +39,8 @@ class CAdapterCommon :
+@@ -38,6 +39,10 @@ class CAdapterCommon :
      public CUnknown    
  {
      private:
 +        PiuLinkPcmQueue m_audio;
 +        KSPIN_LOCK m_audioLock;
++        ULONG m_activeRenderPins;
++        ULONG m_activeCapturePins;
          PSERVICEGROUP           m_pServiceGroupWave;
          PDEVICE_OBJECT          m_pDeviceObject;
          PDEVICE_OBJECT          m_pPhysicalDeviceObject;
-@@ -53,6 +56,9 @@ class CAdapterCommon :
+@@ -53,6 +58,10 @@ class CAdapterCommon :
  
      public:
          //=====================================================================
 +        STDMETHODIMP_(void) TransferMicrophone(BOOLEAN capture, PBYTE data, ULONG bytes);
 +        STDMETHODIMP_(void) ResetMicrophone();
++        STDMETHODIMP_(void) SetMicrophonePinActive(BOOLEAN capture, BOOLEAN active);
 +
          // Default CUnknown
          DECLARE_STD_UNKNOWN();
          DEFINE_STD_CONSTRUCTOR(CAdapterCommon);
-@@ -562,6 +568,8 @@ Return Value:
+@@ -562,6 +571,10 @@ Return Value:
      NTSTATUS        ntStatus    = STATUS_SUCCESS;
  
      m_pServiceGroupWave     = NULL;
 +    KeInitializeSpinLock(&m_audioLock);
 +    m_audio.Clear();
++    m_activeRenderPins      = 0;
++    m_activeCapturePins     = 0;
      m_pDeviceObject         = DeviceObject;
      m_pPhysicalDeviceObject = NULL;
      m_WdfDevice             = NULL;
-@@ -2775,3 +2783,23 @@ Exit:
+@@ -2775,3 +2788,46 @@ Exit:
  
      return ntStatus;
  }
 +
 +#pragma code_seg()
++STDMETHODIMP_(void) CAdapterCommon::SetMicrophonePinActive(BOOLEAN capture, BOOLEAN active)
++{
++    KIRQL irql;
++    KeAcquireSpinLock(&m_audioLock, &irql);
++    ULONG &count = capture ? m_activeCapturePins : m_activeRenderPins;
++    if (active)
++    {
++        count++;
++    }
++    else if (count > 0)
++    {
++        count--;
++        if (m_activeRenderPins == 0 && m_activeCapturePins == 0)
++        {
++            m_audio.Clear();
++        }
++    }
++    KeReleaseSpinLock(&m_audioLock, irql);
++}
++
 +STDMETHODIMP_(void) CAdapterCommon::ResetMicrophone()
 +{
 +    KIRQL irql;
 +    KeAcquireSpinLock(&m_audioLock, &irql);
-+    m_audio.Clear();
++    if (m_activeRenderPins == 0 && m_activeCapturePins == 0)
++    {
++        m_audio.Clear();
++    }
 +    KeReleaseSpinLock(&m_audioLock, irql);
 +}
 +
@@ -130,7 +159,7 @@ diff --git a/audio/simpleaudiosample/Source/Main/minwavertstream.cpp b/audio/sim
 index c189c93..8b59569 100644
 --- a/audio/simpleaudiosample/Source/Main/minwavertstream.cpp
 +++ b/audio/simpleaudiosample/Source/Main/minwavertstream.cpp
-@@ -301,77 +301,7 @@ Return Value:
+@@ -301,77 +301,8 @@ Return Value:
          return STATUS_INSUFFICIENT_RESOURCES;
      }
  
@@ -206,10 +235,11 @@ index c189c93..8b59569 100644
 -        }
 -    }
 +    m_copyProtected = FALSE;
++    m_bPinActive = FALSE;
  
      //
      // Register this stream.
-@@ -483,18 +413,6 @@ NTSTATUS CMiniportWaveRTStream::AllocateBufferWithNotification
+@@ -483,18 +414,6 @@ NTSTATUS CMiniportWaveRTStream::AllocateBufferWithNotification
  
      RequestedSize_ -= RequestedSize_ % (m_pWfExt->Format.nBlockAlign);
      
@@ -228,7 +258,7 @@ index c189c93..8b59569 100644
  
      PHYSICAL_ADDRESS highAddress;
      highAddress.HighPart = 0;
-@@ -1198,11 +1116,7 @@ NTSTATUS CMiniportWaveRTStream::SetState
+@@ -1198,11 +1117,12 @@ NTSTATUS CMiniportWaveRTStream::SetState
  
              KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
  
@@ -237,19 +267,28 @@ index c189c93..8b59569 100644
 -            {
 -                m_SaveData.WaitAllWorkItems();
 -            }
++            if (m_bPinActive)
++            {
++                m_bPinActive = FALSE;
++                m_pMiniport->GetAdapterCommObj()->SetMicrophonePinActive(m_bCapture, FALSE);
++            }
 +            m_pMiniport->GetAdapterCommObj()->ResetMicrophone();
              break;
  
          case KSSTATE_ACQUIRE:
-@@ -1247,6 +1161,7 @@ NTSTATUS CMiniportWaveRTStream::SetState
+@@ -1247,6 +1167,11 @@ NTSTATUS CMiniportWaveRTStream::SetState
              break;
  
          case KSSTATE_RUN:
-+            m_pMiniport->GetAdapterCommObj()->ResetMicrophone();
++            if (!m_bPinActive)
++            {
++                m_bPinActive = TRUE;
++                m_pMiniport->GetAdapterCommObj()->SetMicrophonePinActive(m_bCapture, TRUE);
++            }
              // Start DMA
              LARGE_INTEGER ullPerfCounterTemp;
              ullPerfCounterTemp = KeQueryPerformanceCounter(&m_ullPerformanceCounterFrequency);
-@@ -1332,7 +1247,7 @@ VOID CMiniportWaveRTStream::UpdatePosition
+@@ -1332,7 +1257,7 @@ VOID CMiniportWaveRTStream::UpdatePosition
  
      if (m_bCapture)
      {
@@ -258,7 +297,7 @@ index c189c93..8b59569 100644
          WriteBytes(ByteDisplacement);
      }
      else
-@@ -1364,11 +1279,7 @@ VOID CMiniportWaveRTStream::UpdatePosition
+@@ -1364,11 +1289,7 @@ VOID CMiniportWaveRTStream::UpdatePosition
              m_bLastBufferRendered = TRUE;
          }
  
@@ -271,7 +310,7 @@ index c189c93..8b59569 100644
      }
      
      // Increment the DMA position by the number of bytes displaced since the last
-@@ -1413,7 +1324,7 @@ ByteDisplacement - # of bytes to process.
+@@ -1413,7 +1334,7 @@ ByteDisplacement - # of bytes to process.
      {
          ULONG runWrite = min(ByteDisplacement, m_ulDmaBufferSize - bufferOffset);
          
@@ -280,7 +319,7 @@ index c189c93..8b59569 100644
             	
          bufferOffset = (bufferOffset + runWrite) % m_ulDmaBufferSize;
          ByteDisplacement -= runWrite;
-@@ -1430,7 +1341,7 @@ VOID CMiniportWaveRTStream::ReadBytes
+@@ -1430,7 +1351,7 @@ VOID CMiniportWaveRTStream::ReadBytes
  
  Routine Description:
  
@@ -289,7 +328,7 @@ index c189c93..8b59569 100644
  
  Arguments:
  
-@@ -1445,7 +1356,7 @@ ByteDisplacement - # of bytes to process.
+@@ -1445,7 +1366,7 @@ ByteDisplacement - # of bytes to process.
      while (ByteDisplacement > 0)
      {
          ULONG runWrite = min(ByteDisplacement, m_ulDmaBufferSize - bufferOffset);
@@ -298,7 +337,7 @@ index c189c93..8b59569 100644
          bufferOffset = (bufferOffset + runWrite) % m_ulDmaBufferSize;
          ByteDisplacement -= runWrite;
      }
-@@ -1503,7 +1414,8 @@ Return Value:
+@@ -1503,7 +1424,8 @@ Return Value:
      // Simple Audio Sample writes each stream seperately to disk. If the rights for this
      // stream indicates that the stream is CopyProtected, stop writing to disk.
      //
@@ -312,13 +351,14 @@ diff --git a/audio/simpleaudiosample/Source/Main/minwavertstream.h b/audio/simpl
 index 0124cab..0b0f2ea 100644
 --- a/audio/simpleaudiosample/Source/Main/minwavertstream.h
 +++ b/audio/simpleaudiosample/Source/Main/minwavertstream.h
-@@ -111,8 +111,7 @@ protected:
+@@ -111,8 +111,8 @@ protected:
      PLONG                       m_plPeakMeter;
      PWAVEFORMATEXTENSIBLE       m_pWfExt;
      ULONG                       m_ulContentId;
 -    CSaveData                   m_SaveData;
 -    ToneGenerator               m_ToneGenerator;
 +    volatile LONG m_copyProtected;
++    BOOLEAN                     m_bPinActive;
      GUID                        m_SignalProcessingMode;
      BOOLEAN                     m_bEoSReceived;
      BOOLEAN                     m_bLastBufferRendered;

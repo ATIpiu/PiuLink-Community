@@ -163,6 +163,15 @@ mod tests {
         assert_eq!(batch(&mut a, &b), Merged);
         assert_eq!(&a[8..12], &[0, 240, 0, 240]);
     }
+    #[test]
+    fn pl_valid_input_accepts_gen4_and_gen5_gamepad_packets() {
+        for magic in [12u32, 13u32] {
+            let valid = report(magic, 34);
+            assert!(unsafe { pl_valid_input(valid.as_ptr(), valid.len()) });
+            let too_short = report(magic, 33);
+            assert!(!unsafe { pl_valid_input(too_short.as_ptr(), too_short.len()) });
+        }
+    }
 }
 
 /// Check the received vector length before native dispatch casts its payload.
@@ -181,7 +190,7 @@ pub unsafe extern "C" fn pl_valid_input(data: *const u8, n: usize) -> bool {
         5 => n == 18,
         7 => n == 12,
         8 | 9 => n == 9,
-        12 => n == 34,
+        12 | 13 => n == 34,
         0x17 => true,
         0x55000001 => n == 10,
         0x55000002 | 0x55000003 => n == 36,

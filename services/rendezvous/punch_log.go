@@ -7,17 +7,20 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
 	defaultPunchLogMaxBytes      int64 = 20 * 1024 * 1024 // 20 MiB per day file
 	defaultPunchLogRetentionDays int   = 7
+	defaultPunchStatsInterval          = 10 * time.Minute
 	punchReportGrace                   = 5 * time.Second
-	maxDiagTextLen                     = 160
+	maxDiagTextLen                     = 256
 )
 
 type punchAuditRecord struct {
@@ -25,6 +28,7 @@ type punchAuditRecord struct {
 	CallID            string           `json:"callId"`
 	Protocol          string           `json:"proto"`
 	Outcome           string           `json:"outcome"`
+	WinPath           string           `json:"winPath,omitempty"`
 	Reason            string           `json:"reason,omitempty"`
 	Detail            string           `json:"detail,omitempty"`
 	Stage             *int             `json:"stage,omitempty"`
@@ -34,6 +38,50 @@ type punchAuditRecord struct {
 	SamePublicSlash24 *bool            `json:"same24,omitempty"`
 	Client            punchPeerSummary `json:"client"`
 	Host              punchPeerSummary `json:"host"`
+}
+
+type punchOutcomeCounts struct {
+	OK        int `json:"ok,omitempty"`
+	Failed    int `json:"failed,omitempty"`
+	Cancelled int `json:"cancelled,omitempty"`
+	Expired   int `json:"expired,omitempty"`
+	Other     int `json:"other,omitempty"`
+}
+
+type punchStatsSummary struct {
+	Timestamp            string                         `json:"ts"`
+	WindowStart          string                         `json:"windowStart"`
+	WindowSec            int64                          `json:"windowSec"`
+	Total                int                            `json:"total"`
+	OK                   int                            `json:"ok"`
+	Failed               int                            `json:"failed"`
+	Cancelled            int                            `json:"cancelled"`
+	HostNeverJoined      int                            `json:"hostNeverJoined"`
+	V3ExpiredNoReport    int                            `json:"v3ExpiredNoReport"`
+	V2CompletedOrExpired int                            `json:"v2CompletedOrExpired"`
+	Other                int                            `json:"other"`
+	ByProto              map[string]*punchOutcomeCounts `json:"byProto,omitempty"`
+	ByNatPair            map[string]*punchOutcomeCounts `json:"byNatPair,omitempty"`
+	ByWinPath            map[string]int                 `json:"byWinPath,omitempty"`
+	ByStageOK            map[string]int                 `json:"byStageOk,omitempty"`
+	ByStageFail          map[string]int                 `json:"byStageFail,omitempty"`
+}
+
+type punchStatsBucket struct {
+	windowStart          time.Time
+	total                int
+	ok                   int
+	failed               int
+	cancelled            int
+	hostNeverJoined      int
+	v3ExpiredNoReport    int
+	v2CompletedOrExpired int
+	other                int
+	byProto              map[string]*punchOutcomeCounts
+	byNatPair            map[string]*punchOutcomeCounts
+	byWinPath            map[string]int
+	byStageOK            map[string]int
+	byStageFail          map[string]int
 }
 
 type punchPeerSummary struct {
@@ -47,6 +95,8 @@ type punchPeerSummary struct {
 	Upnp        *bool                `json:"upnp,omitempty"`
 	Candidates  *punchCandidateStats `json:"cands,omitempty"`
 	PrivateNets []string             `json:"priv,omitempty"`
+	Outcome     string               `json:"outcome,omitempty"`
+	Reason      string               `json:"reason,omitempty"`
 }
 
 type punchNatSummary struct {
@@ -102,27 +152,51 @@ type punchCallDiag struct {
 }
 
 type punchAuditLogger struct {
-	mu            sync.Mutex
-	path          string
-	fullIP        bool
-	maxBytes      int64
-	retentionDays int
-	lastPruneDay  string
-	now           func() time.Time
-	emitStdLog    func(line string)
+	mu                sync.Mutex
+	path              string
+	statsPath         string
+	statsInterval     time.Duration
+	stats             *punchStatsBucket
+	lastStatsPruneDay string
+	fullIP            bool
+	maxBytes          int64
+	retentionDays     int
+	lastPruneDay      string
+	now               func() time.Time
+	emitStdLog        func(line string)
+	emitStatsLog      func(line string)
 }
 
 var defaultPunchLogger = newPunchAuditLoggerFromEnv()
 
 func newPunchAuditLoggerFromEnv() *punchAuditLogger {
 	fullIPRaw := strings.TrimSpace(strings.ToLower(os.Getenv("PIULINK_PUNCH_LOG_FULL_IP")))
+	auditPath := strings.TrimSpace(os.Getenv("PIULINK_PUNCH_LOG_PATH"))
+	statsPath := strings.TrimSpace(os.Getenv("PIULINK_PUNCH_STATS_PATH"))
+	if statsPath == "" && auditPath != "" {
+		statsPath = deriveStatsPath(auditPath)
+	}
 	return &punchAuditLogger{
-		path:          strings.TrimSpace(os.Getenv("PIULINK_PUNCH_LOG_PATH")),
+		path:          auditPath,
+		statsPath:     statsPath,
+		statsInterval: defaultPunchStatsInterval,
 		fullIP:        fullIPRaw == "1" || fullIPRaw == "true",
 		maxBytes:      defaultPunchLogMaxBytes,
 		retentionDays: defaultPunchLogRetentionDays,
 		now:           time.Now,
 	}
+}
+
+func deriveStatsPath(auditPath string) string {
+	dir, _, ext := splitLogBase(auditPath)
+	if ext == "" {
+		ext = ".jsonl"
+	}
+	name := "punch-stats" + ext
+	if dir == "" || dir == "." {
+		return name
+	}
+	return filepath.Join(dir, name)
 }
 
 func (l *punchAuditLogger) useFullIP() bool {
@@ -146,17 +220,32 @@ func shouldDropAuditRecord(rec punchAuditRecord) bool {
 }
 
 func (l *punchAuditLogger) emit(rec punchAuditRecord) {
-	if l == nil || shouldDropAuditRecord(rec) {
+	if l == nil {
+		return
+	}
+
+	l.mu.Lock()
+	nowFn := l.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	l.recordStatsLocked(rec, now)
+	if l.shouldFlushStatsLocked(now) {
+		l.flushStatsLocked(now)
+	}
+	if shouldDropAuditRecord(rec) {
+		l.mu.Unlock()
 		return
 	}
 	encoded, err := json.Marshal(rec)
 	if err != nil {
+		l.mu.Unlock()
 		log.Printf("punch_audit marshal error: %v", err)
 		return
 	}
 	line := string(encoded)
 
-	l.mu.Lock()
 	stdLog := l.emitStdLog
 	path := l.path
 	maxBytes := l.maxBytes
@@ -167,11 +256,6 @@ func (l *punchAuditLogger) emit(rec punchAuditRecord) {
 	if retention <= 0 {
 		retention = defaultPunchLogRetentionDays
 	}
-	nowFn := l.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	now := nowFn().UTC()
 	if stdLog != nil {
 		stdLog(line)
 	} else {
@@ -189,6 +273,218 @@ func (l *punchAuditLogger) emit(rec punchAuditRecord) {
 		}
 	}
 	l.mu.Unlock()
+}
+
+func (l *punchAuditLogger) maybeFlushStats(now time.Time) {
+	if l == nil {
+		return
+	}
+	now = now.UTC()
+	l.mu.Lock()
+	if l.shouldFlushStatsLocked(now) {
+		l.flushStatsLocked(now)
+	}
+	l.mu.Unlock()
+}
+
+func (l *punchAuditLogger) flushStats(now time.Time) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.flushStatsLocked(now.UTC())
+	l.mu.Unlock()
+}
+
+func (l *punchAuditLogger) effectiveStatsIntervalLocked() time.Duration {
+	if l.statsInterval > 0 {
+		return l.statsInterval
+	}
+	return defaultPunchStatsInterval
+}
+
+func (l *punchAuditLogger) effectiveStatsPathLocked() string {
+	if l.statsPath != "" {
+		return l.statsPath
+	}
+	if l.path != "" {
+		return deriveStatsPath(l.path)
+	}
+	return ""
+}
+
+func (l *punchAuditLogger) shouldFlushStatsLocked(now time.Time) bool {
+	if l.stats == nil || l.stats.total == 0 {
+		return false
+	}
+	if now.Format("2006-01-02") != l.stats.windowStart.Format("2006-01-02") {
+		return true
+	}
+	return now.Sub(l.stats.windowStart) >= l.effectiveStatsIntervalLocked()
+}
+
+func addOutcomeCount(m map[string]*punchOutcomeCounts, key string, rec punchAuditRecord) {
+	c := m[key]
+	if c == nil {
+		c = &punchOutcomeCounts{}
+		m[key] = c
+	}
+	switch {
+	case isSuccessOutcome(rec.Outcome):
+		c.OK++
+	case isCancelledOutcome(rec.Outcome):
+		c.Cancelled++
+	case rec.Outcome == "failed" || rec.Outcome == "conflict":
+		c.Failed++
+	case rec.Outcome == "v3_expired_no_report" || rec.Outcome == "v2_completed_or_expired" || rec.Outcome == "host_never_joined":
+		c.Expired++
+	default:
+		c.Other++
+	}
+}
+
+func (l *punchAuditLogger) recordStatsLocked(rec punchAuditRecord, now time.Time) {
+	if l.stats != nil && l.stats.total > 0 && now.Format("2006-01-02") != l.stats.windowStart.Format("2006-01-02") {
+		l.flushStatsLocked(now)
+	}
+	if l.stats == nil {
+		l.stats = &punchStatsBucket{
+			windowStart: now,
+			byProto:     map[string]*punchOutcomeCounts{},
+			byNatPair:   map[string]*punchOutcomeCounts{},
+			byWinPath:   map[string]int{},
+			byStageOK:   map[string]int{},
+			byStageFail: map[string]int{},
+		}
+	}
+	b := l.stats
+	b.total++
+	switch {
+	case isSuccessOutcome(rec.Outcome):
+		b.ok++
+		if rec.WinPath != "" {
+			b.byWinPath[rec.WinPath]++
+		}
+		if rec.Stage != nil {
+			b.byStageOK[stageKey(*rec.Stage)]++
+		}
+	case isCancelledOutcome(rec.Outcome):
+		b.cancelled++
+	case rec.Outcome == "failed" || rec.Outcome == "conflict":
+		b.failed++
+		if rec.Stage != nil {
+			b.byStageFail[stageKey(*rec.Stage)]++
+		}
+	case rec.Outcome == "host_never_joined":
+		b.hostNeverJoined++
+	case rec.Outcome == "v3_expired_no_report":
+		b.v3ExpiredNoReport++
+	case rec.Outcome == "v2_completed_or_expired":
+		b.v2CompletedOrExpired++
+	default:
+		b.other++
+	}
+
+	protoKey := rec.Protocol
+	if protoKey == "" {
+		protoKey = "none"
+	}
+	addOutcomeCount(b.byProto, protoKey, rec)
+
+	cNat := rec.Client.NatKind
+	if cNat == "" {
+		if rec.Client.NotJoined {
+			cNat = "not_joined"
+		} else {
+			cNat = "unknown"
+		}
+	}
+	hNat := rec.Host.NatKind
+	if hNat == "" {
+		if rec.Host.NotJoined {
+			hNat = "not_joined"
+		} else {
+			hNat = "unknown"
+		}
+	}
+	addOutcomeCount(b.byNatPair, cNat+"->"+hNat, rec)
+}
+
+func stageKey(stage int) string {
+	switch stage {
+	case 0:
+		return "0"
+	case 1:
+		return "1"
+	case 2:
+		return "2"
+	case 3:
+		return "3"
+	default:
+		return "other"
+	}
+}
+
+func (l *punchAuditLogger) flushStatsLocked(now time.Time) {
+	if l.stats == nil || l.stats.total == 0 {
+		return
+	}
+	b := l.stats
+	l.stats = nil
+
+	windowSec := int64(now.Sub(b.windowStart).Seconds())
+	if windowSec < 0 {
+		windowSec = 0
+	}
+	summary := punchStatsSummary{
+		Timestamp:            now.Format(time.RFC3339),
+		WindowStart:          b.windowStart.Format(time.RFC3339),
+		WindowSec:            windowSec,
+		Total:                b.total,
+		OK:                   b.ok,
+		Failed:               b.failed,
+		Cancelled:            b.cancelled,
+		HostNeverJoined:      b.hostNeverJoined,
+		V3ExpiredNoReport:    b.v3ExpiredNoReport,
+		V2CompletedOrExpired: b.v2CompletedOrExpired,
+		Other:                b.other,
+		ByProto:              b.byProto,
+		ByNatPair:            b.byNatPair,
+		ByWinPath:            b.byWinPath,
+		ByStageOK:            b.byStageOK,
+		ByStageFail:          b.byStageFail,
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		log.Printf("punch_stats marshal error: %v", err)
+		return
+	}
+	line := string(encoded)
+	if l.emitStatsLog != nil {
+		l.emitStatsLog(line)
+	}
+	statsPath := l.effectiveStatsPathLocked()
+	if statsPath == "" {
+		return
+	}
+	maxBytes := l.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultPunchLogMaxBytes
+	}
+	retention := l.retentionDays
+	if retention <= 0 {
+		retention = defaultPunchLogRetentionDays
+	}
+	// Write under the windowStart date so a midnight rollover closes out the prior day's file cleanly.
+	dailyPath := dailyLogPath(statsPath, b.windowStart)
+	if err := appendJSONLWithRotation(dailyPath, append(encoded, '\n'), maxBytes); err != nil {
+		log.Printf("punch_stats file write error (%s): %v", dailyPath, err)
+	}
+	today := now.Format("2006-01-02")
+	if l.lastStatsPruneDay != today {
+		l.lastStatsPruneDay = today
+		pruneOldDailyLogs(statsPath, now, retention)
+	}
 }
 
 func splitLogBase(basePath string) (dir, stem, ext string) {
@@ -360,12 +656,155 @@ func classifyPrivateNet(ip netip.Addr) string {
 	}
 }
 
-func sanitizeDiagText(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) > maxDiagTextLen {
-		s = s[:maxDiagTextLen]
+var (
+	reSensitiveKV   = regexp.MustCompile(`(?i)\b(token|ticket|secret|password|passwd|proof|signature|sig|wrapped|key|auth|authorization|cookie)\s*[:=]\s*[^\s,;)\]]+`)
+	reBearerToken   = regexp.MustCompile(`(?i)\b(bearer)\s+[^\s,;)\]]+`)
+	reBracketedIPv6 = regexp.MustCompile(`\[[0-9a-fA-F:]+(?:%[^\]]+)?\](?::\d{1,5})?`)
+	reIPv4          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
+	reIPv6Candidate = regexp.MustCompile(`[0-9a-fA-F:]{2,}(?:%[0-9A-Za-z._-]+)?`)
+	reLongToken     = regexp.MustCompile(`\b[A-Za-z0-9+/_-]{32,}={0,2}\b`)
+)
+
+func normalizeOutcome(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	if v == "" {
+		return ""
+	}
+	switch v {
+	case "ok", "success", "succeeded", "connected", "won",
+		"failed", "cancelled", "canceled", "fallback_v2":
+		return v
+	default:
+		return "other"
+	}
+}
+
+func normalizeWinPath(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	if v == "" {
+		return ""
+	}
+	switch v {
+	case "v6", "lan_v4", "upnp_v4", "srflx_v4", "predicted", "birthday", "host_v6", "srflx_v6":
+		return v
+	default:
+		return "other"
+	}
+}
+
+func normalizeFailReason(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	if v == "" {
+		return ""
+	}
+	switch v {
+	case "timeout", "error", "cancelled", "canceled", "sym_hard_timeout",
+		"no_candidates", "signal_error", "socket_error", "nat_incompatible",
+		"peer_unreachable", "fallback_v2":
+		return v
+	default:
+		return "other"
+	}
+}
+
+func normalizeNatKind(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	if v == "" {
+		return ""
+	}
+	switch v {
+	case "open", "cone", "sym_port_preserve", "sym_easy_inc", "sym_easy_dec",
+		"sym_hard", "multi_wan", "unknown":
+		return v
+	default:
+		return "other"
+	}
+}
+
+func normalizePortPool(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	if v == "" {
+		return ""
+	}
+	switch v {
+	case "iana49k", "high32k", "full":
+		return v
+	default:
+		return "other"
+	}
+}
+
+func normalizeSyncMode(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	if v == "" {
+		return ""
+	}
+	switch v {
+	case "predict_delta", "dual_predict", "birthday_spray":
+		return v
+	default:
+		return "other"
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
 	}
 	return s
+}
+
+func sanitizeDiagText(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := true
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r):
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+		case unicode.IsControl(r):
+			continue
+		default:
+			b.WriteRune(r)
+			prevSpace = false
+		}
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = reSensitiveKV.ReplaceAllString(cleaned, "$1=<redacted>")
+	cleaned = reBearerToken.ReplaceAllString(cleaned, "$1 <redacted>")
+	cleaned = reBracketedIPv6.ReplaceAllString(cleaned, "<ip>")
+	cleaned = reIPv4.ReplaceAllString(cleaned, "<ip>")
+	cleaned = reIPv6Candidate.ReplaceAllStringFunc(cleaned, func(tok string) string {
+		if strings.Count(tok, ":") < 2 {
+			return tok
+		}
+		base := tok
+		if idx := strings.IndexByte(base, '%'); idx >= 0 {
+			base = base[:idx]
+		}
+		if ip, err := netip.ParseAddr(base); err == nil && ip.Is6() {
+			return "<ip>"
+		}
+		return tok
+	})
+	cleaned = reLongToken.ReplaceAllString(cleaned, "<redacted>")
+	return truncateRunes(cleaned, maxDiagTextLen)
 }
 
 func (p *punchPeerDiag) recordIP(raw string) {
@@ -550,9 +989,9 @@ func (c *call) recordV3Signal(role int, peerHeader string, rawPayload []byte, no
 			if json.Unmarshal(bodyBytes, &body) == nil {
 				if body.Nat != nil {
 					natCopy := &punchNatSummary{
-						V4Kind:      sanitizeDiagText(body.Nat.V4Kind),
+						V4Kind:      normalizeNatKind(body.Nat.V4Kind),
 						V4Delta:     body.Nat.V4Delta,
-						V4PortHint:  sanitizeDiagText(body.Nat.V4PortHint),
+						V4PortHint:  normalizePortPool(body.Nat.V4PortHint),
 						V6Reachable: body.Nat.V6Reachable,
 						UpnpMapped:  body.Nat.UpnpMapped,
 					}
@@ -576,7 +1015,7 @@ func (c *call) recordV3Signal(role int, peerHeader string, rawPayload []byte, no
 		if hasBody {
 			var body stageSyncSignalBody
 			if json.Unmarshal(bodyBytes, &body) == nil {
-				mode := sanitizeDiagText(body.Mode)
+				mode := normalizeSyncMode(body.Mode)
 				if mode != "" {
 					if d.modeSeen == nil {
 						d.modeSeen = map[string]bool{}
@@ -592,12 +1031,12 @@ func (c *call) recordV3Signal(role int, peerHeader string, rawPayload []byte, no
 		if hasBody {
 			var report punchReportPayload
 			if json.Unmarshal(bodyBytes, &report) == nil {
-				report.Outcome = sanitizeDiagText(report.Outcome)
-				report.WinPath = sanitizeDiagText(report.WinPath)
-				report.FailReason = sanitizeDiagText(report.FailReason)
+				report.Outcome = normalizeOutcome(report.Outcome)
+				report.WinPath = normalizeWinPath(report.WinPath)
+				report.FailReason = normalizeFailReason(report.FailReason)
 				report.FailDetail = sanitizeDiagText(report.FailDetail)
-				report.LocalNat = sanitizeDiagText(report.LocalNat)
-				report.RemoteNat = sanitizeDiagText(report.RemoteNat)
+				report.LocalNat = normalizeNatKind(report.LocalNat)
+				report.RemoteNat = normalizeNatKind(report.RemoteNat)
 				p.report = &report
 				if d.flushAfter.IsZero() {
 					d.flushAfter = now.Add(punchReportGrace)
@@ -661,6 +1100,12 @@ func (c *call) buildPeerSummary(role int, fullIP bool) punchPeerSummary {
 		summary.Upnp = &upnp
 	}
 	if p.report != nil {
+		if p.report.Outcome != "" {
+			summary.Outcome = p.report.Outcome
+		}
+		if p.report.FailReason != "" {
+			summary.Reason = p.report.FailReason
+		}
 		if summary.NatKind == "" && p.report.LocalNat != "" {
 			summary.NatKind = p.report.LocalNat
 		}
@@ -744,37 +1189,69 @@ func (c *call) buildAuditRecord(now time.Time, _ string, fullIP bool) punchAudit
 
 	cr, hr := d.peers[0].report, d.peers[1].report
 	if cr != nil || hr != nil {
-		primary, secondary := cr, hr
-		if primary == nil ||
-			(!isSuccessOutcome(primary.Outcome) && secondary != nil && isSuccessOutcome(secondary.Outcome)) ||
-			(isCancelledOutcome(primary.Outcome) && secondary != nil && !isCancelledOutcome(secondary.Outcome)) {
-			primary, secondary = secondary, primary
-		}
-		if primary != nil {
-			rec.Outcome = primary.Outcome
-			rec.Reason = primary.FailReason
-			rec.Detail = primary.FailDetail
-			rec.Stage = primary.Stage
-			if primary.DurationMs != nil && *primary.DurationMs >= 0 {
-				rec.DurationMs = *primary.DurationMs
+		if cr != nil && hr != nil && isSuccessOutcome(cr.Outcome) != isSuccessOutcome(hr.Outcome) {
+			okReport, failReport := cr, hr
+			if !isSuccessOutcome(cr.Outcome) {
+				okReport, failReport = hr, cr
 			}
-		}
-		if secondary != nil {
-			if rec.Outcome == "" {
-				rec.Outcome = secondary.Outcome
-			}
+			rec.Outcome = "conflict"
+			rec.Reason = failReport.FailReason
 			if rec.Reason == "" {
-				rec.Reason = secondary.FailReason
+				rec.Reason = okReport.FailReason
 			}
+			rec.Detail = failReport.FailDetail
 			if rec.Detail == "" {
-				rec.Detail = secondary.FailDetail
+				rec.Detail = okReport.FailDetail
 			}
+			rec.WinPath = okReport.WinPath
+			if rec.WinPath == "" {
+				rec.WinPath = failReport.WinPath
+			}
+			rec.Stage = failReport.Stage
 			if rec.Stage == nil {
-				rec.Stage = secondary.Stage
+				rec.Stage = okReport.Stage
 			}
-		}
-		if rec.Outcome == "" {
-			rec.Outcome = "reported_unknown"
+			if failReport.DurationMs != nil && *failReport.DurationMs >= 0 {
+				rec.DurationMs = *failReport.DurationMs
+			} else if okReport.DurationMs != nil && *okReport.DurationMs >= 0 {
+				rec.DurationMs = *okReport.DurationMs
+			}
+		} else {
+			primary, secondary := cr, hr
+			if primary == nil ||
+				(isCancelledOutcome(primary.Outcome) && secondary != nil && !isCancelledOutcome(secondary.Outcome)) {
+				primary, secondary = secondary, primary
+			}
+			if primary != nil {
+				rec.Outcome = primary.Outcome
+				rec.WinPath = primary.WinPath
+				rec.Reason = primary.FailReason
+				rec.Detail = primary.FailDetail
+				rec.Stage = primary.Stage
+				if primary.DurationMs != nil && *primary.DurationMs >= 0 {
+					rec.DurationMs = *primary.DurationMs
+				}
+			}
+			if secondary != nil {
+				if rec.Outcome == "" {
+					rec.Outcome = secondary.Outcome
+				}
+				if rec.WinPath == "" {
+					rec.WinPath = secondary.WinPath
+				}
+				if rec.Reason == "" {
+					rec.Reason = secondary.FailReason
+				}
+				if rec.Detail == "" {
+					rec.Detail = secondary.FailDetail
+				}
+				if rec.Stage == nil {
+					rec.Stage = secondary.Stage
+				}
+			}
+			if rec.Outcome == "" {
+				rec.Outcome = "reported_unknown"
+			}
 		}
 	} else {
 		hostJoined := d.peers[1].v3Seen || d.peers[1].v2Seen || c.v3Seen[1] || c.ice[1] != nil

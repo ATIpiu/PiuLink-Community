@@ -2,6 +2,7 @@ use std::{io, net::SocketAddr};
 
 use super::Channel;
 
+#[derive(Debug)]
 pub(super) struct RtspResponse {
     pub(super) status: u16,
     pub(super) fields: Vec<(String, String)>,

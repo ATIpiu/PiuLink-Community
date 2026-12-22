@@ -73,7 +73,7 @@ fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
         }
         b"setContentAdaptive" if value == 0 || value == 1 => (2, value as i32),
         b"displayModeResult"
-            if has_version && (matches!(value, -1 | 0) || (15..=240).contains(&value)) =>
+            if has_version && (matches!(value, -1 | 0) || (15..=480).contains(&value)) =>
         {
             (3, value as i32)
         }
@@ -301,7 +301,7 @@ mod tests {
     fn validates_reply_to_live_display_request() {
         assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":120}"#, 0), (3, 120));
         assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":0}"#, 0), (3, 0));
-        assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":241}"#, 0), (0, 0));
+        assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":481}"#, 0), (0, 0));
         assert_eq!(parse_command(br#"{"command":"displayModeResult","value":60}"#, 0), (0, 0));
     }
 

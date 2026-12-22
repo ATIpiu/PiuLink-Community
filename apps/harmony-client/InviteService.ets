@@ -114,7 +114,7 @@ export class InviteService {
 
   static isOfflineFailure(err: Error): boolean {
     const msg = (err.message || '').toLowerCase();
-    return msg.includes('不在线') || msg.includes('404') || msg.includes('offline');
+    return msg.includes('不在线') || msg.includes('offline') || /\bhttp\s+404\b/.test(msg);
   }
 
   /**
@@ -254,6 +254,47 @@ export class InviteService {
     return null;
   }
 
+  private static isUsableResolvedAddress(rawAddr: string): boolean {
+    const trimmed = (rawAddr || '').trim();
+    if (!trimmed) {
+      return false;
+    }
+    const lower = trimmed.toLowerCase();
+    if (lower.includes(':')) {
+      const bare = lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
+      if (bare === '::' || bare === '::1' || bare.startsWith('fe80:') || bare.startsWith('ff')) {
+        return false;
+      }
+      if (bare.startsWith('::ffff:')) {
+        return InviteService.isUsableResolvedAddress(bare.substring(7));
+      }
+      return true;
+    }
+    const parts = lower.split('.');
+    if (parts.length !== 4) {
+      return false;
+    }
+    const octets: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      if (!/^\d{1,3}$/.test(parts[i])) {
+        return false;
+      }
+      const n = Number(parts[i]);
+      if (n < 0 || n > 255) {
+        return false;
+      }
+      octets.push(n);
+    }
+    const a = octets[0];
+    const b = octets[1];
+    // Reject 0.0.0.0/8, loopback 127.0.0.0/8, link-local 169.254.0.0/16,
+    // Clash/TUN fake-IP 198.18.0.0/15, and multicast/reserved 224.0.0.0+.
+    if (a === 0 || a === 127 || a >= 224) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 198 && (b === 18 || b === 19)) return false;
+    return true;
+  }
+
   private static async resolveV1FromServer(serverBase: string, invite: ParsedPiuLinkInvite): Promise<string[]> {
     const client = http.createHttp();
     try {
@@ -266,11 +307,12 @@ export class InviteService {
         extraData: '',
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
+        maxRedirects: 0,
         connectTimeout: 5000,
         readTimeout: 9000
       });
       if (response.responseCode === 404) {
-        throw new Error('邀请已关闭或 Host 当前不在线');
+        throw new Error('邀请已关闭或 Host 当前不在线 (HTTP 404)');
       }
       if (response.responseCode !== 200) {
         throw new Error(`邀请服务返回 HTTP ${response.responseCode}`);
@@ -284,13 +326,7 @@ export class InviteService {
       const result: string[] = [];
       for (let i = 0; i < list.length; i++) {
         const trimmed = list[i].trim();
-        if (
-          !trimmed ||
-          trimmed === '127.0.0.1' ||
-          trimmed === '::1' ||
-          trimmed.startsWith('169.254.') ||
-          trimmed.startsWith('fe80:')
-        ) {
+        if (!InviteService.isUsableResolvedAddress(trimmed)) {
           continue;
         }
         result.push(trimmed);
@@ -311,10 +347,13 @@ export class InviteService {
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
         Logger.warn(TAG, `resolveV1 failed on ${serverBase}: ${error.message}`);
-        failures.push(error);
+        failures.push(new Error(`${serverBase}: ${error.message}`));
       }
     }
     const preferred = InviteService.selectPreferredFailure(failures);
+    if (failures.length > 1 && preferred) {
+      throw new Error(failures.map((f: Error) => f.message).join('；'));
+    }
     throw preferred || new Error('邀请服务不可用');
   }
 

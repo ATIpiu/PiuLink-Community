@@ -218,6 +218,7 @@ pub enum PeerSignalEvent {
     Candidates(CandidatesPayload),
     StageSync(StageSyncPayload),
     PunchWin(PunchWinPayload),
+    PeerCancelled,
     PeerFallbackV2,
     V3Unsupported,
     Closed(String),
@@ -231,6 +232,17 @@ pub trait SignalTransport: Send + Sync + 'static {
         ticket: &str,
         envelope: SignalEnvelope,
     ) -> Result<SignalAck, SignalError>;
+
+    /// Best-effort single-shot signal delivery that bypasses local cancellation (`stopping`)
+    /// so final telemetry reports (`cancelled` / `connected`) still reach the rendezvous server.
+    async fn send_signal_best_effort(
+        &self,
+        id: &str,
+        ticket: &str,
+        envelope: SignalEnvelope,
+    ) -> Result<SignalAck, SignalError> {
+        self.send_signal(id, ticket, envelope).await
+    }
 
     async fn poll_signals(
         &self,
@@ -394,6 +406,58 @@ impl SignalTransport for HttpSignalTransport {
         .map_err(|e| SignalError::Fatal(format!("v3 signal join: {e}")))?
     }
 
+    async fn send_signal_best_effort(
+        &self,
+        id: &str,
+        ticket: &str,
+        envelope: SignalEnvelope,
+    ) -> Result<SignalAck, SignalError> {
+        let url = self.signal_url.clone();
+        let auth = format!("Bearer {ticket}");
+        let body = serde_json::to_vec(&SignalPostReq {
+            id,
+            payload: &envelope,
+        })
+        .map_err(|e| SignalError::Fatal(e.to_string()))?;
+
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_millis(1200)))
+                .build()
+                .into();
+            match agent
+                .post(&url)
+                .content_type("application/json")
+                .header("Authorization", &auth)
+                .send(body.as_slice())
+            {
+                Ok(resp) if resp.status() == 200 => {
+                    let rtt_ms = started.elapsed().as_millis().min(5000) as u32;
+                    let parsed = resp
+                        .into_body()
+                        .into_with_config()
+                        .limit(MAX_SIGNAL_RESP)
+                        .read_json::<SignalPostResp>()
+                        .map_err(|e| SignalError::Fatal(format!("invalid v3 signal resp: {e}")))?;
+                    Ok(SignalAck {
+                        ack_seq: parsed.ack_seq,
+                        peer_mode: PeerMode::parse(&parsed.peer_mode),
+                        extra_stun: parsed.extra_stun,
+                        rtt_ms,
+                    })
+                }
+                Ok(resp) if resp.status() == 404 => Err(SignalError::V3Unsupported),
+                Ok(resp) => Err(SignalError::Fatal(format!("v3 signal HTTP {}", resp.status()))),
+                Err(ureq::Error::StatusCode(404)) => Err(SignalError::V3Unsupported),
+                Err(e) => Err(SignalError::Fatal(format!("v3 signal failed: {e}"))),
+            }
+        })
+        .await
+        .map_err(|e| SignalError::Fatal(format!("v3 signal join: {e}")))?
+    }
+
     async fn poll_signals(
         &self,
         id: &str,
@@ -533,6 +597,22 @@ impl SignalV3Client {
         self.send_typed("punch_report", payload).await
     }
 
+    /// Sends a final `punch_report` (such as `cancelled` or `connected`) even if `stopping`
+    /// is already set, so the rendezvous server and peer promptly observe the final state.
+    pub async fn send_punch_report_final(
+        &self,
+        payload: &PunchReportPayload,
+    ) -> Result<SignalAck, SignalError> {
+        let _send_guard = self.send_lock.lock().await;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let body =
+            serde_json::to_string(payload).map_err(|e| SignalError::Fatal(e.to_string()))?;
+        let env = SignalEnvelope::sign(&self.key, &self.id, self.role, seq, "punch_report", body);
+        self.transport
+            .send_signal_best_effort(&self.id, &self.ticket, env)
+            .await
+    }
+
     async fn send_typed<T: Serialize>(
         &self,
         kind: &str,
@@ -608,6 +688,13 @@ impl SignalV3Client {
                                 "punch_win" => serde_json::from_str::<PunchWinPayload>(&env.body)
                                     .ok()
                                     .map(PeerSignalEvent::PunchWin),
+                                "punch_report" => serde_json::from_str::<PunchReportPayload>(&env.body)
+                                    .ok()
+                                    .filter(|r| {
+                                        r.outcome.eq_ignore_ascii_case("cancelled")
+                                            || r.outcome.eq_ignore_ascii_case("canceled")
+                                    })
+                                    .map(|_| PeerSignalEvent::PeerCancelled),
                                 _ => None,
                             };
                             if let Some(ev) = parsed {

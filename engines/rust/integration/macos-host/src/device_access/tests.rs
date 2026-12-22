@@ -338,9 +338,10 @@ fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_bindi
     let other = channel(7, "192.168.1.11");
     let key = Signer::new();
     let other_key = Signer::new();
-    let remember = |channel, signer: &Signer| {
+    let remember = |channel, signer: &Signer, name: &str| {
         let request = host.begin(channel, true).unwrap();
-        let proof = signer.proof(&host, &request, channel, None, true);
+        let mut proof = signer.proof(&host, &request, channel, None, true);
+        proof.name = Some(name.to_owned());
         let allow = approval(host.evaluate(&request, proof).unwrap());
         let fingerprint = allow.fingerprint.clone();
         let enrolled = enrollment(host.decide(allow, Decision::Once).unwrap());
@@ -349,8 +350,8 @@ fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_bindi
         host.grant_trust(&fingerprint).unwrap();
         (fingerprint, reply.launch_permit.unwrap())
     };
-    let (fingerprint, permit) = remember(client, &key);
-    let (other_fingerprint, other_permit) = remember(other, &other_key);
+    let (fingerprint, permit) = remember(client, &key, "Client A");
+    let (other_fingerprint, other_permit) = remember(other, &other_key, "Mac 客户端");
     assert_eq!(host.trusted_devices().len(), 2);
     let request = Uuid::new_v4();
     assert!(host.reserve(&permit, client, request));
@@ -361,7 +362,9 @@ fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_bindi
 
     assert!(host.revoke_trust("not a fingerprint").is_err());
     assert_eq!(host.revoke_trust(&fingerprint).unwrap(), client.owner);
-    assert!(host.revoke_trust(&fingerprint).is_err());
+    // Revoking trust a second time is idempotent and keeps the device untrusted.
+    assert_eq!(host.revoke_trust(&fingerprint).unwrap(), client.owner);
+    assert_eq!(host.trusted_devices().len(), 1);
     assert!(!host.consume(&permit, client, request));
     assert!(host.reserve(&other_permit, other, Uuid::new_v4()));
     assert_eq!(
@@ -382,6 +385,7 @@ fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_bindi
         reloaded.trusted_devices(),
         [TrustedDevice {
             fingerprint: other_fingerprint,
+            cert_fingerprint: hex::encode(other.owner),
             name: "Mac 客户端".into(),
         }]
     );
@@ -488,21 +492,19 @@ fn proof_binds_nonce_host_certificate_key_and_direct_route() {
     proof.direct_address = false;
     rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
 
+    host.configure(true, Some("BindPass-1")).unwrap();
     let challenge = host.begin(client, true).unwrap();
-    let grant = enrollment(
-        host.decide(
-            approval(
-                host.evaluate(
-                    &challenge,
-                    signer.proof(&host, &challenge, client, None, true),
-                )
-                .unwrap(),
-            ),
-            Decision::Once,
+    let req = approval(
+        host.evaluate(
+            &challenge,
+            signer.proof(&host, &challenge, client, None, true),
         )
         .unwrap(),
     );
+    let fingerprint = req.fingerprint.clone();
+    let grant = enrollment(host.decide(req, Decision::Once).unwrap());
     host.enroll(grant, |_| Ok(())).unwrap();
+    host.grant_trust(&fingerprint).unwrap();
     let changed = host.begin(other, true).unwrap();
     rejected(
         host.evaluate(&changed, signer.proof(&host, &changed, other, None, false))

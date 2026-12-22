@@ -67,13 +67,25 @@ impl Target {
             return super::local_direct::handle(&command);
         }
         let budget = match &command {
-            Command::Status | Command::Language => Duration::from_secs(6),
+            Command::Status | Command::Language => {
+                if self.engine_exe.is_file()
+                    && self.check_pipe_state() == ConnectFailure::NotRunning
+                {
+                    return super::local_direct::handle(&command);
+                }
+                Duration::from_secs(6)
+            }
             Command::ChangeDevice { .. } | Command::HostAction { .. } | Command::RevealPassword => Duration::from_secs(105),
             Command::Enable | Command::Rotate => Duration::from_secs(22),
             _ => Duration::from_secs(12),
         };
         let deadline = Instant::now() + budget;
-        let mut pipe = match connect(deadline, stop) {
+        let connect_deadline = if self.engine_exe.is_file() {
+            (Instant::now() + Duration::from_millis(800)).min(deadline)
+        } else {
+            deadline
+        };
+        let mut pipe = match connect(connect_deadline, stop) {
             Ok(pipe) => pipe,
             Err(_) if self.engine_exe.is_file() && !stop.load(Ordering::Relaxed) => {
                 return super::local_direct::handle(&command);
@@ -220,9 +232,23 @@ fn fingerprint_valid(fingerprint: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'F'))
 }
 
+fn default_display_ready() -> bool {
+    true
+}
+
+fn default_auto_unlock_enabled() -> bool {
+    true
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub ready: bool,
+    pub service_stopped: bool,
+    pub stream_service_running: bool,
+    pub stream_service_state: Option<String>,
+    pub stream_port_listening: bool,
+    pub stream_engine_issue: Option<String>,
+    pub host_daemon_connected: bool,
     pub enabled: bool,
     pub link: Option<Zeroizing<String>>,
     pub approval: Option<Approval>,
@@ -240,10 +266,16 @@ pub(super) struct State {
     pub auto_start: bool,
     pub silent_start: bool,
     pub recover_windows: bool,
+    pub exclusive_display: bool,
+    pub smart_display: bool,
+    pub static_low_hz: bool,
     pub session_guardian: bool,
+    pub auto_unlock_enabled: bool,
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,
+    pub has_physical_display: bool,
+    pub display_ready: bool,
     pub mic_ready: bool,
     pub mic_has_package: bool,
     pub mic_status: String,
@@ -295,6 +327,8 @@ struct WireReply {
 #[derive(Deserialize)]
 struct WireState {
     ready: bool,
+    #[serde(default, rename = "serviceStopped")]
+    service_stopped: bool,
     enabled: bool,
     link: Option<String>,
     approval: Option<Approval>,
@@ -324,14 +358,26 @@ struct WireState {
     silent_start: bool,
     #[serde(default, rename = "recoverWindows")]
     recover_windows: bool,
+    #[serde(default, rename = "exclusiveDisplay")]
+    exclusive_display: bool,
+    #[serde(default = "default_display_ready", rename = "smartDisplay")]
+    smart_display: bool,
+    #[serde(default, rename = "staticLowHz")]
+    static_low_hz: bool,
     #[serde(default, rename = "sessionGuardian")]
     session_guardian: bool,
+    #[serde(default = "default_auto_unlock_enabled", rename = "autoUnlockEnabled")]
+    auto_unlock_enabled: bool,
     #[serde(default, rename = "vddInstalled")]
     vdd_installed: bool,
     #[serde(default, rename = "vddEnabled")]
     vdd_enabled: bool,
     #[serde(default, rename = "vddStatus")]
     vdd_status: String,
+    #[serde(default = "default_display_ready", rename = "hasPhysicalDisplay")]
+    has_physical_display: bool,
+    #[serde(default = "default_display_ready", rename = "displayReady")]
+    display_ready: bool,
     #[serde(default, rename = "micReady")]
     mic_ready: bool,
     #[serde(default, rename = "micHasPackage")]
@@ -350,6 +396,14 @@ struct WireState {
     ssh_username: String,
     #[serde(default, rename = "sshPort")]
     ssh_port: u16,
+    #[serde(default, rename = "streamServiceRunning")]
+    stream_service_running: Option<bool>,
+    #[serde(default, rename = "streamServiceState")]
+    stream_service_state: Option<String>,
+    #[serde(default, rename = "streamPortListening")]
+    stream_port_listening: Option<bool>,
+    #[serde(default, rename = "streamEngineIssue")]
+    stream_engine_issue: Option<String>,
     #[serde(default, rename = "activeStreamCount")]
     active_stream_count: u32,
     #[serde(default, rename = "companionListening")]
@@ -420,8 +474,23 @@ fn decode(response: &[u8]) -> Result<State, String> {
     if state.host_port != 0 && !(1024..=65514).contains(&state.host_port) {
         return Err("本机接收组件返回的端口无效。".into());
     }
+    let stream_port_listening = state.stream_port_listening.unwrap_or(state.ready);
+    let stream_service_running = state.stream_service_running.unwrap_or(state.ready);
+    let service_stopped = state.service_stopped
+        || matches!(state.stream_service_state.as_deref(), Some("Stopped"))
+        || (state.stream_service_running == Some(false)
+            && !matches!(
+                state.stream_service_state.as_deref(),
+                Some("StartPending" | "NotInstalled")
+            ));
     Ok(State {
         ready: state.ready,
+        service_stopped,
+        stream_service_running,
+        stream_service_state: state.stream_service_state,
+        stream_port_listening,
+        stream_engine_issue: state.stream_engine_issue,
+        host_daemon_connected: true,
         enabled: state.enabled,
         link: state.link.map(Zeroizing::new),
         approval,
@@ -442,10 +511,16 @@ fn decode(response: &[u8]) -> Result<State, String> {
         auto_start: state.auto_start,
         silent_start: state.silent_start,
         recover_windows: state.recover_windows,
+        exclusive_display: state.exclusive_display,
+        smart_display: state.smart_display,
+        static_low_hz: state.static_low_hz,
         session_guardian: state.session_guardian,
+        auto_unlock_enabled: state.auto_unlock_enabled,
         vdd_installed: state.vdd_installed,
         vdd_enabled: state.vdd_enabled,
         vdd_status: state.vdd_status,
+        has_physical_display: state.has_physical_display,
+        display_ready: state.display_ready,
         mic_ready: state.mic_ready,
         mic_has_package: state.mic_has_package,
         mic_status: state.mic_status,
@@ -994,6 +1069,7 @@ mod tests {
             "silentStart",
             "recoverWindows",
             "sessionGuardian",
+            "autoUnlockEnabled",
             "exclusiveDisplay",
             "smartDisplay",
         ] {
@@ -1088,5 +1164,42 @@ mod tests {
             assert_eq!(v["command"], "setLanguage");
             assert_eq!(v["languageCode"], spec.code);
         }
+    }
+
+    #[test]
+    fn decodes_stream_service_stopped_and_port_not_listening_states() {
+        let stopped = decode(
+            br#"{"version":1,"state":{"ready":false,"enabled":true,"streamServiceRunning":false,"streamServiceState":"Stopped","streamPortListening":false}}"#,
+        )
+        .unwrap();
+        assert!(!stopped.ready);
+        assert!(stopped.service_stopped);
+        assert!(!stopped.stream_service_running);
+        assert_eq!(stopped.stream_service_state.as_deref(), Some("Stopped"));
+        assert!(!stopped.stream_port_listening);
+        assert!(stopped.host_daemon_connected);
+
+        let port_down = decode(
+            br#"{"version":1,"state":{"ready":false,"enabled":true,"streamServiceRunning":true,"streamServiceState":"Running","streamPortListening":false}}"#,
+        )
+        .unwrap();
+        assert!(!port_down.ready);
+        assert!(!port_down.service_stopped);
+        assert!(port_down.stream_service_running);
+        assert_eq!(port_down.stream_service_state.as_deref(), Some("Running"));
+        assert!(!port_down.stream_port_listening);
+        assert!(port_down.host_daemon_connected);
+
+        let not_installed = decode(
+            br#"{"version":1,"state":{"ready":false,"enabled":false,"streamServiceRunning":false,"streamServiceState":"NotInstalled","streamPortListening":false}}"#,
+        )
+        .unwrap();
+        assert!(!not_installed.ready);
+        assert!(!not_installed.service_stopped);
+        assert!(!not_installed.stream_service_running);
+        assert_eq!(
+            not_installed.stream_service_state.as_deref(),
+            Some("NotInstalled")
+        );
     }
 }

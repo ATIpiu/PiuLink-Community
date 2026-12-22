@@ -47,21 +47,99 @@ namespace {
 
 constexpr int kHeaderHeightPt = 44;
 
-// PiuLink Matte Dark palette (aligned 1:1 with windows-player/src/chrome.rs & loading.rs)
-NSColor* plColorTitle()       { return [NSColor colorWithSRGBRed:16 / 255.0 green:17 / 255.0 blue:19 / 255.0 alpha:1.0]; }
-NSColor* plColorVideoMatte()  { return [NSColor colorWithSRGBRed:11 / 255.0 green:12 / 255.0 blue:14 / 255.0 alpha:1.0]; }
-NSColor* plColorCard(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:28 / 255.0 green:30 / 255.0 blue:34 / 255.0 alpha:a]; }
-NSColor* plColorPillIdle()    { return [NSColor colorWithSRGBRed:42 / 255.0 green:44 / 255.0 blue:50 / 255.0 alpha:1.0]; }
-NSColor* plColorPillHover()   { return [NSColor colorWithSRGBRed:56 / 255.0 green:59 / 255.0 blue:67 / 255.0 alpha:1.0]; }
-NSColor* plColorBorder(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:52 / 255.0 green:54 / 255.0 blue:60 / 255.0 alpha:a]; }
-NSColor* plColorAccent()      { return [NSColor colorWithSRGBRed:242 / 255.0 green:242 / 255.0 blue:245 / 255.0 alpha:1.0]; }
-NSColor* plColorOnAccent()    { return [NSColor colorWithSRGBRed:20 / 255.0 green:21 / 255.0 blue:23 / 255.0 alpha:1.0]; }
-NSColor* plColorEmerald()     { return [NSColor colorWithSRGBRed:48 / 255.0 green:209 / 255.0 blue:88 / 255.0 alpha:1.0]; }
-NSColor* plColorEmeraldPill() { return [NSColor colorWithSRGBRed:27 / 255.0 green:45 / 255.0 blue:34 / 255.0 alpha:0.96]; }
-NSColor* plColorDanger()      { return [NSColor colorWithSRGBRed:255 / 255.0 green:105 / 255.0 blue:97 / 255.0 alpha:1.0]; }
-NSColor* plColorDangerPill()  { return [NSColor colorWithSRGBRed:54 / 255.0 green:32 / 255.0 blue:32 / 255.0 alpha:0.96]; }
-NSColor* plColorFg()          { return [NSColor colorWithSRGBRed:244 / 255.0 green:244 / 255.0 blue:246 / 255.0 alpha:1.0]; }
-NSColor* plColorMuted()       { return [NSColor colorWithSRGBRed:158 / 255.0 green:159 / 255.0 blue:167 / 255.0 alpha:1.0]; }
+// PiuLink V6.6 Dark Stream Chrome palette (aligned 1:1 with V6.6 dark tokens & windows-player)
+NSColor* plColorTitle()       { return [NSColor colorWithSRGBRed:14 / 255.0 green:20 / 255.0 blue:32 / 255.0 alpha:1.0]; }
+NSColor* plColorVideoMatte()  { return [NSColor colorWithSRGBRed:10 / 255.0 green:14 / 255.0 blue:24 / 255.0 alpha:1.0]; }
+NSColor* plColorCard(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:24 / 255.0 green:31 / 255.0 blue:46 / 255.0 alpha:a]; }
+NSColor* plColorPillIdle()    { return [NSColor colorWithSRGBRed:34 / 255.0 green:44 / 255.0 blue:62 / 255.0 alpha:1.0]; }
+NSColor* plColorPillHover()   { return [NSColor colorWithSRGBRed:42 / 255.0 green:54 / 255.0 blue:76 / 255.0 alpha:1.0]; }
+NSColor* plColorBorder(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:44 / 255.0 green:55 / 255.0 blue:75 / 255.0 alpha:a]; }
+NSColor* plColorAccent()      { return [NSColor colorWithSRGBRed:50 / 255.0 green:97 / 255.0 blue:231 / 255.0 alpha:1.0]; }
+NSColor* plColorOnAccent()    { return [NSColor colorWithSRGBRed:255 / 255.0 green:255 / 255.0 blue:255 / 255.0 alpha:1.0]; }
+NSColor* plColorEmerald()     { return [NSColor colorWithSRGBRed:99 / 255.0 green:223 / 255.0 blue:182 / 255.0 alpha:1.0]; }
+NSColor* plColorEmeraldPill() { return [NSColor colorWithSRGBRed:19 / 255.0 green:57 / 255.0 blue:47 / 255.0 alpha:0.96]; }
+NSColor* plColorDanger()      { return [NSColor colorWithSRGBRed:255 / 255.0 green:148 / 255.0 blue:154 / 255.0 alpha:1.0]; }
+NSColor* plColorDangerPill()  { return [NSColor colorWithSRGBRed:71 / 255.0 green:33 / 255.0 blue:44 / 255.0 alpha:0.96]; }
+NSColor* plColorFg()          { return [NSColor colorWithSRGBRed:240 / 255.0 green:244 / 255.0 blue:255 / 255.0 alpha:1.0]; }
+NSColor* plColorMuted()       { return [NSColor colorWithSRGBRed:177 / 255.0 green:189 / 255.0 blue:209 / 255.0 alpha:1.0]; }
+
+static NSString* const kPiuLinkHostScreenOffDefaultsKey = @"PiuLinkHostScreenOff";
+static NSString* const kPiuLinkLockOnDisconnectDefaultsKey = @"PiuLinkLockOnDisconnect";
+static NSString* const kPiuLinkMacCustomShortcutsKey = @"PiuLinkMacCustomShortcuts.v1";
+
+static NSArray<NSDictionary*>* loadCustomMacShortcuts() {
+    @autoreleasepool {
+        NSArray* arr = [[NSUserDefaults standardUserDefaults] arrayForKey:kPiuLinkMacCustomShortcutsKey];
+        if (![arr isKindOfClass:[NSArray class]]) return @[];
+        return arr;
+    }
+}
+
+static void saveCustomMacShortcuts(NSArray<NSDictionary*>* items) {
+    @autoreleasepool {
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setObject:(items ?: @[]) forKey:kPiuLinkMacCustomShortcutsKey];
+        [defaults synchronize];
+    }
+}
+
+static void sendMacVkChord(short vkCode, char mods) {
+    extern int piulinkSendKeyboardEvent(short code, char action, char flags);
+    struct ModDef { char mask; short vk; };
+    const ModDef downTable[4] = {
+        { 0x02, static_cast<short>(0x8000 | 0x11) }, // Ctrl
+        { 0x01, static_cast<short>(0x8000 | 0x10) }, // Shift
+        { 0x04, static_cast<short>(0x8000 | 0x12) }, // Alt
+        { 0x08, static_cast<short>(0x8000 | 0x5B) }, // Win/Meta
+    };
+    char active = 0;
+    for (int i = 0; i < 4; i++) {
+        if (mods & downTable[i].mask) {
+            active |= downTable[i].mask;
+            piulinkSendKeyboardEvent(downTable[i].vk, 0x03, active);
+        }
+    }
+    short key = static_cast<short>(0x8000 | (vkCode & 0xFF));
+    piulinkSendKeyboardEvent(key, 0x03, mods);
+    piulinkSendKeyboardEvent(key, 0x04, mods);
+    char rem = mods;
+    for (int i = 3; i >= 0; i--) {
+        if (mods & downTable[i].mask) {
+            rem &= static_cast<char>(~downTable[i].mask);
+            piulinkSendKeyboardEvent(downTable[i].vk, 0x04, rem);
+        }
+    }
+}
+
+static bool loadPersistedBool(NSString* key) {
+    @autoreleasepool {
+        return [[NSUserDefaults standardUserDefaults] boolForKey:key];
+    }
+}
+
+static void savePersistedBool(NSString* key, bool enabled) {
+    @autoreleasepool {
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setBool:(enabled ? YES : NO) forKey:key];
+        [defaults synchronize];
+    }
+}
+
+static bool loadPersistedHostScreenOff() {
+    return loadPersistedBool(kPiuLinkHostScreenOffDefaultsKey);
+}
+
+static void savePersistedHostScreenOff(bool enabled) {
+    savePersistedBool(kPiuLinkHostScreenOffDefaultsKey, enabled);
+}
+
+static bool loadPersistedLockOnDisconnect() {
+    return loadPersistedBool(kPiuLinkLockOnDisconnectDefaultsKey);
+}
+
+static void savePersistedLockOnDisconnect(bool enabled) {
+    savePersistedBool(kPiuLinkLockOnDisconnectDefaultsKey, enabled);
+}
 
 struct MacDisplayItem {
     std::string key;
@@ -329,7 +407,7 @@ void applyEngineLocalCursor(bool showLocal) {
     if (_showStatusDot) {
         CGFloat dotR = std::max(3.5, w * 0.12);
         NSRect dotRect = NSMakeRect(NSMaxX(b) - dotR * 2.0 - 1.5, 1.5, dotR * 2.0, dotR * 2.0);
-        [[NSColor colorWithSRGBRed:28 / 255.0 green:30 / 255.0 blue:34 / 255.0 alpha:1.0] setFill];
+        [[NSColor colorWithSRGBRed:24 / 255.0 green:31 / 255.0 blue:46 / 255.0 alpha:1.0] setFill];
         [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(dotRect, -1.5, -1.5)] fill];
         [(_isDangerDot ? plColorDanger() : plColorEmerald()) setFill];
         [[NSBezierPath bezierPathWithOvalInRect:dotRect] fill];
@@ -990,9 +1068,9 @@ void handleIncomingJsonLine(NSData* lineData) {
                 if ([dict[@"micAvailable"] isKindOfClass:[NSNumber class]])
                     gUiState.micAvailable = [dict[@"micAvailable"] boolValue];
                 if ([dict[@"mic"] isKindOfClass:[NSString class]])
-                    gUiState.mic = [dict[@"mic"] UTF8String];
+                    gUiState.mic = [dict[@"mic"] UTF8String] ?: "";
                 if ([dict[@"micDetail"] isKindOfClass:[NSString class]])
-                    gUiState.micDetail = [dict[@"micDetail"] UTF8String];
+                    gUiState.micDetail = [dict[@"micDetail"] UTF8String] ?: "";
                 if ([dict[@"hud"] isKindOfClass:[NSNumber class]])
                     gUiState.hud = [dict[@"hud"] boolValue];
                 if ([dict[@"localCursor"] isKindOfClass:[NSNumber class]])
@@ -1011,9 +1089,9 @@ void handleIncomingJsonLine(NSData* lineData) {
                 if ([dict[@"ceilingKbps"] isKindOfClass:[NSNumber class]])
                     gUiState.ceilingKbps = [dict[@"ceilingKbps"] intValue];
                 if ([dict[@"bitrateStatus"] isKindOfClass:[NSString class]])
-                    gUiState.bitrateStatus = [dict[@"bitrateStatus"] UTF8String];
+                    gUiState.bitrateStatus = [dict[@"bitrateStatus"] UTF8String] ?: "";
                 if ([dict[@"displayStatus"] isKindOfClass:[NSString class]])
-                    gUiState.displayStatus = [dict[@"displayStatus"] UTF8String];
+                    gUiState.displayStatus = [dict[@"displayStatus"] UTF8String] ?: "";
                 syncRustStateLocked();
             }
             if (hasMuted) applyEngineAudioMute(mutedValue);
@@ -1033,8 +1111,8 @@ void handleIncomingJsonLine(NSData* lineData) {
                         if (![entry isKindOfClass:[NSDictionary class]]) continue;
                         NSDictionary* d = static_cast<NSDictionary*>(entry);
                         MacDisplayItem item;
-                        if ([d[@"key"] isKindOfClass:[NSString class]]) item.key = [d[@"key"] UTF8String];
-                        if ([d[@"name"] isKindOfClass:[NSString class]]) item.name = [d[@"name"] UTF8String];
+                        if ([d[@"key"] isKindOfClass:[NSString class]]) item.key = [d[@"key"] UTF8String] ?: "";
+                        if ([d[@"name"] isKindOfClass:[NSString class]]) item.name = [d[@"name"] UTF8String] ?: "";
                         if ([d[@"virtual"] isKindOfClass:[NSNumber class]]) item.isVirtual = [d[@"virtual"] boolValue];
                         if ([d[@"capture"] isKindOfClass:[NSNumber class]]) item.isCapture = [d[@"capture"] boolValue];
                         if ([d[@"active"] isKindOfClass:[NSNumber class]]) item.isActive = [d[@"active"] boolValue];
@@ -1047,7 +1125,7 @@ void handleIncomingJsonLine(NSData* lineData) {
                 if ([res isKindOfClass:[NSArray class]]) {
                     for (id r in res) {
                         if ([r isKindOfClass:[NSString class]]) {
-                            gUiState.resolutions.emplace_back([r UTF8String]);
+                            gUiState.resolutions.emplace_back([r UTF8String] ?: "");
                         }
                     }
                 }
@@ -1195,6 +1273,8 @@ void ipcLoop() {
         gUiState.currentFps = prefs ? prefs->fps : 60;
         gUiState.bitrateKbps = prefs ? prefs->bitrateKbps : 20000;
         gUiState.ceilingKbps = std::max(gUiState.bitrateKbps, 20000);
+        gUiState.hostScreenOff = loadPersistedHostScreenOff();
+        gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect();
     }
 
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -2422,7 +2502,119 @@ void ipcLoop() {
 
 - (void)onToggleMic:(id)sender {
     (void)sender;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        bool currentlyOn = (gUiState.mic == "on" || gUiState.mic == "starting");
+        gUiState.mic = currentlyOn ? "off" : "on";
+        gUiState.micDetail = currentlyOn ? "" : "正在共享本机麦克风 (16kHz PCM)";
+        syncRustStateLocked();
+    }
     sendActionJson("toggle-mic", nil);
+    wakeCocoaEventLoop();
+}
+
+- (void)onOpenFileTransfer:(id)sender {
+    (void)sender;
+    sendActionJson("open-file-transfer", nil);
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"piulink://file-transfer"]];
+}
+
+- (void)onSendCustomChordItem:(NSMenuItem*)item {
+    NSDictionary* info = item.representedObject;
+    if (![info isKindOfClass:[NSDictionary class]]) return;
+    short vk = static_cast<short>([info[@"vk"] intValue]);
+    char mods = static_cast<char>([info[@"mods"] intValue]);
+    if (vk > 0) {
+        sendMacVkChord(vk, mods);
+    }
+}
+
+- (void)onDeleteCustomShortcutItem:(NSMenuItem*)item {
+    NSNumber* idxNum = item.representedObject;
+    if (![idxNum isKindOfClass:[NSNumber class]]) return;
+    NSInteger idx = idxNum.integerValue;
+    NSMutableArray* list = [loadCustomMacShortcuts() mutableCopy];
+    if (idx >= 0 && idx < (NSInteger)list.count) {
+        [list removeObjectAtIndex:(NSUInteger)idx];
+        saveCustomMacShortcuts(list);
+    }
+    [list release];
+}
+
+- (void)onAddCustomShortcut:(id)sender {
+    (void)sender;
+    NSAlert* alert = [[[NSAlert alloc] init] autorelease];
+    alert.messageText = @"添加自定义快捷组合键";
+    alert.informativeText = @"选择修饰键、主按键和显示名称，保存后可在「快捷组合键」菜单中一键发送。";
+    [alert addButtonWithTitle:@"添加"];
+    [alert addButtonWithTitle:@"取消"];
+
+    NSView* box = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 108)] autorelease];
+    NSTextField* labelField = [[[NSTextField alloc] initWithFrame:NSMakeRect(0, 78, 320, 24)] autorelease];
+    labelField.placeholderString = @"显示名称（例如：截屏 / 任务视图）";
+    [box addSubview:labelField];
+
+    NSButton* ctrlChk = [NSButton checkboxWithTitle:@"Ctrl" target:nil action:nil];
+    ctrlChk.frame = NSMakeRect(0, 44, 65, 22);
+    ctrlChk.state = NSControlStateValueOn;
+    NSButton* altChk = [NSButton checkboxWithTitle:@"Alt" target:nil action:nil];
+    altChk.frame = NSMakeRect(70, 44, 60, 22);
+    NSButton* shiftChk = [NSButton checkboxWithTitle:@"Shift" target:nil action:nil];
+    shiftChk.frame = NSMakeRect(135, 44, 68, 22);
+    NSButton* winChk = [NSButton checkboxWithTitle:@"Win" target:nil action:nil];
+    winChk.frame = NSMakeRect(208, 44, 65, 22);
+    [box addSubview:ctrlChk];
+    [box addSubview:altChk];
+    [box addSubview:shiftChk];
+    [box addSubview:winChk];
+
+    NSPopUpButton* keyPop = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 6, 320, 26) pullsDown:NO] autorelease];
+    NSArray<NSDictionary*>* keyChoices = @[
+        @{@"label": @"Esc", @"vk": @(0x1B)},
+        @{@"label": @"Tab", @"vk": @(0x09)},
+        @{@"label": @"Delete", @"vk": @(0x2E)},
+        @{@"label": @"Enter", @"vk": @(0x0D)},
+        @{@"label": @"Space", @"vk": @(0x20)},
+        @{@"label": @"F4", @"vk": @(0x73)},
+        @{@"label": @"F5", @"vk": @(0x74)},
+        @{@"label": @"F11", @"vk": @(0x7A)},
+        @{@"label": @"F12", @"vk": @(0x7B)},
+        @{@"label": @"A", @"vk": @(0x41)},
+        @{@"label": @"C", @"vk": @(0x43)},
+        @{@"label": @"D", @"vk": @(0x44)},
+        @{@"label": @"E", @"vk": @(0x45)},
+        @{@"label": @"L", @"vk": @(0x4C)},
+        @{@"label": @"R", @"vk": @(0x52)},
+        @{@"label": @"S", @"vk": @(0x53)},
+        @{@"label": @"V", @"vk": @(0x56)},
+        @{@"label": @"W", @"vk": @(0x57)},
+        @{@"label": @"X", @"vk": @(0x58)},
+        @{@"label": @"Z", @"vk": @(0x5A)},
+    ];
+    for (NSDictionary* k in keyChoices) {
+        [keyPop addItemWithTitle:k[@"label"]];
+    }
+    [box addSubview:keyPop];
+    alert.accessoryView = box;
+
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        NSInteger idx = keyPop.indexOfSelectedItem;
+        if (idx < 0 || idx >= (NSInteger)keyChoices.count) idx = 0;
+        NSDictionary* chosen = keyChoices[idx];
+        int mods = 0;
+        NSMutableArray<NSString*>* parts = [NSMutableArray array];
+        if (ctrlChk.state == NSControlStateValueOn)  { mods |= 0x02; [parts addObject:@"Ctrl"]; }
+        if (altChk.state == NSControlStateValueOn)   { mods |= 0x04; [parts addObject:@"Alt"]; }
+        if (shiftChk.state == NSControlStateValueOn) { mods |= 0x01; [parts addObject:@"Shift"]; }
+        if (winChk.state == NSControlStateValueOn)   { mods |= 0x08; [parts addObject:@"Win"]; }
+        [parts addObject:chosen[@"label"]];
+        NSString* customLabel = [labelField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!customLabel.length) customLabel = [parts componentsJoinedByString:@"+"];
+        NSMutableArray* list = [loadCustomMacShortcuts() mutableCopy];
+        [list addObject:@{@"label": customLabel, @"vk": chosen[@"vk"], @"mods": @(mods)}];
+        saveCustomMacShortcuts(list);
+        [list release];
+    }
 }
 
 - (void)onToggleHud:(id)sender {
@@ -2457,6 +2649,7 @@ void ipcLoop() {
         nextOff = !gUiState.hostScreenOff;
     }
     piulinkSendPiuLinkControl(6, nextOff ? 1 : 0);
+    wakeCocoaEventLoop();
 }
 
 - (void)onToggleLockOnDisconnect:(id)sender {
@@ -2467,6 +2660,7 @@ void ipcLoop() {
         nextLock = !gUiState.lockOnDisconnect;
     }
     piulinkSendPiuLinkControl(7, nextLock ? 1 : 0);
+    wakeCocoaEventLoop();
 }
 
 - (void)onSendCtrlAltDel:(id)sender {
@@ -2526,14 +2720,15 @@ void ipcLoop() {
 - (void)menuDidClose:(NSMenu*)menu {
     (void)menu;
     self.menuCurrentlyOpen = NO;
+    self.chromeCursorOverride = NO;
     self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 2.5;
-    [self restoreHiddenCursorIfNeeded];
+    [self restoreCursorAfterChromeIfNeeded];
     wakeCocoaEventLoop();
 }
 
 - (void)onOpenMenu:(NSView*)anchorView {
     self.chromeCursorOverride = YES;
-    SDL_ShowCursor(SDL_ENABLE);
+    [self revealCursorForChrome];
     MacStreamUiState snapshot;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
@@ -2685,7 +2880,7 @@ void ipcLoop() {
         [menu setSubmenu:brMenu forItem:brParent];
     }
 
-    NSMenuItem* screenOffItem = [[[NSMenuItem alloc] initWithTitle:@"被控端息屏"
+    NSMenuItem* screenOffItem = [[[NSMenuItem alloc] initWithTitle:@"隐私屏（隐藏被控端）"
                                                             action:@selector(onToggleHostScreenOff:)
                                                      keyEquivalent:@""] autorelease];
     screenOffItem.target = self;
@@ -2704,6 +2899,67 @@ void ipcLoop() {
                                                keyEquivalent:@""] autorelease];
     cadItem.target = self;
     [menu addItem:cadItem];
+
+    // 快捷组合键 submenu (built-in + persisted user custom shortcuts)
+    {
+        NSMenu* chordMenu = [[[NSMenu alloc] initWithTitle:@"快捷组合键"] autorelease];
+        NSArray<NSDictionary*>* builtIns = @[
+            @{@"label": @"Ctrl+Alt+Del",         @"vk": @(0x2E), @"mods": @(0x06)},
+            @{@"label": @"Win+L（锁定电脑）",     @"vk": @(0x4C), @"mods": @(0x08)},
+            @{@"label": @"Alt+Tab（切换窗口）",   @"vk": @(0x09), @"mods": @(0x04)},
+            @{@"label": @"Ctrl+Shift+Esc（任务管理器）", @"vk": @(0x1B), @"mods": @(0x03)},
+            @{@"label": @"Win+D（显示桌面）",     @"vk": @(0x44), @"mods": @(0x08)},
+        ];
+        for (NSDictionary* b in builtIns) {
+            NSMenuItem* it = [[[NSMenuItem alloc] initWithTitle:b[@"label"]
+                                                         action:@selector(onSendCustomChordItem:)
+                                                  keyEquivalent:@""] autorelease];
+            it.target = self;
+            it.representedObject = b;
+            [chordMenu addItem:it];
+        }
+        NSArray<NSDictionary*>* customs = loadCustomMacShortcuts();
+        if (customs.count > 0) {
+            [chordMenu addItem:[NSMenuItem separatorItem]];
+            for (NSDictionary* c in customs) {
+                NSMenuItem* it = [[[NSMenuItem alloc] initWithTitle:(c[@"label"] ?: @"自定义快捷键")
+                                                             action:@selector(onSendCustomChordItem:)
+                                                      keyEquivalent:@""] autorelease];
+                it.target = self;
+                it.representedObject = c;
+                [chordMenu addItem:it];
+            }
+            NSMenu* delMenu = [[[NSMenu alloc] initWithTitle:@"删除自定义组合键"] autorelease];
+            for (NSUInteger i = 0; i < customs.count; i++) {
+                NSDictionary* c = customs[i];
+                NSMenuItem* di = [[[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"删除「%@」", c[@"label"] ?: @""]
+                                                             action:@selector(onDeleteCustomShortcutItem:)
+                                                      keyEquivalent:@""] autorelease];
+                di.target = self;
+                di.representedObject = @(i);
+                [delMenu addItem:di];
+            }
+            NSMenuItem* delParent = [[[NSMenuItem alloc] initWithTitle:@"管理 / 删除自定义组合键" action:nil keyEquivalent:@""] autorelease];
+            [chordMenu addItem:delParent];
+            [chordMenu setSubmenu:delMenu forItem:delParent];
+        }
+        [chordMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem* addChord = [[[NSMenuItem alloc] initWithTitle:@"＋ 添加自定义组合键…"
+                                                           action:@selector(onAddCustomShortcut:)
+                                                    keyEquivalent:@""] autorelease];
+        addChord.target = self;
+        [chordMenu addItem:addChord];
+
+        NSMenuItem* chordParent = [[[NSMenuItem alloc] initWithTitle:@"快捷组合键" action:nil keyEquivalent:@""] autorelease];
+        [menu addItem:chordParent];
+        [menu setSubmenu:chordMenu forItem:chordParent];
+    }
+
+    NSMenuItem* transferItem = [[[NSMenuItem alloc] initWithTitle:@"文件传输（上传 / 从电脑下载）"
+                                                           action:@selector(onOpenFileTransfer:)
+                                                    keyEquivalent:@""] autorelease];
+    transferItem.target = self;
+    [menu addItem:transferItem];
 
     NSMenuItem* refreshItem = [[[NSMenuItem alloc] initWithTitle:@"刷新远端屏幕列表"
                                                           action:@selector(onRefreshDisplays:)
@@ -2752,8 +3008,9 @@ void ipcLoop() {
     [menu addItem:muteItem];
 
     bool sharing = snapshot.mic == "starting" || snapshot.mic == "on";
-    NSMenuItem* micItem = [[[NSMenuItem alloc] initWithTitle:(snapshot.micAvailable ? (sharing ? @"停止共享麦克风" : @"共享本机麦克风") : @"麦克风回传不可用")
-                                                      action:(snapshot.micAvailable && snapshot.mic != "stopping" ? @selector(onToggleMic:) : NULL)
+    bool micReady = snapshot.micAvailable || (std::getenv("PIULINK_COMPANION_HOST") != nullptr);
+    NSMenuItem* micItem = [[[NSMenuItem alloc] initWithTitle:(micReady ? (sharing ? @"停止共享麦克风" : @"共享本机麦克风") : @"麦克风回传不可用")
+                                                      action:(micReady && snapshot.mic != "stopping" ? @selector(onToggleMic:) : NULL)
                                                keyEquivalent:@""] autorelease];
     micItem.target = self;
     [menu addItem:micItem];
@@ -2843,16 +3100,26 @@ static void plRevealCursorForChrome() {
 void piulinkMacNotifyFirstFrame(int width, int height, int fps, const char* codecName) {
     bool wasFirst = false;
     bool showLocal = false;
+    bool shouldHostScreenOff = false;
+    bool shouldLockOnDisconnect = false;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         wasFirst = !gUiState.hasFirstFrame;
         gUiState.hasFirstFrame = true;
         showLocal = gUiState.localCursor;
+        shouldHostScreenOff = gUiState.hostScreenOff;
+        shouldLockOnDisconnect = gUiState.lockOnDisconnect;
         gUiState.failureDetail.clear();
         if (width > 0) gUiState.currentW = width;
         if (height > 0) gUiState.currentH = height;
         if (fps > 0) gUiState.currentFps = fps;
         if (codecName && codecName[0] != '\0') gUiState.codecName = codecName;
+    }
+    if (wasFirst && shouldHostScreenOff) {
+        piulinkSendPiuLinkControl(6, 1);
+    }
+    if (wasFirst && shouldLockOnDisconnect) {
+        piulinkSendPiuLinkControl(7, 1);
     }
     if (wasFirst && qgetenv("PIULINK_REPORT_LIVE_STREAM_MODE") == "1") {
         std::fputs("PIULINK_FIRST_FRAME\n", stdout);
@@ -2898,6 +3165,11 @@ void piulinkMacStreamBarStart() {
     pl_client_stream_display_reset();
     pl_client_stream_controls_reset();
     pl_client_stream_bitrate_reset(0, true, true, 0);
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.hostScreenOff = loadPersistedHostScreenOff();
+        gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect();
+    }
     if (!isHeadlessLoopbackMode()) {
         gIpcThread = std::thread(ipcLoop);
     }
@@ -2944,14 +3216,30 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
         }
         const int ack6 = piulinkGetPiuLinkControlAck(6);
         if (ack6 == 2) {
+            if (!gUiState.hostScreenOff) {
+                savePersistedHostScreenOff(true);
+            }
             gUiState.hostScreenOff = true;
-        } else if (ack6 == 1 || ack6 == 0) {
+        } else if (ack6 == 1) {
+            if (gUiState.hostScreenOff) {
+                savePersistedHostScreenOff(false);
+            }
+            gUiState.hostScreenOff = false;
+        } else if (ack6 == 0) {
             gUiState.hostScreenOff = false;
         }
         const int ack7 = piulinkGetPiuLinkControlAck(7);
         if (ack7 == 2) {
+            if (!gUiState.lockOnDisconnect) {
+                savePersistedLockOnDisconnect(true);
+            }
             gUiState.lockOnDisconnect = true;
-        } else if (ack7 == 1 || ack7 == 0) {
+        } else if (ack7 == 1) {
+            if (gUiState.lockOnDisconnect) {
+                savePersistedLockOnDisconnect(false);
+            }
+            gUiState.lockOnDisconnect = false;
+        } else if (ack7 == 0) {
             gUiState.lockOnDisconnect = false;
         }
         gTelemetry = {

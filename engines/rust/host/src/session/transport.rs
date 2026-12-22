@@ -1,7 +1,7 @@
 use super::{
     desktop::DesktopLease,
     platform::WindowsSessionSettings,
-    rtsp::{await_first_byte, read_request_after_first_byte, reject_request, Request},
+    rtsp::{await_first_byte, parse_cseq, read_request_after_first_byte, reject_request, Request},
 };
 use crate::{
     audio_route::Route,
@@ -162,7 +162,7 @@ impl Transport {
                 Ok(request) => request,
                 Err(_) if stop.load(Ordering::Acquire) => break,
                 Err(e) => {
-                    reject_request(&mut socket, key, &mut outgoing, e);
+                    reject_request(&mut socket, key, &mut outgoing, None, e);
                     // The pinned Sunshine server closes this TCP connection after
                     // rejecting a malformed, oversized, truncated, or unauthenticated
                     // encrypted record. Keep the total read bounded by both the
@@ -180,7 +180,7 @@ impl Transport {
             let request = match Request::parse(&msg, &self.id) {
                 Ok(request) => request,
                 Err(e) => {
-                    reject_request(&mut socket, key, &mut outgoing, e);
+                    reject_request(&mut socket, key, &mut outgoing, parse_cseq(&msg), e);
                     break;
                 }
             };
@@ -188,6 +188,7 @@ impl Transport {
             let mut extra = String::new();
             let mut payload = String::new();
             let mut play = false;
+            let mut announce_reason: Option<&'static str> = None;
             let code = match method {
                 "OPTIONS" => 200,
                 "DESCRIBE" => {
@@ -238,8 +239,11 @@ impl Transport {
                         }
                         Err(e) => {
                             mode = None;
-                            eprintln!("ANNOUNCE rejected: {e}");
-                            media::announce_failure_code(&e)
+                            let code = media::announce_failure_code(&e);
+                            let reason_token = media::announce_failure_reason(&e);
+                            announce_reason = Some(reason_token);
+                            eprintln!("ANNOUNCE rejected (code={code}, reason={reason_token}): {e:#}");
+                            code
                         }
                     }
                 }
@@ -250,6 +254,9 @@ impl Transport {
                 "SETUP" | "ANNOUNCE" | "PLAY" => 455,
                 _ => 404,
             };
+            if let Some(token) = announce_reason {
+                extra.push_str(&format!("X-PiuLink-Reason: {token}\r\n"));
+            }
             let persist = keep_alive && !play;
             if persist {
                 extra.push_str("Connection: keep-alive\r\n");
@@ -270,12 +277,23 @@ impl Transport {
                 rtsp_record::seal(key, true, outgoing, &mut record),
                 "RTSP reply encryption failed"
             );
-            if play && !stop.load(Ordering::Acquire) {
+            if play {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 termination.start_media();
-                self.control.activate()?;
             }
             socket.write_all(&record)?;
             socket.flush()?;
+            if play {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                self.control.activate()?;
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+            }
             if persist {
                 continue;
             }

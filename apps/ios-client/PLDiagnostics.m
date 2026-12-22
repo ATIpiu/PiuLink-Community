@@ -173,7 +173,9 @@ static NSString *validatedReason(NSString *reason) {
     dispatch_once(&onceToken, ^{
         allowed = [NSSet setWithArray:@[
             @"timeout", @"tls", @"dns", @"refused", @"offline",
-            @"unreachable", @"unknown", @"invalid", @"protocol", @"rejected"
+            @"unreachable", @"unknown", @"invalid", @"protocol", @"rejected",
+            @"cancelled", @"permission", @"busy", @"unsupported", @"codec",
+            @"display", @"audio", @"service", @"nat", @"proxy", @"crash", @"not_installed"
         ]];
     });
     return (reason.length && [allowed containsObject:reason]) ? reason : @"unknown";
@@ -198,15 +200,17 @@ static BOOL isAllowedConnectCode(NSString *code) {
 }
 
 void PLConnectionFailureDetail(NSString *stage, NSString *reason, NSString *symbol, int port, int elapsedMs, int errorCode) {
-    (void)symbol; // Diagnostics server only permits `symbol` on crash.* events.
     if (!stage.length) return;
     NSString *code = [@"connect." stringByAppendingString:stage];
     if (!isAllowedConnectCode(code)) return;
     NSMutableDictionary *entry = [@{
         @"time": @(nowSeconds()),
         @"code": code,
+        @"level": @"error",
         @"reason": validatedReason(reason),
     } mutableCopy];
+    NSString *cleanSym = sanitizeSymbol(symbol, nil);
+    if (cleanSym.length > 0) entry[@"symbol"] = cleanSym;
     if (port > 0 && port <= 65535) entry[@"port"] = @(port);
     if (elapsedMs >= 0 && elapsedMs <= 86400000) entry[@"elapsedMs"] = @(elapsedMs);
     if (errorCode != 0) entry[@"value"] = @(errorCode);
@@ -293,8 +297,28 @@ static UIViewController *topPresenterFor(UIViewController *owner) {
     return top;
 }
 
+static NSString *sanitizeEventDetail(NSString *raw) {
+    if (!raw.length) return nil;
+    NSString *cleaned = sanitizeDiagnosticDescription(raw);
+    cleaned = [[cleaned componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        componentsJoinedByString:@" "];
+    while ([cleaned containsString:@"  "]) {
+        cleaned = [cleaned stringByReplacingOccurrencesOfString:@"  " withString:@" "];
+    }
+    cleaned = [cleaned stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (!cleaned.length) return nil;
+    if (cleaned.length > 240) {
+        NSRange last = [cleaned rangeOfComposedCharacterSequenceAtIndex:239];
+        NSUInteger end = NSMaxRange(last) <= 240 ? 240 : last.location;
+        cleaned = [cleaned substringToIndex:end];
+    }
+    return cleaned.length > 0 ? cleaned : nil;
+}
+
 static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
     NSMutableArray *clean = [NSMutableArray array];
+    NSUInteger priorityCount = 0;
+    NSString *lastErrSummary = @"none";
     for (id item in rawEvents) {
         if (![item isKindOfClass:NSDictionary.class]) continue;
         NSDictionary *dict = (NSDictionary *)item;
@@ -305,13 +329,33 @@ static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
         BOOL isConnect = isAllowedConnectCode(code);
         BOOL isCrash = [code isEqualToString:@"crash.exception"] || [code isEqualToString:@"crash.frame"];
         BOOL isNativeFrame = [code isEqualToString:@"crash.native_frame"];
-        BOOL isOtherAllowed = [code isEqualToString:@"app.start"] || [code isEqualToString:@"crash.signal"];
+        BOOL isOtherAllowed = [code isEqualToString:@"app.start"] || [code isEqualToString:@"crash.signal"]
+            || [code isEqualToString:@"diag.snapshot"] || [code isEqualToString:@"app.error"];
         if (!isConnect && !isCrash && !isNativeFrame && !isOtherAllowed) continue;
 
+        // Collapse consecutive app.start events so they don't drown out real failures.
+        if ([code isEqualToString:@"app.start"] && clean.count > 0) {
+            NSMutableDictionary *prev = clean.lastObject;
+            if ([prev[@"code"] isEqualToString:@"app.start"]) {
+                prev[@"time"] = @(timeNum.longLongValue);
+                NSNumber *prevVal = [prev[@"value"] isKindOfClass:NSNumber.class] ? prev[@"value"] : @1;
+                prev[@"value"] = @(MIN(1000000, prevVal.intValue + 1));
+                continue;
+            }
+        }
+
         NSMutableDictionary *entry = [@{ @"time": @(timeNum.longLongValue), @"code": code } mutableCopy];
+        NSString *level = [dict[@"level"] isKindOfClass:NSString.class] ? dict[@"level"] : nil;
+        if ([level isEqualToString:@"debug"] || [level isEqualToString:@"info"]
+            || [level isEqualToString:@"warning"] || [level isEqualToString:@"error"]) {
+            entry[@"level"] = level;
+        }
         if (isConnect) {
+            entry[@"level"] = @"error";
             NSString *reason = [dict[@"reason"] isKindOfClass:NSString.class] ? dict[@"reason"] : nil;
             if (reason.length) entry[@"reason"] = validatedReason(reason);
+            NSString *sym = [dict[@"symbol"] isKindOfClass:NSString.class] ? sanitizeSymbol(dict[@"symbol"], nil) : nil;
+            if (sym.length > 0) entry[@"symbol"] = sym;
             NSNumber *port = [dict[@"port"] isKindOfClass:NSNumber.class] ? dict[@"port"] : nil;
             if (port && port.intValue > 0 && port.intValue <= 65535) entry[@"port"] = @(port.intValue);
             NSNumber *elapsed = [dict[@"elapsedMs"] isKindOfClass:NSNumber.class] ? dict[@"elapsedMs"] : nil;
@@ -325,7 +369,7 @@ static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
             NSNumber *val = [dict[@"value"] isKindOfClass:NSNumber.class] ? dict[@"value"] : nil;
             if (val && val.longLongValue >= 0 && val.longLongValue <= INT32_MAX) entry[@"value"] = @(val.intValue);
         } else {
-            if (isCrash) {
+            if (isCrash || [code isEqualToString:@"app.error"]) {
                 NSString *sym = [dict[@"symbol"] isKindOfClass:NSString.class] ? sanitizeSymbol(dict[@"symbol"], nil) : nil;
                 if (sym.length > 0) entry[@"symbol"] = sym;
                 NSString *build = [dict[@"build"] isKindOfClass:NSString.class] ? dict[@"build"] : nil;
@@ -334,19 +378,31 @@ static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
             NSNumber *val = [dict[@"value"] isKindOfClass:NSNumber.class] ? dict[@"value"] : nil;
             if (val && val.longLongValue >= 0 && val.longLongValue <= 1000000) entry[@"value"] = @(val.intValue);
         }
+        NSString *detail = [dict[@"detail"] isKindOfClass:NSString.class] ? sanitizeEventDetail(dict[@"detail"]) : nil;
+        if (detail.length > 0) entry[@"detail"] = detail;
+        if (isPriorityEventDict(entry)) {
+            priorityCount++;
+            NSMutableString *s = [NSMutableString stringWithString:code];
+            if (entry[@"reason"]) [s appendFormat:@" reason=%@", entry[@"reason"]];
+            if (entry[@"symbol"]) [s appendFormat:@" sym=%@", entry[@"symbol"]];
+            if (entry[@"detail"]) [s appendFormat:@" %@", entry[@"detail"]];
+            lastErrSummary = s;
+        }
         [clean addObject:entry];
     }
+    NSString *snapDetail = sanitizeEventDetail([NSString stringWithFormat:@"events=%lu priority=%lu last_err=(%@)",
+        (unsigned long)clean.count, (unsigned long)priorityCount, lastErrSummary]);
+    NSMutableDictionary *snap = [@{ @"time": @(nowSeconds()), @"code": @"diag.snapshot", @"level": @"info" } mutableCopy];
+    if (snapDetail.length > 0) snap[@"detail"] = snapDetail;
+    [clean addObject:snap];
     while (clean.count > 96) {
         removeLowestPriorityEvent(clean);
-    }
-    if (clean.count == 0) {
-        [clean addObject:@{ @"time": @(nowSeconds()), @"code": @"app.start" }];
     }
     return clean;
 }
 
 static void sendUploadRequest(NSURLRequest *req, NSUInteger attemptsLeft,
-                              void (^completion)(BOOL accepted, NSString *idText, NSInteger statusCode)) {
+                              void (^completion)(BOOL accepted, NSString *idText, NSInteger statusCode, NSString *detail)) {
     NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.HTTPShouldSetCookies = NO;
     cfg.URLCredentialStorage = nil;
@@ -362,7 +418,22 @@ static void sendUploadRequest(NSURLRequest *req, NSUInteger attemptsLeft,
         NSString *idText = data.length == 20 ? [[NSString alloc] initWithData:data encoding:NSASCIIStringEncoding] : nil;
         BOOL accepted = !error && status == 201 &&
             idText.length == 20 && [idText rangeOfString:@"^[a-f0-9]{20}$" options:NSRegularExpressionSearch].location != NSNotFound;
-        completion(accepted, idText, status);
+        NSString *detail = nil;
+        if (!accepted) {
+            if (status == 0 && error.localizedDescription.length > 0) {
+                detail = error.localizedDescription;
+            } else if (status == 400 && data.length > 0) {
+                NSString *bodyText = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                bodyText = [bodyText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (bodyText.length > 200) {
+                    bodyText = [bodyText substringToIndex:200];
+                }
+                if (bodyText.length > 0) {
+                    detail = bodyText;
+                }
+            }
+        }
+        completion(accepted, idText, status, detail);
     }] resume];
     [session finishTasksAndInvalidate];
 }
@@ -413,12 +484,12 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
             [NSURL URLWithString:@"https://47.93.41.226:8443/piulink/v1/diagnostics"]];
         req.HTTPMethod = @"POST";
         req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-        while (req.HTTPBody && req.HTTPBody.length > 16384 && events.count > 1) {
+        while (req.HTTPBody && req.HTTPBody.length > 32768 && events.count > 1) {
             removeLowestPriorityEvent(events);
             payload[@"events"] = events;
             req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         }
-        if (!req.HTTPBody || req.HTTPBody.length > 16384) {
+        if (!req.HTTPBody || req.HTTPBody.length > 32768) {
             UIAlertController *tooLong = [UIAlertController alertControllerWithTitle:@"无法上传"
                 message:@"请将描述控制在 500 字以内，并缩短描述以符合报告大小限制。" preferredStyle:UIAlertControllerStyleAlert];
             [tooLong addAction:[UIAlertAction actionWithTitle:@"返回编辑" style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
@@ -435,14 +506,18 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         }
         diagnosticUploadInFlight = YES;
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        sendUploadRequest(req, 2, ^(BOOL accepted, NSString *idText, NSInteger statusCode) {
+        sendUploadRequest(req, 2, ^(BOOL accepted, NSString *idText, NSInteger statusCode, NSString *detail) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 diagnosticUploadInFlight = NO;
                 NSString *failureMessage = statusCode == 429
                     ? @"提交过于频繁，请稍后重试，本机记录已保留。"
-                    : (statusCode > 0
-                        ? [NSString stringWithFormat:@"服务器返回 HTTP %ld，请稍后重试，本机记录已保留。", (long)statusCode]
-                        : @"请稍后重试，本机记录已保留。");
+                    : (statusCode == 400 && detail.length > 0
+                        ? [NSString stringWithFormat:@"服务器拒绝了报告（HTTP 400：%@），请稍后重试，本机记录已保留。", detail]
+                        : (statusCode > 0
+                            ? [NSString stringWithFormat:@"服务器返回 HTTP %ld，请稍后重试，本机记录已保留。", (long)statusCode]
+                            : (detail.length > 0
+                                ? [NSString stringWithFormat:@"%@，请稍后重试，本机记录已保留。", detail]
+                                : @"请稍后重试，本机记录已保留。")));
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:accepted ? @"上传成功" : @"上传失败"
                     message:accepted ? [@"报告编号  " stringByAppendingString:idText] : failureMessage
                     preferredStyle:UIAlertControllerStyleAlert];

@@ -1,13 +1,16 @@
 use super::directory::{Kind, TemporaryArchive};
-use super::protocol::{encode_payload_header, Authorization, BindRequest};
+use super::protocol::{
+    encode_payload_header, Authorization, BindRequest, RemoteDirectoryListing, RemotePathRequest,
+    RemoteRootEntry, RemoteRootsReply,
+};
 use super::receiver::{FileReceiver, ReceiverWorker};
 use super::transport::{
-    check_cancelled, configure_socket, listen_receiver, open_selected_file, send_file,
-    TransferTiming,
+    check_cancelled, configure_socket, listen_receiver, open_selected_file, send_file_detailed,
+    SendItemError, TransferTiming, ACK_CANCELLED_MESSAGE, CANCELLED_MESSAGE,
 };
 use super::{
     AUTHORIZATION_TIMEOUT, DESKTOP_PORT, GAMESTREAM_PORT, HANDSHAKE_TIMEOUT, STANDARD_PORT,
-    TRANSFER_IDLE, TRANSFER_MODE,
+    TRANSFER_IDLE, TRANSFER_LIMIT, TRANSFER_MODE,
 };
 use crate::native_session::PairedHost;
 use rustls::StreamOwned;
@@ -169,8 +172,12 @@ impl FileSession {
         if !peer.directory_v1 && kinds.contains(&Kind::Directory) {
             return Err("此主机尚不支持整目录传输。可更新主机，或将文件夹压缩后再发送。".into());
         }
+        let total = paths.len();
+        let mut confirmed: Vec<String> = Vec::new();
         for (index, (path, kind)) in paths.iter().zip(kinds).enumerate() {
-            check_cancelled(cancelled)?;
+            if check_cancelled(cancelled).is_err() {
+                return Err(format_batch_cancel(&confirmed, total, None));
+            }
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -179,14 +186,23 @@ impl FileSession {
             let archive = if is_directory {
                 progress(FileSendProgress {
                     number: index + 1,
-                    total_files: paths.len(),
+                    total_files: total,
                     name: name.to_owned(),
                     is_directory,
                     bytes_sent: 0,
                     size: 0,
                     saved: false,
                 });
-                Some(TemporaryArchive::pack(path, cancelled)?)
+                match TemporaryArchive::pack(path, cancelled) {
+                    Ok(archive) => Some(archive),
+                    Err(err) => {
+                        return Err(if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            format_batch_cancel(&confirmed, total, Some(name))
+                        } else {
+                            format_batch_error(&confirmed, total, name, err)
+                        });
+                    }
+                }
             } else {
                 None
             };
@@ -194,18 +210,24 @@ impl FileSession {
                 .as_ref()
                 .map_or(path.as_path(), |archive| &archive.path);
             let (mut input, size) = open_selected_file(payload)
-                .map_err(|error| format!("无法读取 {name}（{error}）。"))?;
-            let header = encode_payload_header(&self.device_id, &peer.token, name, size, kind)?;
+                .map_err(|error| {
+                    format_batch_error(&confirmed, total, name, format!("无法读取 {name}（{error}）。"))
+                })?;
+            let header = encode_payload_header(&self.device_id, &peer.token, name, size, kind)
+                .map_err(|error| format_batch_error(&confirmed, total, name, error))?;
             let tls =
                 self.host
                     .connect_tls(port, Instant::now() + HANDSHAKE_TIMEOUT, Some(cancelled));
-            check_cancelled(cancelled)?;
-            let tls = tls?;
+            if check_cancelled(cancelled).is_err() {
+                return Err(format_batch_cancel(&confirmed, total, Some(name)));
+            }
+            let tls = tls.map_err(|error| format_batch_error(&confirmed, total, name, error))?;
             let socket = tls.sock.into_inner();
-            configure_socket(&socket).map_err(|error| error.to_string())?;
-            let timing = TransferTiming::new(cancelled, TRANSFER_IDLE, None);
+            configure_socket(&socket)
+                .map_err(|error| format_batch_error(&confirmed, total, name, error.to_string()))?;
+            let timing = TransferTiming::new(cancelled, TRANSFER_IDLE, Some(TRANSFER_LIMIT));
             let tls = StreamOwned::new(tls.conn, timing.wrap(socket));
-            send_file(
+            match send_file_detailed(
                 tls,
                 &mut input,
                 &header,
@@ -214,7 +236,7 @@ impl FileSession {
                 |bytes_sent, saved| {
                     progress(FileSendProgress {
                         number: index + 1,
-                        total_files: paths.len(),
+                        total_files: total,
                         name: name.to_owned(),
                         is_directory,
                         bytes_sent,
@@ -222,7 +244,18 @@ impl FileSession {
                         saved,
                     });
                 },
-            )?;
+            ) {
+                Ok(()) => confirmed.push(name.to_owned()),
+                Err(SendItemError::CancelledBeforeComplete) => {
+                    return Err(format_batch_cancel(&confirmed, total, Some(name)));
+                }
+                Err(SendItemError::CancelledAwaitingAck) => {
+                    return Err(format_batch_ack_cancel(&confirmed, total, name));
+                }
+                Err(SendItemError::Other(err)) => {
+                    return Err(format_batch_error(&confirmed, total, name, err));
+                }
+            }
         }
         Ok(())
     }
@@ -288,4 +321,365 @@ impl FileSession {
         }
         Ok(peer.token)
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn list_remote_roots(
+        &self,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<RemoteRootEntry>, String> {
+        list_remote_roots_on(&self.host, self.companion_port(), cancelled)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn list_remote_dir(
+        &self,
+        path: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<RemoteDirectoryListing, String> {
+        list_remote_dir_on(&self.host, self.companion_port(), path, cancelled)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn download_remote_file(
+        &self,
+        remote_path: &str,
+        dest_dir: &Path,
+        cancelled: &AtomicBool,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<PathBuf, String> {
+        download_remote_file_on(
+            &self.host,
+            self.companion_port(),
+            remote_path,
+            dest_dir,
+            cancelled,
+            progress,
+        )
+    }
+}
+
+pub(crate) fn list_remote_roots_on(
+    host: &PairedHost,
+    companion_port: u16,
+    cancelled: &AtomicBool,
+) -> Result<Vec<RemoteRootEntry>, String> {
+    check_cancelled(cancelled)?;
+    let response = host.request_cancellable(
+        companion_port,
+        "GET",
+        "/v1/transfer/roots",
+        &[],
+        &[],
+        64 * 1024,
+        Instant::now() + AUTHORIZATION_TIMEOUT,
+        Some(cancelled),
+    )?;
+    check_cancelled(cancelled)?;
+    match response.status {
+        200..=299 => {
+            let reply: RemoteRootsReply = serde_json::from_slice(&response.body)
+                .map_err(|_| "远端主机返回的目录列表格式无效。".to_owned())?;
+            Ok(reply.roots)
+        }
+        403 => Err("主机拒绝访问远程文件，请确认此电脑的串流配对仍有效。".into()),
+        404 => Err("远端主机版本暂不支持远程浏览与下载，请更新对方 PiuLink。".into()),
+        status => Err(format!("获取远程目录列表失败（HTTP {status}）。")),
+    }
+}
+
+pub(crate) fn list_remote_dir_on(
+    host: &PairedHost,
+    companion_port: u16,
+    path: &str,
+    cancelled: &AtomicBool,
+) -> Result<RemoteDirectoryListing, String> {
+    check_cancelled(cancelled)?;
+    let payload = serde_json::to_vec(&RemotePathRequest { path })
+        .map_err(|error| error.to_string())?;
+    let response = host.request_cancellable(
+        companion_port,
+        "POST",
+        "/v1/transfer/list",
+        &[("Content-Type", "application/json")],
+        &payload,
+        2 * 1024 * 1024,
+        Instant::now() + AUTHORIZATION_TIMEOUT,
+        Some(cancelled),
+    )?;
+    check_cancelled(cancelled)?;
+    match response.status {
+        200..=299 => serde_json::from_slice(&response.body)
+            .map_err(|_| "远端主机返回的文件夹内容格式无效。".to_owned()),
+        400 => Err("所选远程路径无效或不是文件夹。".into()),
+        403 => Err("无权访问该远程目录。".into()),
+        404 => Err("远程目录不存在或主机版本暂不支持远程浏览。".into()),
+        status => Err(format!("读取远程目录失败（HTTP {status}）。")),
+    }
+}
+
+pub(crate) fn download_remote_file_on(
+    host: &PairedHost,
+    companion_port: u16,
+    remote_path: &str,
+    dest_dir: &Path,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    use std::io::{BufReader, Read, Write};
+    check_cancelled(cancelled)?;
+    fs::create_dir_all(dest_dir)
+        .map_err(|error| format!("无法创建本地接收目录（{error}）。"))?;
+    let payload = serde_json::to_vec(&RemotePathRequest { path: remote_path })
+        .map_err(|error| error.to_string())?;
+    let mut tls = host.connect_tls(
+        companion_port,
+        Instant::now() + HANDSHAKE_TIMEOUT,
+        Some(cancelled),
+    )?;
+    check_cancelled(cancelled)?;
+    tls.sock
+        .set_deadline(Instant::now() + AUTHORIZATION_TIMEOUT);
+    let mut peer = host.peer_addr();
+    peer.set_port(companion_port);
+    let request = format!(
+        "POST /v1/transfer/download HTTP/1.1\r\nHost: {peer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    tls.write_all(request.as_bytes())
+        .and_then(|()| tls.write_all(&payload))
+        .and_then(|()| tls.flush())
+        .map_err(|error| format!("发送下载请求失败（{error}）。"))?;
+
+    let mut reader = BufReader::new(tls);
+    let mut header_bytes = Vec::with_capacity(512);
+    while header_bytes.len() < 32 * 1024 {
+        let mut byte = [0u8; 1];
+        reader
+            .read_exact(&mut byte)
+            .map_err(|error| format!("读取远端下载响应失败（{error}）。"))?;
+        header_bytes.push(byte[0]);
+        if header_bytes.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    if !header_bytes.ends_with(b"\r\n\r\n") {
+        return Err("远端下载响应头过长或无效。".into());
+    }
+    let mut parsed_headers = [httparse::EMPTY_HEADER; 32];
+    let mut response = httparse::Response::new(&mut parsed_headers);
+    if !response
+        .parse(&header_bytes)
+        .map_err(|_| "远端下载响应无效。".to_owned())?
+        .is_complete()
+    {
+        return Err("远端下载响应不完整。".into());
+    }
+    let status = response.code.unwrap_or(0);
+    if status != 200 {
+        return Err(match status {
+            400 => "远程路径不是可下载文件或超出大小限制。".into(),
+            403 => "无权下载该远程文件。".into(),
+            404 => "远程文件不存在或主机版本暂不支持下载。".into(),
+            _ => format!("下载远程文件失败（HTTP {status}）。"),
+        });
+    }
+    let mut content_length: Option<u64> = None;
+    let mut header_name: Option<String> = None;
+    for h in response.headers.iter() {
+        if h.name.eq_ignore_ascii_case("Content-Length") {
+            if let Ok(text) = std::str::from_utf8(h.value) {
+                content_length = text.trim().parse::<u64>().ok();
+            }
+        } else if h.name.eq_ignore_ascii_case("X-File-Name") {
+            if let Ok(text) = std::str::from_utf8(h.value) {
+                header_name = Some(percent_decode_header(text.trim()));
+            }
+        }
+    }
+    let fallback_name = Path::new(remote_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download.bin");
+    let raw_name = header_name.as_deref().unwrap_or(fallback_name);
+    let safe_name = sanitize_download_filename(raw_name);
+    let (mut out_file, dest_path) = create_unique_file(dest_dir, &safe_name)?;
+
+    let total = content_length.unwrap_or(0);
+    progress(0, total);
+    let mut received = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    let copy_result: Result<(), String> = (|| {
+        loop {
+            check_cancelled(cancelled)?;
+            reader
+                .get_mut()
+                .sock
+                .set_deadline(Instant::now() + TRANSFER_IDLE);
+            let to_read = if let Some(expected) = content_length {
+                let remaining = expected.saturating_sub(received);
+                if remaining == 0 {
+                    break;
+                }
+                (remaining as usize).min(buf.len())
+            } else {
+                buf.len()
+            };
+            let n = reader
+                .read(&mut buf[..to_read])
+                .map_err(|error| format!("下载文件数据时连接中断（{error}）。"))?;
+            if n == 0 {
+                if let Some(expected) = content_length {
+                    if received < expected {
+                        return Err("远端提前断开，文件未下载完整。".into());
+                    }
+                }
+                break;
+            }
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|error| format!("写入本地文件失败（{error}）。"))?;
+            received += n as u64;
+            progress(received, total);
+        }
+        out_file
+            .flush()
+            .map_err(|error| format!("保存本地文件失败（{error}）。"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_result {
+        drop(out_file);
+        let _ = fs::remove_file(&dest_path);
+        return Err(err);
+    }
+    Ok(dest_path)
+}
+
+fn percent_decode_header(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn sanitize_download_filename(name: &str) -> String {
+    let trimmed = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("download.bin")
+        .trim();
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').trim();
+    if cleaned.is_empty() {
+        "download.bin".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+fn create_unique_file(dir: &Path, name: &str) -> Result<(fs::File, PathBuf), String> {
+    let base = Path::new(name);
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download");
+    let ext = base.extension().and_then(|e| e.to_str());
+    for index in 0u32..1000 {
+        let candidate_name = if index == 0 {
+            name.to_owned()
+        } else if let Some(ext) = ext {
+            format!("{stem} ({index}).{ext}")
+        } else {
+            format!("{stem} ({index})")
+        };
+        let path = dir.join(&candidate_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("无法创建本地文件 {candidate_name}（{err}）。")),
+        }
+    }
+    Err("本地接收目录中存在过多同名文件，请清理后重试。".into())
+}
+
+fn summarize_confirmed_names(confirmed: &[String]) -> String {
+    if confirmed.len() <= 3 {
+        confirmed.join("、")
+    } else {
+        format!("{} 等", confirmed[..3].join("、"))
+    }
+}
+
+fn format_batch_cancel(confirmed: &[String], total: usize, current: Option<&str>) -> String {
+    if confirmed.is_empty() {
+        return CANCELLED_MESSAGE.into();
+    }
+    let saved_names = summarize_confirmed_names(confirmed);
+    match current {
+        Some(name) => format!(
+            "已确认保存 {}/{} 项（{saved_names}）；“{name}”及后续传输已取消。",
+            confirmed.len(),
+            total
+        ),
+        None => format!(
+            "已确认保存 {}/{} 项（{saved_names}）；剩余传输已取消。",
+            confirmed.len(),
+            total
+        ),
+    }
+}
+
+fn format_batch_ack_cancel(confirmed: &[String], total: usize, current: &str) -> String {
+    if total <= 1 {
+        return ACK_CANCELLED_MESSAGE.into();
+    }
+    if confirmed.is_empty() {
+        format!(
+            "已确认保存 0/{total} 项；“{current}”数据已发送，但在等待远端确认时已取消，保存结果未知，请检查远端下载目录。"
+        )
+    } else {
+        let saved_names = summarize_confirmed_names(confirmed);
+        format!(
+            "已确认保存 {}/{total} 项（{saved_names}）；“{current}”数据已发送，但在等待远端确认时已取消，保存结果未知，请检查远端下载目录。",
+            confirmed.len()
+        )
+    }
+}
+
+fn format_batch_error(confirmed: &[String], total: usize, current: &str, err: String) -> String {
+    if confirmed.is_empty() {
+        return err;
+    }
+    let saved_names = summarize_confirmed_names(confirmed);
+    format!(
+        "已确认保存 {}/{total} 项（{saved_names}）；“{current}”失败：{err}",
+        confirmed.len()
+    )
 }

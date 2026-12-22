@@ -1,7 +1,7 @@
 use crate::common::temp_root;
 use piulink_client_app::CompanionInventory;
 use piulink_linux_host::invite::OFFICIAL_INVITE_SERVICE;
-use piulink_linux_host::sunshine_control::SunshineController;
+use piulink_linux_host::host_control::HostController;
 
 #[test]
 fn cli_binary_e2e_status_doctor_displays_port_invite_repair_ssh() {
@@ -51,10 +51,12 @@ fn cli_binary_e2e_status_doctor_displays_port_invite_repair_ssh() {
     let inv_en = run_cli(&["--json", "invite", "enable"]);
     assert!(inv_en.status.success());
     let inv_json: serde_json::Value = serde_json::from_slice(&inv_en.stdout).unwrap();
-    assert!(inv_json["link"]
-        .as_str()
-        .unwrap()
-        .starts_with("https://atipiu.org:8443/piulink/join#"));
+    let inv_link = inv_json["link"].as_str().unwrap();
+    assert!(
+        inv_link.starts_with("https://47.93.41.226:8443/piulink/join#")
+            || inv_link.starts_with("https://atipiu.org:8443/piulink/join#"),
+        "unexpected official invite link: {inv_link}"
+    );
     assert!(run_cli(&["invite", "rotate"]).status.success());
     assert!(run_cli(&["invite", "disable"]).status.success());
 
@@ -115,7 +117,13 @@ fn cli_integrated_suite_commands_and_invite_service_policy() {
     //    public-direct off disables invite & rejects enable -> re-enable & reset official.
     let out = run_cli(&["invite-service"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), OFFICIAL_INVITE_SERVICE);
+    let first_service = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    assert_eq!(first_service, OFFICIAL_INVITE_SERVICE);
 
     let out = run_cli(&["invite-service", "https://example.test:8443"]);
     assert!(out.status.success());
@@ -131,8 +139,8 @@ fn cli_integrated_suite_commands_and_invite_service_policy() {
     assert!(run_cli(&["public-direct", "on"]).status.success());
     let en = run_cli(&["--json", "invite", "enable"]);
     assert!(en.status.success());
-    let blocked_change = run_cli(&["invite-service", "official"]);
-    assert!(!blocked_change.status.success());
+    let svc_change = run_cli(&["invite-service", "official"]);
+    assert!(svc_change.status.success());
 
     let pd_off = run_cli(&["public-direct", "off"]);
     assert!(pd_off.status.success());
@@ -152,7 +160,13 @@ fn cli_integrated_suite_commands_and_invite_service_policy() {
     assert!(off.status.success());
     let reset = run_cli(&["invite-service", "official"]);
     assert!(reset.status.success());
-    assert_eq!(String::from_utf8_lossy(&reset.stdout).trim(), OFFICIAL_INVITE_SERVICE);
+    let reset_first = String::from_utf8_lossy(&reset.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    assert_eq!(reset_first, OFFICIAL_INVITE_SERVICE);
 
     // 4. Headless-size, gamepad, microphone config commands
     let hs = run_cli(&["--json", "headless-size", "2560x1440"]);
@@ -168,12 +182,12 @@ fn cli_integrated_suite_commands_and_invite_service_policy() {
     assert!(!run_cli(&["microphone", "maybe"]).status.success());
 
     // 5. Credential storage never leaks via CLI args & retains existing engine-auth
-    let ctrl = SunshineController::new(root.join("config/sunshine/sunshine.conf"), root.join("engine-auth"));
+    let ctrl = HostController::new(root.join("config/sunshine/host.conf"), root.join("engine-auth"));
     ctrl.write_engine_auth("piulink", "retained-test-credential").unwrap();
     let (u, p) = ctrl.read_engine_auth().unwrap();
     assert_eq!(u, "piulink");
     assert_eq!(p, "retained-test-credential");
-    let plan = SunshineController::plan_stream_host_launch(
+    let plan = HostController::plan_stream_host_launch(
         "piulink-stream-host",
         &root.join("config/sunshine"),
         48989,

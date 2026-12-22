@@ -50,7 +50,11 @@ pub struct SubsystemCheck {
 pub struct DoctorReport {
     pub suite_version: String,
     pub pure_rust: bool,
+    pub overall_status: String,
     pub healthy: bool,
+    pub installed: bool,
+    pub client_ready: bool,
+    pub host_ready: bool,
     pub components: Vec<ComponentStatus>,
     pub suite_binary: ComponentStatus,
     pub desktop_entry: Option<String>,
@@ -60,11 +64,23 @@ pub struct DoctorReport {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DoctorProbe {
+    pub components: Vec<ComponentStatus>,
+    pub suite_binary: ComponentStatus,
+    pub desktop_entry: Option<String>,
+    pub systemd_service: ServiceStatus,
+    pub display: DisplayEnvironment,
+    pub subsystems: Vec<SubsystemCheck>,
+    pub legacy_artifacts: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DoctorOptions {
     pub bin_dir: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub json: bool,
+    pub strict: bool,
 }
 
 pub fn resolve_home_dir(override_home: Option<&Path>) -> PathBuf {
@@ -257,8 +273,11 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
 
     let display = DisplayEnvironment {
         session_type,
-        wayland_ready: wayland_display.is_some() || wayland_lib.is_some(),
-        x11_ready: x11_display.is_some() || x11_lib.is_some(),
+        // Player currently renders via X11/XWayland; do not report Wayland ready without XWayland.
+        wayland_ready: (wayland_display.is_some() || wayland_lib.is_some())
+            && x11_display.is_some()
+            && x11_lib.is_some(),
+        x11_ready: x11_display.is_some() && x11_lib.is_some(),
         wayland_display,
         x11_display,
         xauthority,
@@ -319,6 +338,38 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
         },
     ];
 
+    let mut legacy_artifacts = Vec::new();
+    for legacy in FORBIDDEN_LEGACY_ARTIFACTS {
+        if let Some(path) = find_binary(legacy, opts.bin_dir.as_deref(), &home_dir) {
+            legacy_artifacts.push(path.display().to_string());
+        }
+    }
+
+    evaluate_doctor_report(
+        suite_version,
+        DoctorProbe {
+            components,
+            suite_binary,
+            desktop_entry: find_desktop_entry(&home_dir).map(|p| p.display().to_string()),
+            systemd_service,
+            display,
+            subsystems,
+            legacy_artifacts,
+        },
+    )
+}
+
+pub fn evaluate_doctor_report(suite_version: &str, probe: DoctorProbe) -> DoctorReport {
+    let DoctorProbe {
+        components,
+        suite_binary,
+        desktop_entry,
+        systemd_service,
+        display,
+        subsystems,
+        legacy_artifacts,
+    } = probe;
+
     let mut warnings = Vec::new();
     for comp in &components {
         if !comp.found {
@@ -331,31 +382,115 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
         warnings.push(format!(
             "systemd user unit '{SYSTEMD_UNIT_NAME}' is not installed yet"
         ));
-    }
-    for legacy in FORBIDDEN_LEGACY_ARTIFACTS {
-        if let Some(path) = find_binary(legacy, opts.bin_dir.as_deref(), &home_dir) {
-            warnings.push(format!(
-                "legacy non-Rust artifact detected on system: {}",
-                path.display()
-            ));
-        }
+    } else if systemd_service.active == "failed" {
+        warnings.push(format!(
+            "systemd user unit '{SYSTEMD_UNIT_NAME}' is in failed state"
+        ));
+    } else if systemd_service.active != "active" {
+        warnings.push(format!(
+            "systemd user unit '{SYSTEMD_UNIT_NAME}' is not active (active={})",
+            systemd_service.active
+        ));
     }
 
+    let subsystem_ready = |name: &str| {
+        subsystems
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.ready)
+            .unwrap_or(false)
+    };
+    let gui_ready = subsystem_ready("gtk-webkit-gui");
+    let decode_ready = subsystem_ready("ffmpeg-decode");
+    let display_ready = display.x11_ready || display.wayland_ready;
+
+    if !gui_ready {
+        warnings.push(
+            "GUI runtime libraries missing (gtk-webkit-gui); client UI cannot start".to_string(),
+        );
+    }
+    if !decode_ready {
+        warnings.push(
+            "FFmpeg decode runtime libraries missing (ffmpeg-decode); player cannot decode"
+                .to_string(),
+        );
+    }
+    if !display_ready {
+        warnings.push("no usable X11/XWayland display environment detected for client".to_string());
+    }
+
+    for path in legacy_artifacts {
+        warnings.push(format!("legacy non-Rust artifact detected on system: {path}"));
+    }
+
+    let component_ok = |name: &str| {
+        components
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.found && c.executable)
+            .unwrap_or(false)
+    };
     let all_components_ok = components.iter().all(|c| c.found && c.executable);
-    let healthy = all_components_ok && systemd_service.unit_file.is_some();
+    let installed = all_components_ok && systemd_service.unit_file.is_some();
+    let client_ready = component_ok("piulink-linux-client")
+        && component_ok("piulink-linux-player")
+        && gui_ready
+        && decode_ready
+        && display_ready;
+    let host_ready = component_ok("piulink-linux-host")
+        && component_ok("piulink-stream-host")
+        && systemd_service.unit_file.is_some()
+        && systemd_service.active == "active";
+
+    let service_failed = systemd_service.active == "failed";
+    let healthy = installed && client_ready && host_ready && !service_failed;
+    let overall_status = if !installed {
+        "INCOMPLETE"
+    } else if healthy {
+        "READY"
+    } else {
+        "DEGRADED"
+    }
+    .to_string();
 
     DoctorReport {
         suite_version: suite_version.to_string(),
         pure_rust: true,
+        overall_status,
         healthy,
+        installed,
+        client_ready,
+        host_ready,
         components,
         suite_binary,
-        desktop_entry: find_desktop_entry(&home_dir).map(|p| p.display().to_string()),
+        desktop_entry,
         systemd_service,
         display,
         subsystems,
         warnings,
     }
+}
+
+pub fn doctor_exit_result(report: &DoctorReport, strict: bool) -> Result<(), String> {
+    if !report.installed {
+        return Err(format!(
+            "doctor check failed: installation incomplete (status={})",
+            report.overall_status
+        ));
+    }
+    if report.systemd_service.active == "failed" {
+        return Err(format!(
+            "doctor check failed: systemd service '{}' is in failed state (status={})",
+            report.systemd_service.unit_name, report.overall_status
+        ));
+    }
+    if strict && !report.healthy {
+        return Err(format!(
+            "doctor strict check failed (status={}, clientReady={}, hostReady={})",
+            report.overall_status, report.client_ready, report.host_ready
+        ));
+    }
+    Ok(())
 }
 
 pub fn format_doctor_human(report: &DoctorReport) -> String {
@@ -364,10 +499,30 @@ pub fn format_doctor_human(report: &DoctorReport) -> String {
         "PiuLink Linux Integrated Suite v{} (Pure Rust)\n",
         report.suite_version
     ));
+    out.push_str(&format!("Overall Status: {}\n", report.overall_status));
+    out.push_str("Readiness:\n");
     out.push_str(&format!(
-        "Overall Status: {}\n\n",
-        if report.healthy { "READY" } else { "INCOMPLETE" }
+        "  Installation  : {}\n",
+        if report.installed { "OK" } else { "INCOMPLETE" }
     ));
+    out.push_str(&format!(
+        "  Client GUI    : {}\n",
+        if report.client_ready {
+            "READY"
+        } else {
+            "NOT READY"
+        }
+    ));
+    let host_label = if report.systemd_service.unit_file.is_none() {
+        "NOT INSTALLED"
+    } else if report.systemd_service.active == "failed" {
+        "FAILED"
+    } else if report.host_ready {
+        "READY"
+    } else {
+        "NOT ACTIVE"
+    };
+    out.push_str(&format!("  Host Service  : {host_label}\n\n"));
 
     out.push_str("Components:\n");
     for c in &report.components {

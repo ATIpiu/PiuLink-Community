@@ -11,14 +11,18 @@ import { Logger } from '../common/Logger';
 const TAG = 'DiagnosticUpload';
 const PRIMARY_ENDPOINT = 'https://47.93.41.226:8443/piulink/v1/diagnostics';
 const EVENTS_FILE = 'piulink-diagnostic-events.json';
-const MAX_STORED_EVENTS = 48;
-const MAX_PAYLOAD_BYTES = 16384;
+const MAX_STORED_EVENTS = 64;
+const MAX_PAYLOAD_BYTES = 32768;
+const MAX_DETAIL_LENGTH = 240;
 const RECEIPT_REGEX = /^[a-f0-9]{20}$/;
 const VERSION_REGEX = /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,5}$/;
+const SYMBOL_REGEX = /^[A-Za-z_$][A-Za-z0-9_.$]{0,158}$/;
 const ALLOWED_LEVELS = new Set<string>(['debug', 'info', 'warning', 'error']);
 const ALLOWED_REASONS = new Set<string>([
   'timeout', 'dns', 'refused', 'tls', 'unreachable',
-  'rejected', 'offline', 'invalid', 'protocol', 'unknown'
+  'rejected', 'offline', 'invalid', 'protocol', 'unknown',
+  'cancelled', 'permission', 'busy', 'unsupported', 'codec',
+  'display', 'audio', 'service', 'nat', 'proxy', 'crash', 'not_installed'
 ]);
 const ALLOWED_CODES = new Set<string>([
   'app.error', 'app.event', 'app.process_unhandled', 'app.start', 'app.ui_unhandled',
@@ -27,13 +31,19 @@ const ALLOWED_CODES = new Set<string>([
   'connect.input', 'connect.stream', 'connect.ended', 'connect.auth', 'connect.frame',
   'connect.applist', 'connect.serverinfo',
   'crash.exception', 'crash.frame', 'crash.native_frame', 'crash.signal',
-  'diag.start', 'exit.anr', 'exit.crash', 'exit.memory', 'exit.native'
+  'diag.joint_upload', 'diag.snapshot', 'diag.start', 'exit.anr', 'exit.crash', 'exit.memory', 'exit.native',
+  'p2p.connected', 'p2p.ice_failed', 'p2p.relay_fallback', 'p2p.stun_failed',
+  'pair.completed', 'pair.failed', 'pair.rejected', 'pair.started',
+  'stream.decode_failed', 'stream.encode_failed', 'stream.ended', 'stream.error',
+  'stream.first_frame', 'stream.hud.detailed_log_started', 'stream.hud.detailed_log_stopped',
+  'stream.hud.detailed_stats', 'stream.start'
 ]);
 
 export interface DiagnosticEvent {
   time: number;
   code: string;
   symbol?: string;
+  detail?: string;
   value?: number;
   build?: string;
   reason?: string;
@@ -119,15 +129,37 @@ export class DiagnosticUpload {
     return ALLOWED_CODES.has(trimmed) ? trimmed : 'app.event';
   }
 
+  private static sanitizeDetail(raw?: string): string | undefined {
+    if (!raw) return undefined;
+    let s = raw
+      .replace(/(?:https?|piulink|rtsp|ws|wss):\/\/[^\s"'<>]+/gi, '[url]')
+      .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
+      .replace(/\b(password|passwd|pwd|secret|token|permit|pin|authorization|invite|apikey|api_key)\s*([:=])\s*[^\s,;"'&]+/gi, '$1$2[redacted]')
+      .replace(/(?:[A-Za-z]:[/\\]Users[/\\]|\/Users\/|\/home\/|\/data\/storage\/)[^\s"'<>]+/gi, '[path]')
+      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, '[ip]')
+      .replace(/\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\]?(?::\d{1,5})?/gi, '[ip]')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!s) return undefined;
+    if (s.length > MAX_DETAIL_LENGTH) {
+      s = s.substring(0, MAX_DETAIL_LENGTH).trim();
+    }
+    return s || undefined;
+  }
+
   private static allowsReason(code: string): boolean {
-    return code.startsWith('connect.') || code === 'app.error' || code.endsWith('_failed') || code.endsWith('.failed');
+    return code.startsWith('connect.') || code.startsWith('stream.') || code.startsWith('pair.')
+      || code.startsWith('p2p.') || code === 'app.error' || code === 'diag.snapshot'
+      || code.endsWith('_failed') || code.endsWith('.failed');
   }
 
   private static isPriorityEvent(ev: DiagnosticEvent): boolean {
     if (ev.level === 'error' || ev.level === 'warning') return true;
     const c = ev.code || '';
-    return c.startsWith('connect.') || c.startsWith('crash.') || c.startsWith('exit.')
-      || c.endsWith('.error') || c.endsWith('_failed') || c.endsWith('.failed') || c.endsWith('_unhandled');
+    return c === 'diag.snapshot' || c.startsWith('connect.') || c.startsWith('crash.') || c.startsWith('exit.')
+      || c.endsWith('.error') || c.endsWith('_failed') || c.endsWith('.failed') || c.endsWith('_unhandled')
+      || c === 'pair.rejected';
   }
 
   private static trimPriorityFirst(events: DiagnosticEvent[], maxCount: number): DiagnosticEvent[] {
@@ -156,6 +188,11 @@ export class DiagnosticUpload {
       const normReason = raw.reason.trim().toLowerCase();
       ev.reason = ALLOWED_REASONS.has(normReason) ? normReason : 'unknown';
     }
+    if (raw.symbol && SYMBOL_REGEX.test(raw.symbol) && DiagnosticUpload.allowsReason(code)) {
+      ev.symbol = raw.symbol;
+    }
+    const cleanDetail = DiagnosticUpload.sanitizeDetail(raw.detail);
+    if (cleanDetail) ev.detail = cleanDetail;
     if (raw.port !== undefined && raw.port > 0 && raw.port <= 65535) ev.port = Math.floor(raw.port);
     if (raw.elapsedMs !== undefined && raw.elapsedMs >= 0 && raw.elapsedMs <= 86400000) ev.elapsedMs = Math.round(raw.elapsedMs);
     if (raw.status !== undefined && raw.status >= 100 && raw.status <= 599) ev.status = Math.floor(raw.status);
@@ -192,7 +229,9 @@ export class DiagnosticUpload {
     port?: number,
     elapsedMs?: number,
     status?: number,
-    filesDir?: string
+    filesDir?: string,
+    detail?: string,
+    symbol?: string
   ): void {
     const dir = filesDir || DiagnosticUpload.filesDir;
     if (!dir) return;
@@ -203,7 +242,9 @@ export class DiagnosticUpload {
       reason: reason,
       port: port,
       elapsedMs: elapsedMs,
-      status: status
+      status: status,
+      detail: detail,
+      symbol: symbol
     });
 
     const list = DiagnosticUpload.loadEvents(dir);
@@ -218,6 +259,8 @@ export class DiagnosticUpload {
     elapsedMs?: number,
     filesDir?: string
   ): void {
+    const rawMsg = typeof err === 'string' ? err : (err.message || err.name || '');
+    const sym = typeof err === 'string' ? undefined : (err.name && SYMBOL_REGEX.test(err.name) ? err.name : undefined);
     DiagnosticUpload.recordEvent(
       `connect.${stage}`,
       'error',
@@ -225,13 +268,30 @@ export class DiagnosticUpload {
       port,
       elapsedMs,
       undefined,
-      filesDir
+      filesDir,
+      rawMsg,
+      sym
     );
   }
 
   private static buildBoundedBody(platform: string, version: string, events: DiagnosticEvent[]): string {
     const normVersion = DiagnosticUpload.normalizeVersion(version);
     const sanitized = events.map((e) => DiagnosticUpload.sanitizeEvent(e));
+    let priorityCount = 0;
+    let lastErr = 'none';
+    for (let i = 0; i < sanitized.length; i++) {
+      const e = sanitized[i];
+      if (DiagnosticUpload.isPriorityEvent(e) && e.code !== 'diag.snapshot') {
+        priorityCount++;
+        lastErr = `${e.code}${e.reason ? ' reason=' + e.reason : ''}${e.detail ? ' ' + e.detail.substring(0, 100) : ''}`;
+      }
+    }
+    sanitized.push(DiagnosticUpload.sanitizeEvent({
+      time: Math.floor(Date.now() / 1000),
+      code: 'diag.snapshot',
+      level: 'info',
+      detail: `events=${sanitized.length} priority=${priorityCount} last_err=(${lastErr})`
+    }));
     const trimmed = DiagnosticUpload.trimPriorityFirst(sanitized, MAX_STORED_EVENTS);
     while (trimmed.length > 1) {
       const candidate = JSON.stringify({
@@ -256,6 +316,7 @@ export class DiagnosticUpload {
 
   private static async postToEndpoints(body: string): Promise<DiagnosticUploadResult> {
     let lastError = '诊断上传失败';
+    let lastHttpError = '';
     // Direct connection first (bypass broken system proxies), then retry via system proxy on transport/5xx errors.
     const proxyModes: boolean[] = [false, true];
     for (let i = 0; i < proxyModes.length; i++) {
@@ -271,6 +332,7 @@ export class DiagnosticUpload {
           expectDataType: http.HttpDataType.STRING,
           usingCache: false,
           usingProxy: useProxy,
+          maxRedirects: 0,
           connectTimeout: 8000,
           readTimeout: 15000
         });
@@ -285,14 +347,23 @@ export class DiagnosticUpload {
           lastError = '服务器回执格式无效';
           return { ok: false, error: lastError };
         }
+        if (response.responseCode === 400) {
+          const detail = ((response.result as string) || '').trim().substring(0, 200);
+          const msg = detail
+            ? `服务器拒绝了报告 (HTTP 400: ${detail})`
+            : '服务器未确认接收 (HTTP 400)';
+          return { ok: false, error: msg };
+        }
         lastError = `服务器未确认接收 (HTTP ${response.responseCode})`;
-        if (response.responseCode !== 502 && response.responseCode !== 503 && response.responseCode !== 504) {
+        if (response.responseCode === 502 || response.responseCode === 503 || response.responseCode === 504) {
+          lastHttpError = lastError;
+        } else {
           return { ok: false, error: lastError };
         }
       } catch (err) {
         const msg = (err as Error).message || '网络请求异常';
         Logger.warn(TAG, `Upload failed on ${PRIMARY_ENDPOINT} (proxy=${useProxy}): ${msg}`);
-        lastError = msg;
+        lastError = lastHttpError ? `${lastHttpError}；${msg}` : msg;
       } finally {
         client.destroy();
       }
@@ -311,7 +382,8 @@ export class DiagnosticUpload {
       structured.push({
         time: nowSec,
         code: code,
-        level: isErr ? 'error' : 'info'
+        level: isErr ? 'error' : 'info',
+        detail: code === 'app.event' ? raw : undefined
       });
     }
     if (structured.length === 0) {
@@ -331,7 +403,7 @@ export class DiagnosticUpload {
 
     const body = DiagnosticUpload.buildBoundedBody('harmony-client', appVersion || '1.0.0', structured);
     if (DiagnosticUpload.utf8ByteLength(body) > MAX_PAYLOAD_BYTES) {
-      return { ok: false, error: '诊断摘要超出 16 KiB 上传限制' };
+      return { ok: false, error: '诊断摘要超出 32 KiB 上传限制' };
     }
     return DiagnosticUpload.postToEndpoints(body);
   }
@@ -348,12 +420,45 @@ export class DiagnosticUpload {
     }
     const body = DiagnosticUpload.buildBoundedBody('harmony-client', version, events);
     if (DiagnosticUpload.utf8ByteLength(body) > MAX_PAYLOAD_BYTES) {
-      throw new Error('诊断摘要超出 16 KiB 上传限制');
+      throw new Error('诊断摘要超出 32 KiB 上传限制');
     }
     const res = await DiagnosticUpload.postToEndpoints(body);
     if (!res.ok || !res.receiptId) {
       throw new Error(res.error || '诊断上传失败');
     }
     return res.receiptId;
+  }
+
+  /**
+   * 联合日志上传：向在线且可通信的被控端主机 Companion 发送轻量信号，
+   * 携带相同的 correlationId 触发主机同步上传诊断日志。
+   */
+  static async triggerJointHostUpload(host: string, port: number, receiptId: string): Promise<boolean> {
+    if (!host || !receiptId) return false;
+    const req = http.createHttp();
+    try {
+      const targetPort = port > 0 && port <= 65535 ? port : 48011;
+      const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      const url = `https://${authority}:${targetPort}/v1/diagnostics/upload`;
+      const payload = JSON.stringify({
+        correlationId: receiptId,
+        clientPlatform: 'harmonyos',
+        clientReportId: receiptId,
+        reason: 'user_diagnostic_upload',
+      });
+      const resp = await req.request(url, {
+        method: http.RequestMethod.POST,
+        header: { 'Content-Type': 'application/json' },
+        extraData: payload,
+        connectTimeout: 3000,
+        readTimeout: 4000,
+      });
+      return resp.responseCode === 200;
+    } catch (e) {
+      Logger.info(TAG, `joint host upload skipped: ${e}`);
+      return false;
+    } finally {
+      req.destroy();
+    }
   }
 }

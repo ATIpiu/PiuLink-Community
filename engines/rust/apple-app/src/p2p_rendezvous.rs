@@ -23,7 +23,6 @@ struct PunchOffer {
     time: i64,
     wrapped: String,
     cert: String,
-    #[allow(dead_code)]
     signature: String,
 }
 
@@ -117,7 +116,7 @@ struct DirectBypassCache {
 
 impl DirectBypassCache {
     fn from_base_url(url: &str) -> Self {
-        let (host, port) = parse_https_host_port(url).unwrap_or(("atipiu.org".into(), 8443));
+        let (host, port) = parse_https_host_port(url).unwrap_or(("47.93.41.226".into(), 8443));
         Self {
             phys_iface: detect_physical_default_interface(),
             host,
@@ -195,6 +194,17 @@ fn parse_https_host_port(url: &str) -> Option<(String, u16)> {
     }
 }
 
+pub(crate) fn is_excluded_apple_iface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || [
+            "lo", "utun", "tun", "tap", "awdl", "llw", "anpi", "bridge", "vmenet", "vmnet",
+            "feth", "gif", "stf", "xhc", "ipsec", "ppp", "wg", "zt",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
 fn detect_physical_default_interface() -> Option<String> {
     let out = Command::new("/sbin/route")
         .args(["-n", "get", "default"])
@@ -208,7 +218,7 @@ fn detect_physical_default_interface() -> Option<String> {
         let trimmed = line.trim();
         if let Some(iface) = trimmed.strip_prefix("interface:") {
             let name = iface.trim();
-            if !name.is_empty() && !name.starts_with("utun") && !name.starts_with("tun") {
+            if !is_excluded_apple_iface(name) {
                 return Some(name.to_string());
             }
         }
@@ -253,6 +263,97 @@ fn resolve_ipv4_via_doh(iface: &str, host: &str) -> Option<String> {
     None
 }
 
+fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn summarize_curl_stderr(stderr: &str) -> String {
+    let preferred = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("curl:"))
+        .or_else(|| stderr.lines().map(str::trim).find(|line| !line.is_empty()));
+    let mut out = preferred.unwrap_or("unknown curl error").to_owned();
+    if out.len() > 240 {
+        out.truncate(237);
+        out.push_str("...");
+    }
+    out
+}
+
+fn failure_backoff_duration(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let secs = (5u64 << shift).min(60);
+    Duration::from_secs(secs)
+}
+
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let deadline = Instant::now() + total;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(Duration::from_millis(250));
+        thread::sleep(step);
+    }
+}
+
+fn escape_curl_config_value(value: &str) -> Option<String> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
 fn curl_post_json_once(
     url: &str,
     owner: &str,
@@ -260,7 +361,8 @@ fn curl_post_json_once(
     extra_headers: &[(&str, &str)],
     timeout_secs: u64,
     bypass: Option<(&str, Option<&str>)>,
-) -> Option<(u16, String)> {
+) -> Option<(u16, String, Option<i64>)> {
+    let escaped_owner = escape_curl_config_value(owner)?;
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.arg("-sS")
         .arg("--http1.1")
@@ -279,26 +381,44 @@ fn curl_post_json_once(
     }
     cmd.arg("-X")
         .arg("POST")
-        .arg("-H")
-        .arg(format!("Authorization: Bearer {owner}"))
+        .arg("--config")
+        .arg("-")
         .arg("-H")
         .arg("Content-Type: application/json")
         .arg("-w")
-        .arg("\n__STATUS:%{http_code}");
+        .arg("\n__STATUS:%{http_code}\n__DATE:%header{date}");
     for (k, v) in extra_headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
-    cmd.arg("-d").arg(payload).arg(url);
-    let out = cmd.output().ok()?;
+    cmd.arg("-d")
+        .arg(payload)
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let cfg = format!("header = \"Authorization: Bearer {escaped_owner}\"\n");
+        if stdin.write_all(cfg.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        p2p_log(&format!("curl failed ({url}): {}", err.trim()));
+        p2p_log(&format!("curl failed ({url}): {}", summarize_curl_stderr(&err)));
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let (body_part, status_part) = text.rsplit_once("\n__STATUS:")?;
+    let (body_and_status, date_part) = match text.rsplit_once("\n__DATE:") {
+        Some((prefix, date_str)) => (prefix, parse_http_date_unix(date_str.trim())),
+        None => (text.as_ref(), None),
+    };
+    let (body_part, status_part) = body_and_status.rsplit_once("\n__STATUS:")?;
     let code = status_part.trim().parse::<u16>().ok()?;
-    Some((code, body_part.to_owned()))
+    Some((code, body_part.to_owned(), date_part))
 }
 
 fn curl_post_json(
@@ -308,7 +428,7 @@ fn curl_post_json(
     extra_headers: &[(&str, &str)],
     timeout_secs: u64,
     bypass_cache: &mut DirectBypassCache,
-) -> Option<(u16, String)> {
+) -> Option<(u16, String, Option<i64>)> {
     let payload = serde_json::to_string(body).ok()?;
     if let Some((iface, resolve_entry)) = bypass_cache.resolve_override() {
         if let Some(res) = curl_post_json_once(
@@ -371,6 +491,252 @@ fn b64url_nopad(bytes: &[u8]) -> String {
     out
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_candidate_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() {
+                return false;
+            }
+            let b = v4.octets();
+            // Reject Clash/TUN fake-IP 198.18.0.0/15 and 0.0.0.0/8 / multicast+reserved.
+            !(b[0] == 198 && (b[1] == 18 || b[1] == 19)) && b[0] > 0 && b[0] < 224
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_candidate_ip(std::net::IpAddr::V4(v4));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let first = v6.segments()[0];
+            // Accept global unicast (2000::/3) or unique local (fc00::/7); reject fe80::/10.
+            (first & 0xe000) == 0x2000 || (first & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn parse_ifconfig_candidate_ips(text: &str) -> Vec<String> {
+    struct IfaceBlock {
+        name: String,
+        eligible: bool,
+        inactive: bool,
+        addrs: Vec<String>,
+    }
+
+    let mut blocks: Vec<IfaceBlock> = Vec::new();
+    let mut current: Option<IfaceBlock> = None;
+
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            if let Some((raw_name, rest)) = line.split_once(':') {
+                if let Some(prev) = current.take() {
+                    if prev.eligible && !prev.inactive && !prev.addrs.is_empty() {
+                        blocks.push(prev);
+                    }
+                }
+                let name = raw_name.trim().to_owned();
+                let flags_eligible = if let (Some(lt), Some(gt)) = (rest.find('<'), rest.find('>'))
+                {
+                    if lt < gt {
+                        let flags = &rest[lt + 1..gt];
+                        let is_up = flags.split(',').any(|f| f.trim() == "UP");
+                        let is_loop = flags.split(',').any(|f| f.trim() == "LOOPBACK");
+                        is_up && !is_loop
+                    } else {
+                        !rest.contains("LOOPBACK")
+                    }
+                } else {
+                    !rest.contains("LOOPBACK")
+                };
+                current = Some(IfaceBlock {
+                    eligible: flags_eligible && !is_excluded_apple_iface(&name),
+                    name,
+                    inactive: false,
+                    addrs: Vec::new(),
+                });
+                continue;
+            }
+        }
+
+        let Some(ref mut block) = current else {
+            continue;
+        };
+        if !block.eligible {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("status: inactive") {
+            block.inactive = true;
+            continue;
+        }
+        let addr_token = if let Some(rest) = trimmed.strip_prefix("inet ") {
+            rest.split_whitespace().next()
+        } else if let Some(rest) = trimmed.strip_prefix("inet6 ") {
+            rest.split_whitespace().next()
+        } else {
+            None
+        };
+        let Some(token) = addr_token else {
+            continue;
+        };
+        if token.contains('%') {
+            continue;
+        }
+        if let Ok(ip) = token.parse::<std::net::IpAddr>() {
+            if is_candidate_ip(ip) {
+                let s = ip.to_string();
+                if !block.addrs.contains(&s) {
+                    block.addrs.push(s);
+                }
+            }
+        }
+    }
+    if let Some(prev) = current {
+        if prev.eligible && !prev.inactive && !prev.addrs.is_empty() {
+            blocks.push(prev);
+        }
+    }
+
+    blocks.sort_by_key(|b| {
+        if b.name.to_ascii_lowercase().starts_with("en") {
+            0u8
+        } else {
+            1u8
+        }
+    });
+
+    let mut out = Vec::new();
+    for block in blocks {
+        for addr in block.addrs {
+            if !out.contains(&addr) {
+                out.push(addr);
+                if out.len() >= 12 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_local_candidate_ips() -> Vec<String> {
+    if let Ok(out) = Command::new("/sbin/ifconfig").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_ifconfig_candidate_ips(&text);
+        }
+    }
+    Vec::new()
+}
+
+fn compute_invite_room(owner: &str, host_id: &str) -> Option<String> {
+    let parsed_id = uuid::Uuid::parse_str(host_id.trim()).ok()?;
+    let input = format!("{owner}\n{}", parsed_id.hyphenated());
+    let mut child = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-binary"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(input.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() || out.stdout.len() != 32 {
+        return None;
+    }
+    let mut hex = String::with_capacity(64);
+    for b in out.stdout {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn verify_offer_signature(offer: &PunchOffer, room: &str) -> bool {
+    if offer.id.len() != 32 || !offer.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if offer.cert.is_empty() || offer.signature.is_empty() || room.len() != 64 {
+        return false;
+    }
+    let Some(cert_der) = b64_decode_bytes(&offer.cert) else {
+        return false;
+    };
+    let Some(sig_bytes) = b64_decode_bytes(&offer.signature) else {
+        return false;
+    };
+    let nonce = uuid::Uuid::new_v4().simple();
+    let dir_path = std::env::temp_dir().join(format!("piulink-offer-verify-{nonce}"));
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir_path)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(&dir_path);
+    if created.is_err() {
+        return false;
+    }
+    let _guard = TempDirGuard(dir_path.clone());
+
+    let cert_path = dir_path.join("cert.der");
+    let pub_path = dir_path.join("pub.pem");
+    let sig_path = dir_path.join("sig.bin");
+    let msg_path = dir_path.join("msg.txt");
+    let signed_payload = format!(
+        "piulink-punch-v2\n{room}\n{}\n{}\n{}",
+        offer.id, offer.time, offer.wrapped
+    );
+    if fs::write(&cert_path, &cert_der).is_err()
+        || fs::write(&sig_path, &sig_bytes).is_err()
+        || fs::write(&msg_path, signed_payload.as_bytes()).is_err()
+    {
+        return false;
+    }
+    // macOS ships LibreSSL, whose `x509 -pubkey` ignores `-out` and always writes the
+    // PEM to stdout. Capture stdout instead of relying on the output file.
+    let Ok(extracted) = Command::new("/usr/bin/openssl")
+        .args(["x509", "-inform", "DER", "-in"])
+        .arg(&cert_path)
+        .args(["-pubkey", "-noout"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !extracted.status.success()
+        || !extracted.stdout.starts_with(b"-----BEGIN PUBLIC KEY-----")
+        || fs::write(&pub_path, &extracted.stdout).is_err()
+    {
+        return false;
+    }
+    Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-verify"])
+        .arg(&pub_path)
+        .arg("-signature")
+        .arg(&sig_path)
+        .arg(&msg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn decrypt_offer_secret(profile_dir: &PathBuf, wrapped_b64: &str) -> Option<Vec<u8>> {
     let key_path = profile_dir.join("host-key.pem");
     if !key_path.is_file() {
@@ -428,6 +794,7 @@ fn run_loop(
     let poll_url = format!("{base}v2/host");
     let mut bypass_cache = DirectBypassCache::from_base_url(&base);
     let mut last_publish = Instant::now() - Duration::from_secs(60);
+    let mut consecutive_failures: u32 = 0;
     let mut active_children: Vec<(Child, Option<ChildStdin>)> = Vec::new();
     let mut seen_offers: Vec<String> = Vec::new();
     p2p_log(&format!(
@@ -439,12 +806,13 @@ fn run_loop(
         active_children.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
 
         if last_publish.elapsed() >= Duration::from_secs(60) {
-            let body = json!({ "hostId": host_id, "addresses": [] });
+            let addresses = collect_local_candidate_ips();
+            let body = json!({ "hostId": host_id, "addresses": addresses });
             match curl_post_json(&publish_url, &owner, &body, &[], 12, &mut bypass_cache) {
-                Some((code, _)) if (200..300).contains(&code) => {
+                Some((code, _, _)) if (200..300).contains(&code) => {
                     last_publish = Instant::now();
                 }
-                Some((code, resp)) => {
+                Some((code, resp, _)) => {
                     p2p_log(&format!("publish failed server={base} HTTP {code}: {}", resp.trim()));
                 }
                 None => {
@@ -479,14 +847,19 @@ fn run_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if let Some((200, text)) = poll_reply {
+        if let Some((200, text, server_now)) = poll_reply {
+            consecutive_failures = 0;
             if let Ok(job) = serde_json::from_str::<DirectoryJob>(&text) {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
+                let now = server_now.unwrap_or_else(|| {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0)
+                });
                 if job.offer.id.len() == 32
+                    && job.offer.id.bytes().all(|b| b.is_ascii_hexdigit())
                     && !job.offer.cert.is_empty()
+                    && !job.offer.signature.is_empty()
                     && job.offer.time >= now - 65
                     && job.offer.time <= now + 45
                     && !seen_offers.contains(&job.offer.id)
@@ -496,7 +869,15 @@ fn run_loop(
                         seen_offers.remove(0);
                     }
                     seen_offers.push(job.offer.id.clone());
-                    p2p_log(&format!("received punch offer id={} server={base}", job.offer.id));
+                    let Some(room) = compute_invite_room(&owner, &host_id) else {
+                        p2p_log(&format!("rejected offer {}: could not compute invite room", job.offer.id));
+                        continue;
+                    };
+                    if !verify_offer_signature(&job.offer, &room) {
+                        p2p_log(&format!("rejected offer {}: signature verification failed", job.offer.id));
+                        continue;
+                    }
+                    p2p_log(&format!("received verified punch offer id={} server={base}", job.offer.id));
                     match (direct_bin.as_ref(), decrypt_offer_secret(&profile_dir, &job.offer.wrapped)) {
                         (Some(bin), Some(secret)) => {
                             if stop.load(Ordering::Relaxed) {
@@ -556,9 +937,16 @@ fn run_loop(
                 }
             }
         } else if at_capacity {
-            thread::sleep(Duration::from_secs(10));
-        } else if poll_started.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(2500));
+            consecutive_failures = 0;
+            sleep_interruptible(&stop, Duration::from_secs(10));
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            let delay = if poll_started.elapsed() < Duration::from_secs(2) {
+                failure_backoff_duration(consecutive_failures)
+            } else {
+                Duration::from_millis(2500)
+            };
+            sleep_interruptible(&stop, delay);
         }
     }
 
@@ -618,5 +1006,241 @@ mod tests {
             consecutive_failures: 0,
         };
         assert_eq!(v6.resolve_override(), Some(("en0".into(), None)));
+    }
+
+    #[test]
+    fn summarizes_multiline_curl_ssl_stderr_to_single_line() {
+        let stderr = "curl: (60) SSL: no alternative certificate subject name matches target hostname 'atipiu.org'\nMore details here: https://curl.se/docs/sslcerts.html\n\ncurl failed to verify the legitimacy of the server";
+        assert_eq!(
+            summarize_curl_stderr(stderr),
+            "curl: (60) SSL: no alternative certificate subject name matches target hostname 'atipiu.org'"
+        );
+    }
+
+    #[test]
+    fn failure_backoff_caps_at_sixty_seconds() {
+        assert_eq!(failure_backoff_duration(1), Duration::from_secs(5));
+        assert_eq!(failure_backoff_duration(2), Duration::from_secs(10));
+        assert_eq!(failure_backoff_duration(3), Duration::from_secs(20));
+        assert_eq!(failure_backoff_duration(4), Duration::from_secs(40));
+        assert_eq!(failure_backoff_duration(5), Duration::from_secs(60));
+        assert_eq!(failure_backoff_duration(9), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn parse_ifconfig_filters_loopback_link_local_and_fake_ip() {
+        let sample = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+\tinet6 ::1 prefixlen 128
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet6 fe80::1%en0 prefixlen 64 scopeid 0x4
+\tinet 192.168.1.50 netmask 0xffffff00 broadcast 192.168.1.255
+\tinet 169.254.10.2 netmask 0xffff0000
+\tinet6 2001:db8::42 prefixlen 64 autoconf
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 198.18.0.1 --> 198.18.0.2 netmask 0xffff0000
+";
+        assert_eq!(
+            parse_ifconfig_candidate_ips(sample),
+            vec!["192.168.1.50".to_string(), "2001:db8::42".to_string()]
+        );
+
+        let virtual_and_ordering = "\
+bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255
+vmnet8: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.150.1 netmask 0xffffff00 broadcast 192.168.150.255
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+\tinet 10.8.0.2 --> 10.8.0.1 netmask 0xffffffff
+awdl0: flags=8943<UP,BROADCAST,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1484
+\tinet6 fd00::99 prefixlen 64
+pdp_ip0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 10.120.34.56 --> 10.120.34.1 netmask 0xffffffff
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.77 netmask 0xffffff00 broadcast 192.168.1.255
+\tstatus: active
+en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.99 netmask 0xffffff00 broadcast 192.168.1.255
+\tstatus: inactive
+";
+        assert_eq!(
+            parse_ifconfig_candidate_ips(virtual_and_ordering),
+            vec!["192.168.1.77".to_string(), "10.120.34.56".to_string()]
+        );
+    }
+
+    #[test]
+    fn escape_curl_config_value_rejects_newlines_and_escapes_quotes() {
+        assert_eq!(
+            escape_curl_config_value(r#"tok"en\1"#),
+            Some(r#"tok\"en\\1"#.to_string())
+        );
+        assert_eq!(escape_curl_config_value("bad\ntoken"), None);
+        assert_eq!(escape_curl_config_value("bad\rtoken"), None);
+    }
+
+    fn b64_encode(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            out.push(TABLE[b0 >> 2] as char);
+            out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[b2 & 0x3f] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn openssl(args: &[&str], stdin: Option<&[u8]>) -> Option<Vec<u8>> {
+        let mut cmd = Command::new("/usr/bin/openssl");
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        match stdin {
+            Some(data) => child.stdin.take()?.write_all(data).ok()?,
+            None => {
+                drop(child.stdin.take());
+            }
+        }
+        let out = child.wait_with_output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-p2p-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verifies_android_style_rsa_offer_signature() {
+        let dir = temp_dir("offer");
+        let key = dir.join("client.key");
+        let cert_pem = dir.join("client.pem");
+        let cert_der = dir.join("client.der");
+        let key_s = key.to_str().unwrap();
+        let pem_s = cert_pem.to_str().unwrap();
+        let der_s = cert_der.to_str().unwrap();
+        assert!(openssl(
+            &[
+                "req", "-x509", "-newkey", "rsa:2048", "-keyout", key_s, "-out", pem_s,
+                "-days", "2", "-nodes", "-subj", "/CN=android-test",
+            ],
+            None,
+        )
+        .is_some());
+        assert!(openssl(&["x509", "-in", pem_s, "-outform", "DER", "-out", der_s], None)
+            .is_some());
+        let cert_bytes = fs::read(&cert_der).unwrap();
+
+        let room = "a".repeat(64);
+        let id = "a257c67e524846599b6518b3c3dab48a";
+        let time = 1_797_786_498i64;
+        let wrapped = b64_encode(&[0x5a; 256]);
+        let payload = format!("piulink-punch-v2\n{room}\n{id}\n{time}\n{wrapped}");
+        let signature = openssl(
+            &["dgst", "-sha256", "-sign", key_s, "-binary"],
+            Some(payload.as_bytes()),
+        )
+        .unwrap();
+        let cert_b64 = b64_encode(&cert_bytes);
+        let sig_b64 = b64_encode(&signature);
+
+        let offer = PunchOffer {
+            id: id.to_owned(),
+            time,
+            wrapped: wrapped.clone(),
+            cert: cert_b64.clone(),
+            signature: sig_b64.clone(),
+        };
+        assert!(verify_offer_signature(&offer, &room));
+        assert!(!verify_offer_signature(&offer, &"b".repeat(64)));
+        let tampered = PunchOffer {
+            id: id.to_owned(),
+            time: time + 1,
+            wrapped: wrapped.clone(),
+            cert: cert_b64.clone(),
+            signature: sig_b64.clone(),
+        };
+        assert!(!verify_offer_signature(&tampered, &room));
+        let bad_sig = PunchOffer {
+            id: id.to_owned(),
+            time,
+            wrapped,
+            cert: cert_b64,
+            signature: b64_encode(&[0u8; 256]),
+        };
+        assert!(!verify_offer_signature(&bad_sig, &room));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypts_android_oaep_wrapped_offer_secret() {
+        let dir = temp_dir("secret");
+        let host_key = dir.join("host-key.pem");
+        let host_pub = dir.join("host-pub.pem");
+        let host_key_s = host_key.to_str().unwrap();
+        let host_pub_s = host_pub.to_str().unwrap();
+        assert!(openssl(
+            &[
+                "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                "-out", host_key_s,
+            ],
+            None,
+        )
+        .is_some());
+        assert!(openssl(&["pkey", "-in", host_key_s, "-pubout", "-out", host_pub_s], None)
+            .is_some());
+        let secret = [0x42u8; 32];
+        let wrapped = openssl(
+            &[
+                "pkeyutl",
+                "-encrypt",
+                "-pubin",
+                "-inkey",
+                host_pub_s,
+                "-pkeyopt",
+                "rsa_padding_mode:oaep",
+                "-pkeyopt",
+                "rsa_oaep_md:sha256",
+                "-pkeyopt",
+                "rsa_mgf1_md:sha256",
+            ],
+            Some(&secret),
+        )
+        .expect("wrap secret");
+        assert_eq!(
+            decrypt_offer_secret(&dir, &b64_encode(&wrapped)),
+            Some(secret.to_vec())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invite_room_matches_link_digest() {
+        let owner = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let host_id = "d5aed0bf-2153-4431-bd7a-a2dbf7ad4fb7";
+        assert_eq!(
+            compute_invite_room(owner, host_id).as_deref(),
+            Some("04e76a5fcf9e96f80c3a3c36e21a719f3fc4371bee4e3b7c969532ec7aa9f683")
+        );
     }
 }

@@ -11,6 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub(super) struct LiveTlsState {
+    fingerprint: String,
+    tls_config: Option<Arc<ServerConfig>>,
+}
+
 #[derive(Clone)]
 pub struct CompanionContext {
     pub host_fingerprint: String,
@@ -20,6 +25,8 @@ pub struct CompanionContext {
     pub file_transfer: Option<FileTransferManager>,
     pub ssh: Option<SshManager>,
     pub tls_config: Option<Arc<ServerConfig>>,
+    pub(super) identity_dir: Option<std::path::PathBuf>,
+    pub(super) live_tls: Arc<Mutex<LiveTlsState>>,
     pub allow_os_clipboard: bool,
     pub(super) clipboard_reader:
         Option<Arc<dyn Fn() -> anyhow::Result<ClipboardReadOutcome> + Send + Sync>>,
@@ -29,6 +36,8 @@ pub struct CompanionContext {
     pub(super) display_disabler: Option<Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>>,
     pub(super) exclusive_display_activator:
         Option<Arc<dyn Fn(&str, bool) -> anyhow::Result<bool> + Send + Sync>>,
+    pub(super) virtual_display_disabler:
+        Option<Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>>,
     pub(super) terminal_handler: Option<TerminalRouteHandler>,
     pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> ApprovalDecision + Send + Sync>>,
     pub approval_wait_timeout: Duration,
@@ -43,22 +52,48 @@ pub struct CompanionContext {
     pub(super) microphone_active: Arc<AtomicBool>,
     pub(super) microphone_backends: Option<Vec<String>>,
     pub(super) microphone_selected_backend: Arc<Mutex<Option<String>>>,
+    pub(super) microphone_active_backend: Arc<Mutex<Option<String>>>,
+    pub(super) microphone_active_usb_probe:
+        Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    pub(super) microphone_in_use_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub(super) text_focus_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(super) authorized_peers: Arc<Mutex<HashMap<String, Instant>>>,
+    #[cfg(test)]
+    pub(super) test_arm_stream_launch:
+        Option<Arc<dyn Fn(&str, &str, std::net::IpAddr) -> anyhow::Result<()> + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) test_prepare_display_lease: Option<
+        Arc<
+            dyn Fn(&str, &str, bool, Option<&str>, Option<&str>, bool) -> anyhow::Result<bool>
+                + Send
+                + Sync,
+        >,
+    >,
+    #[cfg(test)]
+    pub(super) test_get_stream_state:
+        Option<Arc<dyn Fn() -> anyhow::Result<crate::stream_admin::StreamHostState> + Send + Sync>>,
 }
 
 impl CompanionContext {
     pub fn new(host_fingerprint: impl Into<String>) -> Self {
+        let host_fingerprint = host_fingerprint.into();
         let tls_config = HostTlsIdentity::generate()
             .ok()
             .and_then(|id| id.build_server_config().ok());
+        let live_tls = Arc::new(Mutex::new(LiveTlsState {
+            fingerprint: host_fingerprint.clone(),
+            tls_config: tls_config.clone(),
+        }));
         Self {
-            host_fingerprint: host_fingerprint.into(),
+            host_fingerprint,
             authority: None,
             paired_state_path: None,
             recovery: None,
             file_transfer: None,
             ssh: None,
             tls_config,
+            identity_dir: None,
+            live_tls,
             allow_os_clipboard: false,
             clipboard_reader: None,
             clipboard_writer: None,
@@ -66,6 +101,7 @@ impl CompanionContext {
             display_enumerator: None,
             display_disabler: None,
             exclusive_display_activator: None,
+            virtual_display_disabler: None,
             terminal_handler: None,
             approval_callback: None,
             approval_wait_timeout: Duration::ZERO,
@@ -80,8 +116,77 @@ impl CompanionContext {
             microphone_active: Arc::new(AtomicBool::new(false)),
             microphone_backends: None,
             microphone_selected_backend: Arc::new(Mutex::new(None)),
+            microphone_active_backend: Arc::new(Mutex::new(None)),
+            microphone_active_usb_probe: Arc::new(Mutex::new(None)),
+            microphone_in_use_probe: None,
+            text_focus_probe: None,
             authorized_peers: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_arm_stream_launch: None,
+            #[cfg(test)]
+            test_prepare_display_lease: None,
+            #[cfg(test)]
+            test_get_stream_state: None,
         }
+    }
+
+    pub fn has_active_lease(&self) -> bool {
+        let now = Instant::now();
+        self.lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|l| l.expires_at > now)
+    }
+
+    pub(super) fn arm_stream_launch(
+        &self,
+        request_id: &str,
+        peer_fp: &str,
+        peer_ip: std::net::IpAddr,
+    ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_arm_stream_launch {
+            return hook(request_id, peer_fp, peer_ip);
+        }
+        crate::stream_admin::arm_stream_launch(
+            Some(self.host_fingerprint.as_str()),
+            request_id,
+            peer_fp,
+            peer_ip,
+        )
+    }
+
+    pub(super) fn prepare_display_lease_shared(
+        &self,
+        request_id: &str,
+        peer_fp: &str,
+        ready: bool,
+        output_name: Option<&str>,
+        mode: Option<&str>,
+        shared: bool,
+    ) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_prepare_display_lease {
+            return hook(request_id, peer_fp, ready, output_name, mode, shared);
+        }
+        crate::stream_admin::prepare_display_lease_shared(
+            Some(self.host_fingerprint.as_str()),
+            request_id,
+            peer_fp,
+            ready,
+            output_name,
+            mode,
+            shared,
+        )
+    }
+
+    pub(super) fn get_stream_state(&self) -> anyhow::Result<crate::stream_admin::StreamHostState> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_get_stream_state {
+            return hook();
+        }
+        crate::stream_admin::get_stream_state(Some(self.host_fingerprint.as_str()))
     }
 
     pub fn with_os_clipboard(mut self, enabled: bool) -> Self {
@@ -129,6 +234,23 @@ impl CompanionContext {
         self
     }
 
+    pub fn with_virtual_display_disabler<F>(mut self, disabler: F) -> Self
+    where
+        F: Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+    {
+        self.virtual_display_disabler = Some(Arc::new(disabler));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_virtual_extension_active(self, active: bool) -> Self {
+        *self
+            .virtual_extension_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = active;
+        self
+    }
+
     pub fn with_terminal_handler<F>(mut self, handler: F) -> Self
     where
         F: Fn(TerminalHttpRequest<'_>, &mut dyn TerminalHttpStream) -> std::io::Result<()>
@@ -150,6 +272,22 @@ impl CompanionContext {
 
     pub fn with_microphone_backends(mut self, backends: Vec<String>) -> Self {
         self.microphone_backends = Some(backends);
+        self
+    }
+
+    pub fn with_microphone_in_use_probe<F>(mut self, probe: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.microphone_in_use_probe = Some(Arc::new(probe));
+        self
+    }
+
+    pub fn with_text_focus_probe<F>(mut self, probe: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.text_focus_probe = Some(Arc::new(probe));
         self
     }
 
@@ -176,6 +314,48 @@ impl CompanionContext {
             "backends": backends,
             "selectedBackend": selected,
             "backend": selected,
+            "accepted": true,
+            "status": "accepted",
+        })
+    }
+
+    pub(super) fn microphone_input_status_json(&self, capabilities_only: bool) -> serde_json::Value {
+        let backends = self.resolved_microphone_backends();
+        let supported = !backends.is_empty();
+        let active_backend = self
+            .microphone_active_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let selected = self
+            .microphone_selected_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|b| backends.iter().any(|item| item == b))
+            .or_else(|| backends.first().cloned());
+        let active = if capabilities_only || !supported {
+            false
+        } else if let Some(usb_probe) = self
+            .microphone_active_usb_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            usb_probe()
+        } else if let Some(probe) = &self.microphone_in_use_probe {
+            probe()
+        } else if backends.iter().any(|b| b == "wasapi") {
+            crate::microphone::is_wasapi_virtual_microphone_in_use()
+        } else {
+            false
+        };
+        serde_json::json!({
+            "supported": supported,
+            "active": active,
+            "backends": backends,
+            "selectedBackend": selected,
+            "backend": active_backend.or(selected),
             "accepted": true,
             "status": "accepted",
         })
@@ -221,9 +401,45 @@ impl CompanionContext {
 
     pub fn with_tls_identity(mut self, identity: &HostTlsIdentity) -> Self {
         if let Ok(cfg) = identity.build_server_config() {
-            self.tls_config = Some(cfg);
+            self.tls_config = Some(cfg.clone());
+            if let Ok(mut live) = self.live_tls.lock() {
+                live.fingerprint = identity.spki_fingerprint_sha256_upper.clone();
+                live.tls_config = Some(cfg);
+            }
         }
         self
+    }
+
+    pub fn with_identity_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.identity_dir = Some(dir.into());
+        self
+    }
+
+    /// Returns the active TLS server config and SPKI fingerprint, hot-reloading
+    /// `host.pem` / `host-key.pem` if `piulink-stream-host` created or rotated it
+    /// after `DisplayCompanionServer` started.
+    pub fn live_tls_and_fingerprint(&self) -> (Option<Arc<ServerConfig>>, String) {
+        let Some(dir) = &self.identity_dir else {
+            return (self.tls_config.clone(), self.host_fingerprint.clone());
+        };
+        if let Some(stream_id) = HostTlsIdentity::load_stream_cert(dir) {
+            let mut live = self.live_tls.lock().unwrap_or_else(|e| e.into_inner());
+            if live.fingerprint != stream_id.spki_fingerprint_sha256_upper || live.tls_config.is_none()
+            {
+                if let Ok(cfg) = stream_id.build_server_config() {
+                    live.fingerprint = stream_id.spki_fingerprint_sha256_upper;
+                    live.tls_config = Some(cfg);
+                    if let Some(authority) = &self.authority {
+                        if let Ok(mut auth) = authority.lock() {
+                            let _ = auth.set_host_fingerprint(&live.fingerprint);
+                        }
+                    }
+                }
+            }
+            return (live.tls_config.clone(), live.fingerprint.clone());
+        }
+        let live = self.live_tls.lock().unwrap_or_else(|e| e.into_inner());
+        (live.tls_config.clone(), live.fingerprint.clone())
     }
 
     pub(super) fn is_paired_in_state_json(&self, fingerprint: &str) -> bool {
@@ -275,8 +491,9 @@ impl CompanionContext {
             }
         }
         // Devices that just passed password auth or AllowOnce approval in this Host process
-        // (trusted = false) are authorized for companion display/session APIs until removed
-        // from DeviceAccessAuthority or expired.
+        // (trusted = false) are authorized for companion display/session APIs only while their
+        // ephemeral 2-hour grant is active. Once expired or after a host restart, do NOT fall
+        // through to state.json, which would silently turn AllowOnce into permanent access.
         if present_in_authority {
             let key = fingerprint.to_ascii_uppercase();
             let mut grants = self
@@ -289,10 +506,8 @@ impl CompanionContext {
                 }
                 grants.remove(&key);
             }
+            return false;
         }
-        // Devices approved once (trusted = false) are still enrolled in state.json for the
-        // active pairing; fall through so companion display/session APIs do not reject them
-        // with 403 paired_tls_required while the stream host considers them paired.
         self.is_paired_in_state_json(fingerprint)
     }
 }

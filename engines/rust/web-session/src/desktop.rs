@@ -195,6 +195,7 @@ pub async fn stream_frames(
             jpg = encode_jpeg(&rgb, w as u32, h as u32, 38)?;
         }
         if jpg.len() > 524_288 {
+            previous = sum;
             continue;
         }
         dc.send_text(format!(r#"{{"size":{}}}"#, jpg.len()))

@@ -20,9 +20,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const CANCELLED_MESSAGE: &str = "文件传输已取消。";
+pub(super) const ACK_CANCELLED_MESSAGE: &str =
+    "文件数据已发送，但在等待远端确认时已取消；保存结果未知，请检查远端下载目录。";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SendItemError {
+    CancelledBeforeComplete,
+    CancelledAwaitingAck,
+    Other(String),
+}
+
+impl SendItemError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::CancelledBeforeComplete => CANCELLED_MESSAGE.into(),
+            Self::CancelledAwaitingAck => ACK_CANCELLED_MESSAGE.into(),
+            Self::Other(message) => message,
+        }
+    }
+}
+
 pub(super) fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) {
-        Err("文件传输已取消。".into())
+        Err(CANCELLED_MESSAGE.into())
     } else {
         Ok(())
     }
@@ -45,13 +66,25 @@ pub(super) fn open_selected_file(path: &Path) -> io::Result<(File, u64)> {
 }
 
 pub(super) fn send_file(
+    output: impl Read + Write,
+    input: &mut impl Read,
+    header: &[u8],
+    size: u64,
+    timing: &TransferTiming<'_>,
+    progress: impl FnMut(u64, bool),
+) -> Result<(), String> {
+    send_file_detailed(output, input, header, size, timing, progress)
+        .map_err(SendItemError::into_message)
+}
+
+pub(super) fn send_file_detailed(
     mut output: impl Read + Write,
     input: &mut impl Read,
     header: &[u8],
     size: u64,
     timing: &TransferTiming<'_>,
     mut progress: impl FnMut(u64, bool),
-) -> Result<(), String> {
+) -> Result<(), SendItemError> {
     let transfer = (|| -> io::Result<()> {
         timing.check_alive()?;
         output.write_all(header)?;
@@ -78,9 +111,11 @@ pub(super) fn send_file(
         output.flush()
     })();
     transfer.map_err(|error| match error.kind() {
-        _ if timing.stopped.load(Ordering::Acquire) => "文件传输已取消。".into(),
-        io::ErrorKind::TimedOut => "传输连续两分钟没有进展，连接已中止。".into(),
-        _ => format!("文件传输中断（{error}）。"),
+        _ if timing.stopped.load(Ordering::Acquire) => SendItemError::CancelledBeforeComplete,
+        io::ErrorKind::TimedOut => {
+            SendItemError::Other("传输连续两分钟没有进展，连接已中止。".into())
+        }
+        _ => SendItemError::Other(format!("文件传输中断（{error}）。")),
     })?;
 
     let mut ack = [0];
@@ -91,12 +126,14 @@ pub(super) fn send_file(
     });
     if output.read_exact(&mut ack).is_err() {
         if timing.stopped.load(Ordering::Acquire) {
-            return Err("文件传输已取消。".into());
+            return Err(SendItemError::CancelledAwaitingAck);
         }
-        return Err("主机未确认保存，请检查主机的下载文件夹后再决定是否重试。".into());
+        return Err(SendItemError::Other(
+            "主机未确认保存，请检查主机的下载文件夹后再决定是否重试。".into(),
+        ));
     }
     if ack[0] != 1 {
-        return Err("主机拒绝或未能保存该文件。".into());
+        return Err(SendItemError::Other("主机拒绝或未能保存该文件。".into()));
     }
     progress(size, true);
     Ok(())

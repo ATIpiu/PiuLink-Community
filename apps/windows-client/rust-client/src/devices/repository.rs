@@ -246,16 +246,20 @@ impl Repository {
         Self(path)
     }
 
-    pub(super) fn local() -> Result<Self, String> {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .filter(|path| !path.is_empty())
-            .ok_or("无法找到 Windows 本地应用数据目录。")?;
-        Ok(Self(
+    pub(super) fn local_path() -> Option<PathBuf> {
+        let local = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty())?;
+        Some(
             PathBuf::from(local)
                 .join("ATIPiu Labs")
                 .join("PiuLink Client")
                 .join("hosts.json"),
-        ))
+        )
+    }
+
+    pub(super) fn local() -> Result<Self, String> {
+        Self::local_path()
+            .map(Self)
+            .ok_or_else(|| "无法找到 Windows 本地应用数据目录。".into())
     }
 
     pub(super) fn load(&self) -> Result<Vec<Profile>, String> {

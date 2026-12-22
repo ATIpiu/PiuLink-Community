@@ -81,7 +81,7 @@ try {
     }
 
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'licenses\Moonlight-NOTICE.md') -Destination (Join-Path $stagingRoot 'PiuLink-Moonlight-NOTICE.md')
-    Copy-Item -LiteralPath (Join-Path $clientRoot '..\windows-host\installers\licenses\Sunshine-GPL-3.0.txt') -Destination (Join-Path $stagingRoot 'GPL-3.0.txt')
+    Copy-Item -LiteralPath (Join-Path $clientRoot '..\..\piulink-android\LICENSE.txt') -Destination (Join-Path $stagingRoot 'GPL-3.0.txt')
 
     if (Test-Path -LiteralPath $payloadRoot) {
         if (-not $Force) {

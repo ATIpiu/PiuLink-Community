@@ -1,23 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 port=$(cd -- "$(dirname -- "$0")" && pwd)
-git apply "$port/piulink.patch" "$port/update-ui.patch" "$port/audio-playout.patch"
-git apply "$port/peer-confirmation.patch"
+apply_patch() {
+  local patch="$1"
+  if git apply --reverse --check "$patch" >/dev/null 2>&1; then
+    echo "Patch already applied: $(basename -- "$patch")"
+    return 0
+  fi
+  git apply "$patch"
+}
+apply_patch "$port/piulink.patch"
+apply_patch "$port/update-ui.patch"
+apply_patch "$port/audio-playout.patch"
+apply_patch "$port/peer-confirmation.patch"
 cp -- "$port/ReleaseUpdate.ets" entry/src/main/ets/service/
 cp -- "$port/UpdatePage.ets" entry/src/main/ets/pages/
 
 "${PYTHON:-python3}" "$port/../../packages/client-security/prepare.py" harmony "$PWD"
-git apply "$port/device-access.patch"
-git apply "$port/stream-options.patch"
-git apply "$port/video-size.patch"
-git apply "$port/custom-port-and-home.patch"
-git apply "$port/auto-codec.patch"
-git apply "$port/invite-ux.patch"
-git apply "$port/direct-desktop-launcher.patch"
+apply_patch "$port/device-access.patch"
+apply_patch "$port/stream-options.patch"
+apply_patch "$port/video-size.patch"
+apply_patch "$port/custom-port-and-home.patch"
+apply_patch "$port/auto-codec.patch"
+apply_patch "$port/invite-ux.patch"
+apply_patch "$port/direct-desktop-launcher.patch"
 "${PYTHON:-python3}" "$port/prepare-key-mapping.py" "$PWD"
-git apply "$port/host-devices.patch"
-git apply "$port/settings-unification.patch"
-git apply "$port/stream-resilience.patch"
+apply_patch "$port/host-devices.patch"
+apply_patch "$port/settings-unification.patch"
+apply_patch "$port/stream-resilience.patch"
 if [ ! -f entry/src/main/ets/config/DevKeySecret.ets ]; then
   mkdir -p entry/src/main/ets/config
   cat > entry/src/main/ets/config/DevKeySecret.ets <<'EOF'

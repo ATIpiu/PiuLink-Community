@@ -21,7 +21,7 @@ mod legacy;
 mod tests;
 
 const CHANNEL_LIMIT: usize = 0x30;
-const KEEP_ALIVE: Duration = Duration::from_millis(500);
+const KEEP_ALIVE: Duration = Duration::from_millis(100);
 const CONTROL_TIMEOUT_LIMIT: u32 = 32;
 const CONTROL_TIMEOUT_MIN_MS: u32 = 15_000;
 const CONTROL_TIMEOUT_MAX_MS: u32 = 30_000;
@@ -265,12 +265,37 @@ impl Control {
     }
 
     pub(crate) fn send_input(&mut self, body: &[u8], channel: u8) -> io::Result<()> {
+        self.send_input_with_reliability(body, channel, true)
+    }
+
+    pub(crate) fn send_input_unreliable(&mut self, body: &[u8], channel: u8) -> io::Result<()> {
+        self.send_input_with_reliability(body, channel, false)
+    }
+
+    fn send_input_with_reliability(
+        &mut self,
+        body: &[u8],
+        channel: u8,
+        reliable: bool,
+    ) -> io::Result<()> {
         if let Protocol::V1(legacy) = &mut self.protocol {
             let record = legacy.input(&self.key, body)?;
-            self.queue_reliable(record, 0, channel)
+            if reliable {
+                self.queue_reliable(record, 0, channel)
+            } else {
+                self.queue_unreliable(record, 0)
+            }
         } else {
-            self.send_encrypted(INPUT_DATA, body, channel)
+            self.send_encrypted_with_reliability(INPUT_DATA, body, channel, reliable)
         }
+    }
+
+    fn queue_unreliable(&mut self, bytes: Vec<u8>, wire_channel: u8) -> io::Result<()> {
+        let packet = Packet::unreliable(bytes);
+        self.host
+            .peer_mut(self.peer)
+            .send(wire_channel, &packet)
+            .map_err(|err| io::Error::new(io::ErrorKind::ConnectionAborted, err))
     }
 
     fn queue_reliable(
@@ -320,6 +345,16 @@ impl Control {
     }
 
     fn send_encrypted(&mut self, kind: u16, body: &[u8], channel: u8) -> io::Result<()> {
+        self.send_encrypted_with_reliability(kind, body, channel, true)
+    }
+
+    fn send_encrypted_with_reliability(
+        &mut self,
+        kind: u16,
+        body: &[u8],
+        channel: u8,
+        reliable: bool,
+    ) -> io::Result<()> {
         let Protocol::V2 {
             sunshine, sequence, ..
         } = &mut self.protocol
@@ -351,7 +386,11 @@ impl Control {
         } else {
             channel
         };
-        self.queue_reliable(record, wire_channel, channel)
+        if reliable {
+            self.queue_reliable(record, wire_channel, channel)
+        } else {
+            self.queue_unreliable(record, wire_channel)
+        }
     }
 
     pub(crate) fn service(&mut self, mut incoming: impl FnMut(u16, &[u8])) -> io::Result<bool> {

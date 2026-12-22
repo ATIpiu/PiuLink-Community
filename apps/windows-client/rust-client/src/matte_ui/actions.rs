@@ -200,6 +200,7 @@ pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
         let cancel = AtomicBool::new(false);
         let route = crate::devices::routes::resolve_for_stream(&device_key, &cancel).ok();
         let mut probed_displays: Option<Vec<Display>> = None;
+        let mut probed_name: Option<String> = None;
         let gamepad_modes = route.as_ref().and_then(|route| {
             let discovered;
             let peer = if let Some(peer) = &route.paired_peer { peer } else {
@@ -208,6 +209,15 @@ pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
                 ).ok()?;
                 &discovered
             };
+            if let Some(h) = peer
+                .advertisement()
+                .hostname
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                probed_name = Some(h.to_owned());
+            }
             let forwarded = route
                 .tunnel
                 .as_ref()
@@ -217,30 +227,38 @@ pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
             }
             crate::stream::launch::gamepad_modes(peer, &cancel).ok()
         }).unwrap_or_default();
-        let codec_modes = route.and_then(|route| {
+        let adv_probe = route.and_then(|route| {
                 route
                     .paired_peer
                     .as_ref()
-                    .and_then(|peer| peer.advertisement().server_codec_modes)
+                    .map(|peer| (peer.advertisement().server_codec_modes, peer.advertisement().hostname.clone()))
                     .or_else(|| {
                         crate::native_session::stream_advertisement_cancellable(
                             &route.address,
                             Some(&cancel),
                         )
                         .ok()
-                        .and_then(|adv| adv.server_codec_modes)
+                        .map(|adv| (adv.server_codec_modes, adv.hostname))
                     })
             })
             .or_else(|| {
                 crate::native_session::stream_advertisement_cancellable(&address, Some(&cancel))
                     .ok()
-                    .and_then(|adv| adv.server_codec_modes)
+                    .map(|adv| (adv.server_codec_modes, adv.hostname))
             });
+        let codec_modes = adv_probe.as_ref().and_then(|(c, _)| *c);
+        if probed_name.is_none() {
+            probed_name = adv_probe
+                .and_then(|(_, n)| n)
+                .map(|n| n.trim().to_owned())
+                .filter(|n| !n.is_empty());
+        }
         let _ = tx.send(UiEvent::HostCodecModesLoaded {
             device_key,
             codec_modes,
             gamepad_modes,
             displays: probed_displays,
+            host_name: probed_name,
         });
     });
 }
@@ -259,32 +277,31 @@ pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
         }
         (id, stgs, disp)
     };
-    let mut defaults = stgs.clone();
-    defaults.extras.host_gamepad.clear();
-    defaults.extras.microphone_backend.clear();
-    let _ = crate::devices::save_default_stream_settings(&defaults);
     let Some(dev_id) = dev_id else {
+        let mut defaults = stgs;
+        defaults.extras.host_gamepad.clear();
+        defaults.extras.microphone_backend.clear();
+        let _ = crate::devices::save_default_stream_settings(&defaults);
         return;
     };
-    let tx = state.read().tx.clone();
-    std::thread::spawn(move || {
-        let cancel = AtomicBool::new(false);
-        if let Ok(Reply::Configured(device)) =
-            Backend::call(Action::Configure(dev_id, stgs, disp), &cancel, |_, _| {})
-        {
-            let _ = tx.send(UiEvent::Activity(device));
+    // Persist synchronously (pure local JSON write) so rapid setting changes
+    // (e.g. resolution -> 2K followed by displayMode -> windowed) cannot race
+    // across detached threads or be lost if the user connects/exits immediately.
+    let cancel = AtomicBool::new(false);
+    if let Ok(Reply::Configured(device)) =
+        crate::devices::handle(Action::Configure(dev_id, stgs, disp), &cancel)
+    {
+        let mut st = state.write();
+        if let Some(entry) = st.devices.iter_mut().find(|d| d.id == device.id) {
+            *entry = device;
         }
-    });
+    }
 }
 
 pub(super) fn apply_active_stream_reconfigure(mut state: Signal<MatteUiState>) {
     let Some((target, settings, display, cancel)) = state.write().begin_reconfigure_save() else {
         return;
     };
-    let mut defaults = settings.clone();
-    defaults.extras.host_gamepad.clear();
-    defaults.extras.microphone_backend.clear();
-    let _ = crate::devices::save_default_stream_settings(&defaults);
     announce(state, "正在保存连接设置…");
     let tx = state.read().tx.clone();
     std::thread::spawn(move || {
@@ -325,12 +342,98 @@ pub(super) fn start_stream_inner(
         return;
     }
     let dev = s.devices.iter().find(|d| d.target() == target).cloned();
-    let settings = settings_override.unwrap_or_else(|| {
+    let has_settings_override = settings_override.is_some();
+    let had_saved_settings = dev.as_ref().is_some_and(|d| d.stream_settings.is_some());
+    let mut settings = settings_override.unwrap_or_else(|| {
         dev.as_ref()
             .and_then(|d| d.stream_settings.clone())
             .unwrap_or_else(crate::devices::load_default_stream_settings)
     });
-    let display = display_override.unwrap_or_else(|| dev.and_then(|d| d.display_id));
+    let mut display = display_override.unwrap_or_else(|| dev.as_ref().and_then(|d| d.display_id.clone()));
+    let mut initialized_from_host_display = false;
+    if !has_settings_override && !had_saved_settings {
+        // Never carry a stale resolution/fps from global default-stream-settings.json
+        // onto a brand-new host; adopt the remote host's primary display instead.
+        settings.resolution = "1920x1080".into();
+        settings.frames_per_second = 60;
+        if let Some(primary) = s.host_displays.get(&target).and_then(|list| {
+            list.iter()
+                .find(|d| d.is_primary)
+                .or_else(|| list.first())
+        }) {
+            if let (Some(w), Some(h)) = (primary.width, primary.height) {
+                if w >= 640 && h >= 360 {
+                    settings.resolution = format!("{w}x{h}");
+                    if display.is_none() {
+                        display = Some(primary.device_id.clone());
+                    }
+                    if s.selected_id == target {
+                        s.draft_settings.resolution = settings.resolution.clone();
+                        s.draft_display = display.clone();
+                    }
+                    initialized_from_host_display = true;
+                }
+            }
+        }
+    }
+    if settings.resolution.eq_ignore_ascii_case("match_client") {
+        let (cw, ch) = unsafe {
+            (
+                windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
+                ),
+                windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
+                ),
+            )
+        };
+        if cw >= 320 && ch >= 240 {
+            let even_w = (cw as u32).clamp(320, 8192) & !1;
+            let even_h = (ch as u32).clamp(240, 8192) & !1;
+            settings.resolution = format!("{even_w}x{even_h}");
+        } else {
+            settings.resolution = "1920x1080".into();
+        }
+    }
+    let saved_device_id = dev.as_ref().and_then(|d| d.id.clone());
+    let saved_profile_uuid = saved_device_id
+        .as_deref()
+        .and_then(|id| id.parse::<Uuid>().ok());
+    if !has_settings_override {
+        if let Some(profile_id) = saved_profile_uuid {
+            if let Some(player_mode) = crate::devices::sync_player_display_mode(profile_id) {
+                settings.display_mode = player_mode.clone();
+                if s.selected_id == target {
+                    s.draft_settings.display_mode = player_mode.clone();
+                }
+                if let Some(entry) = s.devices.iter_mut().find(|d| d.target() == target) {
+                    if let Some(ref mut stgs) = entry.stream_settings {
+                        stgs.display_mode = player_mode;
+                    }
+                }
+            }
+        }
+    }
+    // Persist settings when explicitly overridden or once initialized from the remote
+    // host's primary display (avoid locking in a stale local default before display probe).
+    if let Some(ref id) = saved_device_id {
+        if let Some(entry) = s.devices.iter_mut().find(|d| d.id.as_deref() == Some(id.as_str())) {
+            if has_settings_override || initialized_from_host_display {
+                entry.stream_settings = Some(settings.clone());
+                entry.display_id = display.clone();
+                let persist_id = id.clone();
+                let persist_stgs = settings.clone();
+                let persist_disp = display.clone();
+                std::thread::spawn(move || {
+                    let c = AtomicBool::new(false);
+                    let _ = crate::devices::handle(
+                        Action::Configure(persist_id, persist_stgs, persist_disp),
+                        &c,
+                    );
+                });
+            }
+        }
+    }
     let privacy = privacy_override
         .unwrap_or_else(|| s.privacy_target.as_deref() == Some(target.as_str()));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -407,6 +510,18 @@ pub(super) fn start_stream_inner(
                 let _ = activity_tx.send(UiEvent::Activity(device));
             },
         );
+        if !matches!(result, Ok(Reply::StreamReadyToReconfigure(_))) {
+            if let Some(profile_id) = saved_profile_uuid {
+                if crate::devices::sync_player_display_mode(profile_id).is_some() {
+                    let save_cancel = AtomicBool::new(false);
+                    if let Ok(Reply::Devices(devices)) =
+                        crate::devices::handle(Action::LoadDevices, &save_cancel)
+                    {
+                        let _ = tx.send(UiEvent::DevicesLoaded(Ok(devices)));
+                    }
+                }
+            }
+        }
         settings::record_event(if result.is_err() { "app.error" } else { "app.event" });
         let _ = tx.send(UiEvent::StreamFinished { serial, result });
     });

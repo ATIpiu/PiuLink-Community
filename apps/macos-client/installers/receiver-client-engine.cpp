@@ -241,12 +241,22 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
         callbacks.context = reinterpret_cast<void*>(++generation);
         allowTermination = true;
     }
-    callbacks.stage_starting = [](void*, int32_t stage) { if (connection.stageStarting) connection.stageStarting(stage); };
-    callbacks.stage_complete = [](void*, int32_t stage) { if (connection.stageComplete) connection.stageComplete(stage); };
-    callbacks.stage_failed = [](void*, int32_t stage, int32_t err) { if (connection.stageFailed) connection.stageFailed(stage, err); };
+    callbacks.stage_starting = [](void*, int32_t stage) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.stageStarting; }();
+        if (cb) cb(stage);
+    };
+    callbacks.stage_complete = [](void*, int32_t stage) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.stageComplete; }();
+        if (cb) cb(stage);
+    };
+    callbacks.stage_failed = [](void*, int32_t stage, int32_t err) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.stageFailed; }();
+        if (cb) cb(stage, err);
+    };
     callbacks.connection_started = [](void*) {
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PiuLink shared Rust client stream started");
-        if (connection.connectionStarted) connection.connectionStarted();
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.connectionStarted; }();
+        if (cb) cb();
     };
     callbacks.connection_terminated = [](void* context, int32_t error) {
         void (*cb)(int) = nullptr;
@@ -261,35 +271,66 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
         }
     };
     callbacks.connection_status_update = [](void*, int32_t status) {
-        if (connection.connectionStatusUpdate) connection.connectionStatusUpdate(status);
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.connectionStatusUpdate; }();
+        if (cb) cb(status);
     };
     callbacks.rumble = [](void*, uint16_t id, uint16_t low, uint16_t high) {
-        if (connection.rumble) connection.rumble(id, low, high);
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.rumble; }();
+        if (cb) cb(id, low, high);
     };
     callbacks.rumble_triggers = [](void*, uint16_t id, uint16_t left, uint16_t right) {
-        if (connection.rumbleTriggers) connection.rumbleTriggers(id, left, right);
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.rumbleTriggers; }();
+        if (cb) cb(id, left, right);
     };
     callbacks.set_motion_event_state = [](void*, uint16_t id, uint8_t type, uint16_t rate) {
-        if (connection.setMotionEventState) connection.setMotionEventState(id, type, rate);
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.setMotionEventState; }();
+        if (cb) cb(id, type, rate);
     };
     callbacks.set_controller_led = [](void*, uint16_t id, uint8_t red, uint8_t green, uint8_t blue) {
-        if (connection.setControllerLED) connection.setControllerLED(id, red, green, blue);
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.setControllerLED; }();
+        if (cb) cb(id, red, green, blue);
     };
     callbacks.set_hdr_mode = [](void*, bool enabled, const uint8_t*, size_t) {
-        if (connection.setHdrMode) connection.setHdrMode(enabled);
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return connection.setHdrMode; }();
+        if (cb) cb(enabled);
     };
     callbacks.dr_setup = [](void*, int32_t format, int32_t width, int32_t height, int32_t fps) {
-        return video.setup ? video.setup(format, width, height, fps, nullptr, 0) : 0;
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return video.setup; }();
+        return cb ? cb(format, width, height, fps, nullptr, 0) : 0;
     };
-    callbacks.dr_start = [](void*) { if (video.start) video.start(); };
-    callbacks.dr_stop = [](void*) { if (video.stop) video.stop(); };
-    callbacks.dr_cleanup = [](void*) { if (video.cleanup) video.cleanup(); };
+    callbacks.dr_start = [](void*) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return video.start; }();
+        if (cb) cb();
+    };
+    callbacks.dr_stop = [](void*) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return video.stop; }();
+        if (cb) cb();
+    };
+    callbacks.dr_cleanup = [](void*) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return video.cleanup; }();
+        if (cb) cb();
+    };
     callbacks.dr_submit_decode_unit = submit;
-    callbacks.ar_init = [](void*, int32_t, int32_t rate, int32_t samples) { return initPcm(rate, samples); };
-    callbacks.ar_start = [](void*) { if (audio.start) audio.start(); };
-    callbacks.ar_stop = [](void*) { if (audio.stop) audio.stop(); };
-    callbacks.ar_cleanup = [](void*) { if (audio.cleanup) audio.cleanup(); };
-    callbacks.ar_play_sample = [](void*, const int16_t* data, size_t size) { playPcm(data, size); };
+    callbacks.ar_init = [](void*, int32_t, int32_t rate, int32_t samples) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return initPcm; }();
+        return cb ? cb(rate, samples) : -1;
+    };
+    callbacks.ar_start = [](void*) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return audio.start; }();
+        if (cb) cb();
+    };
+    callbacks.ar_stop = [](void*) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return audio.stop; }();
+        if (cb) cb();
+    };
+    callbacks.ar_cleanup = [](void*) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return audio.cleanup; }();
+        if (cb) cb();
+    };
+    callbacks.ar_play_sample = [](void*, const int16_t* data, size_t size) {
+        auto cb = []() { std::lock_guard<std::mutex> lock(callbackMutex); return playPcm; }();
+        if (cb) cb(data, size);
+    };
 
     PlClientStartConfig params = {};
     params.address = server->address;
