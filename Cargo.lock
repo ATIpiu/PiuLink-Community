@@ -4752,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-apple-app"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cc",
  "piulink-client-core",
@@ -4844,7 +4844,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-linux-client"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4871,7 +4871,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-linux-host"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5049,7 +5049,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-windows-client"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -5098,7 +5098,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-windows-host"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
