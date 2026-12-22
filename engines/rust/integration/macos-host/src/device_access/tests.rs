@@ -362,7 +362,9 @@ fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_bindi
 
     assert!(host.revoke_trust("not a fingerprint").is_err());
     assert_eq!(host.revoke_trust(&fingerprint).unwrap(), client.owner);
-    assert!(host.revoke_trust(&fingerprint).is_err());
+    // Revoking trust a second time is idempotent and keeps the device untrusted.
+    assert_eq!(host.revoke_trust(&fingerprint).unwrap(), client.owner);
+    assert_eq!(host.trusted_devices().len(), 1);
     assert!(!host.consume(&permit, client, request));
     assert!(host.reserve(&other_permit, other, Uuid::new_v4()));
     assert_eq!(

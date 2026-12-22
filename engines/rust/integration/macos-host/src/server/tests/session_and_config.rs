@@ -99,7 +99,13 @@ fn live_stream_mode_requires_current_output_session_and_supported_mac_limits() {
             mode(session, key, 8192, 60),
             channel,
             409,
-            "display_mode_unavailable",
+            "outputs_changed",
+        ),
+        (
+            mode(session, key, 8194, 60),
+            channel,
+            400,
+            "invalid_request",
         ),
         (
             mode(session, key, 1920, 241),
