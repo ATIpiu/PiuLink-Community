@@ -384,7 +384,7 @@ function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$
     Remove-Item -LiteralPath $syncTgz -Force -ErrorAction SilentlyContinue
     Push-Location $RepoRoot
     try {
-        $items = @('Cargo.toml', 'Cargo.lock', 'crates', 'engines', 'apps/linux-host', 'apps/linux-client', 'apps/linux-suite', 'tools/build-linux-deb.py', 'licenses', 'LICENSE.md') |
+        $items = @('Cargo.toml', 'Cargo.lock', 'crates', 'engines', 'packages/localization', 'apps/linux-host', 'apps/linux-client', 'apps/linux-suite', 'apps/windows-client/file-transfer', 'apps/windows-client/rust-client', 'apps/windows-host/rust-host', 'tools/build-linux-deb.py', 'licenses', 'LICENSE.md') |
             Where-Object { Test-Path -LiteralPath $_ }
         & tar --exclude='target' --exclude='*.pdb' --exclude='*.rlib' --exclude='Debug' --exclude='Release' -czf $syncTgz @items
         if ($LASTEXITCODE -ne 0) { throw 'Failed to pack Linux source archive.' }

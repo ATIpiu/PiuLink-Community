@@ -123,7 +123,7 @@ mod platform {
             return false;
         }
         if control_type == UIA_EditControlTypeId {
-            return true;
+            return value_pattern_read_only(element) != Some(true);
         }
         if control_type == UIA_DocumentControlTypeId {
             return value_pattern_read_only(element) == Some(false);

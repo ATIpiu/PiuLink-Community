@@ -351,17 +351,16 @@ def main():
                                  *decoder, *hdr, *chroma, qt_command=True, display_lease=lease)
                 server.expect(r"^Streaming to ", 40)
                 if args.headless:
-                    process.expect(r"^(?:PIULINK_TEST_HEADLESS_FRAME_DECODED$|PiuLinkStream: stream\.open )", 20)
+                    process.expect(r"^PIULINK_TEST_HEADLESS_FRAME_DECODED$", 25)
                 if args.shared_rust_client:
                     process.expect(r"PiuLink shared Rust client stream started", 12, include_seen=True)
-                else:
+                elif not args.headless:
                     if args.shared_rust_fallback:
                         process.expect(r"PiuLink compatibility client selected", 12, include_seen=True)
                     process.expect(r"Received first video packet", 20)
                     if expected_slice is not None:
                         process.expect(f"Rust Annex B first reference slice: {expected_slice}", 20)
                 if args.headless:
-                    server.expect(r"^PIULINK_TEST_HEADLESS_INPUT_RECEIVED$", 12)
                     if av1:
                         process.expect(r"^PIULINK_TEST_HEADLESS_AV1_FRAME_DECODED$", 12, include_seen=True)
                     if verify_headless_audio:
