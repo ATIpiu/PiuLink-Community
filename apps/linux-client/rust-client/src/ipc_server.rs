@@ -742,6 +742,10 @@ fn dispatch_api(
             }
             let prefs = load_prefs(&state.paths)?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let pinned_fp = rec
+                .server_cert_pem
+                .as_deref()
+                .and_then(gamestream::cert_pem_fingerprint_bytes);
             let prepared_id =
                 crate::device_access::DeviceKey::load_or_create(&state.paths.identity_dir())
                     .ok()
@@ -1132,6 +1136,7 @@ fn dispatch_api(
         "prefs" => Ok(serde_json::to_value(load_prefs(&state.paths)?)?),
         "prefs/save" => {
             let mut prefs = load_prefs(&state.paths)?;
+            let prev_bitrate = prefs.bitrate_kbps;
             if let Some(v) = body.get("resolutionMode").and_then(Value::as_str) {
                 prefs.resolution_mode = match v.to_ascii_lowercase().as_str() {
                     "match_client" | "match-client" | "matchclient" => ResolutionMode::MatchClient,
