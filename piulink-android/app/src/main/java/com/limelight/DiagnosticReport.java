@@ -47,7 +47,7 @@ public final class DiagnosticReport {
     private static final Pattern SCRUB_IPV6 = Pattern.compile("(?i)\\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\\]?(?::\\d{1,5})?");
     private static final Pattern SCRUB_PATH = Pattern.compile("(?i)(?:[a-z]:[/\\\\]users[/\\\\]|/Users/|/home/|/data/user/\\d+/|/storage/emulated/\\d+/)[^\\s\"'<>]+");
     private static final Set<String> ALLOWED_EVENTS = new HashSet<>(Arrays.asList(
-            "diag.joint_upload", "diag.snapshot", "diag.start",
+            "diag.snapshot", "diag.start",
             "legacy.debug", "legacy.error", "legacy.message", "legacy.severe", "legacy.warning",
             "p2p.connected", "p2p.ice_failed", "p2p.relay_fallback", "p2p.stun_failed",
             "pair.completed", "pair.failed", "pair.rejected", "pair.started",
@@ -57,7 +57,6 @@ public final class DiagnosticReport {
             "stream.android.video_stalled", "stream.android.video_transfer",
             "stream.decode_failed", "stream.encode_failed", "stream.ended",
             "stream.error", "stream.first_frame",
-            "stream.hud.detailed_log_started", "stream.hud.detailed_log_stopped", "stream.hud.detailed_stats",
             "stream.start",
             "transfer.android.authorized", "transfer.android.batch_completed",
             "transfer.android.batch_failed", "transfer.android.batch_started",

@@ -14,9 +14,9 @@ use crate::rtsp::NegotiatedOpus;
 const MAX_PACKET: usize = 2048;
 const SOURCE: usize = 4;
 const REPAIRS: usize = 2;
-const WINDOW_BLOCKS: usize = 4;
-const HOLDOFF_BLOCKS: usize = 2;
-const HOLDOFF_DURATION: Duration = Duration::from_millis(30);
+const WINDOW_BLOCKS: usize = 8;
+const HOLDOFF_BLOCKS: usize = 4;
+const HOLDOFF_DURATION: Duration = Duration::from_millis(60);
 const MAX_GAP_PLC_FRAMES: usize = 4;
 const DECRYPT_FAILURE_WARN_THRESHOLD: u32 = 20;
 
@@ -757,15 +757,15 @@ mod tests {
         }
         assert_eq!(chunks, 4);
 
-        // Jump ahead by 5 blocks (20 frames missing: seqs 4..23 -> seq 24 arrives).
+        // Jump ahead by 9 blocks (36 frames missing: seqs 4..39 -> seq 40 arrives).
         let mut gap_chunks = 0usize;
-        let jump_pkt = make_data_packet(24, &valid_opus);
-        rx.push_at(&jump_pkt, t0 + Duration::from_millis(100), |_| {
+        let jump_pkt = make_data_packet(40, &valid_opus);
+        rx.push_at(&jump_pkt, t0 + Duration::from_millis(200), |_| {
             gap_chunks += 1;
         });
-        // Bounded PLC (<= MAX_GAP_PLC_FRAMES = 4) + the 1 decoded frame at seq 24 = 5 chunks.
+        // Bounded PLC (<= MAX_GAP_PLC_FRAMES = 4) + the 1 decoded frame at seq 40 = 5 chunks.
         assert_eq!(gap_chunks, MAX_GAP_PLC_FRAMES + 1);
-        assert_eq!(rx.next_emit_base, Some(24));
+        assert_eq!(rx.next_emit_base, Some(40));
     }
 
     #[test]
@@ -788,10 +788,10 @@ mod tests {
         );
         assert_eq!(chunks, 1);
 
-        // After holdoff expires (35ms > 30ms), a new packet forces flush of block 0.
+        // After holdoff expires (65ms > 60ms), a new packet forces flush of block 0.
         rx.push_at(
             &make_data_packet(5, &valid_opus),
-            t0 + Duration::from_millis(35),
+            t0 + Duration::from_millis(65),
             |_| chunks += 1,
         );
         // Emitted: seq 0 (before) + seq 1 (FEC/PLC) + seq 2 (real) + seq 3 (FEC/PLC) + seq 4 (real) + seq 5 (real) = 6.

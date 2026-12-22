@@ -25,6 +25,7 @@ crash.exception
 crash.frame
 crash.native_frame
 crash.signal
+diag.joint_upload
 diag.snapshot
 diag.start
 diagnostics.check_failed
@@ -91,6 +92,9 @@ stream.encode_failed
 stream.ended
 stream.error
 stream.first_frame
+stream.hud.detailed_log_started
+stream.hud.detailed_log_stopped
+stream.hud.detailed_stats
 stream.start
 support.ticket
 transfer.android.authorized

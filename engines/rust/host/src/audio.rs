@@ -647,9 +647,9 @@ fn transmit(
         preferred_sink,
         move || output.restore_stream_output(),
     );
-    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
-    send_frames(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
-        capture.read(pcm, || Ok(false))
+    eprintln!("Audio: WASAPI rendering endpoint (event-driven single-clock), 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
+    send_frames_event_driven(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
+        capture.read_event_driven(pcm, 50, || Ok(false))
     })
 }
 
@@ -733,6 +733,135 @@ fn fec_shard_len(lens: &[usize; 4]) -> Option<usize> {
     (first > 0 && lens.iter().all(|&len| len == first)).then_some(first)
 }
 
+fn send_frames_event_driven(
+    socket: &UdpSocket,
+    addr: SocketAddr,
+    key: &[u8; 16],
+    key_id: u32,
+    ms: u32,
+    opus: &Opus,
+    stop: &AtomicBool,
+    mut read: impl FnMut(&mut [f32]) -> bool,
+) -> Result<()> {
+    let samples = packet_duration_samples(ms)?;
+    let mut pcm = vec![0f32; samples * usize::from(opus.channels)];
+    let mut enc = [0u8; MAX_OPUS_BYTES];
+    let mut rtp = [0; 12];
+    let mut seq = 0u16;
+    let mut pts = 0u32;
+    let mut shards = [[0u8; 1440]; 6];
+    let mut shard_lens = [0usize; 4];
+    let mut fec_mismatch_logged = false;
+
+    while !stop.load(Ordering::Acquire) {
+        if !read(&mut pcm) {
+            continue;
+        }
+        encode_and_send_frame(
+            socket,
+            addr,
+            key,
+            key_id,
+            ms,
+            samples,
+            opus,
+            &pcm,
+            &mut enc,
+            &mut rtp,
+            &mut seq,
+            &mut pts,
+            &mut shards,
+            &mut shard_lens,
+            &mut fec_mismatch_logged,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_send_frame(
+    socket: &UdpSocket,
+    addr: SocketAddr,
+    key: &[u8; 16],
+    key_id: u32,
+    ms: u32,
+    samples: usize,
+    opus: &Opus,
+    pcm: &[f32],
+    enc: &mut [u8; MAX_OPUS_BYTES],
+    rtp: &mut [u8; 12],
+    seq: &mut u16,
+    pts: &mut u32,
+    shards: &mut [[u8; 1440]; 6],
+    shard_lens: &mut [usize; 4],
+    fec_mismatch_logged: &mut bool,
+) -> Result<()> {
+    let n = unsafe {
+        (opus.encode)(
+            opus.state,
+            pcm.as_ptr(),
+            samples as i32,
+            enc.as_mut_ptr(),
+            enc.len() as i32,
+        )
+    };
+    if n < 0 {
+        let description = unsafe { CStr::from_ptr((opus.describe)(n)) }.to_string_lossy();
+        bail!("Opus encode failed ({n}): {description}");
+    }
+    ensure!(n > 0, "Opus encoder returned an empty packet");
+    let last = *seq;
+    let timestamp = *pts;
+    let index = (last % 4) as usize;
+    let mut iv = [0; 16];
+    audio_sender::pl_audio_iv(&mut iv, key_id, last);
+    let data = &mut shards[index];
+    let bytes = unsafe {
+        media_crypto::pl_opus_crypt(
+            key.as_ptr(),
+            16,
+            iv.as_ptr(),
+            true,
+            enc.as_ptr(),
+            n as usize,
+            data.as_mut_ptr(),
+            data.len(),
+        )
+    };
+    ensure!(bytes > 0, "audio encryption failed");
+    let bytes = bytes as usize;
+    shard_lens[index] = bytes;
+    let repair = audio_sender::pl_audio_data(rtp, seq, pts, ms);
+    let mut packet = [0; 1464];
+    packet[..12].copy_from_slice(rtp);
+    packet[12..12 + bytes].copy_from_slice(&data[..bytes]);
+    send_audio_udp(socket, &packet[..12 + bytes], addr)?;
+    if repair {
+        if let Some(fec_bytes) = fec_shard_len(shard_lens) {
+            let ptrs = shards.each_mut().map(|s| s.as_mut_ptr());
+            ensure!(
+                unsafe { recovery::pl_audio_encode(ptrs.as_ptr(), fec_bytes as u32) } == 0,
+                "audio FEC failed"
+            );
+            for i in 0..2 {
+                let mut header = [0; 24];
+                audio_sender::pl_audio_parity(&mut header, last, timestamp, ms, i as u8);
+                packet[..24].copy_from_slice(&header);
+                packet[24..24 + fec_bytes].copy_from_slice(&shards[4 + i][..fec_bytes]);
+                send_audio_udp(socket, &packet[..24 + fec_bytes], addr)?;
+            }
+        } else if !*fec_mismatch_logged {
+            *fec_mismatch_logged = true;
+            eprintln!(
+                "Audio: skipping RS FEC parity for mismatched shard lengths {shard_lens:?}"
+            );
+        }
+        *shard_lens = [0; 4];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn send_frames(
     socket: &UdpSocket,
     addr: SocketAddr,
@@ -760,68 +889,23 @@ fn send_frames(
         if !read(&mut pcm) {
             continue;
         }
-        let n = unsafe {
-            (opus.encode)(
-                opus.state,
-                pcm.as_ptr(),
-                samples as i32,
-                enc.as_mut_ptr(),
-                enc.len() as i32,
-            )
-        };
-        if n < 0 {
-            let description = unsafe { CStr::from_ptr((opus.describe)(n)) }.to_string_lossy();
-            bail!("Opus encode failed ({n}): {description}");
-        }
-        ensure!(n > 0, "Opus encoder returned an empty packet");
-        let last = seq;
-        let timestamp = pts;
-        let index = (last % 4) as usize;
-        let mut iv = [0; 16];
-        audio_sender::pl_audio_iv(&mut iv, key_id, last);
-        let data = &mut shards[index];
-        let bytes = unsafe {
-            media_crypto::pl_opus_crypt(
-                key.as_ptr(),
-                16,
-                iv.as_ptr(),
-                true,
-                enc.as_ptr(),
-                n as usize,
-                data.as_mut_ptr(),
-                data.len(),
-            )
-        };
-        ensure!(bytes > 0, "audio encryption failed");
-        let bytes = bytes as usize;
-        shard_lens[index] = bytes;
-        let repair = audio_sender::pl_audio_data(&mut rtp, &mut seq, &mut pts, ms);
-        let mut packet = [0; 1464];
-        packet[..12].copy_from_slice(&rtp);
-        packet[12..12 + bytes].copy_from_slice(&data[..bytes]);
-        send_audio_udp(socket, &packet[..12 + bytes], addr)?;
-        if repair {
-            if let Some(fec_bytes) = fec_shard_len(&shard_lens) {
-                let ptrs = shards.each_mut().map(|s| s.as_mut_ptr());
-                ensure!(
-                    unsafe { recovery::pl_audio_encode(ptrs.as_ptr(), fec_bytes as u32) } == 0,
-                    "audio FEC failed"
-                );
-                for i in 0..2 {
-                    let mut header = [0; 24];
-                    audio_sender::pl_audio_parity(&mut header, last, timestamp, ms, i as u8);
-                    packet[..24].copy_from_slice(&header);
-                    packet[24..24 + fec_bytes].copy_from_slice(&shards[4 + i][..fec_bytes]);
-                    send_audio_udp(socket, &packet[..24 + fec_bytes], addr)?;
-                }
-            } else if !fec_mismatch_logged {
-                fec_mismatch_logged = true;
-                eprintln!(
-                    "Audio: skipping RS FEC parity for mismatched shard lengths {shard_lens:?}"
-                );
-            }
-            shard_lens = [0; 4];
-        }
+        encode_and_send_frame(
+            socket,
+            addr,
+            key,
+            key_id,
+            ms,
+            samples,
+            opus,
+            &pcm,
+            &mut enc,
+            &mut rtp,
+            &mut seq,
+            &mut pts,
+            &mut shards,
+            &mut shard_lens,
+            &mut fec_mismatch_logged,
+        )?;
     }
 
     Ok(())

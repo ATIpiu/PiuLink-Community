@@ -37,6 +37,9 @@ mod imp {
     #[allow(dead_code)]
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_FORMAT_PCM_I16: i32 = 1;
+    const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
+    const AAUDIO_USAGE_GAME: i32 = 14;
+    const AAUDIO_CONTENT_TYPE_MOVIE: i32 = 3;
 
     type AAudioStreamBuilder = c_void;
     type AAudioStream = c_void;
@@ -69,6 +72,8 @@ mod imp {
         set_sample_rate: FnSetInt,
         set_channel_count: FnSetInt,
         set_input_preset: Option<FnSetInt>,
+        set_usage: Option<FnSetInt>,
+        set_content_type: Option<FnSetInt>,
         set_buffer_capacity_in_frames: Option<FnSetInt>,
         set_data_callback: Option<FnSetDataCallback>,
         open_stream: FnOpenStream,
@@ -80,6 +85,7 @@ mod imp {
         close: FnStreamControl,
         get_sample_rate: FnStreamGetInt,
         get_channel_count: FnStreamGetInt,
+        get_format: Option<FnStreamGetInt>,
         get_frames_per_burst: FnStreamGetInt,
         set_buffer_size_in_frames: FnStreamSetInt,
     }
@@ -149,6 +155,14 @@ mod imp {
                         handle,
                         b"AAudioStreamBuilder_setInputPreset\0",
                     ),
+                    set_usage: load_optional_sym(
+                        handle,
+                        b"AAudioStreamBuilder_setUsage\0",
+                    ),
+                    set_content_type: load_optional_sym(
+                        handle,
+                        b"AAudioStreamBuilder_setContentType\0",
+                    ),
                     set_buffer_capacity_in_frames: load_optional_sym(
                         handle,
                         b"AAudioStreamBuilder_setBufferCapacityInFrames\0",
@@ -166,6 +180,7 @@ mod imp {
                     close: load_sym(handle, b"AAudioStream_close\0", &mut loaded)?,
                     get_sample_rate: load_sym(handle, b"AAudioStream_getSampleRate\0", &mut loaded)?,
                     get_channel_count: load_sym(handle, b"AAudioStream_getChannelCount\0", &mut loaded)?,
+                    get_format: load_optional_sym(handle, b"AAudioStream_getFormat\0"),
                     get_frames_per_burst: load_sym(handle, b"AAudioStream_getFramesPerBurst\0", &mut loaded)?,
                     set_buffer_size_in_frames: load_sym(handle, b"AAudioStream_setBufferSizeInFrames\0", &mut loaded)?,
                 })
@@ -194,21 +209,37 @@ mod imp {
         init_api().1.clone()
     }
 
-    /// True lock-free Single-Producer Single-Consumer (SPSC) PCM ring buffer.
+    /// True lock-free Single-Producer Single-Consumer (SPSC) PCM ring buffer with
+    /// adaptive jitter buffer (AJB) and phase-continuous micro-resampling (±1.5%-2.5%).
     /// Zero Mutex, zero allocations, zero try_lock() glitches on Android's RT audio callback thread.
-    const RING_CAP: usize = 32_768; // power-of-2: ~341 ms stereo @ 48 kHz
+    const RING_CAP: usize = 65_536; // power-of-2: ~682 ms stereo @ 48 kHz
     const RING_MASK: usize = RING_CAP - 1;
+    const RESAMPLE_UNIT_Q16: u32 = 65_536;
+    const RESAMPLE_SLOW_Q16: u32 = 64_553; // -1.5% stretch to ride out jitter dips
+    const RESAMPLE_VERY_SLOW_Q16: u32 = 63_898; // -2.5% emergency stretch near underrun
+    const RESAMPLE_FAST_Q16: u32 = 66_519; // +1.5% smooth catch-up on backlog / clock drift
 
     struct LockFreeAudioRing {
         buf: Box<[std::cell::UnsafeCell<i16>; RING_CAP]>,
         head: std::sync::atomic::AtomicUsize, // consumer (AAudio callback) reads/writes
         tail: std::sync::atomic::AtomicUsize, // producer (UDP audio thread) reads/writes
         primed: std::sync::atomic::AtomicBool,
+        needs_fade_in: std::sync::atomic::AtomicBool,
         channels: usize,
-        initial_prime_samples: usize,
-        reprime_samples: usize,
-        max_backlog_samples: usize,
-        trim_target_samples: usize,
+        sample_rate: usize,
+        base_prime_samples: std::sync::atomic::AtomicUsize,
+        target_cushion_samples: std::sync::atomic::AtomicUsize,
+        burst_samples: std::sync::atomic::AtomicUsize,
+        underrun_boost_ms: std::sync::atomic::AtomicUsize,
+        last_underrun_ms: std::sync::atomic::AtomicU64,
+        last_decay_ms: std::sync::atomic::AtomicU64,
+        last_push_us: std::sync::atomic::AtomicU64,
+        ewma_jitter_us: std::sync::atomic::AtomicU64,
+        hard_cap_samples: usize,
+        started_at: Instant,
+        // Consumer-only resampling state (accessed exclusively by AAudio callback thread).
+        frac_q16: std::cell::UnsafeCell<u32>,
+        prev_frame: std::cell::UnsafeCell<[i16; 2]>,
     }
 
     unsafe impl Send for LockFreeAudioRing {}
@@ -226,37 +257,115 @@ mod imp {
                 .into_boxed_slice()
                 .try_into()
                 .unwrap_or_else(|_| unreachable!());
+            let align = |samples: usize| (samples / ch) * ch;
+            let base = align(((sr * 85 / 1000) * ch).min(RING_CAP / 3));
             Self {
                 buf: boxed,
                 head: std::sync::atomic::AtomicUsize::new(0),
                 tail: std::sync::atomic::AtomicUsize::new(0),
                 primed: std::sync::atomic::AtomicBool::new(false),
+                needs_fade_in: std::sync::atomic::AtomicBool::new(true),
                 channels: ch,
-                // 40 ms initial cushion absorbs Wi-Fi/5G jitter; gentle 15 ms re-prime on genuine dropout
-                initial_prime_samples: ((sr * 40 / 1000) * ch).min(RING_CAP / 4),
-                reprime_samples: ((sr * 15 / 1000) * ch).min(RING_CAP / 8),
-                // Allow up to 140 ms burst before trimming smoothly to 55 ms
-                max_backlog_samples: ((sr * 140 / 1000) * ch).min(RING_CAP - 2048),
-                trim_target_samples: ((sr * 55 / 1000) * ch).min(RING_CAP / 2),
+                sample_rate: sr,
+                base_prime_samples: std::sync::atomic::AtomicUsize::new(base),
+                target_cushion_samples: std::sync::atomic::AtomicUsize::new(base),
+                burst_samples: std::sync::atomic::AtomicUsize::new(align((sr * 20 / 1000) * ch)),
+                underrun_boost_ms: std::sync::atomic::AtomicUsize::new(0),
+                last_underrun_ms: std::sync::atomic::AtomicU64::new(0),
+                last_decay_ms: std::sync::atomic::AtomicU64::new(0),
+                last_push_us: std::sync::atomic::AtomicU64::new(0),
+                ewma_jitter_us: std::sync::atomic::AtomicU64::new(0),
+                hard_cap_samples: align(RING_CAP.saturating_sub(4096)),
+                started_at: Instant::now(),
+                frac_q16: std::cell::UnsafeCell::new(0),
+                prev_frame: std::cell::UnsafeCell::new([0i16; 2]),
             }
+        }
+
+        #[inline]
+        fn ms_to_samples(&self, ms: usize) -> usize {
+            let ch = self.channels.max(1);
+            ((self.sample_rate * ms / 1000) * ch / ch) * ch
+        }
+
+        fn recompute_target(&self) {
+            use std::sync::atomic::Ordering;
+            let base = self.base_prime_samples.load(Ordering::Acquire);
+            let jitter_ms = (self.ewma_jitter_us.load(Ordering::Relaxed) / 1000) as usize;
+            // 3x EWMA inter-arrival jitter margin, capped at 90 ms.
+            let jitter_margin_ms = (jitter_ms.saturating_mul(3)).min(90);
+            let boost_ms = self.underrun_boost_ms.load(Ordering::Relaxed);
+            let extra = self.ms_to_samples(jitter_margin_ms.max(boost_ms));
+            let max_target = self.ms_to_samples(220).min(RING_CAP / 2);
+            let target = base.saturating_add(extra).min(max_target);
+            self.target_cushion_samples.store(target, Ordering::Release);
+        }
+
+        fn configure_for_burst(&self, burst_frames: i32) {
+            if burst_frames <= 0 {
+                return;
+            }
+            use std::sync::atomic::Ordering;
+            let ch = self.channels.max(1);
+            let burst = (burst_frames as usize).saturating_mul(ch);
+            self.burst_samples.store(burst, Ordering::Release);
+            let extra_35ms = self.ms_to_samples(35);
+            let max_base = self.ms_to_samples(140).min(RING_CAP / 3);
+            let base_target = burst.saturating_add(extra_35ms).min(max_base);
+            let _ = self.base_prime_samples.fetch_max(base_target, Ordering::Release);
+            self.recompute_target();
         }
 
         #[inline]
         fn push(&self, pcm: &[i16]) {
             use std::sync::atomic::Ordering;
+            let now_us = self.started_at.elapsed().as_micros() as u64;
+            let prev_us = self.last_push_us.swap(now_us, Ordering::Relaxed);
+            if prev_us > 0 && now_us > prev_us {
+                let delta_us = now_us - prev_us;
+                let expected_us =
+                    ((pcm.len() / self.channels.max(1)) as u64 * 1_000_000) / self.sample_rate as u64;
+                // Ignore long idle gaps (> 500 ms) so silence pauses don't inflate jitter.
+                if delta_us < 500_000 {
+                    let diff = delta_us.abs_diff(expected_us);
+                    let prev_j = self.ewma_jitter_us.load(Ordering::Relaxed);
+                    // RFC 3550 EWMA: J += (D - J) / 16
+                    let next_j = if diff >= prev_j {
+                        prev_j + (diff - prev_j) / 16
+                    } else {
+                        prev_j - (prev_j - diff) / 16
+                    };
+                    self.ewma_jitter_us.store(next_j, Ordering::Relaxed);
+                }
+            }
+
+            // Gently decay underrun boost after 25s of clean playback (5 ms every 10s).
+            let now_ms = now_us / 1000;
+            let boost = self.underrun_boost_ms.load(Ordering::Relaxed);
+            if boost > 0 {
+                let last_u = self.last_underrun_ms.load(Ordering::Relaxed);
+                let last_d = self.last_decay_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_u) >= 25_000
+                    && now_ms.saturating_sub(last_d) >= 10_000
+                {
+                    self.last_decay_ms.store(now_ms, Ordering::Relaxed);
+                    let next_boost = boost.saturating_sub(5);
+                    self.underrun_boost_ms.store(next_boost, Ordering::Relaxed);
+                }
+            }
+            self.recompute_target();
+
             let mut head = self.head.load(Ordering::Acquire);
             let mut tail = self.tail.load(Ordering::Relaxed);
             let avail = tail.wrapping_sub(head);
 
-            // If backlog grew past 140ms (e.g. Wi-Fi stall followed by burst), advance head safely
-            // only if needed? No — producer must NEVER mutate `head` in strict SPSC!
-            // Instead, if backlog >= max_backlog_samples, drop oldest incoming excess cleanly
-            // (skip pushing this stale burst packet when already >140ms buffered).
-            if avail >= self.max_backlog_samples {
+            // Last-resort overflow guard (well above consumer's trim_trigger).
+            if avail >= self.hard_cap_samples {
                 return;
             }
-            let free = RING_CAP.saturating_sub(avail).saturating_sub(1);
-            let to_write = pcm.len().min(free);
+            let free = RING_CAP.saturating_sub(avail).saturating_sub(self.channels);
+            // Always write whole frames (multiple of channels) so L/R can never swap.
+            let to_write = ((pcm.len().min(free)) / self.channels) * self.channels;
             for &sample in &pcm[..to_write] {
                 unsafe {
                     *self.buf[tail & RING_MASK].get() = sample;
@@ -268,20 +377,29 @@ mod imp {
             if !self.primed.load(Ordering::Relaxed) {
                 head = self.head.load(Ordering::Acquire);
                 let new_avail = tail.wrapping_sub(head);
-                let threshold = if head == 0 {
-                    self.initial_prime_samples
-                } else {
-                    self.reprime_samples
-                };
+                let threshold = self.target_cushion_samples.load(Ordering::Acquire);
                 if new_avail >= threshold {
+                    self.needs_fade_in.store(true, Ordering::Relaxed);
                     self.primed.store(true, Ordering::Release);
                 }
             }
         }
 
         #[inline]
+        fn record_underrun(&self) {
+            use std::sync::atomic::Ordering;
+            let now_ms = self.started_at.elapsed().as_millis() as u64;
+            self.last_underrun_ms.store(now_ms, Ordering::Relaxed);
+            let cur = self.underrun_boost_ms.load(Ordering::Relaxed);
+            let next = cur.saturating_add(25).min(90);
+            self.underrun_boost_ms.store(next, Ordering::Relaxed);
+            self.recompute_target();
+        }
+
+        #[inline]
         fn pop_into(&self, out: &mut [i16]) {
             use std::sync::atomic::Ordering;
+            let ch = self.channels.max(1);
             if !self.primed.load(Ordering::Acquire) {
                 out.fill(0);
                 return;
@@ -289,44 +407,169 @@ mod imp {
             let mut head = self.head.load(Ordering::Relaxed);
             let tail = self.tail.load(Ordering::Acquire);
             let avail = tail.wrapping_sub(head);
+            let target = self.target_cushion_samples.load(Ordering::Acquire);
+            let trim_trigger = target
+                .saturating_add(self.ms_to_samples(140))
+                .min(RING_CAP - 4096);
 
-            // Smooth backlog trim on consumer side (consumer owns `head`!)
-            if avail > self.max_backlog_samples {
-                let skip = ((avail - self.trim_target_samples) / self.channels) * self.channels;
-                head = head.wrapping_add(skip);
+            // Smooth crossfaded backlog trim only on extreme backlog (> target + 140 ms).
+            let mut crossfade_old_head: Option<usize> = None;
+            if avail > trim_trigger {
+                let skip = ((avail - target) / ch) * ch;
+                if skip > 0 {
+                    crossfade_old_head = Some(head);
+                    head = head.wrapping_add(skip);
+                    unsafe {
+                        *self.frac_q16.get() = 0;
+                    }
+                }
             }
 
             let remaining = tail.wrapping_sub(head);
             if remaining == 0 {
                 out.fill(0);
                 self.primed.store(false, Ordering::Release);
+                self.record_underrun();
                 return;
             }
 
-            let to_read = out.len().min(remaining);
-            for slot in &mut out[..to_read] {
-                *slot = unsafe { *self.buf[head & RING_MASK].get() };
-                head = head.wrapping_add(1);
+            // Decide micro-resampling ratio based on buffer cushion vs adaptive target:
+            // - Inside deadband [target - 15ms, target + 35ms]: exact 1:1 passthrough.
+            // - Below deadband: gentle -1.5% / -2.5% stretch to absorb jitter dips without silence.
+            // - Above deadband: gentle +1.5% catch-up to drain excess latency & cancel clock drift.
+            let low_thresh = target.saturating_sub(self.ms_to_samples(15));
+            let crit_thresh = self
+                .burst_samples
+                .load(Ordering::Relaxed)
+                .saturating_add(self.ms_to_samples(10));
+            let high_thresh = target.saturating_add(self.ms_to_samples(35));
+
+            let step_q16 = if crossfade_old_head.is_some() || ch > 2 {
+                RESAMPLE_UNIT_Q16
+            } else if remaining < crit_thresh {
+                RESAMPLE_VERY_SLOW_Q16
+            } else if remaining < low_thresh {
+                RESAMPLE_SLOW_Q16
+            } else if remaining > high_thresh {
+                RESAMPLE_FAST_Q16
+            } else {
+                RESAMPLE_UNIT_Q16
+            };
+
+            let out_frames = out.len() / ch;
+            let to_read: usize;
+
+            if step_q16 == RESAMPLE_UNIT_Q16 && unsafe { *self.frac_q16.get() } == 0 {
+                // Fast bit-exact 1:1 path.
+                to_read = (out.len().min(remaining) / ch) * ch;
+                for slot in &mut out[..to_read] {
+                    *slot = unsafe { *self.buf[head & RING_MASK].get() };
+                    head = head.wrapping_add(1);
+                }
+                if to_read >= ch && ch <= 2 {
+                    let prev = unsafe { &mut *self.prev_frame.get() };
+                    for c in 0..ch {
+                        prev[c] = out[to_read - ch + c];
+                    }
+                }
+            } else {
+                // Phase-continuous linear micro-resampling (supports mono & stereo).
+                let mut frac = unsafe { *self.frac_q16.get() };
+                let prev = unsafe { &mut *self.prev_frame.get() };
+                let mut produced_frames = 0usize;
+                for f in 0..out_frames {
+                    let rem_frames = tail.wrapping_sub(head) / ch;
+                    if rem_frames == 0 {
+                        break;
+                    }
+                    // Current frame at `head`, previous frame in `prev`:
+                    // interpolate between `prev` (weight 1 - frac) and `cur` (weight frac).
+                    let w1 = frac as i32;
+                    let w0 = (RESAMPLE_UNIT_Q16 - frac) as i32;
+                    for c in 0..ch {
+                        let cur_s = unsafe { *self.buf[(head + c) & RING_MASK].get() } as i32;
+                        let prev_s = prev[c] as i32;
+                        out[f * ch + c] = ((prev_s * w0 + cur_s * w1) >> 16) as i16;
+                    }
+                    produced_frames = f + 1;
+                    let next_pos = frac + step_q16;
+                    let advance = (next_pos >> 16) as usize;
+                    frac = next_pos & 0xFFFF;
+                    for _ in 0..advance {
+                        if tail.wrapping_sub(head) < ch {
+                            break;
+                        }
+                        for c in 0..ch {
+                            prev[c] = unsafe { *self.buf[(head + c) & RING_MASK].get() };
+                        }
+                        head = head.wrapping_add(ch);
+                    }
+                }
+                unsafe {
+                    *self.frac_q16.get() = if step_q16 == RESAMPLE_UNIT_Q16 { 0 } else { frac };
+                }
+                to_read = produced_frames * ch;
             }
             self.head.store(head, Ordering::Release);
 
-            if to_read < out.len() {
-                // Smooth fade-out on the last few samples to prevent audible pop/click,
-                // WITHOUT muting the next burst unless completely empty.
-                let last = if to_read > 0 { out[to_read - 1] } else { 0 };
-                let tail_slice = &mut out[to_read..];
-                let fade_len = tail_slice.len().min(16);
-                for (i, slot) in tail_slice.iter_mut().enumerate() {
-                    if i < fade_len {
-                        let scale = (fade_len - 1 - i) as i32;
-                        *slot = ((last as i32 * scale) / fade_len as i32) as i16;
-                    } else {
-                        *slot = 0;
+            // Crossfade first 32 frames (~0.67 ms) when trimming extreme backlog to prevent click.
+            if let Some(mut old_h) = crossfade_old_head {
+                let xfade_frames = (to_read / ch).min(32);
+                if xfade_frames > 0 {
+                    for f in 0..xfade_frames {
+                        let new_w = (f + 1) as i32;
+                        let old_w = (xfade_frames - 1 - f) as i32;
+                        let denom = xfade_frames as i32;
+                        for c in 0..ch {
+                            let idx = f * ch + c;
+                            let old_s = unsafe { *self.buf[old_h & RING_MASK].get() } as i32;
+                            old_h = old_h.wrapping_add(1);
+                            let new_s = out[idx] as i32;
+                            out[idx] = ((old_s * old_w + new_s * new_w) / denom) as i16;
+                        }
                     }
                 }
-                if to_read == 0 {
-                    self.primed.store(false, Ordering::Release);
+            } else if self.needs_fade_in.swap(false, Ordering::Relaxed) {
+                // Smooth 16-frame (~0.33 ms) fade-in after initial prime or re-prime.
+                let ramp_frames = (to_read / ch).min(16);
+                for f in 0..ramp_frames {
+                    let gain = (f + 1) as i32;
+                    let denom = ramp_frames as i32;
+                    for c in 0..ch {
+                        let idx = f * ch + c;
+                        out[idx] = ((out[idx] as i32 * gain) / denom) as i16;
+                    }
                 }
+            }
+
+            if to_read < out.len() {
+                // Per-channel smooth fade-out on the remaining silence tail to prevent click,
+                // clear `primed` so the ring rebuilds its cushion, and step up AJB boost.
+                let mut last_frame = [0i32; 8];
+                if to_read >= ch {
+                    for c in 0..ch.min(8) {
+                        last_frame[c] = out[to_read - ch + c] as i32;
+                    }
+                }
+                let tail_slice = &mut out[to_read..];
+                let tail_frames = tail_slice.len() / ch;
+                let fade_frames = tail_frames.min(16);
+                for f in 0..fade_frames {
+                    let scale = (fade_frames - 1 - f) as i32;
+                    let denom = fade_frames as i32;
+                    for c in 0..ch {
+                        tail_slice[f * ch + c] =
+                            ((last_frame[c.min(7)] * scale) / denom) as i16;
+                    }
+                }
+                if fade_frames * ch < tail_slice.len() {
+                    tail_slice[fade_frames * ch..].fill(0);
+                }
+                unsafe {
+                    *self.frac_q16.get() = 0;
+                }
+                self.primed.store(false, Ordering::Release);
+                self.record_underrun();
             }
         }
     }
@@ -334,6 +577,7 @@ mod imp {
     struct CallbackContext {
         ring: LockFreeAudioRing,
         channels: usize,
+        format: std::sync::atomic::AtomicI32,
     }
 
     unsafe extern "C" fn aaudio_output_callback(
@@ -347,8 +591,27 @@ mod imp {
         }
         let ctx = &*(user_data as *const CallbackContext);
         let sample_count = (num_frames as usize) * ctx.channels;
-        let out = std::slice::from_raw_parts_mut(audio_data as *mut i16, sample_count);
-        ctx.ring.pop_into(out);
+        let fmt = ctx.format.load(std::sync::atomic::Ordering::Acquire);
+        if fmt == AAUDIO_FORMAT_PCM_FLOAT {
+            let out_f32 = std::slice::from_raw_parts_mut(audio_data as *mut f32, sample_count);
+            let mut scratch = [0i16; 1024];
+            let mut offset = 0usize;
+            while offset < sample_count {
+                let chunk = (sample_count - offset).min(scratch.len());
+                let chunk = (chunk / ctx.channels.max(1)) * ctx.channels.max(1);
+                if chunk == 0 {
+                    break;
+                }
+                ctx.ring.pop_into(&mut scratch[..chunk]);
+                for i in 0..chunk {
+                    out_f32[offset + i] = f32::from(scratch[i]) * (1.0 / 32768.0);
+                }
+                offset += chunk;
+            }
+        } else {
+            let out = std::slice::from_raw_parts_mut(audio_data as *mut i16, sample_count);
+            ctx.ring.pop_into(out);
+        }
         AAUDIO_CALLBACK_RESULT_CONTINUE
     }
 
@@ -389,6 +652,12 @@ mod imp {
                 (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
                 (api.set_sample_rate)(builder, sample_rate);
                 (api.set_channel_count)(builder, channel_count);
+                if let Some(set_usage) = api.set_usage {
+                    set_usage(builder, AAUDIO_USAGE_GAME);
+                }
+                if let Some(set_ct) = api.set_content_type {
+                    set_ct(builder, AAUDIO_CONTENT_TYPE_MOVIE);
+                }
 
                 let mut callback_ctx: Option<Box<CallbackContext>> = None;
                 // Use PERFORMANCE_MODE_NONE (standard shared mixer) even with data callback:
@@ -399,6 +668,7 @@ mod imp {
                     let mut boxed = Box::new(CallbackContext {
                         ring: LockFreeAudioRing::new(sample_rate, channel_count as usize),
                         channels: channel_count as usize,
+                        format: std::sync::atomic::AtomicI32::new(AAUDIO_FORMAT_PCM_I16),
                     });
                     let ptr = &mut *boxed as *mut CallbackContext as *mut c_void;
                     set_cb(builder, aaudio_output_callback, ptr);
@@ -417,6 +687,10 @@ mod imp {
 
                 let actual_rate = (api.get_sample_rate)(stream);
                 let actual_channels_raw = (api.get_channel_count)(stream);
+                let actual_format = api
+                    .get_format
+                    .map(|f| f(stream))
+                    .unwrap_or(AAUDIO_FORMAT_PCM_I16);
                 let actual_channels = if actual_channels_raw > 0 {
                     actual_channels_raw as usize
                 } else {
@@ -429,8 +703,23 @@ mod imp {
                         sample_rate, channel_count, actual_rate, actual_channels_raw
                     ));
                 }
-
+                let format_ok = if callback_ctx.is_some() {
+                    actual_format == AAUDIO_FORMAT_PCM_I16 || actual_format == AAUDIO_FORMAT_PCM_FLOAT
+                } else {
+                    actual_format == AAUDIO_FORMAT_PCM_I16
+                };
+                if !format_ok {
+                    let _ = (api.close)(stream);
+                    return Err(format!(
+                        "AAudio unsupported actual format: {actual_format}"
+                    ));
+                }
                 let burst = (api.get_frames_per_burst)(stream);
+                if let Some(ref ctx) = callback_ctx {
+                    ctx.format
+                        .store(actual_format, std::sync::atomic::Ordering::Release);
+                    ctx.ring.configure_for_burst(burst);
+                }
                 if callback_ctx.is_none() {
                     let target_buffer_frames = if burst > 0 {
                         burst.saturating_mul(8).max(sample_rate / 20)

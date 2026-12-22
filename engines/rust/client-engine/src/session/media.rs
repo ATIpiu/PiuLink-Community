@@ -565,6 +565,12 @@ pub(super) fn run_audio_loop(
     default_pcm_len: usize,
     stopped: Arc<AtomicBool>,
 ) {
+    #[cfg(target_os = "android")]
+    unsafe {
+        // THREAD_PRIORITY_AUDIO (-16): keep audio UDP receive thread ahead of video decode / power throttling.
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -16);
+    }
+
     let Some(mut audio_sink) = platform::bridge().and_then(|b| b.open_audio_sink(default_pcm_len)) else {
         return;
     };

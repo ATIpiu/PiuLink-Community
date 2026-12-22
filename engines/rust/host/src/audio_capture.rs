@@ -237,6 +237,7 @@ struct HealthCounters {
     overflows: u64,
     zero_fill_injections: u64,
     stale_partial_fades: u64,
+    timeout_skips: u64,
 }
 
 impl HealthCounters {
@@ -246,6 +247,7 @@ impl HealthCounters {
             wasapi::REPORT_OVERFLOW => self.overflows += 1,
             wasapi::REPORT_ZERO_FILL => self.zero_fill_injections += 1,
             wasapi::REPORT_STALE_PARTIAL_FADE => self.stale_partial_fades += 1,
+            wasapi::REPORT_TIMEOUT_SKIP => self.timeout_skips += 1,
             _ => (),
         }
     }
@@ -255,6 +257,7 @@ impl HealthCounters {
             || self.overflows != 0
             || self.zero_fill_injections != 0
             || self.stale_partial_fades != 0
+            || self.timeout_skips != 0
     }
 }
 
@@ -488,11 +491,12 @@ impl Capture {
             self.last_health_log = now;
             if self.health_interval.any_nonzero() {
                 eprintln!(
-                    "Audio: WASAPI capture health (last 10s): discontinuities={}, overflows={}, zero_fill_injections={}, stale_partial_fades={}",
+                    "Audio: WASAPI capture health (last 10s): discontinuities={}, overflows={}, zero_fill_injections={}, stale_partial_fades={}, timeout_skips={}",
                     self.health_interval.discontinuities,
                     self.health_interval.overflows,
                     self.health_interval.zero_fill_injections,
                     self.health_interval.stale_partial_fades,
+                    self.health_interval.timeout_skips,
                 );
                 self.health_interval = HealthCounters::default();
             }
@@ -542,6 +546,56 @@ impl Capture {
         self.maybe_log_health(Instant::now());
         code
     }
+    fn read_event_driven(
+        &mut self,
+        output_channels: u8,
+        frame: &mut [f32],
+        timeout_ms: u32,
+        continuous: bool,
+    ) -> i32 {
+        let code = if self.capture_channels == output_channels {
+            wasapi::read_event_driven(
+                &self.input,
+                self.event.0,
+                self.capture_channels.into(),
+                &mut self.pcm,
+                &mut self.used,
+                frame,
+                timeout_ms,
+                continuous,
+                |event| {
+                    self.health_total.record(event);
+                    self.health_interval.record(event);
+                },
+            )
+        } else {
+            let frames = frame.len() / usize::from(output_channels);
+            let needed = frames * usize::from(self.capture_channels);
+            if self.scratch.len() != needed {
+                self.scratch.resize(needed, 0.);
+            }
+            let code = wasapi::read_event_driven(
+                &self.input,
+                self.event.0,
+                self.capture_channels.into(),
+                &mut self.pcm,
+                &mut self.used,
+                &mut self.scratch,
+                timeout_ms,
+                continuous,
+                |event| {
+                    self.health_total.record(event);
+                    self.health_interval.record(event);
+                },
+            );
+            if code == wasapi::OK {
+                upmix_stereo_to_surround(&self.scratch, usize::from(output_channels), frame);
+            }
+            code
+        };
+        self.maybe_log_health(Instant::now());
+        code
+    }
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -550,11 +604,12 @@ impl Drop for Capture {
         }
         if self.health_total.any_nonzero() {
             eprintln!(
-                "Audio: WASAPI capture totals: discontinuities={}, overflows={}, zero_fill_injections={}, stale_partial_fades={}",
+                "Audio: WASAPI capture totals: discontinuities={}, overflows={}, zero_fill_injections={}, stale_partial_fades={}, timeout_skips={}",
                 self.health_total.discontinuities,
                 self.health_total.overflows,
                 self.health_total.zero_fill_injections,
                 self.health_total.stale_partial_fades,
+                self.health_total.timeout_skips,
             );
         }
     }
@@ -773,13 +828,14 @@ mod tests {
     }
 
     #[test]
-    fn health_counters_track_all_four_diagnostic_events() {
+    fn health_counters_track_all_five_diagnostic_events() {
         let mut h = HealthCounters::default();
         assert!(!h.any_nonzero());
         h.record(wasapi::REPORT_DISCONTINUITY);
         h.record(wasapi::REPORT_OVERFLOW);
         h.record(wasapi::REPORT_ZERO_FILL);
         h.record(wasapi::REPORT_STALE_PARTIAL_FADE);
+        h.record(wasapi::REPORT_TIMEOUT_SKIP);
         h.record(99);
         assert!(h.any_nonzero());
         assert_eq!(
@@ -789,6 +845,7 @@ mod tests {
                 overflows: 1,
                 zero_fill_injections: 1,
                 stale_partial_fades: 1,
+                timeout_skips: 1,
             }
         );
     }
@@ -1240,9 +1297,30 @@ impl Loopback {
         }
     }
     pub fn read(&mut self, frame: &mut [f32], restore_output: impl FnOnce() -> Result<bool>) -> bool {
+        self.read_inner(frame, None, restore_output)
+    }
+
+    pub fn read_event_driven(
+        &mut self,
+        frame: &mut [f32],
+        timeout_ms: u32,
+        restore_output: impl FnOnce() -> Result<bool>,
+    ) -> bool {
+        self.read_inner(frame, Some(timeout_ms), restore_output)
+    }
+
+    fn read_inner(
+        &mut self,
+        frame: &mut [f32],
+        event_timeout_ms: Option<u32>,
+        restore_output: impl FnOnce() -> Result<bool>,
+    ) -> bool {
         let desired_exclude = self.exclude_poller.current();
         if desired_exclude == ExcludeState::Muted {
             self.enter_exclude_muted();
+            if let Some(ms) = event_timeout_ms {
+                std::thread::sleep(Duration::from_millis(u64::from(ms.min(20))));
+            }
             if self.continuous {
                 frame.fill(0.);
             }
@@ -1301,7 +1379,11 @@ impl Loopback {
             }
         }
         if let Some(capture) = self.capture.as_mut() {
-            match capture.read(self.channels, frame, self.continuous) {
+            let code = match event_timeout_ms {
+                Some(ms) => capture.read_event_driven(self.channels, frame, ms, self.continuous),
+                None => capture.read(self.channels, frame, self.continuous),
+            };
+            match code {
                 wasapi::OK => return true,
                 wasapi::TIMEOUT => return false,
                 _ => {
@@ -1310,7 +1392,16 @@ impl Loopback {
                     self.capture = None;
                     if !self.route_pending && self.refresh_for(desired_exclude).is_ok() {
                         if let Some(reopened) = self.capture.as_mut() {
-                            match reopened.read(self.channels, frame, self.continuous) {
+                            let code = match event_timeout_ms {
+                                Some(ms) => reopened.read_event_driven(
+                                    self.channels,
+                                    frame,
+                                    ms,
+                                    self.continuous,
+                                ),
+                                None => reopened.read(self.channels, frame, self.continuous),
+                            };
+                            match code {
                                 wasapi::OK => return true,
                                 wasapi::TIMEOUT => return false,
                                 _ => self.invalidate(),
@@ -1321,6 +1412,9 @@ impl Loopback {
                     }
                 }
             }
+        }
+        if let Some(ms) = event_timeout_ms {
+            std::thread::sleep(Duration::from_millis(u64::from(ms.min(20))));
         }
         if self.continuous {
             frame.fill(0.);

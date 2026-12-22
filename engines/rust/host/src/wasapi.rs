@@ -18,6 +18,7 @@ pub(crate) const REPORT_DISCONTINUITY: u32 = 1;
 pub(crate) const REPORT_OVERFLOW: u32 = 2;
 pub(crate) const REPORT_ZERO_FILL: u32 = 3;
 pub(crate) const REPORT_STALE_PARTIAL_FADE: u32 = 4;
+pub(crate) const REPORT_TIMEOUT_SKIP: u32 = 5;
 
 const BRIEF_WAIT_MS: u64 = 4;
 const RECENT_ACTIVE_TICKS: u8 = 4;
@@ -180,11 +181,10 @@ pub(crate) fn read_frame(
     if !(1..=8).contains(&channels) || *used > buffer.len() || frame.len() > buffer.len() {
         return ERROR;
     }
-    let prefill = if continuous {
-        (frame.len() * PREFILL_FRAME_MULT).min(buffer.len())
-    } else {
-        frame.len()
-    };
+    // Always hold ~15 ms (3 × 5 ms frames) before releasing audio after open/underrun so
+    // shared-mode 10 ms WASAPI loopback packets never beat against 5 ms pacing, regardless
+    // of whether the client requested continuous silence packets.
+    let prefill = (frame.len() * PREFILL_FRAME_MULT).min(buffer.len());
     let need = if state.primed { frame.len() } else { prefill };
     if *used < need {
         // Clear any pending event signal, then unconditionally drain queued
@@ -200,8 +200,7 @@ pub(crate) fn read_frame(
         // When audio is active (partial samples already buffered or recently
         // active), wait briefly up to 4 ms for the next WASAPI packet instead
         // of injecting 0ms silence or skipping an RTP tick on 10ms cadence jitter.
-        if continuous
-            && state.primed
+        if state.primed
             && *used < frame.len()
             && (*used > 0 || state.recent_active_ticks > 0)
         {
@@ -248,7 +247,13 @@ pub(crate) fn read_frame(
         return OK;
     }
     if !continuous {
+        if *used == 0 && state.recent_active_ticks > 0 {
+            report(REPORT_TIMEOUT_SKIP);
+        }
         state.recent_active_ticks = state.recent_active_ticks.saturating_sub(1);
+        if *used == 0 && state.recent_active_ticks == 0 {
+            state.primed = false;
+        }
         return TIMEOUT;
     }
     if *used == 0 {
@@ -281,6 +286,70 @@ pub(crate) fn read_frame(
     state.recent_active_ticks = 0;
     report(REPORT_STALE_PARTIAL_FADE);
     OK
+}
+
+/// Sunshine-style single-clock event-driven read: the WASAPI loopback event
+/// handle owns the clock. Drains all ready packets immediately, waits on the
+/// endpoint event only when fewer than `frame.len()` samples are buffered, and
+/// emits every complete frame without fighting a separate software timer.
+pub(crate) fn read_event_driven(
+    input: &IAudioCaptureClient,
+    event: *mut c_void,
+    channels: u32,
+    buffer: &mut [f32],
+    used: &mut usize,
+    frame: &mut [f32],
+    timeout_ms: u32,
+    continuous: bool,
+    mut report: impl FnMut(u32),
+) -> i32 {
+    if !(1..=8).contains(&channels) || *used > buffer.len() || frame.len() > buffer.len() {
+        return ERROR;
+    }
+    let pop = |buffer: &mut [f32], used: &mut usize, frame: &mut [f32]| {
+        let n = frame.len();
+        frame.copy_from_slice(&buffer[..n]);
+        buffer.copy_within(n..*used, 0);
+        *used -= n;
+        OK
+    };
+    if *used >= frame.len() {
+        return pop(buffer, used, frame);
+    }
+    let status = unsafe { drain(input, channels, buffer, used, &mut report) };
+    if status != OK {
+        return status;
+    }
+    if *used >= frame.len() {
+        return pop(buffer, used, frame);
+    }
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    while *used < frame.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait_ms = (remaining.as_millis() as u32).max(1);
+        match unsafe { WaitForSingleObjectEx(event, wait_ms, 0) } {
+            WAIT_OBJECT_0 => {
+                let status = unsafe { drain(input, channels, buffer, used, &mut report) };
+                if status != OK {
+                    return status;
+                }
+            }
+            WAIT_TIMEOUT => break,
+            _ => return ERROR,
+        }
+    }
+    if *used >= frame.len() {
+        return pop(buffer, used, frame);
+    }
+    if continuous {
+        frame.fill(0.);
+        report(REPORT_ZERO_FILL);
+        return OK;
+    }
+    TIMEOUT
 }
 
 pub(crate) fn fade_out_tail(samples: &mut [f32], channels: usize) {
