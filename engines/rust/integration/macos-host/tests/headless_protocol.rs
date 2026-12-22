@@ -622,11 +622,9 @@ fn headless_discovery_device_access_applist_and_session_admission() {
     );
     assert_eq!(repeated, json!({"status":"accepted"}));
 
-    let devices = host.devices("devices");
-    assert_eq!(devices.as_array().unwrap().len(), 1);
-    assert_eq!(devices[0]["enabled"], true);
-    let device = devices[0]["id"].as_str().unwrap();
-    assert_eq!(host.devices(&format!("unpair {device}")), json!([]));
+    // One-time approved guests are intentionally omitted from the persistent paired-devices list.
+    assert_eq!(host.devices("devices"), json!([]));
+    assert_eq!(host.devices("unpair-all"), json!([]));
     assert!(get(tls(&config, port - 5), "/applist").is_err());
     assert_game_status(&get(socket(port), &discovery_path).unwrap(), 200);
 }
