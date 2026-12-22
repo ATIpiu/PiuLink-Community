@@ -884,6 +884,76 @@ pub(super) fn render_script_wiring() -> String {
       }}
     }}
   }})();
+  (function initPiuLinkNotices() {{
+    const stack = document.getElementById('pl-notices-stack');
+    if (!stack || typeof api !== 'function') return;
+    let state = {{ announcements: [], update: null }};
+    const escHtml = (s) => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    function render() {{
+      const parts = [];
+      if (state.update && state.update.version) {{
+        const v = escHtml(state.update.version);
+        const cur = escHtml(state.update.currentVersion || '');
+        const url = escHtml(state.update.url || 'https://blog.atipiu.org/piulink/');
+        parts.push(
+          `<div class="p-update-banner" role="status">` +
+            `<div class="p-notice-copy">` +
+              `<div class="p-notice-title">发现新版本 v${{v}}</div>` +
+              `<div class="p-notice-body">当前版本 v${{cur}}，建议前往下载页更新以获取最新修复。</div>` +
+            `</div>` +
+            `<div class="p-notice-actions">` +
+              `<a class="p-btn p-primary p-notice-btn" href="${{url}}" target="_blank" rel="noopener">立即更新</a>` +
+              `<button class="p-btn p-secondary p-notice-btn" type="button" data-skip-ver="${{v}}">跳过此版本</button>` +
+            `</div>` +
+          `</div>`
+        );
+      }}
+      for (const item of (state.announcements || []).slice(0, 3)) {{
+        const id = escHtml(item.id);
+        parts.push(
+          `<div class="p-announcement-card" role="note">` +
+            `<div class="p-notice-copy">` +
+              `<div class="p-notice-title">${{escHtml(item.title)}}</div>` +
+              `<div class="p-notice-body">${{escHtml(item.body)}}</div>` +
+            `</div>` +
+            `<button class="p-notice-close" type="button" aria-label="关闭公告" data-dismiss-ann="${{id}}">×</button>` +
+          `</div>`
+        );
+      }}
+      if (!parts.length) {{
+        stack.style.display = 'none';
+        stack.innerHTML = '';
+        return;
+      }}
+      stack.innerHTML = parts.join('');
+      stack.style.display = 'flex';
+      stack.querySelectorAll('[data-dismiss-ann]').forEach((btn) => {{
+        btn.addEventListener('click', () => {{
+          const id = btn.getAttribute('data-dismiss-ann');
+          state.announcements = state.announcements.filter((a) => a.id !== id);
+          render();
+          api('notices/dismiss', {{ id }}).catch(() => {{}});
+        }});
+      }});
+      stack.querySelectorAll('[data-skip-ver]').forEach((btn) => {{
+        btn.addEventListener('click', () => {{
+          const version = btn.getAttribute('data-skip-ver');
+          state.update = null;
+          render();
+          api('notices/skip-update', {{ version }}).catch(() => {{}});
+        }});
+      }});
+    }}
+    api('notices/fetch', {{ lang: (typeof CURRENT_LANG === 'string' && CURRENT_LANG) || 'zh-CN' }})
+      .then((res) => {{
+        if (res && typeof res === 'object') {{
+          state.announcements = Array.isArray(res.announcements) ? res.announcements : [];
+          state.update = (res.update && res.update.version) ? res.update : null;
+          render();
+        }}
+      }})
+      .catch(() => {{}});
+  }})();
   </script>
 </body>
 </html>

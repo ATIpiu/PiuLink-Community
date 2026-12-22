@@ -364,6 +364,7 @@ pub(super) enum UiEvent {
         target: String,
         paths: Result<Vec<PathBuf>, String>,
     },
+    AnnouncementsLoaded(Vec<piulink_tunnel::updates::AnnouncementItem>),
     UpdateChecked(Result<Option<UpdateRelease>, String>),
     UpdatePrepared(Result<(String, settings::PreparedUpdate), String>),
     UpdateOpened(Result<(), String>),

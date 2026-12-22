@@ -528,6 +528,146 @@ pub fn check(channel: &str, installed: &str) -> Result<Option<Release>, String> 
     try_metadata_origins(|origin| check_catalog(origin, channel, installed_ver))
 }
 
+pub const ANNOUNCEMENTS_URL: &str = "https://atipiu.github.io/PiuLink-Community/announcements.json";
+pub const ANNOUNCEMENTS_FALLBACK_URL: &str = "https://blog.atipiu.org/piulink/announcements.json";
+pub const ANNOUNCEMENTS_BYTE_LIMIT: usize = 16_384;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnouncementItem {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    match (parse_version(candidate.trim_start_matches(['v', 'V'])), parse_version(current.trim_start_matches(['v', 'V']))) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
+}
+
+pub fn announcement_item_id(title: &str, body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(title.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(body.as_bytes());
+    hex_lower(&hasher.finalize()[..12])
+}
+
+fn valid_announcement_text(title: &str, body: &str) -> Option<AnnouncementItem> {
+    let title = title.trim();
+    let body = body.trim();
+    if title.is_empty() || body.is_empty() {
+        return None;
+    }
+    if title.chars().count() > 100 || body.chars().count() > 600 {
+        return None;
+    }
+    Some(AnnouncementItem {
+        id: announcement_item_id(title, body),
+        title: title.to_string(),
+        body: body.to_string(),
+    })
+}
+
+fn contains_han(text: &str) -> bool {
+    text.chars().any(|c| {
+        let code = c as u32;
+        (0x3400..=0x4DBF).contains(&code)
+            || (0x4E00..=0x9FFF).contains(&code)
+            || (0xF900..=0xFAFF).contains(&code)
+    })
+}
+
+pub fn parse_announcements_json(raw: &str, lang: &str) -> Result<Vec<AnnouncementItem>, String> {
+    if raw.len() > ANNOUNCEMENTS_BYTE_LIMIT {
+        return Err("announcements payload exceeded 16 KiB limit".into());
+    }
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid announcements json: {e}"))?;
+    if root.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return Err("unsupported announcements schema version".into());
+    }
+    let Some(entries) = root.get("items").and_then(|v| v.as_array()) else {
+        return Err("announcements missing items array".into());
+    };
+    let lang_lower = lang.trim().to_ascii_lowercase().replace('_', "-");
+    let is_zh = lang_lower.is_empty() || lang_lower.starts_with("zh");
+    let is_zh_tw = lang_lower.contains("hant")
+        || lang_lower.starts_with("zh-tw")
+        || lang_lower.starts_with("zh-hk")
+        || lang_lower.starts_with("zh-mo");
+
+    let mut out = Vec::new();
+    for entry in entries.iter().take(3) {
+        let locales = entry.get("locales").and_then(|v| v.as_object());
+        let chosen = if let Some(map) = locales {
+            let mut found = None;
+            if is_zh_tw {
+                found = map
+                    .iter()
+                    .find(|(k, _)| {
+                        let kl = k.to_ascii_lowercase().replace('_', "-");
+                        kl == "zh-tw" || kl == "zh-hk" || kl == "zh-hant"
+                    })
+                    .map(|(_, v)| v);
+            } else if !is_zh {
+                found = map
+                    .iter()
+                    .find(|(k, _)| {
+                        let kl = k.to_ascii_lowercase().replace('_', "-");
+                        kl == lang_lower || kl == lang_lower.split('-').next().unwrap_or("")
+                    })
+                    .or_else(|| map.iter().find(|(k, _)| k.eq_ignore_ascii_case("en")))
+                    .map(|(_, v)| v);
+            }
+            found
+        } else {
+            None
+        };
+
+        if let Some(loc) = chosen {
+            if let (Some(t), Some(b)) = (
+                loc.get("title").and_then(|v| v.as_str()),
+                loc.get("body").and_then(|v| v.as_str()),
+            ) {
+                if let Some(item) = valid_announcement_text(t, b) {
+                    out.push(item);
+                    continue;
+                }
+            }
+        }
+
+        if let (Some(t), Some(b)) = (
+            entry.get("title").and_then(|v| v.as_str()),
+            entry.get("body").and_then(|v| v.as_str()),
+        ) {
+            if !is_zh && (contains_han(t) || contains_han(b)) {
+                continue;
+            }
+            if let Some(item) = valid_announcement_text(t, b) {
+                out.push(item);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn fetch_announcements(lang: &str) -> Result<Vec<AnnouncementItem>, String> {
+    let mut errors = Vec::new();
+    for url in [ANNOUNCEMENTS_URL, ANNOUNCEMENTS_FALLBACK_URL] {
+        match read_url(url, ANNOUNCEMENTS_BYTE_LIMIT) {
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| format!("invalid utf-8 from {url}"))?;
+                return parse_announcements_json(text, lang);
+            }
+            Err(err) => errors.push(format!("{url}: {err}")),
+        }
+    }
+    Err(errors.join("; "))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Section {
     start: u64,
@@ -943,5 +1083,38 @@ mod tests {
         assert!(!channel_tag_allowed("linux-suite", "linux-client-notaversion", "0.1.8"));
         assert!(channel_tag_allowed("harmony-client", "harmony-0.1.22", "0.1.22"));
         assert!(channel_extension_allowed("harmony-client", "PiuLink-HarmonyOS-0.1.22-unsigned.hap"));
+    }
+
+    #[test]
+    fn announcements_parser_handles_locales_and_limits() {
+        let sample = r#"{
+            "version": 1,
+            "items": [
+                {
+                    "title": "PiuLink 0.7.1 发布",
+                    "body": "中文内容",
+                    "locales": {
+                        "en": { "title": "PiuLink 0.7.1 Released", "body": "English body" },
+                        "zh-TW": { "title": "PiuLink 0.7.1 發布", "body": "繁體內容" }
+                    }
+                }
+            ]
+        }"#;
+        let zh = parse_announcements_json(sample, "zh-CN").unwrap();
+        assert_eq!(zh.len(), 1);
+        assert_eq!(zh[0].title, "PiuLink 0.7.1 发布");
+
+        let en = parse_announcements_json(sample, "en-US").unwrap();
+        assert_eq!(en.len(), 1);
+        assert_eq!(en[0].title, "PiuLink 0.7.1 Released");
+
+        let tw = parse_announcements_json(sample, "zh-TW").unwrap();
+        assert_eq!(tw.len(), 1);
+        assert_eq!(tw[0].title, "PiuLink 0.7.1 發布");
+
+        assert!(is_newer_version("0.7.1", "0.7.0"));
+        assert!(is_newer_version("v0.8.0", "0.7.1"));
+        assert!(!is_newer_version("0.7.1", "0.7.1"));
+        assert!(!is_newer_version("0.6.9", "0.7.0"));
     }
 }

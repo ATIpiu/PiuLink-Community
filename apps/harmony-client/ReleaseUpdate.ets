@@ -122,6 +122,49 @@ function decode(data: ArrayBuffer): string {
   return new util.TextDecoder('utf-8').decodeToString(new Uint8Array(data));
 }
 
+export interface AnnouncementItem {
+  id: string;
+  title: string;
+  body: string;
+}
+
+const announcementUrls = [
+  'https://atipiu.github.io/PiuLink-Community/announcements.json',
+  'https://blog.atipiu.org/piulink/announcements.json',
+];
+
+export function announcementId(title: string, body: string): string {
+  let h = 2166136261;
+  const s = `${title}\n${body}`;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+export async function fetchAnnouncements(): Promise<AnnouncementItem[]> {
+  for (const url of announcementUrls) {
+    try {
+      const res = await get(url, 16 * 1024, '', 5000, 5000);
+      if (res.responseCode < 200 || res.responseCode >= 300) continue;
+      const root = JSON.parse(decode(res.result as ArrayBuffer)) as Record<string, Object>;
+      if (root['version'] !== 1 || !Array.isArray(root['items'])) continue;
+      const items: AnnouncementItem[] = [];
+      for (const raw of (root['items'] as Array<Record<string, Object>>).slice(0, 3)) {
+        const title = String(raw['title'] || '').trim();
+        const body = String(raw['body'] || '').trim();
+        if (title.length > 0 && body.length > 0) {
+          items.push({ id: announcementId(title, body), title, body });
+        }
+      }
+      return items;
+    } catch (_) {
+    }
+  }
+  return [];
+}
+
 export async function checkRelease(installed: string): Promise<HapRelease | undefined> {
   const origins = [official, officialIp, raw];
   const errors: string[] = [];

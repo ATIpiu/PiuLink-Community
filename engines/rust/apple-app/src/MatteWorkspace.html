@@ -946,6 +946,7 @@ function home() {
       withAction('discover', '发现附近电脑', 'Radar', 'p-btn p-secondary v6-sm', disabled(state.busy)) +
       withAction('new', '新建连接', 'Plus', 'p-btn p-primary v6-sm', disabled(state.busy)) +
     '</div></div>' +
+    (typeof appleNoticesHtml === 'function' ? appleNoticesHtml() : '') +
     '<div class="p-home-top">'+left+(state.appStore ? '' : hostHomeCard())+'</div></div>';
 }
 function inputNew() {
@@ -2934,6 +2935,147 @@ document.addEventListener('keydown', event => {
     index<0?(backwards?items.length-1:0):(index+(backwards?-1:1)+items.length)%items.length;
   items[next].focus();
 });
+</script>
+<script>
+(function initAppleNotices() {
+  const ANN_URLS = [
+    'https://atipiu.github.io/PiuLink-Community/announcements.json',
+    'https://blog.atipiu.org/piulink/announcements.json'
+  ];
+  const CHANNELS_URLS = [
+    'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/channels.json',
+    'https://piulink.atipiu.org:8443/updates/channels.json'
+  ];
+  const KEY_DISMISSED = 'piulink_dismissed_announcements';
+  const KEY_SKIPPED = 'piulink_skipped_update_version';
+  let appleAnnouncements = [];
+  let appleUpdate = null;
+
+  function loadDismissed() {
+    try { const raw = JSON.parse(localStorage.getItem(KEY_DISMISSED) || '[]'); return Array.isArray(raw) ? raw : []; }
+    catch (_) { return []; }
+  }
+  function saveDismissed(list) {
+    try { localStorage.setItem(KEY_DISMISSED, JSON.stringify(list)); } catch (_) {}
+  }
+  function loadSkipped() {
+    try { return String(localStorage.getItem(KEY_SKIPPED) || '').trim(); } catch (_) { return ''; }
+  }
+  function saveSkipped(ver) {
+    try { localStorage.setItem(KEY_SKIPPED, String(ver || '').trim()); } catch (_) {}
+  }
+  function itemId(t, b) {
+    let h = 2166136261;
+    const s = String(t) + '\n' + String(b);
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(16);
+  }
+  function isNewer(cand, cur) {
+    const a = String(cand || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+    const b = String(cur || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < 3; i++) {
+      if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+    }
+    return false;
+  }
+  window.appleNoticesHtml = function() {
+    const parts = [];
+    if (appleUpdate && appleUpdate.version && !state.appStore) {
+      parts.push(
+        '<div class="p-update-banner" role="status">' +
+          '<div class="p-notice-copy">' +
+            '<div class="p-notice-title">发现新版本 v' + esc(appleUpdate.version) + '</div>' +
+            '<div class="p-notice-body">当前版本 v' + esc(state.version || '') + '，可前往更新或跳过此版本。</div>' +
+          '</div>' +
+          '<div class="p-notice-actions">' +
+            '<button type="button" class="p-btn p-primary p-notice-btn" data-apple-open-update="1">立即更新</button>' +
+            '<button type="button" class="p-btn p-secondary p-notice-btn" data-apple-skip-ver="' + esc(appleUpdate.version) + '">跳过此版本</button>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+    for (const item of appleAnnouncements.slice(0, 3)) {
+      parts.push(
+        '<div class="p-announcement-card" role="note">' +
+          '<div class="p-notice-copy">' +
+            '<div class="p-notice-title">' + esc(item.title) + '</div>' +
+            '<div class="p-notice-body">' + esc(item.body) + '</div>' +
+          '</div>' +
+          '<button type="button" class="p-notice-close" aria-label="关闭公告" data-apple-dismiss-ann="' + esc(item.id) + '">×</button>' +
+        '</div>'
+      );
+    }
+    return parts.length ? '<div class="p-notice-stack">' + parts.join('') + '</div>' : '';
+  };
+  function repaintHome() {
+    if (typeof seen !== 'undefined' && typeof $ === 'function') {
+      seen.delete($('#p-home-content'));
+    }
+    if (typeof paintWorkspace === 'function') paintWorkspace();
+  }
+  document.addEventListener('click', ev => {
+    const dismissBtn = ev.target && ev.target.closest ? ev.target.closest('[data-apple-dismiss-ann]') : null;
+    if (dismissBtn) {
+      const id = dismissBtn.getAttribute('data-apple-dismiss-ann');
+      const list = loadDismissed();
+      if (id && !list.includes(id)) { list.push(id); saveDismissed(list); }
+      appleAnnouncements = appleAnnouncements.filter(a => a.id !== id);
+      repaintHome();
+      return;
+    }
+    const skipBtn = ev.target && ev.target.closest ? ev.target.closest('[data-apple-skip-ver]') : null;
+    if (skipBtn) {
+      const ver = skipBtn.getAttribute('data-apple-skip-ver');
+      saveSkipped(ver);
+      appleUpdate = null;
+      repaintHome();
+      return;
+    }
+    const updBtn = ev.target && ev.target.closest ? ev.target.closest('[data-apple-open-update]') : null;
+    if (updBtn) {
+      msg('open-updates');
+    }
+  });
+  async function fetchAnnouncements() {
+    const dismissed = loadDismissed();
+    for (const url of ANN_URLS) {
+      try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) continue;
+        const data = await res.json();
+        if (!data || data.version !== 1 || !Array.isArray(data.items)) continue;
+        const items = [];
+        for (const entry of data.items.slice(0, 3)) {
+          if (!entry || typeof entry.title !== 'string' || typeof entry.body !== 'string') continue;
+          const id = itemId(entry.title, entry.body);
+          if (!dismissed.includes(id)) items.push({ id, title: entry.title, body: entry.body });
+        }
+        appleAnnouncements = items;
+        repaintHome();
+        return;
+      } catch (_) {}
+    }
+  }
+  async function checkUpdates() {
+    if (state.appStore) return;
+    const channel = state.isMac ? 'mac-arm64' : 'ios-client';
+    const skipped = loadSkipped();
+    for (const url of CHANNELS_URLS) {
+      try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) continue;
+        const catalog = await res.json();
+        const rel = catalog && catalog[channel];
+        if (rel && rel.version && isNewer(rel.version, state.version) && rel.version !== skipped) {
+          appleUpdate = { version: rel.version, tag: rel.tag || ('v' + rel.version) };
+          repaintHome();
+        }
+        return;
+      } catch (_) {}
+    }
+  }
+  setTimeout(() => { fetchAnnouncements(); checkUpdates(); }, 600);
+})();
 </script>
 </body>
 </html>

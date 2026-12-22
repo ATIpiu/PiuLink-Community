@@ -50,6 +50,8 @@ import { PreferencesUtil } from '../utils/PreferencesUtil';
 import { ToastQueue } from '../utils/ToastQueue';
 import { Logger } from '../common/Logger';
 import { UI } from '../common/UI';
+import { AnnouncementItem, checkRelease, fetchAnnouncements } from '../service/ReleaseUpdate';
+import { bundleManager } from '@kit.AbilityKit';
 
 /**
  * 电脑列表页面 (现代化版本)
@@ -78,6 +80,8 @@ struct PcListPageV2 {
   @State preferSuperScreen: boolean = false;
   @State remarkVersion: number = 0;
   @State private isDarkMode: boolean = false;
+  @State private announcements: AnnouncementItem[] = [];
+  @State private availableUpdateVersion: string = '';
   @StorageProp('topSafeHeight') topSafeHeight: number = 56;  // 动态状态栏安全区高度
 
   // 自定义设备备注缓存
@@ -199,6 +203,127 @@ struct PcListPageV2 {
     this.initializeAsync();
     this.loadBackgroundImage();
     this.startShakeDetection();
+    this.loadNoticesAndUpdates();
+  }
+
+  private async loadNoticesAndUpdates(): Promise<void> {
+    try {
+      const dismissedRaw = await PreferencesUtil.get<string>('dismissed_announcement_ids', '[]');
+      const dismissed: string[] = JSON.parse(dismissedRaw || '[]') as string[];
+      const items = await fetchAnnouncements();
+      this.announcements = items.filter((it) => !dismissed.includes(it.id));
+    } catch (_) {
+    }
+    try {
+      const skipped = (await PreferencesUtil.get<string>('skipped_update_version', '')).trim();
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      const rel = await checkRelease(info.versionName);
+      if (rel && rel.version && rel.version !== skipped) {
+        this.availableUpdateVersion = rel.version;
+      } else {
+        this.availableUpdateVersion = '';
+      }
+    } catch (_) {
+    }
+  }
+
+  private async dismissAnnouncementItem(id: string): Promise<void> {
+    this.announcements = this.announcements.filter((it) => it.id !== id);
+    try {
+      const dismissedRaw = await PreferencesUtil.get<string>('dismissed_announcement_ids', '[]');
+      const dismissed: string[] = JSON.parse(dismissedRaw || '[]') as string[];
+      if (!dismissed.includes(id)) {
+        dismissed.push(id);
+        await PreferencesUtil.put('dismissed_announcement_ids', JSON.stringify(dismissed));
+      }
+    } catch (_) {
+    }
+  }
+
+  private async skipUpdateVersion(version: string): Promise<void> {
+    this.availableUpdateVersion = '';
+    try {
+      await PreferencesUtil.put('skipped_update_version', version);
+      ToastQueue.show(`已跳过版本 v${version}`);
+    } catch (_) {
+    }
+  }
+
+  @Builder
+  NoticesBanner() {
+    if (this.availableUpdateVersion.length > 0 || this.announcements.length > 0) {
+      Column({ space: 8 }) {
+        if (this.availableUpdateVersion.length > 0) {
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text(`发现新版本 v${this.availableUpdateVersion}`)
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.cText())
+              Text('建议更新以获取最新修复与体验优化。')
+                .fontSize(12)
+                .fontColor(this.cSub())
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            Row({ space: 6 }) {
+              Button('立即更新')
+                .fontSize(12)
+                .height(30)
+                .backgroundColor('#3261E7')
+                .fontColor('#FFFFFF')
+                .borderRadius(8)
+                .onClick(() => { AppNav.push('UpdatePage'); })
+              Button('跳过此版本')
+                .fontSize(12)
+                .height(30)
+                .backgroundColor(this.isDarkMode ? '#222C3E' : '#F1F4F9')
+                .fontColor(this.cText())
+                .borderRadius(8)
+                .onClick(() => { this.skipUpdateVersion(this.availableUpdateVersion); })
+            }
+          }
+          .width('100%')
+          .padding(12)
+          .borderRadius(14)
+          .backgroundColor(this.isDarkMode ? '#18243A' : '#EEF3FF')
+          .border({ width: 1, color: this.isDarkMode ? '#304673' : '#C9D7FA' })
+        }
+
+        ForEach(this.announcements.slice(0, 3), (item: AnnouncementItem) => {
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text(item.title)
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.cText())
+              Text(item.body)
+                .fontSize(12)
+                .fontColor(this.cSub())
+                .lineHeight(18)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            Button('×')
+              .fontSize(16)
+              .width(28)
+              .height(28)
+              .backgroundColor(Color.Transparent)
+              .fontColor(this.cSub())
+              .onClick(() => { this.dismissAnnouncementItem(item.id); })
+          }
+          .width('100%')
+          .padding(12)
+          .borderRadius(14)
+          .backgroundColor(this.isDarkMode ? '#181F2E' : '#FFFFFF')
+          .border({ width: 1, color: this.isDarkMode ? '#2C374B' : '#E5EAF1' })
+        }, (item: AnnouncementItem) => item.id)
+      }
+      .width('100%')
+      .padding({ left: 19, right: 19, bottom: 10 })
+    }
   }
 
   private setBackgroundImage(value: string): void {
@@ -587,6 +712,8 @@ struct PcListPageV2 {
             onSettingsClick: () => { AppNav.push('SettingsPageV2'); }
           } as TitleBarConfig
         })
+
+        this.NoticesBanner()
 
         // 电脑列表或空状态
         if (this.isInitializing) {

@@ -1022,6 +1022,14 @@ pub(super) fn handle_ui_event(
                                 }
                             }
                         }
+                        UiEvent::AnnouncementsLoaded(items) => {
+                            let mut s = state.write();
+                            let dismissed = s.dismissed_announcement_ids.clone();
+                            s.announcements = items
+                                .into_iter()
+                                .filter(|it| !dismissed.contains(&it.id))
+                                .collect();
+                        }
                         UiEvent::UpdateChecked(res) => {
                             let mut s = state.write();
                             s.update_busy = false;
@@ -1058,10 +1066,14 @@ pub(super) fn handle_ui_event(
                                 };
                             }
                             if should_exit {
-                                std::thread::spawn(|| {
-                                    std::thread::sleep(std::time::Duration::from_millis(500));
-                                    std::process::exit(0);
-                                });
+                                #[cfg(windows)]
+                                crate::tray::stop();
+                                let mut s = state.write();
+                                s.cancel_active_work();
+                                s.stop_receiver();
+                                s.disconnect_ssh();
+                                drop(s);
+                                dioxus::desktop::window().close();
                             }
                         }
                         UiEvent::UpdatePrepared(res) => {

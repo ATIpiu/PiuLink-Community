@@ -74,6 +74,19 @@ pub(super) fn App() -> Element {
         let tx_poll = tx_hook.clone();
         let gen_atomic = state.read().local_host_gen_atomic.clone();
         std::thread::spawn(settings::ensure_client_autostart_on_launch);
+        {
+            let tx_notices = tx_hook.clone();
+            let exe_notices = exe_path_hook.clone();
+            std::thread::spawn(move || {
+                if let Ok(items) = piulink_tunnel::updates::fetch_announcements("zh-CN") {
+                    let _ = tx_notices.send(UiEvent::AnnouncementsLoaded(items));
+                }
+                let cancel = AtomicBool::new(false);
+                if let Ok(Some(rel)) = settings::check_for_update(&exe_notices, &cancel) {
+                    let _ = tx_notices.send(UiEvent::UpdateChecked(Ok(Some(rel))));
+                }
+            });
+        }
         if settings::local_host_installed(&exe) {
             if let Some(host_exe) = host_executable(&exe).filter(|p| p.is_file()) {
                 let mut cmd = std::process::Command::new(&host_exe);

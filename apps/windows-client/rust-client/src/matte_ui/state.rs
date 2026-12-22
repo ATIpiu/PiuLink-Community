@@ -176,6 +176,9 @@ pub(super) struct MatteUiState {
     pub(super) update_status: String,
     pub(super) update_release: Option<UpdateRelease>,
     pub(super) prepared_update: Option<settings::PreparedUpdate>,
+    pub(super) skipped_update_version: String,
+    pub(super) announcements: Vec<piulink_tunnel::updates::AnnouncementItem>,
+    pub(super) dismissed_announcement_ids: Vec<String>,
 
     // Toast
     pub(super) toast: String,
@@ -198,6 +201,45 @@ pub(super) struct MatteUiState {
 
     // Event bus
     pub(super) tx: tokio_mpsc::UnboundedSender<UiEvent>,
+}
+
+pub(super) fn should_prompt_update(latest: &str, skipped: &str) -> bool {
+    let latest = latest.trim();
+    !latest.is_empty() && !latest.eq_ignore_ascii_case(skipped.trim())
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub(super) struct NoticesPrefs {
+    #[serde(default)]
+    pub(super) skipped_update_version: String,
+    #[serde(default)]
+    pub(super) dismissed_announcement_ids: Vec<String>,
+}
+
+fn notices_prefs_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("PiuLink").join("notices-state.json"))
+}
+
+pub(super) fn load_notices_prefs() -> NoticesPrefs {
+    let Some(path) = notices_prefs_path() else {
+        return NoticesPrefs::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_notices_prefs(prefs: &NoticesPrefs) {
+    let Some(path) = notices_prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 impl MatteUiState {
@@ -365,6 +407,9 @@ impl MatteUiState {
             update_status: String::new(),
             update_release: None,
             prepared_update: None,
+            skipped_update_version: load_notices_prefs().skipped_update_version,
+            announcements: Vec::new(),
+            dismissed_announcement_ids: load_notices_prefs().dismissed_announcement_ids,
             toast: String::new(),
             toast_visible: false,
             toast_serial: 0,

@@ -130,6 +130,12 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
     let progress = s.progress;
     let connection_text = s.connection_text.clone();
     let error = s.error.clone();
+    let announcements = s.announcements.clone();
+    let skipped_ver = s.skipped_update_version.clone();
+    let update_banner = s
+        .update_release
+        .clone()
+        .filter(|rel| should_prompt_update(&rel.version, &skipped_ver));
     drop(s);
 
     let progress_pct = active.as_ref().map(|_| (progress * 100.0).round() as i32).unwrap_or(0);
@@ -184,6 +190,83 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                     }
                 }
                 div { class: "p-home-top",
+                    if update_banner.is_some() || !announcements.is_empty() {
+                        div { class: "p-notice-stack",
+                            if let Some(rel) = update_banner.clone() {
+                                {
+                                    let skip_ver = rel.version.clone();
+                                    let latest_ver = rel.version.clone();
+                                    let size_mb = rel.bytes as f64 / 1_048_576.0;
+                                    rsx! {
+                                        div { class: "p-update-banner", role: "status",
+                                            div { class: "p-notice-copy",
+                                                div { class: "p-notice-title", "发现新版本 v{latest_ver}（{size_mb:.1} MB）" }
+                                                div { class: "p-notice-body", "可前往设置页一键验证并更新，或跳过此版本。" }
+                                            }
+                                            div { class: "p-notice-actions",
+                                                button {
+                                                    r#type: "button",
+                                                    class: "p-btn p-primary p-notice-btn pl-interactive",
+                                                    onclick: move |_| {
+                                                        let mut st = state.write();
+                                                        st.settings_scope = SettingsScope::Client;
+                                                        st.settings_tab = SettingsTab::Updates;
+                                                        st.navigate_to_modal(ModalKind::Settings);
+                                                    },
+                                                    "立即更新"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "p-btn p-secondary p-notice-btn pl-interactive",
+                                                    onclick: move |_| {
+                                                        let mut st = state.write();
+                                                        st.skipped_update_version = skip_ver.clone();
+                                                        let prefs = NoticesPrefs {
+                                                            skipped_update_version: st.skipped_update_version.clone(),
+                                                            dismissed_announcement_ids: st.dismissed_announcement_ids.clone(),
+                                                        };
+                                                        save_notices_prefs(&prefs);
+                                                    },
+                                                    "跳过此版本"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for item in announcements.iter().take(3).cloned() {
+                                {
+                                    let ann_id = item.id.clone();
+                                    rsx! {
+                                        div { key: "{ann_id}", class: "p-announcement-card", role: "note",
+                                            div { class: "p-notice-copy",
+                                                div { class: "p-notice-title", "{item.title}" }
+                                                div { class: "p-notice-body", "{item.body}" }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "p-notice-close",
+                                                "aria-label": "关闭公告",
+                                                onclick: move |_| {
+                                                    let mut st = state.write();
+                                                    if !st.dismissed_announcement_ids.contains(&ann_id) {
+                                                        st.dismissed_announcement_ids.push(ann_id.clone());
+                                                    }
+                                                    st.announcements.retain(|a| a.id != ann_id);
+                                                    let prefs = NoticesPrefs {
+                                                        skipped_update_version: st.skipped_update_version.clone(),
+                                                        dismissed_announcement_ids: st.dismissed_announcement_ids.clone(),
+                                                    };
+                                                    save_notices_prefs(&prefs);
+                                                },
+                                                "×"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     div { class: "v6-leftpane",
                         if let Some(d) = active {
                         {

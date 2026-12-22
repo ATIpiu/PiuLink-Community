@@ -63,6 +63,8 @@ pub(super) fn render_shell_html(
             </div>
           </header>
 
+          <div id="pl-notices-stack" class="p-notice-stack" style="display:none;"></div>
+
           <section id="first-time-access" class="pl-card pl-banner">
             <div>
               <strong data-i18n="firstTimeTitle">首次连接设备</strong>

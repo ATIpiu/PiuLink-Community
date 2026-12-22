@@ -1206,6 +1206,109 @@ fn dispatch_api(
             Ok(serde_json::to_value(prefs)?)
         }
         "diagnose" => Ok(serde_json::to_value(run_diagnostics(&state.paths)?)?),
+        "notices/fetch" => {
+            let lang = body
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("zh-CN");
+            let notices_path = state.paths.data_dir.join("notices-state.json");
+            let saved: Value = std::fs::read_to_string(&notices_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let skipped = saved
+                .get("skippedUpdateVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let dismissed: Vec<String> = saved
+                .get("dismissedAnnouncementIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let announcements: Vec<Value> = piulink_tunnel::updates::fetch_announcements(lang)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|it| !dismissed.contains(&it.id))
+                .map(|it| json!({ "id": it.id, "title": it.title, "body": it.body }))
+                .collect();
+            let current_ver = env!("CARGO_PKG_VERSION");
+            let update = match piulink_tunnel::updates::check("linux-suite", current_ver) {
+                Ok(Some(rel)) if !rel.version.eq_ignore_ascii_case(&skipped) => json!({
+                    "version": rel.version,
+                    "currentVersion": current_ver,
+                    "tag": rel.tag,
+                    "bytes": rel.bytes,
+                    "url": format!("https://github.com/ATIpiu/PiuLink-Community/releases/tag/{}", rel.tag),
+                }),
+                _ => Value::Null,
+            };
+            Ok(json!({
+                "announcements": announcements,
+                "update": update,
+            }))
+        }
+        "notices/dismiss" => {
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !id.is_empty() {
+                let notices_path = state.paths.data_dir.join("notices-state.json");
+                let mut saved: Value = std::fs::read_to_string(&notices_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let mut dismissed: Vec<String> = saved
+                    .get("dismissedAnnouncementIds")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !dismissed.contains(&id) {
+                    dismissed.push(id);
+                }
+                saved["dismissedAnnouncementIds"] = json!(dismissed);
+                if let Some(parent) = notices_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?);
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "notices/skip-update" => {
+            let version = body
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !version.is_empty() {
+                let notices_path = state.paths.data_dir.join("notices-state.json");
+                let mut saved: Value = std::fs::read_to_string(&notices_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                saved["skippedUpdateVersion"] = json!(version);
+                if let Some(parent) = notices_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?);
+            }
+            Ok(json!({ "ok": true }))
+        }
         other => anyhow::bail!("unknown IPC endpoint: {other}"),
     }
 }
