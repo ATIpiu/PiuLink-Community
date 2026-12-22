@@ -238,6 +238,53 @@ impl AppleAppController {
                     payload.get("keycode").and_then(Value::as_i64),
                 ) {
                     (m as i32, k as i32)
+                } else if let Some(key_str) = payload.get("keycode").and_then(Value::as_str) {
+                    let mut mod_mask: i32 = 0;
+                    if let Some(arr) = payload.get("modifiers").and_then(Value::as_array) {
+                        for m in arr.iter().filter_map(Value::as_str) {
+                            match m.to_ascii_lowercase().as_str() {
+                                "shift" => mod_mask |= 0x01,
+                                "ctrl" | "control" => mod_mask |= 0x02,
+                                "alt" | "option" => mod_mask |= 0x04,
+                                "meta" | "win" | "cmd" | "super" => mod_mask |= 0x08,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let vk: Option<i32> = match key_str {
+                        k if k.len() == 4 && k.starts_with("Key") => {
+                            let b = k.as_bytes()[3].to_ascii_uppercase();
+                            b.is_ascii_uppercase().then_some(b as i32)
+                        }
+                        k if k.len() == 6 && k.starts_with("Digit") => {
+                            let b = k.as_bytes()[5];
+                            b.is_ascii_digit().then_some(b as i32)
+                        }
+                        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+                            Some(k.as_bytes()[0].to_ascii_uppercase() as i32)
+                        }
+                        "Delete" => Some(0x2E),
+                        "Tab" => Some(0x09),
+                        "Escape" => Some(0x1B),
+                        "Enter" => Some(0x0D),
+                        "Space" => Some(0x20),
+                        "Backspace" => Some(0x08),
+                        "PrintScreen" => Some(0x2C),
+                        "ArrowLeft" => Some(0x25),
+                        "ArrowUp" => Some(0x26),
+                        "ArrowRight" => Some(0x27),
+                        "ArrowDown" => Some(0x28),
+                        k if k.starts_with('F') => k[1..]
+                            .parse::<i32>()
+                            .ok()
+                            .filter(|n| (1..=12).contains(n))
+                            .map(|n| 0x6F + n),
+                        _ => None,
+                    };
+                    let Some(vk) = vk else {
+                        return DispatchResult::err(cmd, "未知的快捷键组合。");
+                    };
+                    (mod_mask, vk)
                 } else {
                     match preset.to_ascii_lowercase().as_str() {
                         "ctrl-alt-del" | "cad" => (0x02 | 0x04, 0x2E), // MODIFIER_CTRL | MODIFIER_ALT + VK_DELETE
@@ -559,6 +606,15 @@ impl AppleAppController {
                     .map(|v| v.id)
                     .max()
                     .map_or(10, |m| m.saturating_add(1));
+                self.state
+                    .host_settings
+                    .virtual_displays
+                    .push(VirtualDisplayEntry {
+                        id: next_id,
+                        width: 1920,
+                        height: 1080,
+                        fps,
+                    });
                 self.state.live_stream.outputs.push(LiveOutput {
                     key: format!("{next_id:064x}"),
                     name: format!("虚拟屏幕 {next_id}"),
@@ -608,6 +664,13 @@ impl AppleAppController {
                         .host_settings
                         .virtual_displays
                         .retain(|v| v.id != id_num);
+                    let hex_key = format!("{id_num:064x}");
+                    self.state
+                        .live_stream
+                        .outputs
+                        .retain(|o| o.key != key && o.key != hex_key);
+                } else if !key.is_empty() {
+                    self.state.live_stream.outputs.retain(|o| o.key != key);
                 }
                 DispatchResult::ok(cmd, "已移除虚拟屏幕。")
             }
@@ -641,7 +704,25 @@ impl AppleAppController {
                         }
                     }
                 }
-                if !key.is_empty() {
+                let id_opt = key.parse::<u32>().ok().or_else(|| {
+                    let trimmed_hex = key.trim_start_matches('0');
+                    if key.len() == 64 && !trimmed_hex.is_empty() {
+                        u32::from_str_radix(trimmed_hex, 16).ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(id_num) = id_opt {
+                    self.state
+                        .host_settings
+                        .virtual_displays
+                        .retain(|v| v.id != id_num);
+                    let hex_key = format!("{id_num:064x}");
+                    self.state
+                        .live_stream
+                        .outputs
+                        .retain(|o| o.key != key && o.key != hex_key);
+                } else if !key.is_empty() {
                     self.state.live_stream.outputs.retain(|o| o.key != key);
                 }
                 DispatchResult::ok(cmd, "已移除虚拟屏幕。")

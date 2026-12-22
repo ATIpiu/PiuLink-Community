@@ -360,31 +360,26 @@ impl AppleAppController {
                     self.state.form_error = Some(msg.into());
                     return Some(DispatchResult::err(action, msg));
                 }
-                let supplied_pwd = payload
+                let Some(pwd) = payload
                     .get("password")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty())
+                else {
+                    let mut res =
+                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                    res.requires_password_verification = true;
+                    self.state.form_error = Some(res.message.clone());
+                    return Some(res);
+                };
                 #[cfg(target_os = "macos")]
-                if let (Some(ref rt), Some(pwd)) = (&self.mac_rt, supplied_pwd) {
+                if let Some(ref rt) = self.mac_rt {
                     if let Err(err) = rt.verify_password(pwd) {
                         self.state.form_error = Some(err.clone());
                         return Some(DispatchResult::err(action, err));
                     }
-                } else {
-                    let mut res =
-                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
-                    res.requires_password_verification = true;
-                    self.state.form_error = Some(res.message.clone());
-                    return Some(res);
                 }
                 #[cfg(not(target_os = "macos"))]
-                if supplied_pwd.is_none() {
-                    let mut res =
-                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
-                    res.requires_password_verification = true;
-                    self.state.form_error = Some(res.message.clone());
-                    return Some(res);
-                }
+                let _ = pwd;
                 let clean = Self::strip_device_prefix(raw);
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
