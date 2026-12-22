@@ -24,7 +24,7 @@ pub mod sim_nat;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     sync::{
@@ -198,6 +198,7 @@ pub struct Config {
     pub default_gateway_v4: Option<std::net::Ipv4Addr>,
     pub startup_timeout: Duration,
     pub idle_timeout: Duration,
+    pub allow_ephemeral_port_fallback: bool,
     pub allow_loopback_test: bool,
 }
 
@@ -228,6 +229,7 @@ impl Config {
             default_gateway_v4,
             startup_timeout: Duration::ZERO,
             idle_timeout: Duration::ZERO,
+            allow_ephemeral_port_fallback: false,
             allow_loopback_test: false,
         }
     }
@@ -410,6 +412,8 @@ fn validate_ports(ports: &[u16]) -> Result<(), String> {
 pub struct TunnelSession {
     peer: String,
     file_transfer_port: u16,
+    tcp_port_map: HashMap<u16, u16>,
+    udp_port_map: HashMap<u16, u16>,
     reverse_file_transfer: bool,
     counters: Arc<raw::Counters>,
     tcp_streams: Arc<AtomicU64>,
@@ -423,6 +427,8 @@ pub struct TunnelSession {
 struct ReadyInfo {
     peer: String,
     file_transfer_port: u16,
+    tcp_port_map: HashMap<u16, u16>,
+    udp_port_map: HashMap<u16, u16>,
     reverse_file_transfer: bool,
     counters: Arc<raw::Counters>,
     tcp_streams: Arc<AtomicU64>,
@@ -505,6 +511,8 @@ impl TunnelSession {
         Ok(Self {
             peer: info.peer,
             file_transfer_port: info.file_transfer_port,
+            tcp_port_map: info.tcp_port_map,
+            udp_port_map: info.udp_port_map,
             reverse_file_transfer: info.reverse_file_transfer,
             counters: info.counters,
             tcp_streams: info.tcp_streams,
@@ -526,6 +534,20 @@ impl TunnelSession {
         } else {
             0
         }
+    }
+
+    pub fn local_tcp_port(&self, virtual_port: u16) -> u16 {
+        self.tcp_port_map
+            .get(&virtual_port)
+            .copied()
+            .unwrap_or(virtual_port)
+    }
+
+    pub fn local_udp_port(&self, virtual_port: u16) -> u16 {
+        self.udp_port_map
+            .get(&virtual_port)
+            .copied()
+            .unwrap_or(virtual_port)
     }
 
     pub fn supports_reverse_file_transfer(&self) -> bool {
@@ -877,6 +899,8 @@ async fn establish(
         ReadyInfo {
             peer: peer_str,
             file_transfer_port: fwd.file_transfer_port,
+            tcp_port_map: fwd.tcp_port_map,
+            udp_port_map: fwd.udp_port_map,
             reverse_file_transfer: reverse,
             counters,
             tcp_streams: fwd.tcp_streams,

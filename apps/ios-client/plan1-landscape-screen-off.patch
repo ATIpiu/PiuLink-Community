@@ -119,11 +119,13 @@
 +    int ack = PLGetPiuLinkControlAck(6);
 +    if (ack == 2) {
 +        _hostScreenOff = YES;
++        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"PiuLink.HostScreenOff"];
 +        [sender setOn:YES animated:YES];
 +        return;
 +    }
 +    if (ack == 1) {
 +        _hostScreenOff = NO;
++        [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"PiuLink.HostScreenOff"];
 +        [sender setOn:NO animated:YES];
 +        return;
 +    }

@@ -41,6 +41,24 @@ func TestIPRateLimiterWindowAndCap(t *testing.T) {
 	}
 }
 
+func TestIPRateLimiterAggregatesIPv6ToSlash64(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	lim := newIPRateLimiter(2, time.Minute, 4)
+
+	if ok, _ := lim.allow("2001:db8:abcd:1234::1", now); !ok {
+		t.Fatal("first IPv6 host in /64 should be allowed")
+	}
+	if ok, _ := lim.allow("2001:db8:abcd:1234::2", now); !ok {
+		t.Fatal("second IPv6 host in same /64 should share quota")
+	}
+	if ok, _ := lim.allow("2001:db8:abcd:1234::ffff", now); ok {
+		t.Fatal("third IPv6 host in same /64 must be rate limited")
+	}
+	if ok, _ := lim.allow("2001:db8:abcd:5678::1", now); !ok {
+		t.Fatal("different /64 prefix should have its own bucket")
+	}
+}
+
 func TestV2OpenRateLimitedByPeerIP(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	d := &directory{rooms: map[string]entry{}, webRooms: map[string]*webRoom{}, now: func() time.Time { return now }}

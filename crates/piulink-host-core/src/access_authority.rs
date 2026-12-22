@@ -805,7 +805,13 @@ impl DeviceAccessAuthority {
             .map(|dir| prune_paired_state_json(&dir.join("state.json"), fingerprint))
             .transpose()?
             .unwrap_or(false);
-        if removed_from_authority || removed_from_state_json {
+        let removed_from_file_transfer = self
+            .path
+            .parent()
+            .map(|dir| prune_file_transfer_peer(&dir.join("file-transfer.json"), fingerprint))
+            .transpose()?
+            .unwrap_or(false);
+        if removed_from_authority || removed_from_state_json || removed_from_file_transfer {
             Ok(DeviceOutcome::Changed)
         } else {
             Ok(DeviceOutcome::Declined)
@@ -864,6 +870,42 @@ fn prune_paired_state_json(state_json_path: &std::path::Path, fingerprint: &str)
     }
     let bytes = serde_json::to_vec_pretty(&json)?;
     atomic_write(state_json_path, &bytes)?;
+    Ok(true)
+}
+
+/// Removes any paired peer matching `fingerprint` from sibling `file-transfer.json`
+/// so revoked devices cannot continue uploading to TCP 48012 or receiving outbound
+/// shared files/text.
+fn prune_file_transfer_peer(
+    transfer_json_path: &std::path::Path,
+    fingerprint: &str,
+) -> Result<bool> {
+    if !transfer_json_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(transfer_json_path)?;
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    let Some(peers) = json.get_mut("peers").and_then(|p| p.as_array_mut()) else {
+        return Ok(false);
+    };
+    let before = peers.len();
+    peers.retain(|peer| {
+        let Some(fp) = peer
+            .get("certificateFingerprint")
+            .or_else(|| peer.get("certificate_fingerprint"))
+            .and_then(|v| v.as_str())
+        else {
+            return true;
+        };
+        !fp.eq_ignore_ascii_case(fingerprint)
+    });
+    if peers.len() == before {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec_pretty(&json)?;
+    atomic_write(transfer_json_path, &bytes)?;
     Ok(true)
 }
 

@@ -374,6 +374,10 @@ impl VtDecoder {
         self.codec_name
     }
 
+    pub fn backend_name(&self) -> &'static str {
+        "videotoolbox"
+    }
+
     pub fn push_param_set(&mut self, kind: i32, data: &[u8]) {
         #[cfg(target_os = "macos")]
         if self.raw != 0 {

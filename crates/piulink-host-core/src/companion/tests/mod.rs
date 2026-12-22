@@ -251,7 +251,7 @@ fn companion_mtls_enforces_paired_cert_and_serves_http_routes() {
 }
 
 #[test]
-fn approved_once_peer_in_state_json_can_read_displays() {
+fn approved_once_peer_in_state_json_requires_live_ephemeral_grant() {
     let dir = std::env::temp_dir().join(format!(
         "piulink-companion-approved-once-{}",
         uuid::Uuid::new_v4()
@@ -269,7 +269,7 @@ fn approved_once_peer_in_state_json_can_read_displays() {
     )
     .unwrap();
     let state_path = dir.join("state.json");
-    // Without state.json enrollment, trusted=false must still be rejected with 403.
+    // Without state.json enrollment and without an ephemeral grant, trusted=false is rejected.
     let ctx_unpaired = CompanionContext::new(host_id.fingerprint_sha256_upper.clone())
         .with_authority(Arc::new(Mutex::new(
             DeviceAccessAuthority::open(auth_path.clone()).unwrap(),
@@ -291,7 +291,6 @@ fn approved_once_peer_in_state_json_can_read_displays() {
     assert_eq!(status_before, 403, "{body_before}");
     server_unpaired.stop();
 
-    // Once enrolled in state.json (as done on approval), GET /v1/displays must succeed (200).
     let state_json = serde_json::json!({
         "root": {
             "named_devices": [{
@@ -301,24 +300,60 @@ fn approved_once_peer_in_state_json_can_read_displays() {
         }
     });
     std::fs::write(&state_path, serde_json::to_string(&state_json).unwrap()).unwrap();
-    let ctx_paired = CompanionContext::new(host_id.fingerprint_sha256_upper.clone())
+
+    // Trusted=false peers must NOT fall back to state.json after restart/expiry:
+    // AllowOnce stays temporary and requires an active in-process grant.
+    let ctx_without_grant = CompanionContext::new(host_id.fingerprint_sha256_upper.clone())
         .with_authority(Arc::new(Mutex::new(
-            DeviceAccessAuthority::open(auth_path).unwrap(),
+            DeviceAccessAuthority::open(auth_path.clone()).unwrap(),
         )))
-        .with_paired_state_path(state_path)
+        .with_paired_state_path(state_path.clone())
         .with_tls_identity(&host_id);
-    let mut server_paired =
-        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_paired)
-            .unwrap();
-    let (status_after, body_after) = send_mtls_http(
-        server_paired.local_addr(),
+    let mut server_without_grant = DisplayCompanionServer::start_with_context(
+        "127.0.0.1:0".parse().unwrap(),
+        ctx_without_grant,
+    )
+    .unwrap();
+    let (status_without_grant, body_without_grant) = send_mtls_http(
+        server_without_grant.local_addr(),
         &client_id,
         "GET",
         "/v1/displays",
         None,
     );
-    assert_eq!(status_after, 200, "{body_after}");
-    server_paired.stop();
+    assert_eq!(status_without_grant, 403, "{body_without_grant}");
+    assert_eq!(body_without_grant["error"], "paired_tls_required");
+    server_without_grant.stop();
+
+    // With an active AllowOnce ephemeral grant in this Host process, access succeeds.
+    let ctx_with_grant = CompanionContext::new(host_id.fingerprint_sha256_upper.clone())
+        .with_authority(Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(auth_path).unwrap(),
+        )))
+        .with_paired_state_path(state_path)
+        .with_tls_identity(&host_id);
+    ctx_with_grant
+        .authorized_peers
+        .lock()
+        .unwrap()
+        .insert(
+            client_id.fingerprint_sha256_upper.to_ascii_uppercase(),
+            std::time::Instant::now(),
+        );
+    let mut server_with_grant = DisplayCompanionServer::start_with_context(
+        "127.0.0.1:0".parse().unwrap(),
+        ctx_with_grant,
+    )
+    .unwrap();
+    let (status_with_grant, body_with_grant) = send_mtls_http(
+        server_with_grant.local_addr(),
+        &client_id,
+        "GET",
+        "/v1/displays",
+        None,
+    );
+    assert_eq!(status_with_grant, 200, "{body_with_grant}");
+    server_with_grant.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

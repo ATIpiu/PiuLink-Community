@@ -192,6 +192,16 @@ fn resolve_validated_path(raw: &str) -> Result<PathBuf, &'static str> {
         return Err("invalid_path");
     }
     let candidate = PathBuf::from(trimmed);
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = candidate.components().next() {
+            match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                _ => return Err("invalid_path"),
+            }
+        }
+    }
     if !candidate.is_absolute() {
         return Err("invalid_path");
     }

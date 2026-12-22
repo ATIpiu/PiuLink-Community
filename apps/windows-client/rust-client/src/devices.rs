@@ -261,6 +261,70 @@ pub(crate) fn profile_has_saved_settings(profile_id: Uuid) -> bool {
         .is_some_and(|d| d.stream_settings.is_some())
 }
 
+fn newer_player_display_mode_from_paths(
+    defaults_path: &std::path::Path,
+    hosts_path: &std::path::Path,
+) -> Option<String> {
+    let defaults_mtime = fs::metadata(defaults_path).ok()?.modified().ok()?;
+    let hosts_mtime = fs::metadata(hosts_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if hosts_mtime.is_some_and(|hm| defaults_mtime <= hm) {
+        return None;
+    }
+    let text = fs::read_to_string(defaults_path).ok()?;
+    let settings = serde_json::from_str::<StreamSettings>(&text)
+        .ok()
+        .filter(|s| validate_settings(s).is_ok())?;
+    matches!(
+        settings.display_mode.as_str(),
+        "fullscreen" | "windowed" | "borderless"
+    )
+    .then_some(settings.display_mode)
+}
+
+/// Returns the player's `displayMode` preference from `default-stream-settings.json`
+/// only when it is strictly newer than the authoritative per-device `hosts.json`.
+pub(crate) fn newer_player_display_mode() -> Option<String> {
+    let defaults_path = default_stream_settings_file()?;
+    let hosts_path = Repository::local_path()?;
+    newer_player_display_mode_from_paths(&defaults_path, &hosts_path)
+}
+
+/// Updates only `display_mode` on the latest saved profile in `hosts.json`
+/// so syncing a player fullscreen/windowed toggle never clobbers in-stream
+/// resolution, FPS, or display changes.
+pub(crate) fn update_profile_display_mode(profile_id: Uuid, display_mode: &str) -> bool {
+    if !matches!(display_mode, "fullscreen" | "windowed" | "borderless") {
+        return false;
+    }
+    let Ok(repo) = Repository::local() else {
+        return false;
+    };
+    let cancel = AtomicBool::new(false);
+    repo.mutate(&cancel, |profiles| {
+        let Some(profile) = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+        else {
+            return Ok(false);
+        };
+        let mut settings = profile
+            .device()
+            .ok()
+            .and_then(|d| d.stream_settings)
+            .unwrap_or_else(load_default_stream_settings);
+        settings.display_mode = display_mode.to_owned();
+        if validate_settings(&settings).is_ok() {
+            profile.configure(&settings);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .unwrap_or(false)
+}
+
 pub(crate) fn persist_live_stream_mode(
     profile_id: Uuid,
     width: u32,

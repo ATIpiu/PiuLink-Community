@@ -33,12 +33,6 @@ fn is_can_include_in_clipboard_history_denied(payload: &[u8]) -> bool {
     }
 }
 
-fn privacy_filter_enabled() -> bool {
-    crate::devices::load_default_stream_settings()
-        .extras
-        .clipboard_privacy_filter
-}
-
 fn should_gate_clipboard_sync(privacy_filter: bool, privacy_marked: bool) -> bool {
     privacy_filter && privacy_marked
 }
@@ -161,10 +155,15 @@ impl Drop for Snapshot {
     }
 }
 
-pub(super) fn sync(lease: &Lease<'_>, prompts: &PromptBridge<'_>, cancel: &AtomicBool) {
+pub(super) fn sync(
+    lease: &Lease<'_>,
+    prompts: &PromptBridge<'_>,
+    cancel: &AtomicBool,
+    privacy_filter: bool,
+) {
     let mut cursor = Cursor::default();
     while !cancel.load(Ordering::Acquire) {
-        match poll(&mut cursor, lease, prompts, cancel) {
+        match poll(&mut cursor, lease, prompts, cancel, privacy_filter) {
             Ok(true) => {}
             Ok(false) => break,
             Err(()) if cancel.load(Ordering::Acquire) => break,
@@ -181,6 +180,7 @@ fn poll(
     lease: &Lease<'_>,
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
+    privacy_filter: bool,
 ) -> Result<bool, ()> {
     let deadline = Some(Instant::now() + REQUEST_TIME);
     let status = prompts
@@ -190,7 +190,6 @@ fn poll(
         return Ok(true);
     };
     let previous = *cursor.local.get_or_insert(current);
-    let privacy_filter = privacy_filter_enabled();
     let privacy_gated = should_gate_clipboard_sync(privacy_filter, system_clipboard_privacy_marked());
     let mut non_text = privacy_gated;
     let mut pending = None;

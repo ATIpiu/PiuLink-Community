@@ -532,10 +532,10 @@ pub(super) fn render_script_core(
           <div class="pl-muted" style="margin:6px 0 12px;">${{escapeHtml(addr)}}:${{h.httpPort || 48989}}</div>
           <div class="pl-actions">
             ${{paired
-              ? `<button class="p-btn p-primary pl-mini-btn" data-open-host="${{h.uuid}}">Apps &amp; Stream</button>`
-              : `<button class="p-btn p-primary pl-mini-btn" data-auth-host="${{h.uuid}}">Authorize &amp; Connect</button>`}}
-            <button class="p-btn pl-mini-btn" data-wake-host="${{h.uuid}}">WoL</button>
-            <button class="p-btn pl-mini-btn" data-del-host="${{h.uuid}}">Remove</button>
+              ? `<button class="p-btn p-primary pl-mini-btn" data-open-host="${{escapeHtml(h.uuid)}}">Apps &amp; Stream</button>`
+              : `<button class="p-btn p-primary pl-mini-btn" data-auth-host="${{escapeHtml(h.uuid)}}">Authorize &amp; Connect</button>`}}
+            <button class="p-btn pl-mini-btn" data-wake-host="${{escapeHtml(h.uuid)}}">WoL</button>
+            <button class="p-btn pl-mini-btn" data-del-host="${{escapeHtml(h.uuid)}}">Remove</button>
           </div>
         `;
         grid.appendChild(card);
@@ -646,7 +646,7 @@ pub(super) fn render_script_core(
         }}
         const chip = document.createElement('span');
         chip.className = 'pl-badge ' + (s.running ? 'ok' : '');
-        chip.innerHTML = `${{escapeHtml(s.title)}} (PID ${{s.pid}}) <button class="pl-x" data-stop="${{s.sessionId}}">×</button>`;
+        chip.innerHTML = `${{escapeHtml(s.title)}} (PID ${{Number(s.pid) || 0}}) <button class="pl-x" data-stop="${{escapeHtml(s.sessionId)}}">×</button>`;
         chip.querySelector('button').addEventListener('click', async () => {{
           await api('stream/stop', {{ sessionId: s.sessionId }}).catch(() => {{}});
           await refreshSessions();
@@ -658,7 +658,10 @@ pub(super) fn render_script_core(
       }}
       if (panel) {{
         panel.style.display = hasRunning ? 'block' : 'none';
-        if (hasRunning) refreshCustomShortcuts().catch(() => {{}});
+        if (hasRunning) {{
+          refreshCustomShortcuts().catch(() => {{}});
+          refreshPrefs().catch(() => {{}});
+        }}
       }}
     }}
 
@@ -857,7 +860,7 @@ pub(super) fn render_script_core(
         sel.appendChild(opt);
         const card = document.createElement('div');
         card.className = 'pl-card';
-        card.innerHTML = `<div class="pl-row-between"><strong>${{escapeHtml(p.name)}}</strong><button class="p-btn pl-mini-btn" data-del="${{p.id}}">Remove</button></div><div class="pl-muted">${{escapeHtml(p.username)}}@${{escapeHtml(p.host)}}:${{p.port}}</div>`;
+        card.innerHTML = `<div class="pl-row-between"><strong>${{escapeHtml(p.name)}}</strong><button class="p-btn pl-mini-btn" data-del="${{escapeHtml(p.id)}}">Remove</button></div><div class="pl-muted">${{escapeHtml(p.username)}}@${{escapeHtml(p.host)}}:${{Number(p.port) || 22}}</div>`;
         card.querySelector('button').addEventListener('click', async () => {{
           await api('ssh/remove', {{ id: p.id }});
           await refreshSsh();
@@ -1002,6 +1005,42 @@ pub(super) fn render_script_core(
       }}
     }}
 
+    function syncResPreset(modeOverride) {{
+      const resPresetEl = document.getElementById('pref-res-preset');
+      const prefWEl = document.getElementById('pref-width');
+      const prefHEl = document.getElementById('pref-height');
+      if (!resPresetEl || !prefWEl || !prefHEl) return;
+      if (modeOverride === 'match_client') {{
+        resPresetEl.value = 'match_client';
+        return;
+      }}
+      const val = `${{Number(prefWEl.value)}}x${{Number(prefHEl.value)}}`;
+      const matched = Array.from(resPresetEl.options).some(o => o.value === val);
+      resPresetEl.value = matched ? val : 'custom';
+    }}
+
+    function syncInStreamControlsFromPrefs(streamPrefs, uiPrefs) {{
+      if (streamPrefs && streamPrefs.bitrateKbps) {{
+        const ctrlBr = document.getElementById('ctrl-bitrate-select');
+        if (ctrlBr) {{
+          const brVal = String(streamPrefs.bitrateKbps);
+          if (!Array.from(ctrlBr.options).some(o => o.value === brVal)) {{
+            const opt = document.createElement('option');
+            opt.value = brVal;
+            opt.textContent = (Number(streamPrefs.bitrateKbps) / 1000).toFixed(streamPrefs.bitrateKbps % 1000 === 0 ? 0 : 1) + ' Mbps';
+            ctrlBr.appendChild(opt);
+          }}
+          ctrlBr.value = brVal;
+        }}
+      }}
+      if (uiPrefs) {{
+        const ctrlPs = document.getElementById('ctrl-privacy-screen');
+        const ctrlLd = document.getElementById('ctrl-lock-disconnect');
+        if (ctrlPs) ctrlPs.checked = !!uiPrefs.privacyScreen;
+        if (ctrlLd) ctrlLd.checked = !!uiPrefs.lockOnDisconnect;
+      }}
+    }}
+
     async function refreshPrefs() {{
       if (!TOKEN) return;
       await refreshRendezvousServers().catch(() => {{}});
@@ -1045,6 +1084,7 @@ pub(super) fn render_script_core(
         if (ld) ld.checked = !!ui.lockOnDisconnect;
         if (sk) sk.checked = ui.captureSystemKeys !== false;
       }}
+      syncInStreamControlsFromPrefs(p, ui);
     }}
 
     async function refreshDiagnostics() {{

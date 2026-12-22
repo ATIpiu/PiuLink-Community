@@ -39,7 +39,7 @@ func serveSTUN(conn *net.UDPConn) {
 			clear(counts)
 			next = now.Add(time.Second)
 		}
-		ipKey := peer.IP.String()
+		ipKey := normalizePeerKey(peer.IP.String())
 		if !allowSTUNPeer(counts, ipKey) {
 			continue
 		}

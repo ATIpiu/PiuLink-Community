@@ -468,13 +468,14 @@ struct Response(u16, Body);
 
 pub enum CredentialMode {
     Standalone,
+    PreloginOnly,
     Managed { vault: WindowsVault, installed: bool },
 }
 
 impl CredentialMode {
     fn vault(&self) -> Option<&WindowsVault> {
         match self {
-            Self::Standalone => None,
+            Self::Standalone | Self::PreloginOnly => None,
             Self::Managed { vault, .. } => Some(vault),
         }
     }
@@ -560,11 +561,28 @@ fn handle<R: BufRead>(
     }
     let state = host.identity.admin_state(credentials.vault())?;
     let auth_header = field("Authorization")?.unwrap_or("");
-    if !prelogin_token_authenticated(auth_header) && !authenticated(auth_header, &state) {
+    let auth_ok = match credentials {
+        // In pre-login SYSTEM mode, never trust Basic Auth credentials from user-writable state.json.
+        CredentialMode::PreloginOnly => prelogin_token_authenticated(auth_header),
+        _ => prelogin_token_authenticated(auth_header) || authenticated(auth_header, &state),
+    };
+    if !auth_ok {
         if upload_cover {
             let _ = discard_cover_body(r);
         }
         return Ok((401, json!({"status":false})).into());
+    }
+    if matches!(credentials, CredentialMode::PreloginOnly)
+        && (save_app || save_config || upload_cover || install_gamepad_driver || password_body.is_some())
+    {
+        if upload_cover {
+            let _ = discard_cover_body(r);
+        }
+        return Ok((
+            403,
+            json!({"status":false,"error":"admin_mutation_disabled_in_prelogin_mode"}),
+        )
+            .into());
     }
     let origins_allowed = || -> Result<bool> {
         Ok(csrf::allowed_origins(host.port + 1, field("Origin")?, field("Referer")?))

@@ -70,6 +70,8 @@ pub(super) fn render_script_wiring() -> String {
     document.getElementById('btn-refresh-sessions').addEventListener('click', refreshSessions);
     document.getElementById('ctrl-privacy-screen').addEventListener('change', (e) => {{
       const enabled = !!e.target.checked;
+      const prefPs = document.getElementById('pref-privacy-screen');
+      if (prefPs) prefPs.checked = enabled;
       sendStreamControl(
         {{ command: 'setPrivacyScreen', enabled }},
         enabled
@@ -79,6 +81,8 @@ pub(super) fn render_script_wiring() -> String {
     }});
     document.getElementById('ctrl-lock-disconnect').addEventListener('change', (e) => {{
       const enabled = !!e.target.checked;
+      const prefLd = document.getElementById('pref-lock-on-disconnect');
+      if (prefLd) prefLd.checked = enabled;
       sendStreamControl(
         {{ command: 'setLockOnDisconnect', enabled }},
         enabled
@@ -88,6 +92,8 @@ pub(super) fn render_script_wiring() -> String {
     }});
     document.getElementById('btn-ctrl-bitrate').addEventListener('click', () => {{
       const kbps = Number(document.getElementById('ctrl-bitrate-select').value) || 20000;
+      const prefBr = document.getElementById('pref-bitrate');
+      if (prefBr) prefBr.value = String(kbps);
       sendStreamControl(
         {{ command: 'setBitrateKbps', value: kbps }},
         (CURRENT_LANG.startsWith('zh') ? '已调整码率至 ' : 'Bitrate set to ') + kbps + ' kbps'
@@ -368,8 +374,8 @@ pub(super) fn render_script_wiring() -> String {
         }}
       }});
     }}
-    if (prefWEl) prefWEl.addEventListener('input', syncResPreset);
-    if (prefHEl) prefHEl.addEventListener('input', syncResPreset);
+    if (prefWEl) prefWEl.addEventListener('input', () => syncResPreset());
+    if (prefHEl) prefHEl.addEventListener('input', () => syncResPreset());
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
       const isZh = CURRENT_LANG.startsWith('zh');
       const isMatchClient = resPresetEl && resPresetEl.value === 'match_client';
@@ -379,6 +385,7 @@ pub(super) fn render_script_wiring() -> String {
         toast(isZh ? '分辨率须为偶数宽高（320–7680）' : 'Resolution must be even integers (320–7680)', true);
         return;
       }}
+      const resolutionMode = resPresetEl && resPresetEl.value === 'match_client' ? 'match_client' : 'fixed';
       try {{
         const payload = {{
           resolutionMode: isMatchClient ? 'match_client' : 'fixed',
@@ -408,8 +415,10 @@ pub(super) fn render_script_wiring() -> String {
       const el = document.getElementById(elId);
       if (el) {{
         el.addEventListener('change', async () => {{
+          const isZh = CURRENT_LANG.startsWith('zh');
           try {{
-            await api('ui-prefs', {{ [key]: !!el.checked }});
+            const savedUi = await api('ui-prefs', {{ [key]: !!el.checked }});
+            syncInStreamControlsFromPrefs(null, savedUi);
             toast(isZh ? '偏好已保存' : 'Preference saved');
           }} catch (e) {{ toast(e.message, true); }}
         }});

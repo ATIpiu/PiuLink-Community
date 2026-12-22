@@ -10,7 +10,10 @@ use windows::{
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
             Direct3D11::*,
-            Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE},
+            Dxgi::{
+                Common::DXGI_FORMAT, CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1,
+                DXGI_ADAPTER_FLAG_SOFTWARE,
+            },
         },
         Media::MediaFoundation::{
             IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform, MFCreateDXGIDeviceManager,

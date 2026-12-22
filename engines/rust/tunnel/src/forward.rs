@@ -69,7 +69,89 @@ where
 
 pub struct StartedForwarders {
     pub file_transfer_port: u16,
+    pub tcp_port_map: HashMap<u16, u16>,
+    pub udp_port_map: HashMap<u16, u16>,
     pub tcp_streams: Arc<AtomicU64>,
+}
+
+pub fn is_port_conflict_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(10013 | 10048)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EADDRINUSE | libc::EACCES)) {
+        return true;
+    }
+    false
+}
+
+fn format_bind_error(proto: &str, ip: IpAddr, port: u16, err: &io::Error) -> io::Error {
+    let msg = format!("bind {proto} {ip}:{port} failed: {err}");
+    io::Error::new(err.kind(), msg)
+}
+
+async fn bind_source_tcp_listener(
+    listen_ip: IpAddr,
+    port: u16,
+    ephemeral_file_port: bool,
+    reverse_file_target_port: u16,
+    allow_ephemeral_fallback: bool,
+) -> io::Result<(TcpListener, u16)> {
+    if port == FILE_TRANSFER_PORT && ephemeral_file_port {
+        return bind_ephemeral_tcp_listener(listen_ip, reverse_file_target_port).await;
+    }
+    match TcpListener::bind((listen_ip, port)).await {
+        Ok(bound) => {
+            let actual = bound.local_addr()?.port();
+            Ok((bound, actual))
+        }
+        Err(err) if allow_ephemeral_fallback && is_port_conflict_error(&err) => {
+            bind_ephemeral_tcp_listener(listen_ip, reverse_file_target_port).await
+        }
+        Err(err) => Err(format_bind_error("TCP", listen_ip, port, &err)),
+    }
+}
+
+fn create_source_udp_socket(listen_ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
+    let domain = if listen_ip.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_recv_buffer_size(4 << 20);
+    let _ = sock.set_send_buffer_size(4 << 20);
+    sock.set_nonblocking(true)?;
+    sock.bind(&SocketAddr::new(listen_ip, port).into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    crate::net_iface::disable_udp_connreset(&std_sock);
+    UdpSocket::from_std(std_sock)
+}
+
+fn bind_source_udp_socket(
+    listen_ip: IpAddr,
+    port: u16,
+    allow_ephemeral_fallback: bool,
+) -> io::Result<(UdpSocket, u16)> {
+    match create_source_udp_socket(listen_ip, port) {
+        Ok(udp) => {
+            let actual = udp.local_addr()?.port();
+            Ok((udp, actual))
+        }
+        Err(err) if allow_ephemeral_fallback && is_port_conflict_error(&err) => {
+            let udp = create_source_udp_socket(listen_ip, 0)?;
+            let actual = udp.local_addr()?.port();
+            Ok((udp, actual))
+        }
+        Err(err) => Err(format_bind_error("UDP", listen_ip, port, &err)),
+    }
 }
 
 struct SourceUdpProxy {
@@ -102,6 +184,7 @@ pub async fn start_forwarders(
     match cfg.role {
         Role::Source => {
             let mut tcp_listeners = Vec::with_capacity(cfg.tcp_ports.len());
+            let mut tcp_port_map = HashMap::with_capacity(cfg.tcp_ports.len());
             let mut file_port = 0u16;
             for &port in &cfg.tcp_ports {
                 let listener = if port == FILE_TRANSFER_PORT && cfg.ephemeral_file_port {
@@ -121,20 +204,11 @@ pub async fn start_forwarders(
             }
 
             let mut udp_proxies = HashMap::with_capacity(cfg.udp_ports.len());
+            let mut udp_port_map = HashMap::with_capacity(cfg.udp_ports.len());
             for &port in &cfg.udp_ports {
-                let domain = if listen_ip.is_ipv4() {
-                    Domain::IPV4
-                } else {
-                    Domain::IPV6
-                };
-                let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-                let _ = sock.set_recv_buffer_size(4 << 20);
-                let _ = sock.set_send_buffer_size(4 << 20);
-                sock.set_nonblocking(true)?;
-                sock.bind(&SocketAddr::new(listen_ip, port).into())?;
-                let std_sock: std::net::UdpSocket = sock.into();
-                crate::net_iface::disable_udp_connreset(&std_sock);
-                let udp = UdpSocket::from_std(std_sock)?;
+                let (udp, actual_port) =
+                    bind_source_udp_socket(listen_ip, port, cfg.allow_ephemeral_port_fallback)?;
+                udp_port_map.insert(port, actual_port);
                 udp_proxies.insert(
                     port,
                     Arc::new(SourceUdpProxy {
@@ -191,6 +265,8 @@ pub async fn start_forwarders(
 
             Ok(StartedForwarders {
                 file_transfer_port: file_port,
+                tcp_port_map,
+                udp_port_map,
                 tcp_streams,
             })
         }
@@ -260,6 +336,8 @@ pub async fn start_forwarders(
 
             Ok(StartedForwarders {
                 file_transfer_port: file_port,
+                tcp_port_map: HashMap::new(),
+                udp_port_map: HashMap::new(),
                 tcp_streams,
             })
         }

@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
@@ -19,13 +20,64 @@ try {
 
 const DEFAULT_URL = process.env.PIULINK_MC_URL || 'wss://47.93.41.226';
 const DEFAULT_USER = process.env.PIULINK_MC_USER || 'operator';
-const PASS_FILE = process.env.PIULINK_MC_PASS_FILE ||
-  'C:\\Users\\15227\\.gemini\\antigravity\\brain\\80415a0c-586d-4155-93ad-0e140120e68a\\scratch\\op-pass.txt';
+const PASS_FILE = process.env.PIULINK_MC_PASS_FILE || '';
 let DAEMON_PORT = parseInt(process.env.PIULINK_MC_PORT || '18923', 10);
+
+function daemonTokenPath() {
+  return path.join(os.tmpdir(), `piulink-mc-shell-${DAEMON_PORT}.token`);
+}
+
+function readDaemonToken() {
+  if (process.env.PIULINK_MC_DAEMON_TOKEN) return process.env.PIULINK_MC_DAEMON_TOKEN.trim();
+  return fs.readFileSync(daemonTokenPath(), 'utf8').trim();
+}
+
+function timingSafeStrEq(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ab = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+function wsTlsOptions(extra = {}) {
+  const opts = { ...extra, rejectUnauthorized: true };
+  if (process.env.PIULINK_MC_CA_FILE) {
+    opts.ca = fs.readFileSync(process.env.PIULINK_MC_CA_FILE);
+  }
+  const pinHex = (process.env.PIULINK_MC_PIN_SHA256 || '').replace(/[:\s]/g, '').toLowerCase();
+  if (pinHex) {
+    if (!/^[0-9a-f]{64}$/.test(pinHex)) {
+      throw new Error('PIULINK_MC_PIN_SHA256 must be a 64-character hex SHA-256 digest');
+    }
+    opts.rejectUnauthorized = false;
+    opts.checkServerIdentity = (_host, cert) => {
+      if (!cert || !cert.raw) {
+        return new Error('Missing peer certificate for TLS pin verification');
+      }
+      const actual = crypto.createHash('sha256').update(cert.raw).digest('hex');
+      if (!timingSafeStrEq(actual, pinHex)) {
+        return new Error(`TLS certificate SHA-256 pin mismatch: got ${actual}`);
+      }
+      return undefined;
+    };
+  }
+  return opts;
+}
 
 function getPass() {
   if (process.env.PIULINK_MC_PASS) return process.env.PIULINK_MC_PASS.trim();
+  if (!PASS_FILE) {
+    throw new Error('Set PIULINK_MC_PASS or PIULINK_MC_PASS_FILE before invoking mc-shell.js');
+  }
   return fs.readFileSync(PASS_FILE, 'utf8').trim();
+}
+
+function psBase64Utf8(str) {
+  if (typeof str !== 'string' || /[\r\n\0]/.test(str)) {
+    throw new Error('Invalid control characters in remotePath');
+  }
+  return `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(str, 'utf8').toString('base64')}'))`;
 }
 
 function parseArgs(argv) {
@@ -50,10 +102,9 @@ function authHeader() {
 
 async function listDevices() {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(DEFAULT_URL + '/control.ashx', {
-      headers: { 'x-meshauth': authHeader() },
-      rejectUnauthorized: false
-    });
+    const ws = new WebSocket(DEFAULT_URL + '/control.ashx', wsTlsOptions({
+      headers: { 'x-meshauth': authHeader() }
+    }));
     const timer = setTimeout(() => { ws.close(); reject(new Error('Timeout listing devices')); }, 10000);
     ws.on('open', () => ws.send(JSON.stringify({ action: 'nodes' })));
     ws.on('message', (raw) => {
@@ -87,12 +138,21 @@ async function listDevices() {
 
 function httpRequest(method, reqPath, body) {
   return new Promise((resolve, reject) => {
+    let token;
+    try {
+      token = readDaemonToken();
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const headers = { Authorization: `Bearer ${token}` };
+    if (body) headers['Content-Type'] = 'application/json';
     const req = http.request({
       hostname: '127.0.0.1',
       port: DAEMON_PORT,
       path: reqPath,
       method,
-      headers: body ? { 'Content-Type': 'application/json' } : {}
+      headers
     }, (res) => {
       let data = '';
       res.on('data', (c) => data += c);
@@ -210,7 +270,7 @@ function runDaemon(nodeId, shellType) {
     }
     p2pState = 'probing';
     try {
-      const probeCmd = `$f = Get-ChildItem "$env:TEMP\\PiuLinkAssist-*\\p2p.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($f) { Get-Content $f.FullName -Raw }`;
+      const probeCmd = `$f = @(Get-ChildItem "$env:ProgramData\\PiuLinkAssist\\session-*\\p2p.json" -ErrorAction SilentlyContinue) | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($f) { Get-Content $f.FullName -Raw }`;
       const probeRes = await execOverRelay(probeCmd, 8000);
       const rawJson = (probeRes.output || '').split(/\r?\n/).map((s) => s.trim()).find((s) => s.startsWith('{') && s.endsWith('}'));
       if (!rawJson) {
@@ -293,10 +353,9 @@ function runDaemon(nodeId, shellType) {
     }
   }
 
-  ctrlWs = new WebSocket(DEFAULT_URL + '/control.ashx', {
-    headers: { 'x-meshauth': authHeader() },
-    rejectUnauthorized: false
-  });
+  ctrlWs = new WebSocket(DEFAULT_URL + '/control.ashx', wsTlsOptions({
+    headers: { 'x-meshauth': authHeader() }
+  }));
 
   ctrlWs.on('open', () => ctrlWs.send(JSON.stringify({ action: 'authcookie' })));
   ctrlWs.on('error', (e) => {
@@ -327,7 +386,7 @@ function runDaemon(nodeId, shellType) {
         responseid: 'mc-shell'
       }));
       const tUrl = `${DEFAULT_URL}/meshrelay.ashx?browser=1&p=${proto}&nodeid=${encodeURIComponent(nodeId)}&id=${tid}&auth=${msg.cookie}`;
-      tws = new WebSocket(tUrl, { rejectUnauthorized: false });
+      tws = new WebSocket(tUrl, wsTlsOptions());
       let state = 0;
       tws.on('message', (d) => {
         const s = d.toString();
@@ -369,8 +428,33 @@ function runDaemon(nodeId, shellType) {
     }
   });
 
+  const daemonToken = (process.env.PIULINK_MC_DAEMON_TOKEN || crypto.randomBytes(32).toString('hex')).trim();
+  const tokenFile = daemonTokenPath();
+  fs.writeFileSync(tokenFile, daemonToken, { mode: 0o600 });
+  const cleanupToken = () => {
+    try { fs.unlinkSync(tokenFile); } catch {}
+  };
+  process.on('exit', cleanupToken);
+
   const MAX_BODY_BYTES = 4 * 1024 * 1024;
   const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    const hostHdr = String(req.headers.host || '').trim().toLowerCase();
+    const validHost = hostHdr === `127.0.0.1:${DAEMON_PORT}` || hostHdr === `localhost:${DAEMON_PORT}`;
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (!validHost || req.headers.origin || req.headers.referer || (secFetchSite && secFetchSite !== 'none')) {
+      res.statusCode = 403;
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin or invalid Host request' }));
+      req.destroy();
+      return;
+    }
+    const authHdr = String(req.headers.authorization || '');
+    if (!timingSafeStrEq(authHdr, `Bearer ${daemonToken}`)) {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+      req.destroy();
+      return;
+    }
     let body = '';
     let bodyBytes = 0;
     let bodyTooLarge = false;
@@ -511,12 +595,13 @@ function runDaemon(nodeId, shellType) {
           const gz = zlib.gzipSync(fs.readFileSync(localPath));
           const b64 = gz.toString('base64');
           const tmpB64 = `$env:TEMP\\pl_push_${crypto.randomBytes(4).toString('hex')}.gz.b64`;
-          await execOverRelay(`$d = Split-Path -Parent '${remotePath}'; if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null }; Set-Content -NoNewline -Path "${tmpB64}" -Value ""`, 10000);
+          const rpExpr = psBase64Utf8(remotePath);
+          await execOverRelay(`$rp = ${rpExpr}; $d = Split-Path -Parent $rp; if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null }; Set-Content -NoNewline -Path "${tmpB64}" -Value ""`, 10000);
           for (let i = 0; i < b64.length; i += 6000) {
             const chunk = b64.slice(i, i + 6000);
             await execOverRelay(`Add-Content -NoNewline -Path "${tmpB64}" -Value '${chunk}'`, 15000);
           }
-          const finishCmd = `$raw = [Convert]::FromBase64String((Get-Content -Raw "${tmpB64}")); Remove-Item -Force "${tmpB64}" -ErrorAction SilentlyContinue; $ms = New-Object IO.MemoryStream(,$raw); $gz = New-Object IO.Compression.GzipStream($ms,[IO.Compression.CompressionMode]::Decompress); $fs = [IO.File]::Create('${remotePath}'); $gz.CopyTo($fs); $fs.Close(); $gz.Close(); $ms.Close(); (Get-FileHash '${remotePath}' -Algorithm SHA256).Hash.ToLowerInvariant()`;
+          const finishCmd = `$rp = ${rpExpr}; $raw = [Convert]::FromBase64String((Get-Content -Raw "${tmpB64}")); Remove-Item -Force "${tmpB64}" -ErrorAction SilentlyContinue; $ms = New-Object IO.MemoryStream(,$raw); $gz = New-Object IO.Compression.GzipStream($ms,[IO.Compression.CompressionMode]::Decompress); $fs = [IO.File]::Create($rp); $gz.CopyTo($fs); $fs.Close(); $gz.Close(); $ms.Close(); (Get-FileHash -LiteralPath $rp -Algorithm SHA256).Hash.ToLowerInvariant()`;
           const fRes = await execOverRelay(finishCmd, 30000);
           const remoteSha = (fRes.output || '').trim().split(/\r?\n/).pop().trim();
           res.end(JSON.stringify({ ok: remoteSha === localSha, transport: 'relay', bytes: fs.statSync(localPath).size, sha256: remoteSha }));
@@ -568,7 +653,8 @@ function runDaemon(nodeId, shellType) {
           }
         }
         try {
-          const pullCmd = `$b = [IO.File]::ReadAllBytes('${remotePath}'); $ms = New-Object IO.MemoryStream; $gz = New-Object IO.Compression.GzipStream($ms,[IO.Compression.CompressionMode]::Compress,$true); $gz.Write($b,0,$b.Length); $gz.Close(); [Convert]::ToBase64String($ms.ToArray())`;
+          const rpExpr = psBase64Utf8(remotePath);
+          const pullCmd = `$rp = ${rpExpr}; $b = [IO.File]::ReadAllBytes($rp); $ms = New-Object IO.MemoryStream; $gz = New-Object IO.Compression.GzipStream($ms,[IO.Compression.CompressionMode]::Compress,$true); $gz.Write($b,0,$b.Length); $gz.Close(); [Convert]::ToBase64String($ms.ToArray())`;
           const pRes = await execOverRelay(pullCmd, 60000);
           const b64 = (pRes.output || '').replace(/\s+/g, '');
           const raw = zlib.gunzipSync(Buffer.from(b64, 'base64'));

@@ -235,6 +235,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
         authenticated_tls,
         method,
         path,
+        headers.get("x-piulink-local-token").map(String::as_str),
         &snapshot,
     ) {
         let resp = serde_json::json!({ "error": code });

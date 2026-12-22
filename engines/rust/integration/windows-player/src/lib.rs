@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 mod decode;
+pub mod decode_probe;
 mod bitrate;
 mod d3d_video;
 mod input;

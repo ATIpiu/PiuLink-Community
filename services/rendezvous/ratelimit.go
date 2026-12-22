@@ -1,9 +1,33 @@
 package main
 
 import (
+	"net"
+	"strings"
 	"sync"
 	"time"
 )
+
+// normalizePeerKey maps IPv4-mapped IPv6 addresses to IPv4 and aggregates IPv6
+// peers to their /64 prefix so a single IPv6 /64 allocation cannot exhaust
+// per-IP rate-limiter or STUN tables.
+func normalizePeerKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "_unknown"
+	}
+	parsed := net.ParseIP(trimmed)
+	if parsed == nil {
+		return trimmed
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		return v4.String()
+	}
+	v6 := parsed.To16()
+	if v6 == nil {
+		return trimmed
+	}
+	return v6.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
 
 type rateBucket struct {
 	count int
@@ -30,9 +54,7 @@ func newIPRateLimiter(limit int, window time.Duration, maxEntries int) *ipRateLi
 }
 
 func (l *ipRateLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
-	if ip == "" {
-		ip = "_unknown"
-	}
+	ip = normalizePeerKey(ip)
 	l.Lock()
 	defer l.Unlock()
 

@@ -675,6 +675,8 @@ export struct GameMenuDialog {
         const success = await this.viewModel.setBitrate(newBitrate);
         if (success) {
           this.currentBitrate = newBitrate;
+          PreferencesUtil.put(SettingsKeys.BITRATE, newBitrate).catch(() => {});
+          PreferencesUtil.put(SettingsKeys.ADAPTIVE_BITRATE, false).catch(() => {});
           ToastQueue.show({ message: `码率已调整为 ${this.formatBitrate(newBitrate)}`, duration: 2000 });
         } else {
           this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);

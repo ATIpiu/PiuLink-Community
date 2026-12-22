@@ -53,5 +53,8 @@ pub(crate) use ssh::open_device_ssh;
 pub(crate) use system::{
     save_matte_theme, system_prefers_dark, Appearance, Layout, MatteTheme,
 };
-pub(crate) use theme::load_matte_theme;
+pub(crate) use theme::{
+    load_matte_reduced_motion, load_matte_theme, load_matte_transparent,
+    save_matte_reduced_motion, save_matte_transparent,
+};
 pub(crate) const APPEARANCE_CHANGED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 20;

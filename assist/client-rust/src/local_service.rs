@@ -1,12 +1,12 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::thread;
@@ -18,6 +18,71 @@ use sha2::{Digest, Sha256};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINES: usize = 64;
+const MAX_CONCURRENT_CONNS: usize = 8;
+
+fn system_root_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn system_powershell_exe() -> PathBuf {
+    system_root_dir()
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+fn system_taskkill_exe() -> PathBuf {
+    system_root_dir().join("System32").join("taskkill.exe")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    if buf.len() >= limit {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "header line too long",
+                        ));
+                    }
+                    buf.push(byte[0]);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 #[derive(Serialize)]
 struct P2pDescriptor {
@@ -45,7 +110,7 @@ struct ShellWorker {
 
 impl ShellWorker {
     fn spawn() -> Result<Self, String> {
-        let mut child = Command::new("powershell.exe")
+        let mut child = Command::new(system_powershell_exe())
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -143,7 +208,7 @@ fn terminate_process_tree(pid: u32) {
     if pid == 0 {
         return;
     }
-    let _ = Command::new("taskkill")
+    let _ = Command::new(system_taskkill_exe())
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -186,7 +251,11 @@ impl LocalAssistService {
             pid: std::process::id(),
         };
         let desc_bytes = serde_json::to_vec(&desc).map_err(|e| e.to_string())?;
-        fs::write(&descriptor_path, desc_bytes)
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&descriptor_path)
+            .and_then(|mut f| f.write_all(&desc_bytes))
             .map_err(|e| format!("write p2p.json failed: {e}"))?;
 
         let shared = Arc::new(SharedState {
@@ -201,6 +270,7 @@ impl LocalAssistService {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let shared_bg = shared.clone();
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let worker = thread::Builder::new()
             .name("assist-local-http".into())
@@ -209,9 +279,19 @@ impl LocalAssistService {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Ok(stream) = incoming {
+                    if let Ok(mut stream) = incoming {
+                        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_CONCURRENT_CONNS {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            write_json(&mut stream, 503, r#"{"ok":false,"error":"too many connections"}"#);
+                            continue;
+                        }
                         let st = shared_bg.clone();
-                        thread::spawn(move || handle_connection(stream, &st));
+                        let counter = active_conns.clone();
+                        let _ = thread::Builder::new().spawn(move || {
+                            handle_connection(stream, &st);
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                        });
                     }
                 }
             })
@@ -274,10 +354,9 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
         Err(_) => return,
     });
 
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+    let Ok(Some(req_line)) = read_bounded_line(&mut reader, 4096) else {
         return;
-    }
+    };
     let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
     if parts.len() < 2 {
         write_json(&mut stream, 400, r#"{"ok":false,"error":"bad request"}"#);
@@ -288,9 +367,14 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
     let mut headers: HashMap<String, String> = HashMap::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+    let mut total_hdr_bytes = req_line.len();
+    for _ in 0..MAX_HEADER_LINES {
+        let Ok(Some(line)) = read_bounded_line(&mut reader, 4096) else {
+            return;
+        };
+        total_hdr_bytes = total_hdr_bytes.saturating_add(line.len());
+        if total_hdr_bytes > MAX_HEADER_BYTES {
+            write_json(&mut stream, 431, r#"{"ok":false,"error":"headers too large"}"#);
             return;
         }
         let trimmed = line.trim();
@@ -303,7 +387,10 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
     }
 
     let expected_auth = format!("Bearer {}", state.token);
-    if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
+    let auth_valid = headers
+        .get("authorization")
+        .is_some_and(|got| constant_time_eq(got.as_bytes(), expected_auth.as_bytes()));
+    if !auth_valid {
         write_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#);
         return;
     }

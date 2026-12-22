@@ -54,6 +54,7 @@ pub struct CompanionContext {
     pub(super) microphone_active_usb_probe:
         Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
     pub(super) microphone_in_use_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub(super) text_focus_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(super) authorized_peers: Arc<Mutex<HashMap<String, Instant>>>,
     #[cfg(test)]
     pub(super) test_arm_stream_launch:
@@ -115,6 +116,7 @@ impl CompanionContext {
             microphone_active_backend: Arc::new(Mutex::new(None)),
             microphone_active_usb_probe: Arc::new(Mutex::new(None)),
             microphone_in_use_probe: None,
+            text_focus_probe: None,
             authorized_peers: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_arm_stream_launch: None,
@@ -258,6 +260,14 @@ impl CompanionContext {
         F: Fn() -> bool + Send + Sync + 'static,
     {
         self.microphone_in_use_probe = Some(Arc::new(probe));
+        self
+    }
+
+    pub fn with_text_focus_probe<F>(mut self, probe: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.text_focus_probe = Some(Arc::new(probe));
         self
     }
 
@@ -461,8 +471,9 @@ impl CompanionContext {
             }
         }
         // Devices that just passed password auth or AllowOnce approval in this Host process
-        // (trusted = false) are authorized for companion display/session APIs until removed
-        // from DeviceAccessAuthority or expired.
+        // (trusted = false) are authorized for companion display/session APIs only while their
+        // ephemeral 2-hour grant is active. Once expired or after a host restart, do NOT fall
+        // through to state.json, which would silently turn AllowOnce into permanent access.
         if present_in_authority {
             let key = fingerprint.to_ascii_uppercase();
             let mut grants = self
@@ -475,10 +486,8 @@ impl CompanionContext {
                 }
                 grants.remove(&key);
             }
+            return false;
         }
-        // Devices approved once (trusted = false) are still enrolled in state.json for the
-        // active pairing; fall through so companion display/session APIs do not reject them
-        // with 403 paired_tls_required while the stream host considers them paired.
         self.is_paired_in_state_json(fingerprint)
     }
 }

@@ -61,11 +61,17 @@ pub(super) fn handle_input_status_route<S: TerminalHttpStream>(
                 200,
                 &ctx.microphone_input_status_json(capabilities_only),
             ),
-            "textFocus" => write_json_response(
-                reader.into_inner(),
-                200,
-                &serde_json::json!({ "active": query_text_focus_active() }),
-            ),
+            "textFocus" => {
+                let active = match ctx.text_focus_probe.as_ref() {
+                    Some(probe) => probe(),
+                    None => crate::input_focus::text_focus_active(),
+                };
+                write_json_response(
+                    reader.into_inner(),
+                    200,
+                    &serde_json::json!({ "active": active }),
+                )
+            }
             "viewportCaret" | "viewportPointer" => {
                 let (pointer, caret) = query_viewport_geometry();
                 let point_json = |pt: Option<(f64, f64)>| match pt {
@@ -755,6 +761,7 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
         Ok(())
 }
 
+#[cfg(test)]
 fn is_loopback_host_header(host: &str) -> bool {
     let trimmed = host.trim();
     if trimmed.is_empty() {
@@ -784,6 +791,7 @@ fn is_loopback_host_header(host: &str) -> bool {
     bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
 }
 
+#[cfg(test)]
 fn is_allowed_loopback_caller(
     peer_ip: IpAddr,
     headers: &HashMap<String, String>,
@@ -811,10 +819,12 @@ pub(super) fn handle_ssh_route<S: TerminalHttpStream>(
     ctx: &CompanionContext,
     reader: BufReader<&mut S>,
     paired_tls: bool,
-    peer_ip: IpAddr,
-    headers: &HashMap<String, String>,
+    _peer_ip: IpAddr,
+    _headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-        if !paired_tls && !is_allowed_loopback_caller(peer_ip, headers) {
+        // Never allow unauthenticated loopback access: P2P direct-invite tunnels
+        // forward remote TCP 48011 streams to 127.0.0.1:48011.
+        if !paired_tls {
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -841,10 +851,12 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
     mut reader: BufReader<&mut S>,
     content_length: usize,
     paired_tls: bool,
-    peer_ip: IpAddr,
-    headers: &HashMap<String, String>,
+    _peer_ip: IpAddr,
+    _headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-        if !paired_tls && !is_allowed_loopback_caller(peer_ip, headers) {
+        // Never allow unauthenticated loopback access: P2P direct-invite tunnels
+        // forward remote TCP 48011 streams to 127.0.0.1:48011.
+        if !paired_tls {
             return write_json_response(
                 reader.into_inner(),
                 403,

@@ -551,9 +551,68 @@ fn playback(
     let foundation = (lease.id.is_empty() && lease.port == 0)
         .then(|| microphone::foundation::Session::new(parameters.ri_key, parameters.ri_key_id as u32));
     drop(parameters);
-    let startup = session
-        .startup(&mut pipe, cancel, request.on_progress)
-        .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.frame", format!("startup_frame: {err}")))?;
+    let startup = match session.startup(&mut pipe, cancel, request.on_progress) {
+        Ok(outcome) => outcome,
+        Err(err)
+            if settings.video_codec != "H.264"
+                && (err.contains("0xC00D5212") || err.contains("未找到合适的转换")) =>
+        {
+            log_session_failure(
+                cancel,
+                &session_id,
+                started,
+                "connect.frame",
+                format!("codec_fallback_h264: {err}"),
+            );
+            (request.on_progress)("当前电脑缺少该编码解码器，正在自动切换 H.264 重连…");
+            let mut h264_settings = settings.clone();
+            h264_settings.video_codec = "H.264".into();
+            let fallback_request = StreamRequest {
+                address: request.address,
+                app: request.app,
+                app_id: request.app_id,
+                display: request.display,
+                settings: &h264_settings,
+                privacy: request.privacy,
+                label: request.label,
+                unlock_profile: request.unlock_profile,
+                invite: request.invite,
+                auto_reconnect: request.auto_reconnect,
+                report_route_failure: request.report_route_failure,
+                reconnect_to: request.reconnect_to,
+                expected_host: request.expected_host,
+                paired_route: request.paired_route,
+                reconfigure: request.reconfigure,
+                reconfigure_app_id: request.reconfigure_app_id,
+                on_progress: request.on_progress,
+                on_frame: request.on_frame,
+            };
+            return playback(
+                player,
+                lease,
+                endpoint,
+                app,
+                &fallback_request,
+                mode,
+                label,
+                live,
+                prompts,
+                cancel,
+                session_id,
+                started,
+            );
+        }
+        Err(err) => {
+            log_session_failure(
+                cancel,
+                &session_id,
+                started,
+                "connect.frame",
+                format!("startup_frame: {err}"),
+            );
+            return Err(err);
+        }
+    };
     if matches!(startup, StartOutcome::Interrupted) {
         let last_err = session.last_error();
         let detail = match last_err.as_deref() {
@@ -576,8 +635,10 @@ fn playback(
     let stopped = AtomicBool::new(false);
     thread::scope(|scope| {
         let stop = &stopped;
-        let clipboard_thread = (settings.share_clipboard && !lease.id.is_empty())
-            .then(|| scope.spawn(|| clipboard::sync(lease, prompts, stop)));
+        let clipboard_privacy_filter = settings.extras.clipboard_privacy_filter;
+        let clipboard_thread = (settings.share_clipboard && !lease.id.is_empty()).then(|| {
+            scope.spawn(move || clipboard::sync(lease, prompts, stop, clipboard_privacy_filter))
+        });
         let profile_id = request.unlock_profile;
         let control_thread = scope.spawn(move || {
             control(

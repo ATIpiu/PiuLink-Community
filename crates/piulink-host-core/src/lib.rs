@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod direct_invite;
 pub mod display_topology;
 pub mod file_transfer;
+pub mod input_focus;
 pub mod install;
 pub mod invite_bridge;
 pub mod local_access;
