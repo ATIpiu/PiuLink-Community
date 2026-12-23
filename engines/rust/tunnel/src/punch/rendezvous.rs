@@ -326,10 +326,11 @@ pub async fn rendezvous_v3_with_deps(
             let conn = Arc::new(PunchedConn {
                 sock,
                 local,
-                peer,
+                peer: Arc::new(std::sync::RwLock::new(peer)),
                 crypto,
                 created_at: Instant::now(),
                 tx_lock: AsyncMutex::new(()),
+                buffered: AsyncMutex::new(std::collections::VecDeque::new()),
             });
             let resolved_fp = match role {
                 Role::Source => fingerprint,
