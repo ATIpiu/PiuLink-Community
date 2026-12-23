@@ -696,6 +696,9 @@ function loadCustomShortcuts() {
 }
 function saveCustomShortcuts(list) {
   try { localStorage.setItem(SHORTCUT_STORAGE_KEY, JSON.stringify(list)); } catch (_) {}
+  try {
+    if (typeof post === 'function') post('saveCustomShortcuts', { shortcuts: list });
+  } catch (_) {}
 }
 let customShortcuts = loadCustomShortcuts();
 function secRow(title, desc, bodyHtml) {

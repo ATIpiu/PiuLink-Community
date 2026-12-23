@@ -176,8 +176,38 @@ impl HostConfig {
         atomic_write(&path, content.as_bytes())
     }
 
+    fn read_optional_port_key(&self, target_key: &str) -> Option<u16> {
+        let path = self.host_conf_path();
+        let content = fs::read_to_string(&path).ok()?;
+        let mut last_valid = None;
+        for raw in content.lines() {
+            let line = raw.trim().trim_start_matches('\u{feff}');
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case(target_key) {
+                if let Ok(parsed) = val.trim().parse::<u16>() {
+                    if Self::is_valid_base_port(parsed) {
+                        last_valid = Some(parsed);
+                    }
+                }
+            }
+        }
+        last_valid
+    }
+
     pub fn derived_ports(&self) -> DerivedPorts {
-        DerivedPorts::from_http(self.get_configured_http_port())
+        let mut ports = DerivedPorts::from_http(self.get_configured_http_port());
+        if let Some(c) = self.read_optional_port_key("companion_port") {
+            ports.companion = c;
+        }
+        if let Some(ft) = self.read_optional_port_key("file_transfer_port") {
+            ports.file_transfer = ft;
+        }
+        ports
     }
 
     /// Reads the host's configured `uniqueid` from `<root_dir>/state.json` if present.

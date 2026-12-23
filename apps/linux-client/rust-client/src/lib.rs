@@ -120,10 +120,8 @@ pub fn load_custom_shortcuts(paths: &ClientPaths) -> Vec<CustomShortcut> {
 
 pub fn save_custom_shortcuts(paths: &ClientPaths, shortcuts: &[CustomShortcut]) -> Result<()> {
     fs::create_dir_all(&paths.data_dir)?;
-    fs::write(
-        paths.shortcuts_file(),
-        serde_json::to_string_pretty(shortcuts)?,
-    )?;
+    let json = serde_json::to_string_pretty(shortcuts)?;
+    piulink_client_app::write_file_atomic(&paths.shortcuts_file(), json.as_bytes())?;
     Ok(())
 }
 
@@ -167,10 +165,8 @@ pub fn evaluate_host_onboarding_first_install(paths: &ClientPaths) -> bool {
 pub fn write_host_onboarding_completed(paths: &ClientPaths, completed: bool) -> Result<()> {
     fs::create_dir_all(&paths.data_dir)?;
     let payload = serde_json::json!({ "completed": completed });
-    fs::write(
-        paths.host_onboarding_file(),
-        serde_json::to_string_pretty(&payload)? + "\n",
-    )?;
+    let body = serde_json::to_string_pretty(&payload)? + "\n";
+    piulink_client_app::write_file_atomic(&paths.host_onboarding_file(), body.as_bytes())?;
     Ok(())
 }
 
@@ -265,10 +261,8 @@ pub fn save_ui_prefs(paths: &ClientPaths, prefs: &UiPrefs) -> Result<()> {
     normalized.rendezvous_servers =
         crate::invite::normalize_rendezvous_servers_list(&normalized.rendezvous_servers);
     fs::create_dir_all(&paths.data_dir)?;
-    fs::write(
-        paths.ui_prefs_file(),
-        serde_json::to_string_pretty(&normalized)?,
-    )?;
+    let json = serde_json::to_string_pretty(&normalized)?;
+    piulink_client_app::write_file_atomic(&paths.ui_prefs_file(), json.as_bytes())?;
     Ok(())
 }
 

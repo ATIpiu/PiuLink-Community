@@ -694,6 +694,23 @@ impl AppleAppController {
             "saveRendezvousServers" | "save-rendezvous-servers" => {
                 self.handle_save_rendezvous_servers(action, payload)
             }
+            "saveCustomShortcuts" | "save-custom-shortcuts" => {
+                let shortcuts = payload
+                    .get("shortcuts")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                #[cfg(target_os = "macos")]
+                {
+                    if let Err(err) = crate::mac_runtime::save_custom_shortcuts_json(&shortcuts) {
+                        return Some(DispatchResult::err(action, err));
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = shortcuts;
+                }
+                DispatchResult::ok(action, "已同步自定义快捷组合键。")
+            }
             "resetRendezvousServers" | "reset-rendezvous-servers" => {
                 self.apply_rendezvous_servers_action(action, default_rendezvous_servers(), true)
             }

@@ -38,6 +38,8 @@ pub struct ComputerRecord {
     pub http_port: u16,
     #[serde(default = "default_https_port")]
     pub https_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_port: Option<u16>,
     #[serde(default)]
     pub state: ComputerState,
     #[serde(default)]
@@ -46,6 +48,21 @@ pub struct ComputerRecord {
     pub server_cert_pem: Option<String>,
     #[serde(default)]
     pub last_seen_epoch_ms: u64,
+    /// Per-host stream settings override (isolates hosts from global `stream-prefs.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_prefs: Option<crate::StreamPrefs>,
+    /// Per-host Super Screen preference override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_super_screen: Option<bool>,
+    /// Per-host privacy screen (host display off) override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_screen: Option<bool>,
+    /// Per-host lock-on-disconnect override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_on_disconnect: Option<bool>,
+    /// Per-host capture-system-keys override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_system_keys: Option<bool>,
 }
 
 fn default_http_port() -> u16 {
@@ -69,11 +86,23 @@ impl ComputerRecord {
             mac_address: None,
             http_port: 48989,
             https_port: 48984,
+            companion_port: None,
             state: ComputerState::Unknown,
             pair_state: PairState::NotPaired,
             server_cert_pem: None,
             last_seen_epoch_ms: 0,
+            stream_prefs: None,
+            smart_super_screen: None,
+            privacy_screen: None,
+            lock_on_disconnect: None,
+            capture_system_keys: None,
         }
+    }
+
+    /// Returns this host's effective `StreamPrefs`, falling back to `defaults` if no
+    /// per-host override is stored.
+    pub fn effective_stream_prefs(&self, defaults: &crate::StreamPrefs) -> crate::StreamPrefs {
+        self.stream_prefs.clone().unwrap_or_else(|| defaults.clone())
     }
 
     /// Returns the preferred reachable address in priority order:
@@ -194,9 +223,33 @@ impl ComputerRegistry {
         };
         if let Some(existing) = self.get_by_uuid_mut(&record.uuid) {
             let preserved_remark = existing.remark.take();
+            let preserved_companion_port = existing.companion_port.take();
+            let preserved_stream_prefs = existing.stream_prefs.take();
+            let preserved_smart_super_screen = existing.smart_super_screen.take();
+            let preserved_privacy_screen = existing.privacy_screen.take();
+            let preserved_lock_on_disconnect = existing.lock_on_disconnect.take();
+            let preserved_capture_system_keys = existing.capture_system_keys.take();
             let mut next = record;
             if next.remark.is_none() {
                 next.remark = preserved_remark;
+            }
+            if next.companion_port.is_none() {
+                next.companion_port = preserved_companion_port;
+            }
+            if next.stream_prefs.is_none() {
+                next.stream_prefs = preserved_stream_prefs;
+            }
+            if next.smart_super_screen.is_none() {
+                next.smart_super_screen = preserved_smart_super_screen;
+            }
+            if next.privacy_screen.is_none() {
+                next.privacy_screen = preserved_privacy_screen;
+            }
+            if next.lock_on_disconnect.is_none() {
+                next.lock_on_disconnect = preserved_lock_on_disconnect;
+            }
+            if next.capture_system_keys.is_none() {
+                next.capture_system_keys = preserved_capture_system_keys;
             }
             *existing = next;
         } else {

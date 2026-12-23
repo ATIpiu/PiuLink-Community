@@ -31,8 +31,9 @@ pub use paths::{
 };
 pub use persistence::{
     load_hosts_json, load_rendezvous_servers, read_host_audio_sink, read_host_port,
-    read_host_super_screen_isolate, save_hosts_json, save_rendezvous_servers,
-    write_host_audio_sink, write_host_port, write_host_super_screen_isolate,
+    read_host_super_screen_isolate, save_custom_shortcuts_json, save_hosts_json,
+    save_rendezvous_servers, write_host_audio_sink, write_host_port,
+    write_host_super_screen_isolate,
 };
 pub use stream::AccessAuthOutcome;
 

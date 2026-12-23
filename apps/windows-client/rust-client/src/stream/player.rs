@@ -50,7 +50,7 @@ impl Player {
 
     fn command(&self) -> Command {
         let mut command = Command::new(&self.0);
-        let theme = if crate::settings::Appearance::load().dark() {
+        let theme = if crate::settings::load_matte_theme().is_dark() {
             "dark"
         } else {
             "light"

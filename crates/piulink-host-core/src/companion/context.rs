@@ -16,6 +16,17 @@ pub(super) struct LiveTlsState {
     tls_config: Option<Arc<ServerConfig>>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct SessionDisplayLease {
+    pub peer_fp: Option<String>,
+    pub exclusive_display: bool,
+    pub virtual_extension_active: bool,
+    pub selected_display_id: Option<String>,
+    pub last_touched: Instant,
+}
+
+const SESSION_DISPLAY_LEASE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
 #[derive(Clone)]
 pub struct CompanionContext {
     pub host_fingerprint: String,
@@ -48,6 +59,7 @@ pub struct CompanionContext {
     pub(super) exclusive_display: Arc<Mutex<bool>>,
     pub(super) virtual_extension_active: Arc<Mutex<bool>>,
     pub(super) super_screen_virtual_preexisting: Arc<Mutex<bool>>,
+    pub(super) session_display_leases: Arc<Mutex<HashMap<String, SessionDisplayLease>>>,
     pub(super) session_displays_lock: Arc<Mutex<()>>,
     pub(super) microphone_active: Arc<AtomicBool>,
     pub(super) microphone_backends: Option<Vec<String>>,
@@ -112,6 +124,7 @@ impl CompanionContext {
             exclusive_display: Arc::new(Mutex::new(false)),
             virtual_extension_active: Arc::new(Mutex::new(false)),
             super_screen_virtual_preexisting: Arc::new(Mutex::new(false)),
+            session_display_leases: Arc::new(Mutex::new(HashMap::new())),
             session_displays_lock: Arc::new(Mutex::new(())),
             microphone_active: Arc::new(AtomicBool::new(false)),
             microphone_backends: None,
@@ -137,6 +150,115 @@ impl CompanionContext {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|l| l.expires_at > now)
+    }
+
+    fn sync_aggregate_display_flags(&self, leases: &HashMap<String, SessionDisplayLease>) {
+        let any_excl = leases.values().any(|l| l.exclusive_display);
+        let any_virt = leases.values().any(|l| l.virtual_extension_active);
+        *self.exclusive_display.lock().unwrap_or_else(|e| e.into_inner()) = any_excl;
+        *self
+            .virtual_extension_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = any_virt;
+    }
+
+    fn prune_stale_display_leases_locked(leases: &mut HashMap<String, SessionDisplayLease>) {
+        let now = Instant::now();
+        leases.retain(|_, lease| now.saturating_duration_since(lease.last_touched) < SESSION_DISPLAY_LEASE_TTL);
+    }
+
+    /// Returns `Some(other_session_id)` if a different active session currently holds an
+    /// exclusive display lease (Super Screen or exclusive output focus).
+    pub(super) fn other_session_holds_exclusive(&self, session_id: &str) -> Option<String> {
+        let mut leases = self
+            .session_display_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::prune_stale_display_leases_locked(&mut leases);
+        leases
+            .iter()
+            .find(|(sid, lease)| !sid.eq_ignore_ascii_case(session_id) && lease.exclusive_display)
+            .map(|(sid, _)| sid.clone())
+    }
+
+    /// Returns `true` if another active session currently relies on a virtual display
+    /// (either via `extend-virtual` or `exclusive_display` / Super Screen).
+    pub(super) fn other_session_holds_virtual(&self, session_id: &str) -> bool {
+        let mut leases = self
+            .session_display_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::prune_stale_display_leases_locked(&mut leases);
+        leases.iter().any(|(sid, lease)| {
+            !sid.eq_ignore_ascii_case(session_id)
+                && (lease.virtual_extension_active || lease.exclusive_display)
+        })
+    }
+
+    /// Returns the number of distinct active sessions currently holding a virtual display lease.
+    pub(super) fn active_virtual_lease_count(&self) -> usize {
+        let mut leases = self
+            .session_display_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::prune_stale_display_leases_locked(&mut leases);
+        leases
+            .values()
+            .filter(|lease| lease.virtual_extension_active || lease.exclusive_display)
+            .count()
+    }
+
+    /// Updates or inserts the per-session display lease for `session_id` and recalculates
+    /// aggregate `exclusive_display` / `virtual_extension_active` flags.
+    pub(super) fn upsert_session_display_lease(
+        &self,
+        session_id: &str,
+        peer_fp: Option<&str>,
+        exclusive: Option<bool>,
+        virtual_ext: Option<bool>,
+        selected_display: Option<Option<String>>,
+    ) {
+        let mut leases = self
+            .session_display_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::prune_stale_display_leases_locked(&mut leases);
+        let key = session_id.trim().to_ascii_lowercase();
+        let entry = leases.entry(key.clone()).or_insert_with(|| SessionDisplayLease {
+            peer_fp: peer_fp.map(str::to_string),
+            exclusive_display: false,
+            virtual_extension_active: false,
+            selected_display_id: None,
+            last_touched: Instant::now(),
+        });
+        if let Some(fp) = peer_fp {
+            entry.peer_fp = Some(fp.to_string());
+        }
+        if let Some(ex) = exclusive {
+            entry.exclusive_display = ex;
+        }
+        if let Some(ve) = virtual_ext {
+            entry.virtual_extension_active = ve;
+        }
+        if let Some(sel) = selected_display {
+            entry.selected_display_id = sel;
+        }
+        entry.last_touched = Instant::now();
+        if !entry.exclusive_display && !entry.virtual_extension_active && entry.selected_display_id.is_none() {
+            leases.remove(&key);
+        }
+        self.sync_aggregate_display_flags(&leases);
+    }
+
+    /// Releases the display lease owned by `session_id` and recalculates aggregate flags.
+    pub(super) fn release_session_display_lease(&self, session_id: &str) {
+        let mut leases = self
+            .session_display_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::prune_stale_display_leases_locked(&mut leases);
+        leases.remove(&session_id.trim().to_ascii_lowercase());
+        self.sync_aggregate_display_flags(&leases);
     }
 
     pub(super) fn arm_stream_launch(
@@ -509,6 +631,44 @@ impl CompanionContext {
             return false;
         }
         self.is_paired_in_state_json(fingerprint)
+    }
+}
+
+#[cfg(test)]
+mod session_display_lease_tests {
+    use super::*;
+
+    #[test]
+    fn per_session_leases_prevent_multi_client_clobbering() {
+        let ctx = CompanionContext::new("HOSTFP");
+        let s1 = "11111111-1111-1111-1111-111111111111";
+        let s2 = "22222222-2222-2222-2222-222222222222";
+
+        // Session 1 takes exclusive display lease.
+        ctx.upsert_session_display_lease(s1, Some("PEER1"), Some(true), None, Some(Some("VDD1".into())));
+        assert!(ctx.other_session_holds_exclusive(s2).is_some());
+        assert!(ctx.other_session_holds_exclusive(s1).is_none());
+        assert!(ctx.other_session_holds_virtual(s2));
+        assert_eq!(ctx.active_virtual_lease_count(), 1);
+        assert!(*ctx.exclusive_display.lock().unwrap());
+
+        // Session 2 adds a virtual extension lease.
+        ctx.upsert_session_display_lease(s2, Some("PEER2"), None, Some(true), None);
+        assert_eq!(ctx.active_virtual_lease_count(), 2);
+        assert!(ctx.other_session_holds_virtual(s1));
+        assert!(ctx.other_session_holds_virtual(s2));
+
+        // Releasing Session 1 clears exclusive flag, but Session 2 still holds virtual extension.
+        ctx.release_session_display_lease(s1);
+        assert!(!*ctx.exclusive_display.lock().unwrap());
+        assert!(*ctx.virtual_extension_active.lock().unwrap());
+        assert_eq!(ctx.active_virtual_lease_count(), 1);
+        assert!(!ctx.other_session_holds_virtual(s2));
+
+        // Releasing Session 2 clears aggregate virtual flag too.
+        ctx.release_session_display_lease(s2);
+        assert!(!*ctx.virtual_extension_active.lock().unwrap());
+        assert_eq!(ctx.active_virtual_lease_count(), 0);
     }
 }
 

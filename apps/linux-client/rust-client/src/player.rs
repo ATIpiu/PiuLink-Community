@@ -21,6 +21,18 @@ const STDERR_TAIL_CAP: usize = 64;
 #[cfg(unix)]
 static IPC_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_resolution_mode() -> String {
+    "fixed".to_string()
+}
+
+fn default_frame_pacing() -> String {
+    "balanced".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerLaunchConfig {
@@ -31,12 +43,32 @@ pub struct PlayerLaunchConfig {
     pub ri_key_id: i32,
     pub width: u32,
     pub height: u32,
+    #[serde(default = "default_resolution_mode")]
+    pub resolution_mode: String,
     pub fps: u16,
     pub codec: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_codec_modes: Option<u32>,
     pub bitrate_kbps: u32,
     pub audio_channels: u8,
+    #[serde(default = "default_frame_pacing")]
+    pub frame_pacing: String,
+    #[serde(default)]
+    pub play_audio_on_host: bool,
+    #[serde(default = "default_true")]
+    pub optimize_game_settings: bool,
+    #[serde(default = "default_true")]
+    pub stretch_video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_display_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub smart_super_screen: bool,
+    #[serde(default)]
+    pub privacy_screen: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub capture_system_keys: bool,
     pub display_mode: String,
     pub desktop_mouse_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -847,12 +847,25 @@ fn virtual_display_pref_path() -> Option<PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".config"))
         })?;
+    Some(base.join("piulink-linux").join("virtual-display.json"))
+}
+
+fn legacy_virtual_display_pref_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
     Some(base.join("piulink-host").join("virtual-display.json"))
 }
 
 fn load_virtual_display_pref() -> VirtualDisplayPref {
     virtual_display_pref_path()
         .and_then(|p| fs::read_to_string(p).ok())
+        .or_else(|| legacy_virtual_display_pref_path().and_then(|p| fs::read_to_string(p).ok()))
         .and_then(|s| serde_json::from_str::<VirtualDisplayPref>(&s).ok())
         .unwrap_or(VirtualDisplayPref {
             width: 1920,
