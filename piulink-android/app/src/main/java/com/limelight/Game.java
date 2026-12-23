@@ -877,17 +877,9 @@ PerformanceOverlayView performanceOverlayView;
         }
 
 // Restore 3-state HUD mode (off / simple / detailed)
-        String savedHudMode = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
-                .getString("hud_mode", null);
-        if ("detailed".equals(savedHudMode)) {
-            hudMode = HUD_MODE_DETAILED;
-        } else if ("simple".equals(savedHudMode)) {
-            hudMode = HUD_MODE_SIMPLE;
-        } else if ("off".equals(savedHudMode)) {
-            hudMode = HUD_MODE_OFF;
-        } else {
-            hudMode = prefConfig.enablePerfOverlay ? HUD_MODE_SIMPLE : HUD_MODE_OFF;
-        }
+        SharedPreferences hudPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+        hudMode = HudPreferences.getMode(hudPrefs);
+        HudPreferences.setMode(hudPrefs, hudMode);
         prefConfig.enablePerfOverlay = hudMode != HUD_MODE_OFF;
         performanceOverlayView.setClickable(true);
         performanceOverlayView.setOnClickListener(v -> cyclePerformanceOverlayMode());
@@ -1240,7 +1232,7 @@ PerformanceOverlayView performanceOverlayView;
                     virtualKeyOverlay.setHiddenForSystem(false);
                 }
 
-                if (prefConfig.enablePerfOverlay && performanceOverlayView.hasRows()) {
+                if (hudMode != HUD_MODE_OFF && performanceOverlayView.hasRows()) {
                     performanceOverlayView.setVisibility(View.VISIBLE);
                     updatePerformanceOverlayGeometry();
                 }
@@ -8122,7 +8114,7 @@ public void onPerfUpdate(final PerformanceOverlayData data) {
                 if (!touchStats.isEmpty()) footers.add(touchStats);
             }
             performanceOverlayView.setRows(rows, footers);
-            if (prefConfig.enablePerfOverlay && !isHidingOverlays) {
+            if (hudMode != HUD_MODE_OFF && !isHidingOverlays) {
                 performanceOverlayView.setVisibility(View.VISIBLE);
                 updatePerformanceOverlayGeometry();
             }
