@@ -91,6 +91,7 @@ pub(super) struct MatteUiState {
     pub(super) local_host_busy: bool,
     pub(super) local_host_error: String,
     pub(super) host_encoder_mode: String,
+    pub(super) local_host_prev_enabled: Option<bool>,
     pub(super) public_toggle_rev: u64,
     pub(super) host_new_pwd_input: String,
     pub(super) host_pwd_error: String,
@@ -152,6 +153,8 @@ pub(super) struct MatteUiState {
     pub(super) host_file_inbox_error: String,
     pub(super) draft_settings: StreamSettings,
     pub(super) draft_display: Option<String>,
+    pub(super) draft_dirty: bool,
+    pub(super) draft_scope_device_id: Option<String>,
     pub(super) privacy_target: Option<String>,
     pub(super) host_codec_modes: std::collections::HashMap<String, u32>,
     pub(super) host_gamepad_modes: std::collections::HashMap<String, Vec<&'static str>>,
@@ -174,6 +177,7 @@ pub(super) struct MatteUiState {
     pub(super) skill_export_busy: bool,
     pub(super) update_busy: bool,
     pub(super) update_status: String,
+    pub(super) update_status_is_error: bool,
     pub(super) update_release: Option<UpdateRelease>,
     pub(super) prepared_update: Option<settings::PreparedUpdate>,
     pub(super) skipped_update_version: String,
@@ -386,6 +390,7 @@ impl MatteUiState {
             local_host_busy: false,
             local_host_error: String::new(),
             host_encoder_mode: "auto".to_string(),
+            local_host_prev_enabled: None,
             public_toggle_rev: 0,
             host_new_pwd_input: String::new(),
             host_pwd_error: String::new(),
@@ -448,6 +453,8 @@ impl MatteUiState {
             host_file_inbox_error: String::new(),
             draft_settings: crate::devices::load_default_stream_settings(),
             draft_display: None,
+            draft_dirty: false,
+            draft_scope_device_id: None,
             privacy_target: None,
             host_codec_modes: std::collections::HashMap::new(),
             host_gamepad_modes: std::collections::HashMap::new(),
@@ -470,6 +477,7 @@ impl MatteUiState {
             skill_export_busy: false,
             update_busy: false,
             update_status: String::new(),
+            update_status_is_error: false,
             update_release: None,
             prepared_update: None,
             skipped_update_version: load_notices_prefs().skipped_update_version,
@@ -504,13 +512,23 @@ impl MatteUiState {
     pub(super) fn sync_draft_from_selected(&mut self) {
         self.sync_active_stream_displays();
         if let Some(d) = self.selected_device().cloned() {
+            self.draft_scope_device_id = d.id.clone();
             self.draft_settings = d
                 .stream_settings
                 .unwrap_or_else(crate::devices::load_default_stream_settings);
             self.draft_display = d.display_id;
         } else {
+            self.draft_scope_device_id = None;
             self.draft_settings = crate::devices::load_default_stream_settings();
             self.draft_display = None;
+        }
+        self.draft_dirty = false;
+    }
+
+    pub(super) fn sync_draft_if_clean_or_device_changed(&mut self) {
+        let current_id = self.selected_device().and_then(|d| d.id.clone());
+        if !self.draft_dirty || self.draft_scope_device_id != current_id {
+            self.sync_draft_from_selected();
         }
     }
 

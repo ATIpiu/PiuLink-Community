@@ -60,7 +60,9 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let diag_preview = s.diag_preview.clone();
     let upd_busy = s.update_busy;
     let upd_status = s.update_status.clone();
+    let upd_is_error = s.update_status_is_error;
     let upd_rel = s.update_release.clone();
+    let skill_export_busy = s.skill_export_busy;
     let prepared_update = s.prepared_update.clone();
     let host_installed = s.local_host.installed;
     let host_ready = s.local_host.ready;
@@ -396,7 +398,9 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                 state.write().logs_loading = true;
                                                 let tx = state.read().tx.clone();
                                                 std::thread::spawn(move || {
-                                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                                    let res = std::panic::catch_unwind(settings::load_logs)
+                                                        .unwrap_or_else(|_| Err("读取日志时发生内部错误。".into()));
+                                                    let _ = tx.send(UiEvent::LogsLoaded(res));
                                                 });
                                             },
                                             "刷新日志"
@@ -408,6 +412,8 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                 let txt = state.read().logs_text.clone();
                                                 if copy_text(&txt) {
                                                     announce(state, "已复制日志");
+                                                } else {
+                                                    announce(state, "日志过大、包含空字符或剪贴板被占用，无法复制，请使用「打开日志目录」。");
                                                 }
                                             },
                                             "复制日志"
@@ -439,9 +445,10 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                         button {
                                             r#type: "button",
                                             class: "p-btn p-tint v6-sm",
+                                            disabled: skill_export_busy,
                                             onclick: move |_| trigger_export_skill(state),
                                             Icon { kind: IconKind::ArrowDownToLine, size: 15 }
-                                            span { "导出 AI 诊断 Skill" }
+                                            span { if skill_export_busy { "正在导出诊断 Skill…" } else { "导出 AI 诊断 Skill" } }
                                         }
                                     }
                                     pre { class: "p-log-box",
@@ -564,8 +571,13 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                         span { "当前 PiuLink 版本：{ver_label}（控制端与被控端整包统一更新）" }
                                     }
                                     if !upd_status.is_empty() {
-                                        div { class: "p-banner is-success", style: "margin-top: 10px;",
-                                            Icon { kind: IconKind::CircleCheck, size: 16 }
+                                        div {
+                                            class: if upd_is_error { "p-banner p-error" } else { "p-banner is-success" },
+                                            style: "margin-top: 10px;",
+                                            Icon {
+                                                kind: if upd_is_error { IconKind::CircleAlert } else { IconKind::CircleCheck },
+                                                size: 16,
+                                            }
                                             span { "{upd_status}" }
                                         }
                                     }
@@ -595,7 +607,12 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             class: if prepared_update.is_some() { "p-btn p-secondary v6-sm" } else { "p-btn p-primary v6-sm" },
                                             disabled: upd_busy,
                                             onclick: move |_| {
-                                                state.write().update_busy = true;
+                                                {
+                                                    let mut st = state.write();
+                                                    st.update_busy = true;
+                                                    st.update_status_is_error = false;
+                                                    st.update_status = "正在检查更新…".to_string();
+                                                }
                                                 let exe = exe_upd.clone();
                                                 let tx = state.read().tx.clone();
                                                 std::thread::spawn(move || {

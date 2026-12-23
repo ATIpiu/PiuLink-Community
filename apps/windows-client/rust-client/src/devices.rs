@@ -1166,12 +1166,17 @@ pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String>
             && !value.starts_with('0')
             && matches!(value.parse::<u32>(), Ok(v) if (min..=max).contains(&v) && v % 2 == 0)
     };
-    if !settings
-        .resolution
-        .split_once('x')
-        .is_some_and(|(width, height)| {
-            valid_dimension(width, 320, 8192) && valid_dimension(height, 240, 8192)
-        })
+    let is_sentinel_resolution = matches!(
+        settings.resolution.as_str(),
+        "match_client" | "match_host"
+    );
+    if !is_sentinel_resolution
+        && !settings
+            .resolution
+            .split_once('x')
+            .is_some_and(|(width, height)| {
+                valid_dimension(width, 320, 8192) && valid_dimension(height, 240, 8192)
+            })
     {
         return Err("分辨率请使用偶数 WIDTHxHEIGHT 格式（宽 320–8192，高 240–8192），例如 1920x1080。".into());
     }
@@ -1180,12 +1185,13 @@ pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String>
     {
         return Err("帧率须为 15–480，码率须为 500–500000 Kbps。".into());
     }
+    let codec_lower = settings.video_codec.to_ascii_lowercase();
     if !matches!(
         settings.auto_bitrate_preference.as_str(),
         "balanced" | "stable" | "quality"
     ) || !matches!(
-        settings.video_codec.as_str(),
-        "auto" | "H.264" | "HEVC" | "AV1"
+        codec_lower.as_str(),
+        "auto" | "h.264" | "h264" | "hevc" | "av1"
     ) || !matches!(
         settings.display_mode.as_str(),
         "fullscreen" | "windowed" | "borderless"
@@ -1214,6 +1220,25 @@ pub(crate) fn set_custom_port_for_test(port: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_settings_accepts_match_sentinels_and_case_insensitive_codecs() {
+        for res in ["match_client", "match_host", "1920x1080"] {
+            for codec in ["auto", "H.264", "h264", "HEVC", "hevc", "AV1", "av1"] {
+                let s = StreamSettings {
+                    resolution: res.into(),
+                    video_codec: codec.into(),
+                    ..StreamSettings::default()
+                };
+                assert!(validate_settings(&s).is_ok(), "failed for res={res} codec={codec}");
+            }
+        }
+        let bad_res = StreamSettings {
+            resolution: "invalid".into(),
+            ..StreamSettings::default()
+        };
+        assert!(validate_settings(&bad_res).is_err());
+    }
 
     #[test]
     fn accepts_endpoint_format_with_default_and_custom_ports() {

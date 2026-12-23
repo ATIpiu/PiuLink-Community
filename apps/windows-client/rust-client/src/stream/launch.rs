@@ -211,11 +211,7 @@ pub(super) fn negotiate<'a>(
         fps: mode.fps,
         codec: &settings.video_codec,
         bitrate_kbps: startup_bitrate(settings, mode, peer.ip()),
-        bitrate_ceiling_kbps: if settings.auto_bitrate {
-            settings.bitrate_kbps.max(120_000).min(150_000)
-        } else {
-            settings.bitrate_kbps
-        },
+        bitrate_ceiling_kbps: bitrate_ceiling_kbps(settings),
         audio_channels: channels,
         display_mode: &settings.display_mode,
         desktop_mouse_mode: settings.desktop_mouse_mode,
@@ -264,6 +260,14 @@ pub(super) fn release_retained_app(
         end_other_app(host, cancel)?;
     }
     Ok(())
+}
+
+fn bitrate_ceiling_kbps(settings: &StreamSettings) -> u32 {
+    if settings.auto_bitrate {
+        settings.bitrate_kbps.clamp(500, 500_000)
+    } else {
+        settings.bitrate_kbps
+    }
 }
 
 fn startup_bitrate(settings: &StreamSettings, mode: Mode, peer: IpAddr) -> u32 {
@@ -708,6 +712,22 @@ mod tests {
         let err = successful_xml(&resp_200_rejected).unwrap_err();
         assert!(err.contains("403"), "err={err}");
         assert!(err.contains("client certificate revoked"), "err={err}");
+    }
+
+    #[test]
+    fn auto_bitrate_respects_user_ceiling_below_120_mbps() {
+        let mut settings = StreamSettings {
+            bitrate_kbps: 20_000,
+            auto_bitrate: true,
+            ..StreamSettings::default()
+        };
+        assert_eq!(bitrate_ceiling_kbps(&settings), 20_000);
+        settings.bitrate_kbps = 200_000;
+        assert_eq!(bitrate_ceiling_kbps(&settings), 200_000);
+        settings.bitrate_kbps = 100;
+        assert_eq!(bitrate_ceiling_kbps(&settings), 500);
+        settings.bitrate_kbps = 800_000;
+        assert_eq!(bitrate_ceiling_kbps(&settings), 500_000);
     }
 
     #[test]
