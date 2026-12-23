@@ -819,6 +819,8 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                 if copy_text(&link) {
                                     state.write().invite_copied = true;
                                     announce(state, "已复制本机邀请链接");
+                                } else {
+                                    announce(state, "复制失败，请重试");
                                 }
                             },
                             Icon { kind: if copied { IconKind::CircleCheck } else { IconKind::Copy }, size: 15 }

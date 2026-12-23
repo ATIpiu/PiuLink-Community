@@ -146,6 +146,10 @@ pub(super) enum Command {
         action: String,
         password: Option<Zeroizing<String>>,
     },
+    SetFileInbox {
+        dir: String,
+        password: Option<Zeroizing<String>>,
+    },
     SetRendezvousServers(Vec<String>),
 }
 
@@ -564,6 +568,8 @@ struct WireRequest<'a> {
     pref_value: Option<bool>,
     #[serde(rename = "actionName", skip_serializing_if = "Option::is_none")]
     action_name: Option<&'a str>,
+    #[serde(rename = "fileInbox", skip_serializing_if = "Option::is_none")]
+    file_inbox: Option<&'a str>,
     #[serde(rename = "rendezvousServers", skip_serializing_if = "Option::is_none")]
     rendezvous_servers: Option<&'a [String]>,
 }
@@ -590,6 +596,7 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         pref_name: None,
         pref_value: None,
         action_name: None,
+        file_inbox: None,
         rendezvous_servers: None,
     };
     request.command = match command {
@@ -650,6 +657,11 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
             request.action_name = Some(action.as_str());
             request.password = password.as_ref().map(|p| p.as_str()).filter(|p| !p.is_empty());
             "hostAction"
+        }
+        Command::SetFileInbox { dir, password } => {
+            request.file_inbox = Some(dir.as_str());
+            request.password = password.as_ref().map(|p| p.as_str()).filter(|p| !p.is_empty());
+            "setFileInbox"
         }
         Command::SetLanguage(code) if language_code(code) => {
             request.language_code = Some(code);

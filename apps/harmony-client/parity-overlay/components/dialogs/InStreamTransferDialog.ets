@@ -453,17 +453,14 @@ export struct InStreamTransferDialog {
               .onClick(() => {
                 this.sendText().catch(() => {});
               })
-            Button(this.isPickingFiles ? '选择中...' : '选择文件上传')
+            Button('暂不支持上传')
               .layoutWeight(1)
               .height(38)
               .fontSize(13)
-              .fontColor('#94B7FF')
-              .backgroundColor('#20365A')
+              .fontColor('#6E7F99')
+              .backgroundColor('#1B2333')
               .borderRadius(9)
-              .enabled(!this.isPickingFiles)
-              .onClick(() => {
-                this.pickFilesToSend().catch(() => {});
-              })
+              .enabled(false)
           }
           .width('100%')
         }

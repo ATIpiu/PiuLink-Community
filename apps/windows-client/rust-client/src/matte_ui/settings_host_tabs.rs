@@ -851,13 +851,23 @@ pub(super) fn render_host_files_service_sections(mut state: Signal<MatteUiState>
                                     };
                                     match settings::save_local_file_inbox(&raw) {
                                         Ok(saved) => {
-                                            let mut st = state.write();
-                                            st.host_file_inbox_input = saved.clone();
-                                            st.local_host.file_inbox = saved;
-                                            st.host_file_inbox_dirty = false;
-                                            st.host_file_inbox_error.clear();
-                                            drop(st);
-                                            announce(state, "自定义收件目录已保存");
+                                            let host_ready = {
+                                                let mut st = state.write();
+                                                st.host_file_inbox_input = saved.clone();
+                                                st.local_host.file_inbox = saved.clone();
+                                                st.host_file_inbox_dirty = false;
+                                                st.host_file_inbox_error.clear();
+                                                st.local_host.ready
+                                            };
+                                            if host_ready {
+                                                spawn_set_local_file_inbox(
+                                                    state,
+                                                    saved,
+                                                    "自定义收件目录已保存并同步至本机服务",
+                                                );
+                                            } else {
+                                                announce(state, "自定义收件目录已保存");
+                                            }
                                         }
                                         Err(err) => {
                                             state.write().host_file_inbox_error = err.clone();

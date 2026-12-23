@@ -216,13 +216,28 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                     let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                 }
                 "openInbox" => {
-                    let dir = std::env::var_os("USERPROFILE")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join("Downloads")
-                        .join("PiuLink");
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    let saved = super::host_config::load_local_file_inbox();
+                    let dir = if !saved.is_empty() {
+                        PathBuf::from(saved)
+                    } else {
+                        let pref = HostConfig::default().load_preferences().file_inbox;
+                        let pref = pref.trim();
+                        if !pref.is_empty() {
+                            PathBuf::from(pref)
+                        } else {
+                            std::env::var_os("USERPROFILE")
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| PathBuf::from("."))
+                                .join("Downloads")
+                                .join("PiuLink")
+                        }
+                    };
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("无法创建或访问收件目录：{e}"))?;
+                    std::process::Command::new("explorer.exe")
+                        .arg(&dir)
+                        .spawn()
+                        .map_err(|e| format!("打开收件目录失败：{e}"))?;
                 }
                 "recoverWindows" | "repairDesktop" | "installMic"
                 | "enableSsh" | "disableSsh" | "disconnectStream" | "openWebAccess"
@@ -287,6 +302,19 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                 res.map_err(|e| format!("设置访问密码失败：{e}"))?;
                 publish_authority_invite(&auth);
             }
+            Ok(build_state())
+        }
+        Command::SetFileInbox { dir, .. } => {
+            let trimmed = dir.trim();
+            if trimmed.is_empty() {
+                return Err("收件目录路径不能为空。".to_string());
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err("收件目录路径包含无效控制字符。".to_string());
+            }
+            std::fs::create_dir_all(trimmed)
+                .map_err(|e| format!("无法创建或访问收件目录：{e}"))?;
+            update_host_prefs(|hp| hp.file_inbox = trimmed.to_string())?;
             Ok(build_state())
         }
         Command::SetRendezvousServers(servers) => {
