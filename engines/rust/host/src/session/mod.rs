@@ -45,7 +45,7 @@ use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
     thread,
@@ -106,6 +106,8 @@ struct Registry {
     application: Option<Arc<ApplicationSession>>,
     local_playback: bool,
     used_keys: std::collections::HashSet<[u8; 32]>,
+    on_session_ended: Option<Arc<dyn Fn() + Send + Sync>>,
+    post_session_gen: Arc<AtomicU64>,
 }
 
 impl Registry {
@@ -156,6 +158,13 @@ impl Sessions {
             windows: Arc::default(),
             teardown_watchdog: None,
         })
+    }
+
+    pub(crate) fn set_on_session_ended(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_session_ended = Some(hook);
     }
 
     pub(crate) fn enable_teardown_watchdog(&mut self) -> io::Result<()> {

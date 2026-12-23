@@ -5,24 +5,62 @@
 //! soft keyboard should open. This module implements that probe for Windows.
 
 #[cfg(windows)]
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 #[cfg(windows)]
 use std::time::Duration;
 
 #[cfg(windows)]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(450);
 
+#[cfg(windows)]
+static PROBE_WORKER: Mutex<Option<mpsc::Sender<mpsc::Sender<bool>>>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn spawn_probe_worker() -> Option<mpsc::Sender<mpsc::Sender<bool>>> {
+    let (req_tx, req_rx) = mpsc::channel::<mpsc::Sender<bool>>();
+    std::thread::Builder::new()
+        .name("piulink-text-focus".to_string())
+        .spawn(move || {
+            while let Ok(reply_tx) = req_rx.recv() {
+                let active = platform::text_focus_active();
+                let _ = reply_tx.send(active);
+            }
+        })
+        .ok()?;
+    Some(req_tx)
+}
+
 /// Returns true when the foreground control currently has text input focus.
 pub fn text_focus_active() -> bool {
     #[cfg(windows)]
     {
-        let (tx, rx) = mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("piulink-text-focus".to_string())
-            .spawn(move || {
-                let _ = tx.send(platform::text_focus_active());
-            });
-        return rx.recv_timeout(PROBE_TIMEOUT).unwrap_or(false);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let sent = {
+            let mut slot = PROBE_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ok = slot
+                .as_ref()
+                .is_some_and(|tx| tx.send(reply_tx.clone()).is_ok());
+            if !ok {
+                *slot = spawn_probe_worker();
+                ok = slot
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(reply_tx).is_ok());
+            }
+            ok
+        };
+        if !sent {
+            return false;
+        }
+        match reply_rx.recv_timeout(PROBE_TIMEOUT) {
+            Ok(active) => return active,
+            Err(_) => {
+                // Worker hung or disconnected; detach it so the next probe spawns a fresh thread.
+                if let Ok(mut slot) = PROBE_WORKER.lock() {
+                    *slot = None;
+                }
+                return false;
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -63,6 +101,49 @@ mod platform {
         fn drop(&mut self) {
             unsafe { CoUninitialize() };
         }
+    }
+
+    struct CachedUia {
+        // Field drop order matters: release COM interface before CoUninitialize runs.
+        automation: Option<IUIAutomation>,
+        _com_guard: Option<ComGuard>,
+    }
+
+    impl CachedUia {
+        fn new() -> Self {
+            unsafe {
+                let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                // If COM is already initialized on this thread (e.g. MTA = RPC_E_CHANGED_MODE),
+                // we can still use UIAutomation without calling CoUninitialize.
+                let com_guard = init.is_ok().then_some(ComGuard);
+                let automation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                Self {
+                    automation,
+                    _com_guard: com_guard,
+                }
+            }
+        }
+
+        fn get_or_create(&mut self) -> Option<IUIAutomation> {
+            if self.automation.is_none() {
+                self.automation =
+                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+            }
+            self.automation.clone()
+        }
+    }
+
+    thread_local! {
+        static THREAD_UIA: std::cell::RefCell<Option<CachedUia>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn cached_uia_automation() -> Option<IUIAutomation> {
+        THREAD_UIA.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let cached = slot.get_or_insert_with(CachedUia::new);
+            cached.get_or_create()
+        })
     }
 
     pub(super) fn text_focus_active() -> bool {
@@ -278,13 +359,7 @@ mod platform {
     /// popping up the mobile soft keyboard.
     fn uia_editable_focus(cursor: Option<(i32, i32)>) -> UiaFocusProbe {
         unsafe {
-            let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            // If COM is already initialized on this thread (e.g. MTA = RPC_E_CHANGED_MODE),
-            // we can still use UIAutomation without calling CoUninitialize.
-            let _guard = init.is_ok().then_some(ComGuard);
-            let Ok(automation): Result<IUIAutomation, _> =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-            else {
+            let Some(automation) = cached_uia_automation() else {
                 return UiaFocusProbe::Unavailable;
             };
             let Ok(focused) = automation.GetFocusedElement() else {

@@ -17,7 +17,10 @@ pub const CRASH_SLOT_MAGIC: &[u8; 8] = b"PLCRSH01";
 pub const CRASH_SLOT_FILENAME: &str = "last-crash.slot";
 
 // Raw OS handle (HANDLE on Windows, fd on Unix). -1 means uninitialized.
+// Initialized at most once for the process lifetime so an active handle is
+// never closed while another thread may panic and write to it.
 static RAW_CRASH_HANDLE: AtomicIsize = AtomicIsize::new(-1);
+static CRASH_SLOT_ONCE: Once = Once::new();
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,11 +54,15 @@ pub fn init_crash_slot(log_dir: &Path) -> io::Result<PathBuf> {
         file.set_len(CRASH_SLOT_SIZE as u64)?;
     }
 
-    let raw = leak_raw_handle(file);
-    let prev = RAW_CRASH_HANDLE.swap(raw, Ordering::Release);
-    if prev != -1 && prev != raw {
-        close_raw_handle(prev);
-    }
+    let mut file_opt = Some(file);
+    CRASH_SLOT_ONCE.call_once(|| {
+        if let Some(f) = file_opt.take() {
+            let raw = leak_raw_handle(f);
+            RAW_CRASH_HANDLE.store(raw, Ordering::Release);
+        }
+    });
+    // If CRASH_SLOT_ONCE already ran, `file_opt` is still Some(file) and drops
+    // cleanly without touching the already-active `RAW_CRASH_HANDLE`.
     Ok(path)
 }
 
@@ -116,6 +123,22 @@ pub fn write_crash_record_raw(
     if raw == -1 {
         return;
     }
+    write_crash_record_to_handle(raw, kind, utc_us, mono_us, boot_id, tid, file, line, col, payload);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_crash_record_to_handle(
+    raw: isize,
+    kind: &[u8],
+    utc_us: u64,
+    mono_us: u64,
+    boot_id: u64,
+    tid: u64,
+    file: &[u8],
+    line: u32,
+    col: u32,
+    payload: &[u8],
+) {
 
     let mut redacted = [0u8; 768];
     let rlen = redact_in_place_stack(payload, &mut redacted);
@@ -246,16 +269,6 @@ fn leak_raw_handle(file: fs::File) -> isize {
 }
 
 #[cfg(windows)]
-fn close_raw_handle(handle: isize) {
-    extern "system" {
-        fn CloseHandle(hObject: isize) -> i32;
-    }
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-}
-
-#[cfg(windows)]
 fn raw_write_at_zero(handle: isize, data: &[u8]) {
     extern "system" {
         fn SetFilePointerEx(
@@ -295,16 +308,6 @@ fn leak_raw_handle(file: fs::File) -> isize {
 }
 
 #[cfg(unix)]
-fn close_raw_handle(fd: isize) {
-    extern "C" {
-        fn close(fd: i32) -> i32;
-    }
-    unsafe {
-        let _ = close(fd as i32);
-    }
-}
-
-#[cfg(unix)]
 fn raw_write_at_zero(fd: isize, data: &[u8]) {
     extern "C" {
         fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
@@ -325,9 +328,6 @@ fn leak_raw_handle(_file: fs::File) -> isize {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn close_raw_handle(_handle: isize) {}
-
-#[cfg(not(any(windows, unix)))]
 fn raw_write_at_zero(_handle: isize, _data: &[u8]) {}
 
 #[cfg(test)]
@@ -340,12 +340,38 @@ mod tests {
             "piulink-telemetry-crash-{}",
             std::process::id()
         ));
+        let dir2 = std::env::temp_dir().join(format!(
+            "piulink-telemetry-crash-2-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
 
         let path = init_crash_slot(&dir).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), CRASH_SLOT_SIZE as u64);
 
-        write_crash_record_raw(
+        // Calling init_crash_slot again must NOT replace or close the active RAW_CRASH_HANDLE.
+        let handle_before = RAW_CRASH_HANDLE.load(Ordering::Acquire);
+        assert_ne!(handle_before, -1);
+        let path2 = init_crash_slot(&dir2).unwrap();
+        assert_eq!(fs::metadata(&path2).unwrap().len(), CRASH_SLOT_SIZE as u64);
+        assert_eq!(RAW_CRASH_HANDLE.load(Ordering::Acquire), handle_before);
+
+        // Test raw write & recovery on an isolated file handle so parallel tests
+        // initializing the process-global slot in another directory never interfere.
+        let slot_file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        #[cfg(windows)]
+        let raw = {
+            use std::os::windows::io::AsRawHandle;
+            slot_file.as_raw_handle() as isize
+        };
+        #[cfg(unix)]
+        let raw = {
+            use std::os::unix::io::AsRawFd;
+            slot_file.as_raw_fd() as isize
+        };
+        write_crash_record_to_handle(
+            raw,
             b"rust_panic",
             123456,
             7890,
@@ -356,6 +382,7 @@ mod tests {
             5,
             b"boom token=supersecret123",
         );
+        drop(slot_file);
 
         let rec = recover_last_crash(&dir).expect("should recover crash");
         assert_eq!(rec.kind, "rust_panic");
@@ -372,5 +399,6 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), CRASH_SLOT_SIZE as u64);
 
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

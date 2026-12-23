@@ -425,7 +425,11 @@ impl Sessions {
             done: done.clone(),
             desktop: transport.desktop.as_ref().map(|lease| Arc::downgrade(&lease.0)),
         });
+        let worker_on_session_ended = registry.on_session_ended.clone();
+        let worker_post_session_gen = registry.post_session_gen.clone();
         drop(registry);
+        // Cancel any pending post-session fallback timer since a new session is starting.
+        worker_post_session_gen.fetch_add(1, Ordering::AcqRel);
         let (confirm, pending) = std::sync::mpsc::channel();
         let diagnostics = self.diagnostics.clone();
         let worker_registry = Arc::downgrade(&self.registry);
@@ -436,17 +440,51 @@ impl Sessions {
                     registry: std::sync::Weak<Mutex<Registry>>,
                     done: Arc<AtomicBool>,
                     stop: Arc<SessionStop>,
+                    on_session_ended: Option<Arc<dyn Fn() + Send + Sync>>,
+                    post_session_gen: Arc<std::sync::atomic::AtomicU64>,
                 }
                 impl Drop for WorkerCleanup {
                     fn drop(&mut self) {
                         finish_active_session(&self.registry, &self.done);
                         self.stop.finish();
+                        if let Some(hook) = self.on_session_ended.clone() {
+                            let expected_gen =
+                                self.post_session_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                            let gen_counter = self.post_session_gen.clone();
+                            let weak_registry = self.registry.clone();
+                            let _ = thread::Builder::new()
+                                .name("piulink-post-session-recovery".into())
+                                .spawn(move || {
+                                    // 7s grace delay so a live PiuLink.Host.exe watcher runs first.
+                                    const GRACE_STEPS: usize = 14;
+                                    for _ in 0..GRACE_STEPS {
+                                        thread::sleep(Duration::from_millis(500));
+                                        if gen_counter.load(Ordering::Acquire) != expected_gen {
+                                            return;
+                                        }
+                                    }
+                                    if gen_counter.load(Ordering::Acquire) != expected_gen {
+                                        return;
+                                    }
+                                    let idle = weak_registry.upgrade().is_some_and(|reg| {
+                                        let state = reg.lock().unwrap_or_else(|e| e.into_inner());
+                                        !state.stopping
+                                            && !state.launching
+                                            && state.active().next().is_none()
+                                    });
+                                    if idle {
+                                        hook();
+                                    }
+                                });
+                        }
                     }
                 }
                 let _cleanup = WorkerCleanup {
                     registry: worker_registry,
                     done: worker_done,
                     stop: worker_stop.clone(),
+                    on_session_ended: worker_on_session_ended,
+                    post_session_gen: worker_post_session_gen,
                 };
                 let (listener, transport) = (listener, transport);
                 let started = (|| -> Result<()> {

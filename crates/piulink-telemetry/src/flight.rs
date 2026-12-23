@@ -3,7 +3,6 @@
 //! No heap allocations, no locks, no string formatting on real-time threads.
 
 use serde::{Deserialize, Serialize};
-use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 /// Cache-line-aligned atomic counters shared between real-time pipelines and the
@@ -314,32 +313,51 @@ impl FrameSpan {
     }
 }
 
-/// Slot protected by an odd/even sequence lock so readers never observe torn spans.
-struct SeqSlot {
-    seq: AtomicU64,
-    span: UnsafeCell<FrameSpan>,
+impl FrameSpan {
+    #[inline]
+    fn to_words(self) -> [u64; 8] {
+        [
+            self.t0_mono_us,
+            self.t1_mono_us,
+            self.t2_mono_us,
+            self.t3_mono_us,
+            self.t4_mono_us,
+            (self.session_id_short as u64) | ((self.frame_id as u64) << 32),
+            (self.bytes_or_pkts as u64) | ((self.aux as u64) << 32),
+            self.flags as u64,
+        ]
+    }
+
+    #[inline]
+    fn from_words(w: [u64; 8]) -> Self {
+        Self {
+            t0_mono_us: w[0],
+            t1_mono_us: w[1],
+            t2_mono_us: w[2],
+            t3_mono_us: w[3],
+            t4_mono_us: w[4],
+            session_id_short: w[5] as u32,
+            frame_id: (w[5] >> 32) as u32,
+            bytes_or_pkts: w[6] as u32,
+            aux: (w[6] >> 32) as u32,
+            flags: w[7] as u16,
+            _pad: [0; 6],
+        }
+    }
 }
 
-// SAFETY: Access to `span` is strictly gated by the odd/even `seq` atomic protocol.
-unsafe impl Sync for SeqSlot {}
+/// Slot protected by an odd/even sequence lock with atomic payload words so
+/// concurrent readers and writers never exhibit a data race or observe torn spans.
+struct SeqSlot {
+    seq: AtomicU64,
+    words: [AtomicU64; 8],
+}
 
 impl SeqSlot {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            span: UnsafeCell::new(FrameSpan {
-                t0_mono_us: 0,
-                t1_mono_us: 0,
-                t2_mono_us: 0,
-                t3_mono_us: 0,
-                t4_mono_us: 0,
-                session_id_short: 0,
-                frame_id: 0,
-                bytes_or_pkts: 0,
-                aux: 0,
-                flags: 0,
-                _pad: [0; 6],
-            }),
+            words: [const { AtomicU64::new(0) }; 8],
         }
     }
 
@@ -356,9 +374,9 @@ impl SeqSlot {
         {
             return false;
         }
-        // SAFETY: We transitioned `seq` from even -> odd exclusively.
-        unsafe {
-            self.span.get().write(value);
+        let words = value.to_words();
+        for (dst, src) in self.words.iter().zip(words.iter()) {
+            dst.store(*src, Ordering::Relaxed);
         }
         self.seq.store(cur + 2, Ordering::Release);
         true
@@ -371,12 +389,14 @@ impl SeqSlot {
             if s1 == 0 || (s1 & 1) != 0 {
                 continue;
             }
-            // SAFETY: Best-effort seqlock read; validated by `s1 == s2`.
-            let val = unsafe { self.span.get().read() };
+            let mut words = [0u64; 8];
+            for (dst, src) in words.iter_mut().zip(self.words.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
             std::sync::atomic::fence(Ordering::Acquire);
             let s2 = self.seq.load(Ordering::Relaxed);
             if s1 == s2 {
-                return Some(val);
+                return Some(FrameSpan::from_words(words));
             }
         }
         None
@@ -467,5 +487,74 @@ mod tests {
         let snap = m.snapshot();
         assert_eq!(snap.encode_time_us_total, 5100);
         assert_eq!(snap.encode_time_us_max, 3400);
+    }
+
+    #[test]
+    fn ring_concurrent_read_write_stress_never_tears() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::thread;
+
+        let ring = Arc::new(FrameSpanRing::<32>::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        for writer_id in 1u32..=4 {
+            let ring = Arc::clone(&ring);
+            handles.push(thread::spawn(move || {
+                for seq in 0u32..5_000 {
+                    let base = ((writer_id as u64) << 32) | (seq as u64);
+                    let span = FrameSpan::client(
+                        writer_id,
+                        seq,
+                        base,
+                        base.wrapping_add(1),
+                        base.wrapping_add(2),
+                        base.wrapping_add(3),
+                        base.wrapping_add(4),
+                        seq ^ 0xA5A5,
+                        writer_id as u16,
+                        (seq & 0xFFFF) as u16,
+                        (writer_id as u16) | SPAN_FLAG_IDR,
+                    );
+                    ring.record(span);
+                }
+            }));
+        }
+
+        let mut reader_handles = Vec::new();
+        for _ in 0..2 {
+            let ring = Arc::clone(&ring);
+            let done = Arc::clone(&done);
+            reader_handles.push(thread::spawn(move || {
+                let mut observed = 0usize;
+                while !done.load(Ordering::Acquire) {
+                    for s in ring.snapshot_recent(32) {
+                        let expected_base = ((s.session_id_short as u64) << 32) | (s.frame_id as u64);
+                        assert_eq!(s.t0_mono_us, expected_base);
+                        assert_eq!(s.t1_mono_us, expected_base.wrapping_add(1));
+                        assert_eq!(s.t2_mono_us, expected_base.wrapping_add(2));
+                        assert_eq!(s.t3_mono_us, expected_base.wrapping_add(3));
+                        assert_eq!(s.t4_mono_us, expected_base.wrapping_add(4));
+                        assert_eq!(s.aux, s.frame_id ^ 0xA5A5);
+                        assert_eq!(
+                            s.bytes_or_pkts,
+                            ((s.session_id_short as u32) << 16) | (s.frame_id & 0xFFFF)
+                        );
+                        assert_eq!(s.flags, (s.session_id_short as u16) | SPAN_FLAG_IDR);
+                        observed += 1;
+                    }
+                }
+                observed
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let total_observed: usize = reader_handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(total_observed > 0);
+        assert!(!ring.snapshot_recent(32).is_empty());
     }
 }

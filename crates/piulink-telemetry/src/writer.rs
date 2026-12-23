@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -17,6 +17,43 @@ use std::time::Duration;
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_MAX_SEGMENTS: usize = 8; // 32 MiB total
 const RECENT_RING_CAP: usize = 256;
+
+/// Atomic diagnostic counters distinguishing enqueued, flushed, dropped, and write errors.
+#[derive(Default)]
+pub struct TelemetryStats {
+    pub enqueued: AtomicU64,
+    pub flushed: AtomicU64,
+    pub dropped: AtomicU64,
+    pub write_errors: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TelemetryStatsSnapshot {
+    pub enqueued: u64,
+    pub flushed: u64,
+    pub dropped: u64,
+    pub write_errors: u64,
+}
+
+impl TelemetryStats {
+    pub const fn new() -> Self {
+        Self {
+            enqueued: AtomicU64::new(0),
+            flushed: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+        }
+    }
+
+    pub fn snapshot(&self) -> TelemetryStatsSnapshot {
+        TelemetryStatsSnapshot {
+            enqueued: self.enqueued.load(Ordering::Relaxed),
+            flushed: self.flushed.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            write_errors: self.write_errors.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Append-only rolling `.jsonl` segment writer.
 pub struct RollingWriter {
@@ -152,6 +189,13 @@ impl FlushSignal {
         self.wake_now();
     }
 
+    pub fn reset(&self) {
+        self.stop.store(false, Ordering::Release);
+        if let Ok(mut pending) = self.lock.lock() {
+            *pending = false;
+        }
+    }
+
     fn wait_timeout(&self, dur: Duration) {
         if let Ok(guard) = self.lock.lock() {
             if *guard || self.stop.load(Ordering::Acquire) {
@@ -167,9 +211,33 @@ impl FlushSignal {
         }
     }
 
-    fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
+}
+
+/// Drain complete newline-separated JSONL lines from `ring` that fit within
+/// `max_bytes` (excluding any trailing NUL). Unconsumed lines remain in `ring`.
+/// Never truncates a line mid-JSONL.
+pub(crate) fn drain_complete_lines_bounded(
+    ring: &mut VecDeque<String>,
+    max_bytes: usize,
+) -> String {
+    let mut out = String::new();
+    while let Some(front) = ring.front() {
+        let sep = usize::from(!out.is_empty());
+        let needed = out.len().saturating_add(sep).saturating_add(front.len());
+        if needed > max_bytes {
+            break;
+        }
+        if sep == 1 {
+            out.push('\n');
+        }
+        if let Some(line) = ring.pop_front() {
+            out.push_str(&line);
+        }
+    }
+    out
 }
 
 /// Background flush thread consuming [`EventBus`] into [`RollingWriter`] and an
@@ -177,6 +245,7 @@ impl FlushSignal {
 pub struct FlushWorker {
     signal: Arc<FlushSignal>,
     recent: Arc<Mutex<VecDeque<String>>>,
+    stats: Arc<TelemetryStats>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -187,6 +256,16 @@ impl FlushWorker {
         log_dir: PathBuf,
         prefix: String,
     ) -> io::Result<Self> {
+        Self::spawn_with_stats(bus, signal, log_dir, prefix, Arc::new(TelemetryStats::new()))
+    }
+
+    pub fn spawn_with_stats(
+        bus: Arc<EventBus>,
+        signal: Arc<FlushSignal>,
+        log_dir: PathBuf,
+        prefix: String,
+        stats: Arc<TelemetryStats>,
+    ) -> io::Result<Self> {
         let mut writer = RollingWriter::open(
             log_dir,
             prefix,
@@ -196,6 +275,7 @@ impl FlushWorker {
         let recent = Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_RING_CAP)));
         let recent_bg = Arc::clone(&recent);
         let signal_bg = Arc::clone(&signal);
+        let stats_bg = Arc::clone(&stats);
 
         let handle = thread::Builder::new()
             .name("pl-telemetry-flush".to_string())
@@ -207,35 +287,63 @@ impl FlushWorker {
                         had_error = true;
                     }
                     redact_event(&mut ev);
-                    if let Ok(line) = serde_json::to_string(&ev) {
-                        let _ = writer.write_line(&line);
-                        if let Ok(mut ring) = recent_bg.lock() {
-                            if ring.len() >= RECENT_RING_CAP {
-                                ring.pop_front();
+                    match serde_json::to_string(&ev) {
+                        Ok(line) => {
+                            match writer.write_line(&line) {
+                                Ok(()) => {
+                                    stats_bg.flushed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(_) => {
+                                    stats_bg.write_errors.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
-                            ring.push_back(line);
-                        }
-                        wrote = true;
-                    }
-                }
-                if wrote || had_error {
-                    let _ = writer.flush();
-                }
-                if signal_bg.is_stopped() {
-                    // Final drain before exit.
-                    while let Some(mut ev) = bus.pop() {
-                        redact_event(&mut ev);
-                        if let Ok(line) = serde_json::to_string(&ev) {
-                            let _ = writer.write_line(&line);
                             if let Ok(mut ring) = recent_bg.lock() {
                                 if ring.len() >= RECENT_RING_CAP {
                                     ring.pop_front();
                                 }
                                 ring.push_back(line);
                             }
+                            wrote = true;
+                        }
+                        Err(_) => {
+                            stats_bg.write_errors.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    let _ = writer.flush();
+                }
+                if wrote || had_error {
+                    if writer.flush().is_err() {
+                        stats_bg.write_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if signal_bg.is_stopped() {
+                    // Final drain before exit.
+                    while let Some(mut ev) = bus.pop() {
+                        redact_event(&mut ev);
+                        match serde_json::to_string(&ev) {
+                            Ok(line) => {
+                                match writer.write_line(&line) {
+                                    Ok(()) => {
+                                        stats_bg.flushed.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(_) => {
+                                        stats_bg.write_errors.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                if let Ok(mut ring) = recent_bg.lock() {
+                                    if ring.len() >= RECENT_RING_CAP {
+                                        ring.pop_front();
+                                    }
+                                    ring.push_back(line);
+                                }
+                            }
+                            Err(_) => {
+                                stats_bg.write_errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if writer.flush().is_err() {
+                        stats_bg.write_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                     break;
                 }
                 signal_bg.wait_timeout(Duration::from_millis(50));
@@ -244,8 +352,13 @@ impl FlushWorker {
         Ok(Self {
             signal,
             recent,
+            stats,
             handle: Some(handle),
         })
+    }
+
+    pub fn stats(&self) -> TelemetryStatsSnapshot {
+        self.stats.snapshot()
     }
 
     pub fn drain_recent_jsonl(&self) -> Vec<String> {
@@ -253,6 +366,17 @@ impl FlushWorker {
             ring.drain(..).collect()
         } else {
             Vec::new()
+        }
+    }
+
+    pub fn drain_recent_jsonl_bounded(&self, max_bytes: usize) -> String {
+        if max_bytes == 0 {
+            return String::new();
+        }
+        if let Ok(mut ring) = self.recent.lock() {
+            drain_complete_lines_bounded(&mut ring, max_bytes)
+        } else {
+            String::new()
         }
     }
 

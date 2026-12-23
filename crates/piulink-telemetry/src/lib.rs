@@ -19,7 +19,9 @@ pub use bus::{EventBus, Level, TelemetryEvent};
 pub use crash::{init_crash_slot, install_panic_hook, recover_last_crash, CrashRecord};
 pub use flight::{FrameSpan, FrameSpanRing, PipelineMetrics, PipelineMetricsSnapshot};
 pub use redact::{classify_net_scope, redact_str};
-pub use writer::{FlushSignal, FlushWorker, RollingWriter};
+pub use writer::{
+    FlushSignal, FlushWorker, RollingWriter, TelemetryStats, TelemetryStatsSnapshot,
+};
 
 use std::io;
 use std::path::PathBuf;
@@ -38,8 +40,9 @@ pub struct TelemetryConfig {
 struct Runtime {
     bus: Arc<EventBus>,
     signal: Arc<FlushSignal>,
+    stats: Arc<TelemetryStats>,
     worker: Mutex<Option<FlushWorker>>,
-    role: String,
+    role: Mutex<String>,
     session_id: Mutex<String>,
 }
 
@@ -95,10 +98,29 @@ pub fn frame_spans() -> &'static FrameSpanRing<256> {
     &FRAME_SPANS
 }
 
-/// Initialize the global telemetry runtime once.
-/// Subsequent calls are no-ops returning `Ok(())`.
+/// Initialize the global telemetry runtime, or cleanly restart the background
+/// flush worker if [`shutdown()`] was previously called.
 pub fn init(cfg: TelemetryConfig) -> io::Result<()> {
-    if RUNTIME.get().is_some() {
+    if let Some(rt) = RUNTIME.get() {
+        let mut guard = rt
+            .worker
+            .lock()
+            .map_err(|_| io::Error::other("telemetry worker lock poisoned"))?;
+        if guard.is_none() {
+            rt.signal.reset();
+            let worker = FlushWorker::spawn_with_stats(
+                Arc::clone(&rt.bus),
+                Arc::clone(&rt.signal),
+                cfg.log_dir,
+                cfg.prefix,
+                Arc::clone(&rt.stats),
+            )?;
+            *guard = Some(worker);
+            if let Ok(mut role) = rt.role.lock() {
+                *role = cfg.role;
+            }
+        }
+        drop(guard);
         if !cfg.session_id.is_empty() {
             set_session_id(&cfg.session_id);
         }
@@ -111,18 +133,21 @@ pub fn init(cfg: TelemetryConfig) -> io::Result<()> {
 
     let bus = Arc::new(EventBus::new());
     let signal = Arc::new(FlushSignal::new());
-    let worker = FlushWorker::spawn(
+    let stats = Arc::new(TelemetryStats::new());
+    let worker = FlushWorker::spawn_with_stats(
         Arc::clone(&bus),
         Arc::clone(&signal),
         cfg.log_dir,
         cfg.prefix,
+        Arc::clone(&stats),
     )?;
 
     let rt = Runtime {
         bus,
         signal,
+        stats,
         worker: Mutex::new(Some(worker)),
-        role: cfg.role,
+        role: Mutex::new(cfg.role),
         session_id: Mutex::new(cfg.session_id),
     };
     let _ = RUNTIME.set(rt);
@@ -170,10 +195,19 @@ pub fn log_event(
     let Some(rt) = RUNTIME.get() else {
         return;
     };
+    if rt.signal.is_stopped() {
+        rt.stats.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let sid = rt
         .session_id
         .lock()
         .map(|s| s.clone())
+        .unwrap_or_default();
+    let role = rt
+        .role
+        .lock()
+        .map(|r| r.clone())
         .unwrap_or_default();
     let thread_name = std::thread::current()
         .name()
@@ -187,7 +221,7 @@ pub fn log_event(
         pid: std::process::id(),
         tid: current_tid(),
         thread_name,
-        role: rt.role.clone(),
+        role,
         level,
         target: target.to_string(),
         code: code.to_string(),
@@ -195,9 +229,13 @@ pub fn log_event(
         kv,
         net_scope: net_scope.map(|s| s.to_string()),
     };
-    rt.bus.push(ev);
-    if level == Level::Error {
-        rt.signal.wake_now();
+    if rt.bus.push(ev) {
+        rt.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+        if level == Level::Error {
+            rt.signal.wake_now();
+        }
+    } else {
+        rt.stats.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -205,11 +243,27 @@ pub fn log_simple(level: Level, code: &str, msg: &str) {
     log_event(level, "piulink", code, msg, None, None);
 }
 
+/// Snapshot diagnostic counters distinguishing enqueued, flushed, dropped, and write errors.
+pub fn stats() -> TelemetryStatsSnapshot {
+    RUNTIME
+        .get()
+        .map(|rt| rt.stats.snapshot())
+        .unwrap_or_default()
+}
+
 pub fn drain_recent_jsonl() -> Vec<String> {
     RUNTIME
         .get()
         .and_then(|rt| rt.worker.lock().ok())
         .and_then(|g| g.as_ref().map(|w| w.drain_recent_jsonl()))
+        .unwrap_or_default()
+}
+
+pub fn drain_recent_jsonl_bounded(max_bytes: usize) -> String {
+    RUNTIME
+        .get()
+        .and_then(|rt| rt.worker.lock().ok())
+        .and_then(|g| g.as_ref().map(|w| w.drain_recent_jsonl_bounded(max_bytes)))
         .unwrap_or_default()
 }
 
@@ -229,5 +283,61 @@ pub fn shutdown() {
                 w.shutdown();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn shutdown_then_reinit_restarts_writer_and_tracks_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-telemetry-reinit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let cfg = TelemetryConfig {
+            log_dir: dir.clone(),
+            role: "test-host".to_string(),
+            prefix: "reinit".to_string(),
+            session_id: "s1".to_string(),
+        };
+        init(cfg.clone()).unwrap();
+        let before = stats();
+        log_simple(Level::Error, "session.start", "first event");
+        shutdown();
+
+        let after_first = stats();
+        assert!(after_first.enqueued >= before.enqueued + 1);
+        assert!(after_first.flushed >= before.flushed + 1);
+
+        // Logging while shut down must not silently enqueue into a consumerless bus.
+        log_simple(Level::Info, "stopped.drop", "dropped while stopped");
+        let while_stopped = stats();
+        assert!(while_stopped.dropped >= after_first.dropped + 1);
+
+        // Re-init after shutdown must restart the writer thread cleanly.
+        init(TelemetryConfig {
+            log_dir: dir.clone(),
+            role: "test-host-2".to_string(),
+            prefix: "reinit2".to_string(),
+            session_id: "s2".to_string(),
+        })
+        .unwrap();
+        log_simple(Level::Error, "session.end", "second event after reinit");
+        shutdown();
+
+        let after_second = stats();
+        assert!(after_second.enqueued >= while_stopped.enqueued + 1);
+        assert!(after_second.flushed >= while_stopped.flushed + 1);
+
+        let content = fs::read_to_string(dir.join("reinit2.jsonl")).unwrap();
+        assert!(content.contains("second event after reinit"));
+        assert!(content.contains("test-host-2"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -31,11 +31,66 @@ use piulink_host_core::ssh::{default_authorized_keys_path, default_sshd_config_p
 use piulink_host_core::tls_identity::HostTlsIdentity;
 use piulink_host_core::virtual_devices::VirtualDeviceManager;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use uuid::Uuid;
+
+const MAX_RUNTIME_LOG_BYTES: u64 = 64 * 1024;
+static RUNTIME_PANIC_HOOK_ONCE: Once = Once::new();
+
+fn append_runtime_diag_log(root_dir: &Path, message: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(root_dir);
+    let path = root_dir.join("host-runtime.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_RUNTIME_LOG_BYTES {
+            let rotated = root_dir.join("host-runtime.log.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(&path, &rotated);
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{ts}] pid={} {message}", std::process::id());
+    }
+}
+
+fn install_runtime_panic_hook(root_dir: PathBuf) {
+    RUNTIME_PANIC_HOOK_ONCE.call_once(move || {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "<non-string panic payload>"
+            };
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let line = format!("PANIC thread={thread_name} location={loc} payload={payload}");
+            append_runtime_diag_log(&root_dir, &line);
+            let journal = DisplayRecoveryJournal::new(root_dir.join("display-recovery.json"));
+            journal.append_diag_line(&line);
+            prev(info);
+        }));
+    });
+}
 
 #[derive(Debug, Default)]
 struct HostArgs {
@@ -422,11 +477,19 @@ fn run() -> Result<()> {
     }
 
     if args.prelogin_bridge {
+        install_runtime_panic_hook(config.root_dir.clone());
         return run_prelogin_bridge(&config, &args);
     }
 
+    install_runtime_panic_hook(config.root_dir.clone());
+    let runtime_log_dir = config.root_dir.clone();
+
     #[cfg(windows)]
     let _instance_guard = SingleInstanceGuard::acquire(pipe_name)?;
+    append_runtime_diag_log(
+        &runtime_log_dir,
+        &format!("HOST_START pipe={pipe_name} silent={} real_host_mode={real_host_mode}", args.silent),
+    );
 
     let authority_path = config.root_dir.join("device-access.json");
     let mut authority = DeviceAccessAuthority::open(authority_path)?;
@@ -798,9 +861,19 @@ fn run() -> Result<()> {
     }
 
     #[cfg(windows)]
-    {
+    let serve_result = {
         let server = LocalAccessServer::new(pipe_name, state);
-        server.serve_blocking()?;
+        server.serve_blocking()
+    };
+    #[cfg(not(windows))]
+    let serve_result: Result<()> = Ok(());
+
+    match &serve_result {
+        Ok(()) => append_runtime_diag_log(&runtime_log_dir, "HOST_CLEAN_EXIT reason=pipe_server_stopped"),
+        Err(err) => append_runtime_diag_log(
+            &runtime_log_dir,
+            &format!("HOST_EXIT_ERROR error={err}"),
+        ),
     }
 
     drop(direct_invite_runner);
@@ -823,7 +896,7 @@ fn run() -> Result<()> {
             }
         }
     }
-    Ok(())
+    serve_result
 }
 
 const POST_STREAM_GRACE_POLLS: u32 = 3; // >= 4.5s across 1500ms polls after active_streams drops to 0
@@ -921,6 +994,9 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
         .unwrap_or_else(|| authority.host_fingerprint().to_string());
     let shared_authority = Arc::new(Mutex::new(authority));
     let recovery = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"));
+    let recovery_exit = recovery.clone();
+    let host_fp_exit = host_fingerprint.clone();
+    let admin_port_exit = config.derived_ports().admin;
 
     let companion_port = args.companion_port.unwrap_or(COMPANION_PORT);
     let bind_ip: [u8; 4] = if args.loopback {
@@ -938,6 +1014,7 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
     if let Some(id) = &tls_identity {
         companion_ctx = companion_ctx.with_tls_identity(id);
     }
+    let companion_ctx_exit = companion_ctx.clone();
     let (companion, saw_addr_in_use) = {
         let mut bound = None;
         let mut addr_in_use = false;
@@ -996,11 +1073,62 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
         direct_exe,
     );
 
+    append_runtime_diag_log(
+        &config.root_dir,
+        &format!("PRELOGIN_BRIDGE_START bind={bind_addr}"),
+    );
+    recovery_exit.append_diag_line(&format!("PRELOGIN_BRIDGE_START bind={bind_addr}"));
+
     wait_for_prelogin_handoff_event();
+
+    append_runtime_diag_log(
+        &config.root_dir,
+        "PRELOGIN_BRIDGE_HANDOFF_EXIT reason=handoff_event_signaled",
+    );
+    recovery_exit.append_diag_line("PRELOGIN_BRIDGE_HANDOFF_EXIT reason=handoff_event_signaled");
 
     // Release TCP 48011 immediately on handoff so the signed-in user's PiuLink.Host can bind it.
     drop(companion);
     drop(direct_invite_runner);
+
+    // Handle any orphaned pending display recovery safely if no stream or lease is active.
+    if recovery_exit.load_pending().is_some() {
+        let confirmed_idle = !companion_ctx_exit.has_active_lease()
+            && matches!(
+                piulink_host_core::stream_admin::get_stream_state_on_port(
+                    admin_port_exit,
+                    Some(host_fp_exit.as_str()),
+                ),
+                Ok(s) if !s.is_busy()
+            );
+        if confirmed_idle {
+            append_runtime_diag_log(&config.root_dir, "PRELOGIN_BRIDGE_ORPHAN_REPAIR_START");
+            match recovery_exit.repair_desktop() {
+                Ok(report) => {
+                    append_runtime_diag_log(
+                        &config.root_dir,
+                        &format!(
+                            "PRELOGIN_BRIDGE_ORPHAN_REPAIR_DONE succeeded={} message={}",
+                            report.succeeded, report.message
+                        ),
+                    );
+                }
+                Err(err) => {
+                    recovery_exit
+                        .append_diag_line(&format!("PRELOGIN_BRIDGE_ORPHAN_REPAIR_ERROR error={err}"));
+                    append_runtime_diag_log(
+                        &config.root_dir,
+                        &format!("PRELOGIN_BRIDGE_ORPHAN_REPAIR_ERROR error={err}"),
+                    );
+                }
+            }
+        } else {
+            append_runtime_diag_log(
+                &config.root_dir,
+                "PRELOGIN_BRIDGE_HANDOFF_DEFER_REPAIR reason=active_stream_or_lease",
+            );
+        }
+    }
     Ok(())
 }
 

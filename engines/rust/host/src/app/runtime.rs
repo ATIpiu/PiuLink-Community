@@ -80,24 +80,10 @@ fn owned_vdd_lease_active() -> bool {
     base.join("PiuLink").join("owned-vdd-lease.marker").is_file()
 }
 
-fn managed_companion_active_from(
-    exe: Option<&std::path::Path>,
+fn pending_display_recovery_journal_exists_in(
     profile_local_appdata: Option<&std::ffi::OsStr>,
     local_appdata: Option<&std::ffi::OsStr>,
 ) -> bool {
-    if let Some(exe) = exe {
-        if exe.with_file_name("piulink-device-access.required").is_file() {
-            return true;
-        }
-        // Installed managed suite layout: <install>\engine\piulink-stream-host.exe + <install>\PiuLink.Host.exe
-        if exe
-            .parent()
-            .and_then(|p| p.parent())
-            .is_some_and(|p| p.join("PiuLink.Host.exe").is_file())
-        {
-            return true;
-        }
-    }
     for root in [profile_local_appdata, local_appdata].into_iter().flatten() {
         if !root.is_empty()
             && std::path::PathBuf::from(root)
@@ -112,12 +98,68 @@ fn managed_companion_active_from(
     false
 }
 
+fn pending_display_recovery_journal_exists() -> bool {
+    pending_display_recovery_journal_exists_in(
+        env::var_os("PIULINK_PROFILE_LOCALAPPDATA").as_deref(),
+        env::var_os("LOCALAPPDATA").as_deref(),
+    )
+}
+
+/// Probes whether `PiuLink.Host.exe` is actually alive by checking its LocalAccess
+/// named pipe (`\\.\pipe\ATIPiuLabs.PiuLink.Host.LocalAccess.v1`) or companion
+/// TCP port (`127.0.0.1:48011`).
+fn is_companion_host_alive() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_SEM_TIMEOUT};
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    let pipe_name: Vec<u16> = r"\\.\pipe\ATIPiuLabs.PiuLink.Host.LocalAccess.v1"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    if unsafe { WaitNamedPipeW(pipe_name.as_ptr(), 200) } != 0 {
+        return true;
+    }
+    if unsafe { GetLastError() } == ERROR_SEM_TIMEOUT {
+        // Pipe exists and is currently busy handling a client -> PiuLink.Host.exe is alive.
+        return true;
+    }
+    let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 48011));
+    TcpStream::connect_timeout(&probe_addr, Duration::from_millis(250)).is_ok()
+}
+
+fn managed_companion_active_from(
+    exe: Option<&std::path::Path>,
+    profile_local_appdata: Option<&std::ffi::OsStr>,
+    local_appdata: Option<&std::ffi::OsStr>,
+    companion_live: bool,
+) -> bool {
+    if !companion_live {
+        return false;
+    }
+    if let Some(exe) = exe {
+        if exe.with_file_name("piulink-device-access.required").is_file() {
+            return true;
+        }
+        // Installed managed suite layout: <install>\engine\piulink-stream-host.exe + <install>\PiuLink.Host.exe
+        if exe
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|p| p.join("PiuLink.Host.exe").is_file())
+        {
+            return true;
+        }
+    }
+    pending_display_recovery_journal_exists_in(profile_local_appdata, local_appdata)
+}
+
 fn managed_companion_active() -> bool {
     let exe = env::current_exe().ok();
+    let live = is_companion_host_alive();
     managed_companion_active_from(
         exe.as_deref(),
         env::var_os("PIULINK_PROFILE_LOCALAPPDATA").as_deref(),
         env::var_os("LOCALAPPDATA").as_deref(),
+        live,
     )
 }
 
@@ -128,8 +170,72 @@ pub(crate) fn release_leased_owned_vdd(owned_vdd: Option<&owned_vdd_client::Clie
     if managed_companion_active() {
         return;
     }
-    if owned_vdd_lease_active() && display::safe_owned_monitor_detach().unwrap_or(false) {
+    if owned_vdd_lease_active()
+        && (display::safe_owned_monitor_detach().unwrap_or(false)
+            || pending_display_recovery_journal_exists())
+    {
         let _ = client.request(owned_vdd_client::Action::Disable);
+    }
+}
+
+fn trigger_companion_repair_desktop_if_installed() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let Some(host_exe) = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("PiuLink.Host.exe"))
+        .filter(|p| p.is_file())
+    else {
+        return;
+    };
+    if let Err(err) = std::process::Command::new(&host_exe)
+        .arg("--repair-desktop")
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+    {
+        eprintln!(
+            "PiuLink Rust Host: post-session fallback could not spawn {} --repair-desktop: {err}",
+            host_exe.display()
+        );
+    }
+}
+
+/// Post-`SessionEnded` fallback executed after a short grace delay when no new
+/// session has started: if `PiuLink.Host.exe` is NOT alive while an owned VDD
+/// lease marker or `display-recovery.json` is still pending, disable the leased
+/// owned VDD and trigger physical display recovery so the user is never left on
+/// a detached/black screen.
+fn recover_orphaned_display_after_session_end(owned_vdd: Option<&owned_vdd_client::Client>) {
+    if is_companion_host_alive() {
+        return;
+    }
+    let lease_pending = owned_vdd_lease_active();
+    let journal_pending = pending_display_recovery_journal_exists();
+    if !lease_pending && !journal_pending {
+        return;
+    }
+    eprintln!(
+        "PiuLink Rust Host: post-session fallback detected PiuLink.Host.exe is not alive (owned_vdd_lease={lease_pending}, display_recovery_journal={journal_pending}); recovering display"
+    );
+    if lease_pending {
+        if let Some(client) = owned_vdd {
+            if let Err(err) = client.request(owned_vdd_client::Action::Disable) {
+                eprintln!(
+                    "PiuLink Rust Host: post-session fallback failed to disable leased owned VDD: {err}"
+                );
+            }
+        }
+    }
+    if let Err(err) = display_modes::recover_pending() {
+        eprintln!("PiuLink Rust Host: post-session fallback display_modes recovery error: {err:#}");
+    }
+    if journal_pending {
+        trigger_companion_repair_desktop_if_installed();
     }
 }
 
@@ -418,7 +524,7 @@ pub(crate) fn run() -> Result<()> {
         }
         return audio.and(graphics).and(mouse_keys).and(display_mode);
     }
-    let (stop_event, owned_vdd) = match &args[1..] {
+    let (stop_event, owned_vdd, owned_vdd_fallback) = match &args[1..] {
         [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
             let id = uuid::Uuid::parse_str(id)?;
             let stop = teardown_watchdog::open_service_stop(id)?;
@@ -427,9 +533,12 @@ pub(crate) fn run() -> Result<()> {
                 secure_capture_client::configure(id);
             }
             let broker = stop.system_owned.then(|| owned_vdd_client::Client::new(id));
-            (Some(stop), broker)
+            let fallback_broker = stop
+                .system_owned
+                .then(|| Arc::new(owned_vdd_client::Client::new(id)));
+            (Some(stop), broker, fallback_broker)
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
     let managed_profile = env::var_os("PIULINK_PROFILE_LOCALAPPDATA")
@@ -570,6 +679,10 @@ pub(crate) fn run() -> Result<()> {
     }
     if installed {
         release_leased_owned_vdd(owned_vdd.as_ref());
+        let fallback_vdd = owned_vdd_fallback;
+        sessions.set_on_session_ended(Arc::new(move || {
+            recover_orphaned_display_after_session_end(fallback_vdd.as_deref());
+        }));
     }
     let audio_recovery = audio_route::recover_while_running()
         .and(audio_route::recover_display_context());
@@ -675,9 +788,46 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        companion_watchdog_backoff, CompanionWatchdogState, MAX_COMPANION_WATCHDOG_FAILURES,
+        companion_watchdog_backoff, managed_companion_active_from, CompanionWatchdogState,
+        MAX_COMPANION_WATCHDOG_FAILURES,
     };
     use std::time::Duration;
+
+    #[test]
+    fn managed_companion_active_requires_live_process_not_just_files_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-managed-companion-test-{}",
+            std::process::id()
+        ));
+        let engine_dir = dir.join("engine");
+        let rust_host_dir = dir.join("appdata").join("PiuLink").join("RustHost");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::create_dir_all(&rust_host_dir).unwrap();
+        let exe = engine_dir.join("piulink-stream-host.exe");
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::write(dir.join("PiuLink.Host.exe"), b"").unwrap();
+        std::fs::write(rust_host_dir.join("display-recovery.json"), b"{}").unwrap();
+
+        let appdata = dir.join("appdata");
+        // Even with PiuLink.Host.exe and display-recovery.json on disk, a dead companion
+        // must report false so piulink-stream-host does NOT skip owned VDD release.
+        assert!(!managed_companion_active_from(
+            Some(&exe),
+            Some(appdata.as_os_str()),
+            None,
+            false,
+        ));
+        // When PiuLink.Host.exe is live, it reports true.
+        assert!(managed_companion_active_from(
+            Some(&exe),
+            Some(appdata.as_os_str()),
+            None,
+            true,
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn companion_watchdog_backs_off_trips_breaker_and_resets_on_alive() {
