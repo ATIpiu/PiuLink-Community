@@ -540,6 +540,12 @@ pub(super) fn start_stream_inner(
                         let _ = tx.send(UiEvent::DevicesLoaded(Ok(devices)));
                     }
                 }
+            } else {
+                // No saved profile: the player persists HUD changes into
+                // default-stream-settings.json, so reload the selected unsaved/discovered
+                // device's draft without replacing the device list (which only holds
+                // saved profiles and would drop the active discovered host).
+                let _ = tx.send(UiEvent::RefreshSelectedDraft);
             }
         }
         settings::record_event(if result.is_err() { "app.error" } else { "app.event" });

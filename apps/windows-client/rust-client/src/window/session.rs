@@ -396,6 +396,12 @@ impl Window {
             return;
         }
         self.sync_worker_ui();
+        if matches!(
+            &result,
+            Ok(Reply::StreamClosed | Reply::StreamInterrupted(_)) | Err(_)
+        ) {
+            self.sync_player_preferences_after_stream();
+        }
         let status = match result {
             Ok(Reply::Devices(devices)) => {
                 let target = self.selected().map(|device| device.target().to_owned());

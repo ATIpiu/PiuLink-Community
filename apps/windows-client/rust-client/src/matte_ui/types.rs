@@ -290,6 +290,7 @@ pub(super) enum RouteOpResult {
 pub(super) enum UiEvent {
     OpenHostAccess,
     DevicesLoaded(Result<Vec<Device>, String>),
+    RefreshSelectedDraft,
     Prompt(u64, Prompt, std_mpsc::Sender<Answer>),
     Status(u64, String),
     Activity(Device),

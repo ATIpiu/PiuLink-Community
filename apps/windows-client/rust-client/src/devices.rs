@@ -220,6 +220,30 @@ fn clear_player_hud_mode(profile_id: Uuid) {
     }
 }
 
+fn restore_player_hud_mode_at(
+    path: &std::path::Path,
+    profile_id: Uuid,
+    mode: &str,
+) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut map) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+    else {
+        return;
+    };
+    let exact = profile_id.to_string();
+    let key = exact.to_ascii_lowercase();
+    if map.contains_key(&key) || map.contains_key(&exact) {
+        return;
+    }
+    map.insert(key, serde_json::Value::String(mode.to_owned()));
+    if let Ok(updated) = serde_json::to_string_pretty(&map) {
+        let _ = write_text_atomic(path, &updated);
+    }
+}
+
 fn sync_player_hud_mode_in(
     repo: &Repository,
     modes_path: &std::path::Path,
@@ -227,7 +251,8 @@ fn sync_player_hud_mode_in(
 ) -> Option<String> {
     let mode = take_player_hud_mode_at(modes_path, profile_id)?;
     let cancel = AtomicBool::new(false);
-    let _ = repo.mutate(&cancel, |profiles| {
+    let mut applied = false;
+    let result = repo.mutate(&cancel, |profiles| {
         let Some(profile) = profiles
             .iter_mut()
             .find(|profile| profile.id() == Some(profile_id))
@@ -241,10 +266,18 @@ fn sync_player_hud_mode_in(
             .unwrap_or_else(load_default_stream_settings);
         if settings.extras.set_hud_mode(&mode) && validate_settings(&settings).is_ok() {
             profile.configure(&settings);
+            applied = true;
         }
         Ok(())
     });
-    Some(mode)
+    if result.is_ok() && applied {
+        Some(mode)
+    } else {
+        // Never drop a pending player toggle if the profile was not present or
+        // its settings failed validation; keep it for the next sync attempt.
+        restore_player_hud_mode_at(modes_path, profile_id, &mode);
+        None
+    }
 }
 
 /// Applies a pending player-selected tri-state HUD mode recorded for `profile_id`.

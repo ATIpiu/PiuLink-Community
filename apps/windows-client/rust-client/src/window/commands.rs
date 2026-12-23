@@ -391,6 +391,40 @@ impl Window {
         InvalidateRect(self.controls.stream, null(), 0);
     }
 
+    /// Pulls HUD (and other player-persisted) preferences back into the legacy
+    /// native window after a stream ends so an immediate reconnect cannot reuse
+    /// the stale in-memory extras captured when the stream started.
+    pub(super) unsafe fn sync_player_preferences_after_stream(&mut self) {
+        let Some(device) = self.selected().cloned() else {
+            return;
+        };
+        let profile_id = device
+            .id
+            .as_deref()
+            .and_then(|id| id.parse::<Uuid>().ok());
+        if let Some(profile_id) = profile_id {
+            let Some(hud_mode) = crate::devices::sync_player_hud_mode(profile_id) else {
+                return;
+            };
+            self.profile_extras.set_hud_mode(&hud_mode);
+            let id = profile_id.to_string();
+            for entry in self.saved.iter_mut().chain(self.visible.iter_mut()) {
+                if entry.id.as_deref() == Some(id.as_str()) {
+                    if let Some(ref mut stgs) = entry.stream_settings {
+                        stgs.extras.set_hud_mode(&hud_mode);
+                    }
+                }
+            }
+        } else {
+            let hud_mode = crate::devices::load_default_stream_settings()
+                .extras
+                .effective_hud_mode();
+            if self.profile_extras.effective_hud_mode() != hud_mode {
+                self.profile_extras.set_hud_mode(hud_mode);
+            }
+        }
+    }
+
     pub(super) unsafe fn populate_settings(&mut self, settings: &StreamSettings) {
         self.profile_extras = settings.extras.clone();
         let controls = &self.controls;
