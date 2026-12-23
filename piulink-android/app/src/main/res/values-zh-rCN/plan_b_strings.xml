@@ -95,4 +95,12 @@
     <string name="stream_osc_mode_saved">已保存虚拟手柄位置</string>
     <string name="stream_osc_layout_reset">已重置虚拟手柄默认位置</string>
     <string name="settings_quick_display_scope_hint">此处为全局默认分辨率与帧率；串流内「屏幕设置」可按电脑单独记忆覆盖。</string>
+    <string name="stream_section_virtual_controls">虚拟手柄与按键</string>
+    <string name="stream_virtual_controls_show">显示虚拟手柄 / 虚拟按键</string>
+    <string name="stream_virtual_preset_scheme">预设方案</string>
+    <string name="stream_virtual_mode_gamepad">虚拟手柄</string>
+    <string name="stream_virtual_mode_keys">虚拟按键</string>
+    <string name="stream_toast_gamepad_on">虚拟手柄 · 已开启</string>
+    <string name="stream_toast_gamepad_off">虚拟手柄 · 已关闭</string>
+    <string name="stream_toast_virtual_controls_off">虚拟手柄 / 虚拟按键 · 已关闭</string>
 </resources>

@@ -7,6 +7,7 @@ package com.limelight.binding.input.virtual_controller;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.widget.FrameLayout;
 
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -14,8 +15,12 @@ import com.limelight.preferences.PreferenceConfiguration;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public class VirtualControllerConfigurationLoader {
     public static final String OSC_PREFERENCE = "OSC";
+    private static final String KEY_LAYOUT_PRESET = "layout_preset";
 
     private static int getPercent(
             int percent,
@@ -362,6 +367,51 @@ public class VirtualControllerConfigurationLoader {
         context.getSharedPreferences(OSC_PREFERENCE, Activity.MODE_PRIVATE).edit().clear().apply();
     }
 
+    public static int getLayoutPreset(final Context context) {
+        SharedPreferences preferences = context.getSharedPreferences(OSC_PREFERENCE, Activity.MODE_PRIVATE);
+        if (!preferences.contains(KEY_LAYOUT_PRESET)) {
+            return hasSavedElementConfiguration(preferences)
+                    ? VirtualControllerLayoutPresets.PRESET_CUSTOM
+                    : VirtualControllerLayoutPresets.PRESET_STANDARD;
+        }
+        int preset = preferences.getInt(KEY_LAYOUT_PRESET,
+                VirtualControllerLayoutPresets.PRESET_STANDARD);
+        if (preset == VirtualControllerLayoutPresets.PRESET_CUSTOM) {
+            return VirtualControllerLayoutPresets.PRESET_CUSTOM;
+        }
+        return VirtualControllerLayoutPresets.normalize(preset);
+    }
+
+    private static boolean hasSavedElementConfiguration(SharedPreferences preferences) {
+        for (String key : preferences.getAll().keySet()) {
+            if (key.isEmpty()) continue;
+            boolean numeric = true;
+            for (int i = 0; i < key.length(); i++) {
+                if (!Character.isDigit(key.charAt(i))) {
+                    numeric = false;
+                    break;
+                }
+            }
+            if (numeric) return true;
+        }
+        return false;
+    }
+
+    public static String getLayoutPresetName(final Context context) {
+        return VirtualControllerLayoutPresets.nameOrCustom(getLayoutPreset(context));
+    }
+
+    public static void applyLayoutPreset(final VirtualController controller,
+                                         final Context context,
+                                         final int presetIndex) {
+        int normalized = VirtualControllerLayoutPresets.normalize(presetIndex);
+        context.getSharedPreferences(OSC_PREFERENCE, Activity.MODE_PRIVATE).edit()
+                .clear()
+                .putInt(KEY_LAYOUT_PRESET, normalized)
+                .apply();
+        controller.refreshLayout();
+    }
+
     public static void saveProfile(final VirtualController controller,
                                    final Context context) {
         SharedPreferences.Editor prefEditor = context.getSharedPreferences(OSC_PREFERENCE, Activity.MODE_PRIVATE).edit();
@@ -374,6 +424,7 @@ public class VirtualControllerConfigurationLoader {
                 e.printStackTrace();
             }
         }
+        prefEditor.putInt(KEY_LAYOUT_PRESET, VirtualControllerLayoutPresets.PRESET_CUSTOM);
 
         prefEditor.apply();
     }
@@ -395,6 +446,55 @@ public class VirtualControllerConfigurationLoader {
                     pref.edit().remove(prefKey).apply();
                 }
             }
+        }
+
+        applySelectedLayoutPreset(controller, context);
+    }
+
+    private static void applySelectedLayoutPreset(final VirtualController controller,
+                                                  final Context context) {
+        int preset = getLayoutPreset(context);
+        if (preset == VirtualControllerLayoutPresets.PRESET_STANDARD
+                || preset == VirtualControllerLayoutPresets.PRESET_CUSTOM) {
+            return;
+        }
+        applyLayoutPresetInMemory(controller, preset);
+    }
+
+    /**
+     * Applies a built-in transform to the controller without touching preferences.
+     * Used by preset previews and for capturing built-in layouts.
+     */
+    public static void applyLayoutPresetInMemory(final VirtualController controller,
+                                                 final int presetIndex) {
+        int preset = VirtualControllerLayoutPresets.normalize(presetIndex);
+        if (preset == VirtualControllerLayoutPresets.PRESET_STANDARD) {
+            return;
+        }
+        List<VirtualControllerElement> elements = controller.getElements();
+        List<VirtualControllerLayoutPresets.Box> boxes = new ArrayList<>();
+        for (VirtualControllerElement element : elements) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) element.getLayoutParams();
+            boxes.add(new VirtualControllerLayoutPresets.Box(
+                    element.elementId, lp.leftMargin, lp.topMargin, lp.width, lp.height));
+        }
+        int safeLeft = controller.getSafeInsetLeft();
+        int usableWidth = Math.max(1, controller.getContainerWidth()
+                - safeLeft - controller.getSafeInsetRight());
+        int usableHeight = Math.max(1, controller.getContainerHeight()
+                - controller.getEffectiveBottomClearance());
+        VirtualControllerLayoutPresets.apply(preset, boxes, safeLeft, usableWidth, usableHeight);
+        for (int i = 0; i < elements.size(); i++) {
+            VirtualControllerElement element = elements.get(i);
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) element.getLayoutParams();
+            VirtualControllerLayoutPresets.Box box = boxes.get(i);
+            lp.leftMargin = box.left;
+            lp.topMargin = box.top;
+            lp.width = box.width;
+            lp.height = box.height;
+            lp.rightMargin = 0;
+            lp.bottomMargin = 0;
+            element.requestLayout();
         }
     }
 }

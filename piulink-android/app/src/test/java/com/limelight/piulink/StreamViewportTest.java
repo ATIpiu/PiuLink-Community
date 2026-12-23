@@ -90,4 +90,62 @@ public class StreamViewportTest {
         v.pinch(0.5f,300,200);
         assertEquals(1f,v.scale,0f);
     }
+
+    @Test public void keyboardWithoutKeepZoomResetsViewAndRestoresWithoutGesture() {
+        StreamViewport v = new StreamViewport();
+        v.layout(1200,800,0,0,1200,800,false);
+        v.pinch(2f,300,600);
+        float x = v.x, y = v.y;
+        v.layout(1200,800,0,0,1200,400,true);
+        // Keeping zoom off must not silently keep the previous 2x zoom.
+        assertEquals(1f,v.scale,0.00001f);
+        assertEquals(0f,v.x,0f);
+        assertEquals(-200f,v.y,0f);
+        // A plain pan on the minimum auto view must not edit the saved state.
+        v.pan(0f,20f);
+        assertEquals(1f,v.scale,0.00001f);
+        assertEquals(0f,v.x,0f);
+        assertEquals(-200f,v.y,0f);
+        v.position(.5f,.3f,true);
+        assertEquals(1.35f,v.scale,0.00001f);
+        float caret = .3f*800*v.scale+v.y;
+        assertTrue(caret >= 0 && caret <= 400);
+        v.layout(1200,800,0,0,1200,800,false);
+        assertEquals(2f,v.scale,0f);
+        assertEquals(x,v.x,0f);
+        assertEquals(y,v.y,0f);
+    }
+
+    @Test public void pinchingToMinimumWithAutoKeyboardIsStable() {
+        StreamViewport v = new StreamViewport();
+        v.layout(1200,800,0,0,1200,800,false);
+        v.pinch(2f,300,600);
+        v.layout(1200,800,0,0,1200,400,true);
+        v.position(.5f,.3f,true);
+        assertEquals(1.35f,v.scale,0.00001f);
+        float anchorX = 520f, anchorY = 260f;
+        float contentX = (anchorX-v.x)/v.scale;
+        float contentY = (anchorY-v.y)/v.scale;
+        // Start from the displayed 1.35x, not the saved pre-keyboard 2x.
+        v.pinch(.8f,anchorX,anchorY);
+        assertEquals(1.08f,v.scale,0.00001f);
+        assertEquals(anchorX,contentX*v.scale+v.x,0.02f);
+        assertEquals(anchorY,contentY*v.scale+v.y,0.02f);
+        // Reaching 1x centers in the available area without a vertical jump.
+        v.pinch(.5f,anchorX,anchorY);
+        assertEquals(1f,v.scale,0f);
+        assertEquals(0f,v.x,0f);
+        assertEquals(-200f,v.y,0f);
+        // Further inward pinches at minimum are idempotent: no jitter/right drift.
+        for (int i=0;i<3;i++) {
+            v.pinch(.5f,900f,120f);
+            assertEquals(1f,v.scale,0f);
+            assertEquals(0f,v.x,0f);
+            assertEquals(-200f,v.y,0f);
+        }
+        v.layout(1200,800,0,0,1200,800,false);
+        assertEquals(1f,v.scale,0f);
+        assertEquals(0f,v.x,0f);
+        assertEquals(0f,v.y,0f);
+    }
 }

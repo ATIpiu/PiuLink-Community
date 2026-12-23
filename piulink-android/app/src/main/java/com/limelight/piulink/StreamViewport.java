@@ -33,6 +33,7 @@ public final class StreamViewport {
     private float zoom = 1f, manualX, manualY;
     private float caretX = Float.NaN, caretY = Float.NaN, pointerX = Float.NaN, pointerY = Float.NaN;
     private boolean keyboard, centerCaret = true, keepKeyboardZoom, zoomLocked;
+    private boolean keyboardManualZoom;
     public float scale = 1f, x, y;
 
     public StreamViewport() {
@@ -46,6 +47,11 @@ public final class StreamViewport {
 
     public void setKeepKeyboardZoom(boolean keep) {
         if (keepKeyboardZoom == keep) return;
+        if (keep && keyboard && !keyboardManualZoom) {
+            zoom = Math.max(1f, scale);
+            manualX = x;
+            manualY = y;
+        }
         keepKeyboardZoom = keep;
         if (state != null) {
             step(SET_KEEP_KEYBOARD_ZOOM, 0, 0, 0, 0, 0, 0, keep);
@@ -105,6 +111,7 @@ public final class StreamViewport {
             caretX = Float.NaN;
             if (!ime) pointerX = Float.NaN;
             centerCaret = true;
+            keyboardManualZoom = false;
         }
         if (width != w || height != h || bottom != b) centerCaret = true;
         width = w; height = h; left = l; top = t; right = r; bottom = b; keyboard = ime;
@@ -118,11 +125,24 @@ public final class StreamViewport {
             return;
         }
         if (width <= 0 || factor <= 0 || !Float.isFinite(factor)) return;
-        float next = Math.max(1f, Math.min(4f, zoom * factor));
+        // While the keyboard is open without keep-zoom, the displayed scale can
+        // differ from the saved zoom. Start a manual gesture from what is shown.
+        boolean autoKeyboard = keyboard && !keepKeyboardZoom && !keyboardManualZoom;
+        float next = Math.max(1f, Math.min(4f, scale * factor));
         manualX = anchorX - (anchorX - x) * next / scale;
         manualY = anchorY - (anchorY - y) * next / scale;
         zoom = next;
-        if (zoom == 1f) { manualX = manualY = 0; pointerX = Float.NaN; }
+        if (autoKeyboard) keyboardManualZoom = true;
+        if (zoom == 1f) {
+            if (keyboard && !keepKeyboardZoom) {
+                // Match the keyboard's minimum auto-sized view while it is open.
+                manualX = (left + right - width) / 2f;
+                manualY = (top + bottom - height) / 2f;
+            } else {
+                manualX = manualY = 0;
+            }
+            pointerX = Float.NaN;
+        }
         updateFallback();
     }
 
@@ -131,7 +151,17 @@ public final class StreamViewport {
             step(PAN, dx, dy, 0, 0, 0, 0, false);
             return;
         }
-        if (width <= 0 || zoom <= 1f || !Float.isFinite(dx) || !Float.isFinite(dy)) return;
+        if (width <= 0 || !Float.isFinite(dx) || !Float.isFinite(dy)) return;
+        if (keyboard && !keepKeyboardZoom && !keyboardManualZoom) {
+            // A plain pan on the auto-sized keyboard view must begin from the
+            // displayed transform instead of silently editing saved state.
+            if (scale <= 1f) return;
+            zoom = scale;
+            manualX = x;
+            manualY = y;
+            keyboardManualZoom = true;
+        }
+        if (zoom <= 1f) return;
         float baseX = (keyboard && keepKeyboardZoom) ? x : manualX;
         float baseY = (keyboard && keepKeyboardZoom) ? y : manualY;
         manualX = bound(baseX + dx, width * zoom, left, right);
@@ -174,19 +204,27 @@ public final class StreamViewport {
 
     private void updateFallback() {
         if (width <= 0) return;
-        if (keyboard && keepKeyboardZoom) {
+        if (keyboard && (keepKeyboardZoom || keyboardManualZoom)) {
+            // Keep the user's current zoom and pan while the keyboard is open,
+            // then continue from the displayed state after a manual gesture.
             scale = zoom;
             x = bound(manualX, width * scale, left, right);
             y = bound(manualY, height * scale, top, bottom);
         } else if (keyboard && !Float.isFinite(caretX)) {
-            float widthFit = Math.max(1f, Math.min(4f, (right - left) / width));
-            scale = Math.max(zoom, widthFit);
+            // With keep-zoom off, opening the keyboard resets the presentation to
+            // a stable full-width view instead of silently preserving the previous
+            // zoom. Center on the last pointer (or screen center).
+            float widthFit = (right - left) / width;
+            scale = widthFit;
             float focusX = Float.isFinite(pointerX) ? pointerX : 0.5f;
             float focusY = Float.isFinite(pointerY) ? pointerY : 0.5f;
             x = bound(follow(x, focusX * width * scale, left, right, true), width * scale, left, right);
             y = bound(follow(y, focusY * height * scale, top, bottom, true), height * scale, top, bottom);
         } else if (keyboard) {
-            scale = Math.max(1.35f, zoom);
+            // With keep-zoom off, a host caret gets a fixed comfortable zoom.
+            // Using max(1.35, zoom) made the internal zoom and displayed scale
+            // diverge below 1.35, causing a jump on keyboard close.
+            scale = 1.35f;
             x = bound(follow(x, caretX * width * scale, left, right, centerCaret), width * scale, left, right);
             y = bound(follow(y, caretY * height * scale, top, bottom, centerCaret), height * scale, top, bottom);
             centerCaret = false;

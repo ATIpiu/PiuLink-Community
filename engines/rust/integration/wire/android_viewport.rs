@@ -22,6 +22,7 @@ struct Viewport {
     keyboard: bool,
     center_caret: bool,
     keep_keyboard_zoom: bool,
+    keyboard_manual_zoom: bool,
 }
 
 impl Default for Viewport {
@@ -46,6 +47,7 @@ impl Default for Viewport {
             keyboard: false,
             center_caret: false,
             keep_keyboard_zoom: false,
+            keyboard_manual_zoom: false,
         }
     }
 }
@@ -90,6 +92,7 @@ impl Viewport {
                 self.pointer_x = f32::NAN;
             }
             self.center_caret = true;
+            self.keyboard_manual_zoom = false;
         }
         if self.width != w || self.height != h || self.bottom != b {
             self.center_caret = true;
@@ -113,20 +116,46 @@ impl Viewport {
         {
             return;
         }
-        let next = (self.zoom * factor).clamp(1.0, 4.0);
+        // While the keyboard is open without keep-zoom, the displayed scale can
+        // differ from the saved zoom. Start a manual gesture from what is shown.
+        let auto_keyboard = self.keyboard && !self.keep_keyboard_zoom && !self.keyboard_manual_zoom;
+        let next = (self.scale * factor).clamp(1.0, 4.0);
         self.manual_x = anchor_x - (anchor_x - self.x) * next / self.scale;
         self.manual_y = anchor_y - (anchor_y - self.y) * next / self.scale;
         self.zoom = next;
+        if auto_keyboard {
+            self.keyboard_manual_zoom = true;
+        }
         if self.zoom == 1.0 {
-            self.manual_x = 0.0;
-            self.manual_y = 0.0;
+            if self.keyboard && !self.keep_keyboard_zoom {
+                // Match the keyboard's minimum auto-sized view while it is open.
+                self.manual_x = (self.left + self.right - self.width) / 2.0;
+                self.manual_y = (self.top + self.bottom - self.height) / 2.0;
+            } else {
+                self.manual_x = 0.0;
+                self.manual_y = 0.0;
+            }
             self.pointer_x = f32::NAN;
         }
         self.update();
     }
 
     fn pan(&mut self, dx: f32, dy: f32) {
-        if self.width <= 0.0 || self.zoom <= 1.0 || !dx.is_finite() || !dy.is_finite() {
+        if self.width <= 0.0 || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        if self.keyboard && !self.keep_keyboard_zoom && !self.keyboard_manual_zoom {
+            // A plain pan on the auto-sized keyboard view must begin from the
+            // displayed transform instead of silently editing saved state.
+            if self.scale <= 1.0 {
+                return;
+            }
+            self.zoom = self.scale;
+            self.manual_x = self.x;
+            self.manual_y = self.y;
+            self.keyboard_manual_zoom = true;
+        }
+        if self.zoom <= 1.0 {
             return;
         }
         let base_x = if self.keyboard && self.keep_keyboard_zoom {
@@ -194,25 +223,26 @@ impl Viewport {
         if self.width <= 0.0 {
             return;
         }
-        if self.keyboard && self.keep_keyboard_zoom {
-            // Keep the user's current zoom and pan while the keyboard is open.
+        if self.keyboard && (self.keep_keyboard_zoom || self.keyboard_manual_zoom) {
+            // Keep the user's current zoom and pan while the keyboard is open,
+            // then continue from the displayed state after a manual gesture.
             self.scale = self.zoom;
             let w = self.width * self.scale;
             let h = self.height * self.scale;
             self.x = bound(self.manual_x, w, self.left, self.right);
             self.y = bound(self.manual_y, h, self.top, self.bottom);
         } else if self.keyboard && !self.caret_x.is_finite() {
-            // When the user opens the soft keyboard manually without a host caret,
-            // keep the stream full-width (even if a ROM shrunk the view vertically)
-            // and center around the last pointer/tap position (or center of the screen).
-            let width_fit = ((self.right - self.left) / self.width).clamp(1.0, 4.0);
-            self.scale = self.zoom.max(width_fit);
+            // With keep-zoom off, opening the keyboard resets the presentation to
+            // a stable full-width view instead of silently preserving the previous
+            // zoom. Center on the last pointer (or screen center).
+            let width_fit = (self.right - self.left) / self.width;
+            self.scale = width_fit;
             let focus_x = if self.pointer_x.is_finite() {
                 self.pointer_x
             } else {
                 0.5
             };
-            let focus_y = if self.pointer_y.is_finite() {
+            let focus_y = if self.pointer_x.is_finite() {
                 self.pointer_y
             } else {
                 0.5
@@ -232,7 +262,10 @@ impl Viewport {
                 self.bottom,
             );
         } else if self.keyboard {
-            self.scale = 1.35_f32.max(self.zoom);
+            // With keep-zoom off, a host caret gets a fixed comfortable zoom.
+            // Using max(1.35, zoom) here made the internal zoom and displayed
+            // scale diverge below 1.35, causing a jump on keyboard close.
+            self.scale = 1.35;
             let w = self.width * self.scale;
             let h = self.height * self.scale;
             self.x = bound(
@@ -359,6 +392,13 @@ pub unsafe extern "C" fn pl_android_viewport_update(
         5 => viewport.capture_changed(),
         6 => viewport.pan(a, b),
         7 => {
+            if flag && !viewport.keep_keyboard_zoom && viewport.keyboard
+                && !viewport.keyboard_manual_zoom
+            {
+                viewport.zoom = viewport.scale.max(1.0);
+                viewport.manual_x = viewport.x;
+                viewport.manual_y = viewport.y;
+            }
             viewport.keep_keyboard_zoom = flag;
             viewport.update();
         }
@@ -452,6 +492,55 @@ mod tests {
         assert_eq!(0., v.x);
         v.pan(-10., 0.);
         assert_eq!(-10., v.x);
+    }
+
+    #[test]
+    fn keyboard_without_keep_zoom_resets_view_and_restores_without_gesture() {
+        let mut v = Viewport::default();
+        v.layout([1200., 800., 0., 0., 1200., 800.], false);
+        v.pinch(2., 300., 600.);
+        let (x, y) = (v.x, v.y);
+        v.layout([1200., 800., 0., 0., 1200., 400.], true);
+        // Keeping zoom off must not silently keep the previous 2x zoom.
+        assert_eq!((1., 0., -200.), (v.scale, v.x, v.y));
+        assert_eq!(2., v.zoom);
+        // A plain pan on the minimum auto view must not edit the saved state.
+        v.pan(0., 20.);
+        assert_eq!((1., 0., -200.), (v.scale, v.x, v.y));
+        assert_eq!(2., v.zoom);
+        v.position(0.5, 0.3, true);
+        assert!((v.scale - 1.35).abs() < 0.00001);
+        assert!((0.0..=400.0).contains(&(0.3 * 800. * v.scale + v.y)));
+        v.layout([1200., 800., 0., 0., 1200., 800.], false);
+        assert_eq!((2., x, y), (v.scale, v.x, v.y));
+    }
+
+    #[test]
+    fn pinching_to_minimum_with_auto_keyboard_is_stable() {
+        let mut v = Viewport::default();
+        v.layout([1200., 800., 0., 0., 1200., 800.], false);
+        v.pinch(2., 300., 600.);
+        v.layout([1200., 800., 0., 0., 1200., 400.], true);
+        v.position(0.5, 0.3, true);
+        assert!((v.scale - 1.35).abs() < 0.00001);
+        let (anchor_x, anchor_y) = (520., 260.);
+        let content_x = (anchor_x - v.x) / v.scale;
+        let content_y = (anchor_y - v.y) / v.scale;
+        // Start from the displayed 1.35x, not the saved pre-keyboard 2x.
+        v.pinch(0.8, anchor_x, anchor_y);
+        assert!((v.scale - 1.08).abs() < 0.00001);
+        assert!((content_x * v.scale + v.x - anchor_x).abs() < 0.02);
+        assert!((content_y * v.scale + v.y - anchor_y).abs() < 0.02);
+        // Reaching 1x centers in the available area without a vertical jump.
+        v.pinch(0.5, anchor_x, anchor_y);
+        assert_eq!((1., 0., -200.), (v.scale, v.x, v.y));
+        // Further inward pinches at minimum are idempotent: no jitter/right drift.
+        for _ in 0..3 {
+            v.pinch(0.5, 900., 120.);
+            assert_eq!((1., 0., -200.), (v.scale, v.x, v.y));
+        }
+        v.layout([1200., 800., 0., 0., 1200., 800.], false);
+        assert_eq!((1., 0., 0.), (v.scale, v.x, v.y));
     }
 
     #[test]

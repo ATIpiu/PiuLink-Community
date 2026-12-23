@@ -10,7 +10,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -21,10 +23,22 @@ public final class VirtualKeyLayoutStore {
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_OPACITY = "opacity";
     private static final String KEY_ITEMS = "items_json";
+    private static final String KEY_LAYOUT_PRESET = "layout_preset";
 
     public static final int DEFAULT_OPACITY = 70;
     public static final int MIN_OPACITY = 20;
     public static final int MAX_OPACITY = 100;
+
+    public static final int LAYOUT_PRESET_STANDARD = 0;
+    public static final int LAYOUT_PRESET_COMPACT = 1;
+    public static final int LAYOUT_PRESET_ARROW = 2;
+    public static final int LAYOUT_PRESET_LEFT_HANDED = 3;
+    public static final int LAYOUT_PRESET_CUSTOM = -1;
+
+    private static final String[] LAYOUT_PRESET_NAMES = {
+            "标准布局", "紧凑布局", "方向键布局", "左手布局"
+    };
+    private static final float COMPACT_SCALE = 0.82f;
 
     private VirtualKeyLayoutStore() {}
 
@@ -99,13 +113,68 @@ public final class VirtualKeyLayoutStore {
     }
 
     public static void saveLayout(Context context, List<VirtualKeyItem> items) {
-        prefs(context).edit().putString(KEY_ITEMS, serialize(items)).apply();
+        String raw = serialize(items);
+        prefs(context).edit()
+                .putString(KEY_ITEMS, raw)
+                .putInt(KEY_LAYOUT_PRESET, matchingLayoutPreset(raw))
+                .apply();
     }
 
     public static List<VirtualKeyItem> resetLayout(Context context) {
         List<VirtualKeyItem> defaults = defaultGamingLayout();
         saveLayout(context, defaults);
         return defaults;
+    }
+
+    public static int getLayoutPreset(Context context) {
+        SharedPreferences preferences = prefs(context);
+        if (!preferences.contains(KEY_LAYOUT_PRESET)) {
+            String raw = preferences.getString(KEY_ITEMS, null);
+            return raw == null ? LAYOUT_PRESET_STANDARD : matchingLayoutPreset(raw);
+        }
+        int preset = preferences.getInt(KEY_LAYOUT_PRESET, LAYOUT_PRESET_STANDARD);
+        if (preset == LAYOUT_PRESET_CUSTOM) {
+            return LAYOUT_PRESET_CUSTOM;
+        }
+        return normalizeLayoutPreset(preset);
+    }
+
+    public static boolean isCustomLayout(Context context) {
+        return getLayoutPreset(context) == LAYOUT_PRESET_CUSTOM;
+    }
+
+    public static String getLayoutPresetName(Context context) {
+        int preset = getLayoutPreset(context);
+        return preset == LAYOUT_PRESET_CUSTOM
+                ? "自定义布局"
+                : LAYOUT_PRESET_NAMES[normalizeLayoutPreset(preset)];
+    }
+
+    public static int getLayoutPresetCount() {
+        return LAYOUT_PRESET_NAMES.length;
+    }
+
+    public static String[] getLayoutPresetNames() {
+        return LAYOUT_PRESET_NAMES.clone();
+    }
+
+    public static String getLayoutPresetName(int presetIndex) {
+        return LAYOUT_PRESET_NAMES[normalizeLayoutPreset(presetIndex)];
+    }
+
+    private static int normalizeLayoutPreset(int presetIndex) {
+        return presetIndex >= 0 && presetIndex < LAYOUT_PRESET_NAMES.length
+                ? presetIndex
+                : LAYOUT_PRESET_STANDARD;
+    }
+
+    private static int matchingLayoutPreset(String raw) {
+        for (int i = 0; i < LAYOUT_PRESET_NAMES.length; i++) {
+            if (serialize(layoutForPreset(i)).equals(raw)) {
+                return i;
+            }
+        }
+        return LAYOUT_PRESET_CUSTOM;
     }
 
     private static SharedPreferences prefs(Context context) {
@@ -132,6 +201,44 @@ public final class VirtualKeyLayoutStore {
         return items;
     }
 
+    public static List<VirtualKeyItem> layoutForPreset(int presetIndex) {
+        switch (normalizeLayoutPreset(presetIndex)) {
+            case LAYOUT_PRESET_COMPACT:
+                return compactGamingLayout();
+            case LAYOUT_PRESET_ARROW:
+                return arrowWheelGamingLayout();
+            case LAYOUT_PRESET_LEFT_HANDED:
+                return leftHandedGamingLayout();
+            case LAYOUT_PRESET_STANDARD:
+            default:
+                return defaultGamingLayout();
+        }
+    }
+
+    private static List<VirtualKeyItem> compactGamingLayout() {
+        List<VirtualKeyItem> items = defaultGamingLayout();
+        for (VirtualKeyItem item : items) {
+            item.setSizeDp(item.sizeDp * COMPACT_SCALE);
+        }
+        return items;
+    }
+
+    private static List<VirtualKeyItem> arrowWheelGamingLayout() {
+        List<VirtualKeyItem> items = defaultGamingLayout();
+        VirtualKeyItem wasd = items.get(0);
+        items.set(0, new VirtualKeyItem("default_arrow", VirtualKeyItem.TYPE_ARROW_WHEEL, "方向",
+                0, (byte) 0, (byte) 0, wasd.xPercent, wasd.yPercent, wasd.sizeDp, false));
+        return items;
+    }
+
+    private static List<VirtualKeyItem> leftHandedGamingLayout() {
+        List<VirtualKeyItem> items = defaultGamingLayout();
+        for (VirtualKeyItem item : items) {
+            item.setPositionPercent(1f - item.xPercent, item.yPercent);
+        }
+        return items;
+    }
+
     private static VirtualKeyItem key(String id, String label, int vk, float x, float y, float sizeDp, boolean toggle) {
         return new VirtualKeyItem(id, VirtualKeyItem.TYPE_KEY, label, vk, (byte) 0, (byte) 0, x, y, sizeDp, toggle);
     }
@@ -142,10 +249,18 @@ public final class VirtualKeyLayoutStore {
 
     public static VirtualKeySlot[] defaultCustomWheelSlots() {
         VirtualKeySlot[] slots = VirtualKeyItem.emptyWheelSlots();
-        slots[VirtualKeyDirection.DIRECTION_UP] = new VirtualKeySlot(0x57, (byte) 0, "W");
-        slots[VirtualKeyDirection.DIRECTION_RIGHT] = new VirtualKeySlot(0x44, (byte) 0, "D");
-        slots[VirtualKeyDirection.DIRECTION_DOWN] = new VirtualKeySlot(0x53, (byte) 0, "S");
-        slots[VirtualKeyDirection.DIRECTION_LEFT] = new VirtualKeySlot(0x41, (byte) 0, "A");
+        byte ctrl = (byte) 0x02;
+        byte meta = (byte) 0x08;
+        // Clockwise from the top: group copy/paste/cut and undo/redo together so the
+        // most frequently used editing shortcuts stay adjacent.
+        slots[VirtualKeyDirection.DIRECTION_UP] = new VirtualKeySlot(0x43, ctrl, "C+C");
+        slots[VirtualKeyDirection.DIRECTION_UP_RIGHT] = new VirtualKeySlot(0x56, ctrl, "C+V");
+        slots[VirtualKeyDirection.DIRECTION_RIGHT] = new VirtualKeySlot(0x58, ctrl, "C+X");
+        slots[VirtualKeyDirection.DIRECTION_DOWN_RIGHT] = new VirtualKeySlot(0x5A, ctrl, "C+Z");
+        slots[VirtualKeyDirection.DIRECTION_DOWN] = new VirtualKeySlot(0x59, ctrl, "C+Y");
+        slots[VirtualKeyDirection.DIRECTION_DOWN_LEFT] = new VirtualKeySlot(0x53, ctrl, "C+S");
+        slots[VirtualKeyDirection.DIRECTION_LEFT] = new VirtualKeySlot(0x41, ctrl, "C+A");
+        slots[VirtualKeyDirection.DIRECTION_UP_LEFT] = new VirtualKeySlot(0x56, meta, "W+V");
         return slots;
     }
 
@@ -185,6 +300,43 @@ public final class VirtualKeyLayoutStore {
         } catch (JSONException e) {
             return defaultGamingLayout();
         }
+    }
+
+    /**
+     * Strict parser for saved presets/imports. Unlike {@link #deserialize(String)}
+     * it never silently replaces invalid input with the default layout.
+     */
+    public static List<VirtualKeyItem> parseLayoutSnapshot(String raw) throws JSONException {
+        if (raw == null || raw.trim().isEmpty()) {
+            throw new JSONException("虚拟按键预设内容为空");
+        }
+        JSONArray array;
+        try {
+            array = new JSONArray(raw);
+        } catch (JSONException e) {
+            throw new JSONException("虚拟按键预设内容无效");
+        }
+        if (array.length() == 0) {
+            throw new JSONException("虚拟按键预设内容为空");
+        }
+        if (array.length() > 200) {
+            throw new JSONException("虚拟按键预设项目过多");
+        }
+        Set<String> ids = new HashSet<>();
+        List<VirtualKeyItem> result = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject object = array.optJSONObject(i);
+            if (object == null) throw new JSONException("虚拟按键预设内容无效");
+            VirtualKeyItem item = VirtualKeyItem.fromJson(object);
+            if (item == null) throw new JSONException("虚拟按键预设内容无效");
+            if (!ids.add(item.id)) throw new JSONException("虚拟按键预设包含重复项目");
+            result.add(item);
+        }
+        return result;
+    }
+
+    public static String normalizeLayoutSnapshot(String raw) throws JSONException {
+        return serialize(parseLayoutSnapshot(raw));
     }
 
     public static List<PresetCategory> catalogCategories() {

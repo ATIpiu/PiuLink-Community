@@ -17,6 +17,8 @@ import com.limelight.binding.input.driver.UsbDriverService;
 import com.limelight.binding.input.evdev.EvdevListener;
 import com.limelight.binding.input.touch.TouchContext;
 import com.limelight.binding.input.virtual_controller.VirtualController;
+import com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader;
+import com.limelight.binding.input.virtual_controller.VirtualControllerLayoutSnapshot;
 import com.limelight.binding.video.CrashListener;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
@@ -40,6 +42,9 @@ import com.limelight.piulink.MonitorSelection;
 import com.limelight.piulink.StreamViewport;
 import com.limelight.piulink.StreamLayout;
 import com.limelight.piulink.P2pReconnectPolicy;
+import com.limelight.piulink.VirtualControlPresetStore;
+import com.limelight.piulink.VirtualControlsPresetManager;
+import com.limelight.piulink.virtualkeys.VirtualKeyLayoutStore;
 import com.limelight.computers.DirectInviteTunnel;
 import com.limelight.piulink.ShortcutRailConfiguration;
 import com.limelight.piulink.ShortcutChord;
@@ -78,6 +83,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -85,6 +91,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.InputFilter;
 import android.util.Rational;
 import android.view.Display;
 import android.view.FocusFinder;
@@ -107,16 +114,24 @@ import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.GridLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONException;
+
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -367,8 +382,25 @@ PerformanceOverlayView performanceOverlayView;
     private boolean lockOnDisconnectEnabled;
     private int lockOnDisconnectPollGen;
     private static final String PREF_LOCK_ON_DISCONNECT = "piulink_lock_on_disconnect";
+    private static final String PREF_VIRTUAL_CONTROLS_MODE = "piulink_virtual_controls_mode";
+    private static final String VIRTUAL_CONTROLS_MODE_GAMEPAD = "gamepad";
+    private static final String VIRTUAL_CONTROLS_MODE_KEYS = "keys";
+    private LinearLayout virtualControlsCard;
+    private android.widget.Switch virtualControlsSwitch;
+    private LinearLayout virtualControlsModeRow;
+    private TextView virtualControlsGamepadPill;
+    private TextView virtualControlsKeysPill;
     private TextView virtualKeysMenuButton;
     private TextView virtualKeysEditMenuButton;
+    private TextView virtualGamepadMenuButton;
+    private TextView virtualGamepadEditMenuButton;
+    private TextView virtualGamepadResetMenuButton;
+    private String virtualControlsMode = VIRTUAL_CONTROLS_MODE_GAMEPAD;
+    private VirtualControlPresetStore.Kind pendingPresetImportKind;
+    private VirtualControlPresetStore.Kind pendingPresetExportKind;
+    private String pendingPresetExportName;
+    private String pendingPresetExportJson;
+    private VirtualControlsPresetManager virtualControlsPresetManager;
     private TextView gameLookMenuButton;
     com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
     boolean gameLookMode;
@@ -1083,6 +1115,8 @@ PerformanceOverlayView performanceOverlayView;
             virtualController = new VirtualController(controllerHandler,
                     (FrameLayout)streamView.getParent(),
                     this);
+            virtualController.setLayoutSavedListener(() ->
+                    persistActiveVirtualPresetData(VirtualControlPresetStore.Kind.GAMEPAD));
             virtualController.setRightStickMouseLook(prefConfig.oscRightStickMouseLook);
             virtualController.setMouseLookListener((dx, dy) -> {
                 if (conn != null) {
@@ -1245,7 +1279,7 @@ PerformanceOverlayView performanceOverlayView;
 
                 // Restore overlays to previous state when leaving PiP
 
-                if (virtualController != null) {
+                if (virtualController != null && prefConfig.onscreenController) {
                     virtualController.show();
                 }
                 if (virtualKeyOverlay != null) {
@@ -4435,6 +4469,18 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private void setVirtualGamepadEnabled(boolean enabled) {
+        setVirtualGamepadEnabled(enabled, true);
+    }
+
+    private void setVirtualGamepadEnabled(boolean enabled, boolean showToast) {
+        boolean wasEnabled = prefConfig.onscreenController;
+        if (enabled) {
+            virtualControlsMode = VIRTUAL_CONTROLS_MODE_GAMEPAD;
+            persistVirtualControlsMode();
+            if (virtualKeyOverlay != null && virtualKeyOverlay.isEnabled()) {
+                virtualKeyOverlay.setEnabled(false);
+            }
+        }
         prefConfig.onscreenController = enabled;
         com.limelight.preferences.HostStreamPreferences.putBoolean(
                 this, currentHostUuid(), "checkbox_show_onscreen_controls", enabled);
@@ -4443,6 +4489,8 @@ PerformanceOverlayView performanceOverlayView;
                 virtualController = new VirtualController(controllerHandler,
                         (FrameLayout) streamView.getParent(),
                         this);
+                virtualController.setLayoutSavedListener(() ->
+                        persistActiveVirtualPresetData(VirtualControlPresetStore.Kind.GAMEPAD));
                 virtualController.setRightStickMouseLook(prefConfig.oscRightStickMouseLook);
                 virtualController.setMouseLookListener((dx, dy) -> {
                     if (conn != null) {
@@ -4457,12 +4505,190 @@ PerformanceOverlayView performanceOverlayView;
                 virtualController.refreshLayout();
                 virtualController.show();
             }
-            showStreamToast("虚拟手柄 · 已开启");
+            if (showToast) {
+                showStreamToast(getString(R.string.stream_toast_gamepad_on));
+            }
         } else {
             if (virtualController != null) {
                 virtualController.hide();
             }
-            showStreamToast("虚拟手柄 · 已关闭");
+            if (showToast && wasEnabled) {
+                showStreamToast(getString(R.string.stream_toast_gamepad_off));
+            }
+        }
+        updateStreamMenuSettingStates();
+        refreshRightDock();
+    }
+
+    private boolean isVirtualControlsEnabled() {
+        return prefConfig.onscreenController
+                || (virtualKeyOverlay != null && virtualKeyOverlay.isEnabled());
+    }
+
+    private void persistVirtualControlsMode() {
+        if (layoutPrefs != null && virtualControlsMode != null) {
+            layoutPrefs.edit().putString(PREF_VIRTUAL_CONTROLS_MODE, virtualControlsMode).apply();
+        }
+    }
+
+    private String resolveVirtualControlsMode() {
+        boolean gamepadEnabled = prefConfig.onscreenController;
+        boolean keysEnabled = virtualKeyOverlay != null && virtualKeyOverlay.isEnabled();
+        if (gamepadEnabled != keysEnabled) {
+            return gamepadEnabled ? VIRTUAL_CONTROLS_MODE_GAMEPAD : VIRTUAL_CONTROLS_MODE_KEYS;
+        }
+        String saved = layoutPrefs.getString(PREF_VIRTUAL_CONTROLS_MODE, null);
+        if (VIRTUAL_CONTROLS_MODE_GAMEPAD.equals(saved) || VIRTUAL_CONTROLS_MODE_KEYS.equals(saved)) {
+            return saved;
+        }
+        return VIRTUAL_CONTROLS_MODE_GAMEPAD;
+    }
+
+    private void normalizeVirtualControlsState() {
+        if (!prefConfig.onscreenController || virtualKeyOverlay == null
+                || !virtualKeyOverlay.isEnabled()) {
+            return;
+        }
+        // Only one overlay may be active. Respect the selected mode when both were restored.
+        if (VIRTUAL_CONTROLS_MODE_KEYS.equals(virtualControlsMode)) {
+            setVirtualGamepadEnabled(false, false);
+        } else {
+            virtualKeyOverlay.setEnabled(false);
+        }
+    }
+
+    private void setVirtualControlsEnabled(boolean enabled) {
+        boolean gamepadEnabled = prefConfig.onscreenController;
+        boolean keysEnabled = virtualKeyOverlay != null && virtualKeyOverlay.isEnabled();
+        if (enabled) {
+            if (!gamepadEnabled && !keysEnabled) {
+                if (VIRTUAL_CONTROLS_MODE_KEYS.equals(virtualControlsMode)) {
+                    setVirtualKeysEnabled(true, false);
+                    showStreamToast(getString(R.string.stream_toast_vkeys_on));
+                } else {
+                    setVirtualGamepadEnabled(true, false);
+                    showStreamToast(getString(R.string.stream_toast_gamepad_on));
+                }
+            } else {
+                boolean keysMode = keysEnabled && !gamepadEnabled;
+                showStreamToast(getString(keysMode
+                        ? R.string.stream_toast_vkeys_on : R.string.stream_toast_gamepad_on));
+            }
+        } else {
+            if (gamepadEnabled) {
+                setVirtualGamepadEnabled(false, false);
+            }
+            if (keysEnabled) {
+                setVirtualKeysEnabled(false, false);
+            }
+            if (gamepadEnabled || keysEnabled) {
+                showStreamToast(getString(R.string.stream_toast_virtual_controls_off));
+            }
+        }
+        updateStreamMenuSettingStates();
+    }
+
+    private void setVirtualControlsMode(boolean gamepad) {
+        String mode = gamepad ? VIRTUAL_CONTROLS_MODE_GAMEPAD : VIRTUAL_CONTROLS_MODE_KEYS;
+        if (mode.equals(virtualControlsMode)) {
+            return;
+        }
+        virtualControlsMode = mode;
+        persistVirtualControlsMode();
+        if (isVirtualControlsEnabled()) {
+            if (gamepad) {
+                setVirtualGamepadEnabled(true);
+            } else {
+                setVirtualKeysEnabled(true);
+            }
+        } else {
+            updateStreamMenuSettingStates();
+        }
+    }
+
+    void setVirtualKeysEnabled(boolean enabled) {
+        setVirtualKeysEnabled(enabled, true);
+    }
+
+    private void setVirtualKeysEnabled(boolean enabled, boolean showToast) {
+        if (virtualKeyOverlay == null) {
+            return;
+        }
+        boolean wasEnabled = virtualKeyOverlay.isEnabled();
+        if (enabled) {
+            virtualControlsMode = VIRTUAL_CONTROLS_MODE_KEYS;
+            persistVirtualControlsMode();
+            if (prefConfig.onscreenController) {
+                setVirtualGamepadEnabled(false, false);
+            }
+            if (!wasEnabled) {
+                virtualKeyOverlay.setEnabled(true);
+            }
+            if (showToast) {
+                showStreamToast(getString(R.string.stream_toast_vkeys_on));
+            }
+        } else {
+            if (wasEnabled) {
+                virtualKeyOverlay.setEnabled(false);
+            }
+            if (showToast && wasEnabled) {
+                showStreamToast(getString(R.string.stream_toast_vkeys_off));
+            }
+        }
+        updateStreamMenuSettingStates();
+        refreshRightDock();
+    }
+
+    void setVirtualKeysEditMode(boolean editMode) {
+        if (virtualKeyOverlay == null) {
+            return;
+        }
+        if (editMode) {
+            virtualControlsMode = VIRTUAL_CONTROLS_MODE_KEYS;
+            persistVirtualControlsMode();
+            if (prefConfig.onscreenController) {
+                setVirtualGamepadEnabled(false, false);
+            }
+            if (!virtualKeyOverlay.isEnabled()) {
+                setVirtualKeysEnabled(true, false);
+            }
+            virtualKeyOverlay.setEditMode(true);
+        } else {
+            virtualKeyOverlay.setEditMode(false);
+        }
+        updateStreamMenuSettingStates();
+        refreshRightDock();
+    }
+
+    private void refreshVirtualControlsUi() {
+        boolean enabled = isVirtualControlsEnabled();
+        boolean keysMode = VIRTUAL_CONTROLS_MODE_KEYS.equals(virtualControlsMode);
+        boolean gamepadMode = !keysMode;
+        if (virtualControlsSwitch != null && virtualControlsSwitch.isChecked() != enabled) {
+            virtualControlsSwitch.setChecked(enabled);
+        }
+        if (virtualControlsModeRow != null) {
+            virtualControlsModeRow.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        }
+        applySegmentPillState(virtualControlsGamepadPill, gamepadMode);
+        applySegmentPillState(virtualControlsKeysPill, keysMode);
+        setVirtualControlRowVisibility(virtualGamepadMenuButton, enabled && gamepadMode);
+        setVirtualControlRowVisibility(virtualGamepadEditMenuButton, enabled && gamepadMode);
+        setVirtualControlRowVisibility(virtualGamepadResetMenuButton, enabled && gamepadMode);
+        setVirtualControlRowVisibility(virtualKeysMenuButton, enabled && keysMode);
+        setVirtualControlRowVisibility(virtualKeysEditMenuButton, enabled && keysMode);
+        if (virtualControlsCard != null) {
+            syncBentoCardDividers(virtualControlsCard);
+        }
+    }
+
+    private void setVirtualControlRowVisibility(View row, boolean visible) {
+        if (row == null) {
+            return;
+        }
+        int targetVisibility = visible ? View.VISIBLE : View.GONE;
+        if (row.getVisibility() != targetVisibility) {
+            row.setVisibility(targetVisibility);
         }
     }
 
@@ -5134,32 +5360,45 @@ PerformanceOverlayView performanceOverlayView;
             GameStreamBentoUiHelper.addFeatureTilePair(this, streamPointerBentoCard,
                     localCursorTile, null, 12, 8, 8);
         }
-        if (UiHelper.isTouchscreenClient(this)) {
-            LinearLayout oscCard = GameStreamBentoUiHelper.createSectionWithHelp(
-                    this, streamInputLeftCol, R.string.stream_section_osc_gamepad,
+        if (!television) {
+            virtualControlsCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                    this, streamInputLeftCol, R.string.stream_section_virtual_controls,
                     com.limelight.piulink.StreamHelpPopover.GAMEPAD);
-            android.widget.Switch oscSwitch = addStreamBentoSwitch(oscCard, R.string.stream_section_osc_gamepad,
-                    prefConfig.onscreenController && virtualController != null);
-            oscSwitch.setOnCheckedChangeListener((button, enabled) -> setVirtualGamepadEnabled(enabled));
-            addStreamBentoRow(oscCard, R.drawable.ic_settings, R.string.stream_osc_edit_layout, false, view -> {
-                if (!prefConfig.onscreenController || virtualController == null) {
-                    setVirtualGamepadEnabled(true);
-                    oscSwitch.setChecked(true);
-                }
-                setStreamMenuOpen(false, false);
-                if (virtualController != null) {
-                    virtualController.startEditingLayout();
-                }
-            });
-            addStreamBentoRow(oscCard, R.drawable.ic_settings_touch, R.string.stream_osc_reset_layout, false, view -> {
-                setStreamMenuOpen(false, false);
-                if (virtualController != null) {
-                    virtualController.resetLayout();
-                } else {
-                    com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader.resetProfile(this);
-                    showStreamToast("已重置虚拟手柄位置");
-                }
-            });
+            virtualControlsSwitch = addStreamBentoSwitch(virtualControlsCard,
+                    R.string.stream_virtual_controls_show, isVirtualControlsEnabled());
+            virtualControlsSwitch.setOnCheckedChangeListener((button, enabled) ->
+                    setVirtualControlsEnabled(enabled));
+            addVirtualControlsSegmentedRow(virtualControlsCard);
+            virtualGamepadMenuButton = addStreamBentoRow(virtualControlsCard, R.drawable.ic_settings_touch,
+                    R.string.stream_section_osc_gamepad, true, view -> showVirtualGamepadLayoutDialog());
+            virtualGamepadEditMenuButton = addStreamBentoRow(virtualControlsCard, R.drawable.ic_settings,
+                    R.string.stream_osc_edit_layout, false, view -> {
+                        setStreamMenuOpen(false, false);
+                        if (!prefConfig.onscreenController) {
+                            setVirtualGamepadEnabled(true);
+                        }
+                        if (virtualController != null) {
+                            virtualController.startEditingLayout();
+                        }
+                    });
+            virtualGamepadResetMenuButton = addStreamBentoRow(virtualControlsCard, R.drawable.ic_settings_touch,
+                    R.string.stream_osc_reset_layout, false, view -> {
+                        setStreamMenuOpen(false, false);
+                        if (virtualController != null) {
+                            virtualController.resetLayout();
+                            persistActiveVirtualPresetData(VirtualControlPresetStore.Kind.GAMEPAD);
+                        } else {
+                            com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader.resetProfile(this);
+                            showStreamToast("已重置虚拟手柄位置");
+                        }
+                    });
+            virtualKeysMenuButton = addStreamBentoRow(virtualControlsCard, R.drawable.ic_settings_touch,
+                    R.string.menu_virtual_keys, true, view -> showVirtualKeysLayoutDialog());
+            virtualKeysEditMenuButton = addStreamBentoRow(virtualControlsCard, R.drawable.ic_settings,
+                    R.string.menu_edit_virtual_keys, false, view -> {
+                        setStreamMenuOpen(false, false);
+                        setVirtualKeysEditMode(true);
+                    });
         }
 
         // Right Bento Column Top: Keyboard, Tools & Shortcuts merged into one clean card
@@ -5173,26 +5412,6 @@ PerformanceOverlayView performanceOverlayView;
         addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.stream_send_ctrl_alt_del,
                 false, view -> sendCtrlAltDel());
         streamInputShortcutsCard = keyboardCard;
-        if (!television || UiHelper.isTouchscreenClient(this)) {
-            virtualKeysMenuButton = addStreamBentoSwitch(keyboardCard, R.string.menu_virtual_keys,
-                    virtualKeyOverlay != null && virtualKeyOverlay.isEnabled());
-            virtualKeysMenuButton.setOnClickListener(view -> {
-                if (virtualKeyOverlay != null) {
-                    boolean next = !virtualKeyOverlay.isEnabled();
-                    virtualKeyOverlay.setEnabled(next);
-                    updateStreamMenuSettingStates();
-                    showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
-                }
-            });
-            virtualKeysEditMenuButton = addStreamBentoRow(keyboardCard, R.drawable.ic_settings,
-                    R.string.menu_edit_virtual_keys, true, view -> {
-                        setStreamMenuOpen(false, false);
-                        if (virtualKeyOverlay != null) {
-                            virtualKeyOverlay.setEditMode(true);
-                            updateStreamMenuSettingStates();
-                        }
-                    });
-        }
         if (usesBottomShortcuts()) {
             addStreamBentoSwitch(keyboardCard, R.string.auto_input_title, prefConfig.autoTextKeyboard)
                     .setOnCheckedChangeListener((button, enabled) -> {
@@ -5333,6 +5552,8 @@ PerformanceOverlayView performanceOverlayView;
             streamMenuCompactExit.setBackground(exitBg);
             streamMenuCompactExit.setOnClickListener(exitListener);
         }
+        virtualControlsMode = resolveVirtualControlsMode();
+        normalizeVirtualControlsState();
         updateStreamMenuSettingStates();
         selectStreamMenuTab(StreamMenuTab.SCREEN, false);
         streamMenuPanel.setVisibility(View.GONE);
@@ -5390,6 +5611,8 @@ PerformanceOverlayView performanceOverlayView;
                         }
                     }
                 });
+        virtualKeyOverlay.setLayoutEditFinishedListener(() ->
+                persistActiveVirtualPresetData(VirtualControlPresetStore.Kind.KEYS));
     }
 
     private void setupStreamQuickTiles(LinearLayout grid) {
@@ -5490,6 +5713,9 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private static final int REQUEST_IN_STREAM_UPLOAD_FILE = 4109;
+    private static final int REQUEST_VIRTUAL_PRESET_IMPORT = 48121;
+    private static final int REQUEST_VIRTUAL_PRESET_EXPORT = 48122;
+    private static final int MAX_VIRTUAL_PRESET_IMPORT_BYTES = 1024 * 1024;
 
     private ComputerDetails buildCurrentTransferComputer() {
         String uuid = getIntent().getStringExtra(EXTRA_PC_UUID);
@@ -5541,6 +5767,14 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_VIRTUAL_PRESET_IMPORT) {
+            handleVirtualPresetImportResult(resultCode, data);
+            return;
+        }
+        if (requestCode == REQUEST_VIRTUAL_PRESET_EXPORT) {
+            handleVirtualPresetExportResult(resultCode, data);
+            return;
+        }
         if (requestCode != REQUEST_IN_STREAM_UPLOAD_FILE || resultCode != RESULT_OK || data == null) return;
         List<android.net.Uri> uris = new ArrayList<>();
         if (data.getClipData() != null) {
@@ -5873,6 +6107,26 @@ PerformanceOverlayView performanceOverlayView;
         card.addView(container, lp);
     }
 
+    private void addVirtualControlsSegmentedRow(LinearLayout card) {
+        float density = getResources().getDisplayMetrics().density;
+        virtualControlsModeRow = new LinearLayout(this);
+        virtualControlsModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        virtualControlsModeRow.setPadding(dpToPixels(3), dpToPixels(3), dpToPixels(3), dpToPixels(3));
+        virtualControlsModeRow.setBackground(GameStreamBentoUiHelper.createInsetTrackDrawable(density, 11f));
+        virtualControlsGamepadPill = createSegmentPill(R.string.stream_virtual_mode_gamepad,
+                v -> setVirtualControlsMode(true));
+        virtualControlsKeysPill = createSegmentPill(R.string.stream_virtual_mode_keys,
+                v -> setVirtualControlsMode(false));
+        virtualControlsModeRow.addView(virtualControlsGamepadPill,
+                new LinearLayout.LayoutParams(0, dpToPixels(34), 1f));
+        virtualControlsModeRow.addView(virtualControlsKeysPill,
+                new LinearLayout.LayoutParams(0, dpToPixels(34), 1f));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dpToPixels(12), dpToPixels(4), dpToPixels(12), dpToPixels(6));
+        card.addView(virtualControlsModeRow, lp);
+    }
+
     private TextView createSegmentPill(int labelRes, View.OnClickListener listener) {
         TextView pill = new TextView(this);
         pill.setText(labelRes);
@@ -5885,6 +6139,23 @@ PerformanceOverlayView performanceOverlayView;
         com.limelight.utils.FluidMotion.installPressSpring(pill, 0.96f);
         pill.setOnClickListener(listener);
         return pill;
+    }
+
+    private void applySegmentPillState(TextView pill, boolean selected) {
+        if (pill == null) {
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        int muted = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
+        pill.setSelected(selected);
+        pill.setTextColor(selected ? 0xFF0D2024 : muted);
+        pill.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                selected ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL));
+        if (selected) {
+            pill.setBackground(GameStreamBentoUiHelper.createGlacierPillDrawable(density, 8f));
+        } else {
+            pill.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        }
     }
 
     private void addInputQuickActionPair(LinearLayout card) {
@@ -5918,17 +6189,14 @@ PerformanceOverlayView performanceOverlayView;
                     applyResponsiveStreamOverlayLayout();
                 });
             });
-            virtualKeysEditMenuButton = createCompactActionChip(R.drawable.ic_settings_touch, R.string.stream_tool_wasd_layout, v -> {
+            TextView wasdLayoutButton = createCompactActionChip(R.drawable.ic_settings_touch, R.string.stream_tool_wasd_layout, v -> {
                 setStreamMenuOpen(false, false);
-                if (virtualKeyOverlay != null) {
-                    virtualKeyOverlay.setEditMode(true);
-                    updateStreamMenuSettingStates();
-                }
+                setVirtualKeysEditMode(true);
             });
             LinearLayout.LayoutParams leftLp2 = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
             leftLp2.setMarginEnd(dpToPixels(7));
             row2.addView(rightDockBtn, leftLp2);
-            row2.addView(virtualKeysEditMenuButton, new LinearLayout.LayoutParams(0, dpToPixels(38), 1f));
+            row2.addView(wasdLayoutButton, new LinearLayout.LayoutParams(0, dpToPixels(38), 1f));
             LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             row2Lp.topMargin = dpToPixels(7);
@@ -5967,23 +6235,8 @@ PerformanceOverlayView performanceOverlayView;
 
     private void refreshTouchModeLabel() {
         boolean trackpad = prefConfig.touchscreenTrackpad;
-        float density = getResources().getDisplayMetrics().density;
-        int muted = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
-        if (touchModeTrackpadPill != null && touchModeDirectPill != null) {
-            TextView[] pills = {touchModeTrackpadPill, touchModeDirectPill};
-            boolean[] states = {trackpad, !trackpad};
-            for (int i = 0; i < 2; i++) {
-                pills[i].setSelected(states[i]);
-                pills[i].setTextColor(states[i] ? 0xFF0D2024 : muted);
-                pills[i].setTypeface(android.graphics.Typeface.create("sans-serif-medium",
-                        states[i] ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL));
-                if (states[i]) {
-                    pills[i].setBackground(GameStreamBentoUiHelper.createGlacierPillDrawable(density, 8f));
-                } else {
-                    pills[i].setBackgroundColor(android.graphics.Color.TRANSPARENT);
-                }
-            }
-        }
+        applySegmentPillState(touchModeTrackpadPill, trackpad);
+        applySegmentPillState(touchModeDirectPill, !trackpad);
         if (touchModeMenuButton != null) {
             String title = getString(R.string.stream_touch_mode_value,
                     getString(trackpad ? R.string.stream_touch_trackpad : R.string.stream_touch_direct));
@@ -6460,12 +6713,9 @@ private String hudModeKey(int mode) {
             ((android.widget.Switch)gameLookMenuButton).setChecked(gameLookMode);
         else updateBooleanMenuButton(gameLookMenuButton,
                 R.string.stream_tool_game_look, gameLookMode);
-        if (virtualKeyOverlay != null) {
-            if (virtualKeysMenuButton instanceof android.widget.Switch)
-                ((android.widget.Switch)virtualKeysMenuButton).setChecked(virtualKeyOverlay.isEnabled());
-            else updateBooleanMenuButton(virtualKeysMenuButton,
-                    R.string.menu_virtual_keys, virtualKeyOverlay.isEnabled());
-        }
+        refreshVirtualGamepadMenuLabel();
+        refreshVirtualKeysMenuLabel();
+        refreshVirtualControlsUi();
         if (hudSegmentedPicker != null) {
             hudSegmentedPicker.syncSelection(hudMode);
         }
@@ -6500,6 +6750,30 @@ private String hudModeKey(int mode) {
         button.setContentDescription(getString(titleResource) + " · " +
                 getString(enabled ? R.string.setting_state_on : R.string.setting_state_off));
         button.setSelected(enabled);
+    }
+
+    private void refreshVirtualGamepadMenuLabel() {
+        if (virtualGamepadMenuButton == null) return;
+        boolean enabled = prefConfig.onscreenController;
+        String state = enabled
+                ? currentVirtualPresetDisplayName(VirtualControlPresetStore.Kind.GAMEPAD)
+                : getString(R.string.setting_state_off);
+        String label = getString(R.string.stream_virtual_preset_scheme) + " · " + state;
+        virtualGamepadMenuButton.setText(label);
+        virtualGamepadMenuButton.setContentDescription(label);
+        virtualGamepadMenuButton.setSelected(enabled);
+    }
+
+    private void refreshVirtualKeysMenuLabel() {
+        if (virtualKeysMenuButton == null) return;
+        boolean enabled = virtualKeyOverlay != null && virtualKeyOverlay.isEnabled();
+        String state = enabled
+                ? currentVirtualPresetDisplayName(VirtualControlPresetStore.Kind.KEYS)
+                : getString(R.string.setting_state_off);
+        String label = getString(R.string.stream_virtual_preset_scheme) + " · " + state;
+        virtualKeysMenuButton.setText(label);
+        virtualKeysMenuButton.setContentDescription(label);
+        virtualKeysMenuButton.setSelected(enabled);
     }
 
     void setStreamMenuOpen(boolean open, boolean animate) {
@@ -6673,6 +6947,262 @@ private String hudModeKey(int mode) {
                             this, currentHostUuid(), PreferenceConfiguration.TOUCHPAD_SPEED_PREF, values[which]);
                     dialog.dismiss();
                 }).show(), this);
+    }
+
+    private void showVirtualGamepadLayoutDialog() {
+        showVirtualPresetManager(VirtualControlPresetStore.Kind.GAMEPAD);
+    }
+
+    private void showVirtualKeysLayoutDialog() {
+        if (virtualKeyOverlay == null) return;
+        showVirtualPresetManager(VirtualControlPresetStore.Kind.KEYS);
+    }
+
+    private String currentVirtualPresetData(VirtualControlPresetStore.Kind kind) {
+        if (kind == VirtualControlPresetStore.Kind.GAMEPAD) {
+            if (virtualController == null) return null;
+            try {
+                return VirtualControllerLayoutSnapshot.capture(virtualController);
+            } catch (JSONException e) {
+                return null;
+            }
+        }
+        return virtualKeyOverlay == null ? null : virtualKeyOverlay.captureLayoutSnapshot();
+    }
+
+    private String currentVirtualPresetDisplayName(VirtualControlPresetStore.Kind kind) {
+        String fallback = kind == VirtualControlPresetStore.Kind.GAMEPAD
+                ? VirtualControllerConfigurationLoader.getLayoutPresetName(this)
+                : VirtualKeyLayoutStore.getLayoutPresetName(this);
+        return VirtualControlPresetStore.getActivePresetName(this, kind, fallback);
+    }
+
+    private void showVirtualPresetManager(VirtualControlPresetStore.Kind kind) {
+        if (kind == VirtualControlPresetStore.Kind.KEYS && virtualKeyOverlay == null) return;
+        if (virtualControlsPresetManager != null) {
+            virtualControlsPresetManager.dismiss();
+        }
+        VirtualControlPresetStore.ensureSeeded(this, kind);
+        virtualControlsPresetManager = new VirtualControlsPresetManager(this, kind,
+                new VirtualControlsPresetManager.Host() {
+                    @Override
+                    public boolean onPresetSelected(VirtualControlPresetStore.Kind selectedKind,
+                                                    VirtualControlPresetStore.Preset preset) {
+                        return applyUserVirtualPreset(selectedKind, preset);
+                    }
+
+                    @Override
+                    public String captureCurrentLayoutData(VirtualControlPresetStore.Kind selectedKind) {
+                        return currentVirtualPresetData(selectedKind);
+                    }
+
+                    @Override
+                    public void onEditLayoutRequested(VirtualControlPresetStore.Kind selectedKind,
+                                                      VirtualControlPresetStore.Preset preset) {
+                        if (streamMenuOpen) setStreamMenuOpen(false, false);
+                        if (selectedKind == VirtualControlPresetStore.Kind.GAMEPAD) {
+                            setVirtualGamepadEnabled(true, false);
+                            if (virtualController != null) virtualController.startEditingLayout();
+                        } else {
+                            setVirtualKeysEnabled(true, false);
+                            setVirtualKeysEditMode(true);
+                        }
+                    }
+
+                    @Override
+                    public void onImportRequested(VirtualControlPresetStore.Kind selectedKind) {
+                        startVirtualPresetImport(selectedKind);
+                    }
+
+                    @Override
+                    public void onExportRequested(VirtualControlPresetStore.Kind selectedKind,
+                                                  VirtualControlPresetStore.Preset preset) {
+                        startVirtualPresetExport(selectedKind);
+                    }
+
+                    @Override
+                    public void onPresetChanged(VirtualControlPresetStore.Kind selectedKind) {
+                        updateStreamMenuSettingStates();
+                    }
+
+                    @Override
+                    public void onDismissed() {
+                        virtualControlsPresetManager = null;
+                        updateStreamMenuSettingStates();
+                    }
+                });
+        try {
+            virtualControlsPresetManager.show();
+        } catch (RuntimeException e) {
+            virtualControlsPresetManager = null;
+            showStreamToast("预设初始化失败");
+        }
+    }
+
+    private void persistActiveVirtualPresetData(VirtualControlPresetStore.Kind kind) {
+        String activeId = VirtualControlPresetStore.getActivePresetId(this, kind);
+        String data = currentVirtualPresetData(kind);
+        if (activeId == null || activeId.isEmpty() || data == null) return;
+        try {
+            VirtualControlPresetStore.updatePresetData(this, kind, activeId, data);
+            updateStreamMenuSettingStates();
+        } catch (JSONException e) {
+            showStreamToast("保存预设失败：预设内容无效");
+        }
+    }
+
+    private void showVirtualPresetMessage(String message) {
+        if (virtualControlsPresetManager != null && virtualControlsPresetManager.isShowing()) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        } else {
+            showStreamToast(message);
+        }
+    }
+
+    private boolean applyUserVirtualPreset(VirtualControlPresetStore.Kind kind,
+                                           VirtualControlPresetStore.Preset preset) {
+        try {
+            if (kind == VirtualControlPresetStore.Kind.GAMEPAD) {
+                setVirtualGamepadEnabled(true, false);
+                if (virtualController == null) {
+                    showStreamToast("虚拟手柄尚未初始化");
+                    return false;
+                }
+                VirtualControllerLayoutSnapshot.apply(virtualController, this, preset.data);
+            } else {
+                if (virtualKeyOverlay == null) return false;
+                setVirtualKeysEnabled(true, false);
+                virtualKeyOverlay.applyLayoutSnapshot(preset.data);
+            }
+            VirtualControlPresetStore.setActivePresetId(this, kind, preset.id);
+            updateStreamMenuSettingStates();
+            return true;
+        } catch (JSONException e) {
+            String message = e.getMessage();
+            showStreamToast("应用预设失败：" + ((message == null || message.isEmpty()) ? "预设内容无效" : message));
+            return false;
+        }
+    }
+
+    private void startVirtualPresetImport(VirtualControlPresetStore.Kind kind) {
+        pendingPresetImportKind = kind;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/json", "text/plain", "application/octet-stream"});
+        try {
+            startActivityForResult(intent, REQUEST_VIRTUAL_PRESET_IMPORT);
+        } catch (Exception e) {
+            pendingPresetImportKind = null;
+            showStreamToast("无法打开系统文件选择器");
+        }
+    }
+
+    private void startVirtualPresetExport(VirtualControlPresetStore.Kind kind) {
+        String snapshot = currentVirtualPresetData(kind);
+        if (snapshot == null) {
+            showStreamToast(kind == VirtualControlPresetStore.Kind.GAMEPAD
+                    ? "虚拟手柄尚未初始化" : "虚拟按键尚未初始化");
+            return;
+        }
+        String name = currentVirtualPresetDisplayName(kind);
+        String json;
+        try {
+            json = VirtualControlPresetStore.exportJson(kind, name, snapshot);
+        } catch (JSONException e) {
+            showStreamToast("导出失败：预设内容无效");
+            return;
+        }
+        pendingPresetExportKind = kind;
+        pendingPresetExportName = name;
+        pendingPresetExportJson = json;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(VirtualControlPresetStore.MIME_TYPE);
+        intent.putExtra(Intent.EXTRA_TITLE,
+                VirtualControlPresetStore.suggestedFileName(kind, name));
+        try {
+            startActivityForResult(intent, REQUEST_VIRTUAL_PRESET_EXPORT);
+        } catch (Exception e) {
+            clearPendingVirtualPresetExport();
+            showStreamToast("无法打开系统文件保存器");
+        }
+    }
+
+    private void clearPendingVirtualPresetExport() {
+        pendingPresetExportKind = null;
+        pendingPresetExportName = null;
+        pendingPresetExportJson = null;
+    }
+
+    private void handleVirtualPresetImportResult(int resultCode, Intent data) {
+        VirtualControlPresetStore.Kind kind = pendingPresetImportKind;
+        pendingPresetImportKind = null;
+        if (kind == null) {
+            showStreamToast("导入失败：无法确定预设类型");
+            return;
+        }
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        try {
+            String text = readVirtualPresetText(data.getData());
+            List<VirtualControlPresetStore.Preset> added =
+                    VirtualControlPresetStore.importPresets(this, kind, text);
+            VirtualControlPresetStore.Preset last = added.get(added.size() - 1);
+            boolean applied = applyUserVirtualPreset(kind, last);
+            if (virtualControlsPresetManager != null) {
+                virtualControlsPresetManager.refreshAfterImport();
+            }
+            if (applied) {
+                showVirtualPresetMessage("已导入 " + added.size() + " 个预设");
+            } else {
+                // The import itself succeeded, so keep the new records visible
+                // even though applying the last one failed.
+                showVirtualPresetMessage("已导入 " + added.size() + " 个预设，但应用失败");
+            }
+        } catch (JSONException | IOException | SecurityException e) {
+            String message = e.getMessage();
+            showVirtualPresetMessage("导入失败：" + ((message == null || message.isEmpty()) ? "文件无效" : message));
+        }
+    }
+
+    private void handleVirtualPresetExportResult(int resultCode, Intent data) {
+        VirtualControlPresetStore.Kind kind = pendingPresetExportKind;
+        String name = pendingPresetExportName;
+        String json = pendingPresetExportJson;
+        clearPendingVirtualPresetExport();
+        if (kind == null || json == null) {
+            showStreamToast("导出失败：无法确定预设内容");
+            return;
+        }
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+            if (out == null) throw new IOException("无法写入文件");
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            showVirtualPresetMessage("已导出预设「" + name + "」");
+        } catch (IOException | SecurityException e) {
+            String message = e.getMessage();
+            showVirtualPresetMessage("导出失败：" + ((message == null || message.isEmpty()) ? "无法写入文件" : message));
+        }
+    }
+
+    private String readVirtualPresetText(Uri uri) throws IOException {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("无法读取预设文件");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int total = 0;
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                total += read;
+                if (total > MAX_VIRTUAL_PRESET_IMPORT_BYTES) {
+                    throw new IOException("预设文件过大");
+                }
+                out.write(buffer, 0, read);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
     }
 
     private void showBackgroundDurationDialog() {
@@ -7356,6 +7886,10 @@ private String hudModeKey(int mode) {
 
     @Override
     public void onBackPressed() {
+        if (virtualControlsPresetManager != null && virtualControlsPresetManager.isShowing()) {
+            virtualControlsPresetManager.dismiss();
+            return;
+        }
         if (virtualKeyOverlay != null && virtualKeyOverlay.isEditMode()) {
             virtualKeyOverlay.setEditMode(false);
             updateStreamMenuSettingStates();
