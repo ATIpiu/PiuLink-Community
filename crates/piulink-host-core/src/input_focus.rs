@@ -34,6 +34,7 @@ pub fn text_focus_active() -> bool {
 mod platform {
     use windows::core::Interface;
     use windows::core::BOOL;
+    use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
@@ -42,11 +43,19 @@ mod platform {
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
         IUIAutomationValuePattern, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
         UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_TextPatternId,
-        UIA_ValuePatternId,
+        UIA_ValuePatternId, UIA_WindowControlTypeId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
+        GetWindowThreadProcessId, GUITHREADINFO,
     };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum UiaFocusProbe {
+        EditableAtPointer,
+        NotEditableOrOutsidePointer,
+        Unavailable,
+    }
 
     struct ComGuard;
 
@@ -60,7 +69,48 @@ mod platform {
         if lock_screen_or_secure_desktop_active() {
             return true;
         }
-        caret_visible() || uia_editable_focus()
+        let cursor = get_cursor_pos();
+        match uia_editable_focus(cursor) {
+            UiaFocusProbe::EditableAtPointer => true,
+            UiaFocusProbe::NotEditableOrOutsidePointer => false,
+            UiaFocusProbe::Unavailable => caret_visible(cursor),
+        }
+    }
+
+    fn get_cursor_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
+    fn client_rect_in_screen(hwnd: windows::Win32::Foundation::HWND) -> Option<RECT> {
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+            return None;
+        }
+        let mut tl = windows_sys::Win32::Foundation::POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut br = windows_sys::Win32::Foundation::POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        if unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(raw_hwnd, &mut tl) } == 0
+            || unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(raw_hwnd, &mut br) } == 0
+        {
+            return None;
+        }
+        Some(RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        })
     }
 
     /// Detects the Windows lock screen / pre-login screen (`LogonUI.exe` on `Winlogon`).
@@ -159,9 +209,11 @@ mod platform {
         }
     }
 
-    /// Fast path covering native Win32 edit controls and apps that create a
-    /// system caret (Notepad, Explorer, dialogs, many browsers/Electron apps).
-    fn caret_visible() -> bool {
+    /// Win32 caret fallback for native edit controls and apps without UIA editable metadata.
+    /// Requires the pointer to be inside the caret's control bounds (and near the caret when
+    /// a top-level window owns the caret directly) so passive auto-focus on window activation
+    /// does not pop up the mobile soft keyboard.
+    fn caret_visible(cursor: Option<(i32, i32)>) -> bool {
         unsafe {
             let foreground = GetForegroundWindow();
             if foreground.0.is_null() {
@@ -178,13 +230,53 @@ mod platform {
             if GetGUIThreadInfo(thread, &mut info).is_err() {
                 return false;
             }
-            !info.hwndCaret.0.is_null()
+            if info.hwndCaret.0.is_null() {
+                return false;
+            }
+            let Some((px, py)) = cursor else {
+                return true;
+            };
+            let mut rect = RECT::default();
+            if GetWindowRect(info.hwndCaret, &mut rect).is_ok()
+                && super::rect_is_meaningful(rect.left, rect.top, rect.right, rect.bottom)
+                && !super::pointer_hits_rect(
+                    px,
+                    py,
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    super::POINTER_HIT_MARGIN_PX,
+                )
+            {
+                return false;
+            }
+            if info.hwndCaret == foreground {
+                let raw_hwnd = info.hwndCaret.0 as windows_sys::Win32::Foundation::HWND;
+                let mut tl = windows_sys::Win32::Foundation::POINT {
+                    x: info.rcCaret.left,
+                    y: info.rcCaret.top,
+                };
+                let mut br = windows_sys::Win32::Foundation::POINT {
+                    x: info.rcCaret.right,
+                    y: info.rcCaret.bottom,
+                };
+                if (info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top)
+                    && windows_sys::Win32::Graphics::Gdi::ClientToScreen(raw_hwnd, &mut tl) != 0
+                    && windows_sys::Win32::Graphics::Gdi::ClientToScreen(raw_hwnd, &mut br) != 0
+                {
+                    return super::pointer_near_caret(px, py, tl.x, tl.y, br.x, br.y);
+                }
+            }
+            true
         }
     }
 
-    /// UIA fallback covering modern apps that render their own caret
-    /// (Chromium, Electron, WinUI and contenteditable document surfaces).
-    fn uia_editable_focus() -> bool {
+    /// UIA primary probe covering modern and native controls.
+    /// Verifies both that the focused control is editable AND that the pointer currently lies
+    /// within that control's screen bounds, preventing passive window-open auto-focus from
+    /// popping up the mobile soft keyboard.
+    fn uia_editable_focus(cursor: Option<(i32, i32)>) -> UiaFocusProbe {
         unsafe {
             let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             // If COM is already initialized on this thread (e.g. MTA = RPC_E_CHANGED_MODE),
@@ -193,12 +285,69 @@ mod platform {
             let Ok(automation): Result<IUIAutomation, _> =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
             else {
-                return false;
+                return UiaFocusProbe::Unavailable;
             };
             let Ok(focused) = automation.GetFocusedElement() else {
-                return false;
+                return UiaFocusProbe::Unavailable;
             };
-            element_is_editable(&focused)
+            let Ok(control_type) = focused.CurrentControlType() else {
+                return UiaFocusProbe::Unavailable;
+            };
+            if !element_is_editable(&focused) {
+                if control_type == UIA_PaneControlTypeId
+                    || control_type == UIA_WindowControlTypeId
+                    || control_type == UIA_GroupControlTypeId
+                    || control_type == UIA_CustomControlTypeId
+                {
+                    return UiaFocusProbe::Unavailable;
+                }
+                return UiaFocusProbe::NotEditableOrOutsidePointer;
+            }
+            let Some((px, py)) = cursor else {
+                return UiaFocusProbe::EditableAtPointer;
+            };
+            if let Ok(rect) = focused.CurrentBoundingRectangle() {
+                if super::rect_is_meaningful(rect.left, rect.top, rect.right, rect.bottom) {
+                    return if super::pointer_hits_rect(
+                        px,
+                        py,
+                        rect.left,
+                        rect.top,
+                        rect.right,
+                        rect.bottom,
+                        super::POINTER_HIT_MARGIN_PX,
+                    ) {
+                        UiaFocusProbe::EditableAtPointer
+                    } else {
+                        UiaFocusProbe::NotEditableOrOutsidePointer
+                    };
+                }
+            }
+            // Fallback for hidden 0x0 / 1x1 editor proxies (e.g. Monaco/xterm hidden textarea):
+            // at minimum require the pointer to be inside the foreground window's client area
+            // (so clicking the taskbar, another window, or a title bar will not trigger IME).
+            let foreground = GetForegroundWindow();
+            if !foreground.0.is_null() {
+                if let Some(client) = client_rect_in_screen(foreground) {
+                    if super::rect_is_meaningful(
+                        client.left,
+                        client.top,
+                        client.right,
+                        client.bottom,
+                    ) && !super::pointer_hits_rect(
+                        px,
+                        py,
+                        client.left,
+                        client.top,
+                        client.right,
+                        client.bottom,
+                        0,
+                    ) {
+                        return UiaFocusProbe::NotEditableOrOutsidePointer;
+                    }
+                }
+            }
+            UiaFocusProbe::EditableAtPointer
         }
     }
 
@@ -282,6 +431,52 @@ mod platform {
 const WTS_STATE_CONNECTED: i32 = 1;
 const WTS_FLAGS_LOCK: i32 = 0;
 const WTS_FLAGS_UNLOCK: i32 = 1;
+
+const POINTER_HIT_MARGIN_PX: i32 = 12;
+const MIN_CONTROL_EXTENT_PX: i32 = 10;
+const TOP_LEVEL_CARET_MARGIN_X_PX: i32 = 160;
+const TOP_LEVEL_CARET_MARGIN_Y_PX: i32 = 64;
+
+fn rect_is_meaningful(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    right.saturating_sub(left) >= MIN_CONTROL_EXTENT_PX
+        && bottom.saturating_sub(top) >= MIN_CONTROL_EXTENT_PX
+}
+
+fn pointer_hits_rect(
+    px: i32,
+    py: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    margin: i32,
+) -> bool {
+    if right <= left || bottom <= top {
+        return false;
+    }
+    px >= left.saturating_sub(margin)
+        && px <= right.saturating_add(margin)
+        && py >= top.saturating_sub(margin)
+        && py <= bottom.saturating_add(margin)
+}
+
+fn pointer_near_caret(
+    px: i32,
+    py: i32,
+    caret_left: i32,
+    caret_top: i32,
+    caret_right: i32,
+    caret_bottom: i32,
+) -> bool {
+    let left = caret_left.min(caret_right);
+    let right = caret_left.max(caret_right);
+    let top = caret_top.min(caret_bottom);
+    let bottom = caret_top.max(caret_bottom);
+    px >= left.saturating_sub(TOP_LEVEL_CARET_MARGIN_X_PX)
+        && px <= right.saturating_add(TOP_LEVEL_CARET_MARGIN_X_PX)
+        && py >= top.saturating_sub(TOP_LEVEL_CARET_MARGIN_Y_PX)
+        && py <= bottom.saturating_add(TOP_LEVEL_CARET_MARGIN_Y_PX)
+}
 
 fn classify_session_lock_state(session_state: i32, session_flags: i32) -> bool {
     if session_flags == WTS_FLAGS_LOCK {
@@ -529,5 +724,24 @@ mod tests {
         assert!(is_secure_desktop_name("Winlogon"));
         assert!(is_secure_desktop_name("winlogon"));
         assert!(!is_secure_desktop_name("Default"));
+    }
+
+    #[test]
+    fn pointer_hit_rejects_passive_auto_focus_outside_input_bounds() {
+        // Simulated input box at (600, 900) .. (1400, 960)
+        assert!(rect_is_meaningful(600, 900, 1400, 960));
+        // Direct click inside input box or within 12px border margin -> active
+        assert!(pointer_hits_rect(950, 930, 600, 900, 1400, 960, POINTER_HIT_MARGIN_PX));
+        assert!(pointer_hits_rect(590, 900, 600, 900, 1400, 960, POINTER_HIT_MARGIN_PX));
+        // Clicking taskbar (y=2130), window title bar (y=20), or sidebar contact (x=200) -> rejected
+        assert!(!pointer_hits_rect(950, 2130, 600, 900, 1400, 960, POINTER_HIT_MARGIN_PX));
+        assert!(!pointer_hits_rect(950, 20, 600, 900, 1400, 960, POINTER_HIT_MARGIN_PX));
+        assert!(!pointer_hits_rect(200, 930, 600, 900, 1400, 960, POINTER_HIT_MARGIN_PX));
+        // Degenerate / hidden 1x1 proxy rect is not treated as meaningful
+        assert!(!rect_is_meaningful(0, 0, 1, 1));
+        assert!(!rect_is_meaningful(100, 100, 100, 100));
+        // Top-level caret proximity allows clicks near the caret and rejects far-away clicks
+        assert!(pointer_near_caret(720, 920, 700, 910, 702, 930));
+        assert!(!pointer_near_caret(150, 30, 700, 910, 702, 930));
     }
 }
