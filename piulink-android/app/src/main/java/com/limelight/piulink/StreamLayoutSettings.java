@@ -132,6 +132,15 @@ public final class StreamLayoutSettings {
         item.setTitle(title);
         item.setDefaultValue(fallback);
         item.setWidgetLayoutResource(R.layout.detail_checkbox_widget);
+        if (StreamLayout.BAR.equals(key)) {
+            item.setOnPreferenceChangeListener((pref, newValue) -> {
+                if (newValue instanceof Boolean) {
+                    SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(group.getContext());
+                    StreamLayout.syncBarEnabled(prefs, (Boolean) newValue);
+                }
+                return true;
+            });
+        }
         group.addPreference(item);
     }
 

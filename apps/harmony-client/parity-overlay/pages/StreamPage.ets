@@ -2452,23 +2452,32 @@ struct StreamPage {
     }
   }
 
-  private saveGamepadLayout(): void {
+  private async saveGamepadLayout(): Promise<boolean> {
     const payload: VirtualGamepadLayoutConfig = {
       offsetX: Math.round(this.gamepadOffsetX),
       offsetY: Math.round(this.gamepadOffsetY)
     };
-    PreferencesUtil.put(GAMEPAD_LAYOUT_PREF_KEY, JSON.stringify(payload)).catch(() => {});
+    try {
+      await PreferencesUtil.put(GAMEPAD_LAYOUT_PREF_KEY, JSON.stringify(payload));
+      return true;
+    } catch (err) {
+      Logger.warn('StreamPage', `[StreamPage] saveGamepadLayout failed: ${(err as Error).message}`);
+      return false;
+    }
   }
 
-  private resetGamepadLayout(): void {
+  private async resetGamepadLayout(): Promise<void> {
     this.gamepadOffsetX = 0;
     this.gamepadOffsetY = 0;
     this.controllerScaleValue = 1.0;
     this.controllerOpacityValue = 0.75;
     VirtualControllerOverlay.saveScale(1.0);
     VirtualControllerOverlay.saveOpacity(0.75);
-    this.saveGamepadLayout();
-    ToastQueue.show({ message: '虚拟手柄位置与外观已重置', duration: 1600 });
+    const saved = await this.saveGamepadLayout();
+    ToastQueue.show({
+      message: saved ? '虚拟手柄位置与外观已重置' : '虚拟手柄布局保存失败，请重试',
+      duration: 1600
+    });
   }
 
   private clampGamepadOffsetsForContainer(): void {
@@ -5013,10 +5022,14 @@ struct StreamPage {
             .backgroundColor('#3261E7')
             .fontColor('#FFFFFF')
             .borderRadius(8)
-            .onClick(() => {
-              this.saveGamepadLayout();
-              this.gamepadEditMode = false;
-              ToastQueue.show({ message: '虚拟手柄布局已保存', duration: 1500 });
+            .onClick(async () => {
+              const saved = await this.saveGamepadLayout();
+              if (saved) {
+                this.gamepadEditMode = false;
+                ToastQueue.show({ message: '虚拟手柄布局已保存', duration: 1500 });
+              } else {
+                ToastQueue.show({ message: '虚拟手柄布局保存失败，请重试', duration: 1800 });
+              }
             })
         }
         .width('100%')
@@ -5183,7 +5196,25 @@ struct StreamPage {
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
               .onClick(() => {
                 if (this.stickyCtrl || this.stickyAlt || this.stickyShift || this.stickyWin) {
-                  this.sendKeysWithStickyModifiers(shortcut.keys);
+                  if (shortcut.keySequence && shortcut.keySequence.length > 0) {
+                    const extraMods: number[] = [];
+                    if (this.stickyCtrl) extraMods.push(VirtualKey.VK_CONTROL);
+                    if (this.stickyAlt) extraMods.push(VirtualKey.VK_MENU);
+                    if (this.stickyShift) extraMods.push(0x10);
+                    if (this.stickyWin) extraMods.push(VirtualKey.VK_LWIN);
+                    const mergedSeq: number[][] = shortcut.keySequence.map((step: number[], idx: number) => {
+                      if (idx !== 0) return step;
+                      const first = extraMods.filter((m: number) => !step.includes(m));
+                      return first.concat(step);
+                    });
+                    const session = this.viewModel.getSession();
+                    if (session) {
+                      sendShortcutKeys((keys: number[]) => session.sendKeys(keys), shortcut.keys, mergedSeq);
+                    }
+                    this.clearStickyModifiers();
+                  } else {
+                    this.sendKeysWithStickyModifiers(shortcut.keys);
+                  }
                 } else {
                   this.sendShortcut(shortcut);
                 }

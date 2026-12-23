@@ -1447,9 +1447,10 @@ struct PcListPageV2 {
     this.autoUnlockBusy = false;
     try {
       const context = UI.get().getHostContext() as common.UIAbilityContext;
-      this.autoUnlockHasSaved = await AutoUnlockService.hasCredential(context, computer.uuid);
-      if (this.autoUnlockHasSaved) {
-        this.autoUnlockCredential = await AutoUnlockService.getCredential(context, computer.uuid);
+      const readRes = await AutoUnlockService.readCredentialResult(context, computer.uuid);
+      this.autoUnlockHasSaved = readRes.state === 'ok';
+      if (readRes.state === 'decrypt_error') {
+        ToastQueue.show({ message: '已保存的解锁凭据无法解密，请重新输入并保存', duration: 2400 });
       }
     } catch (_e) {
       // 读取失败则以空表单打开
@@ -1609,7 +1610,10 @@ struct PcListPageV2 {
           .fontColor(this.cSub())
           .width('100%')
 
-        TextInput({ placeholder: '锁屏 PIN / 密码（留空保存将清除凭据）', text: this.autoUnlockCredential })
+        TextInput({
+          placeholder: this.autoUnlockHasSaved ? '已保存凭据（留空点击清除，或输入新凭据覆盖）' : '锁屏 PIN / 密码',
+          text: this.autoUnlockCredential
+        })
           .type(InputType.Password)
           .maxLength(128)
           .height(44)

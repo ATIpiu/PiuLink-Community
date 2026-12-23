@@ -690,9 +690,11 @@ export struct GameMenuDialog {
       } else if (mode === 'virtual') {
         if (this.superScreenActiveLocal && this.callbacks.onToggleSuperScreen) {
           const exited = await this.callbacks.onToggleSuperScreen(false);
-          if (exited) {
-            this.superScreenActiveLocal = false;
+          if (!exited) {
+            ToastQueue.show({ message: '退出超级屏失败，已取消切换扩展屏', duration: 2000 });
+            return;
           }
+          this.superScreenActiveLocal = false;
         }
         if (this.callbacks.onExtendVirtualDisplay) {
           const ok = await this.callbacks.onExtendVirtualDisplay();
@@ -955,6 +957,11 @@ export struct GameMenuDialog {
   }
 
   private async selectBitratePreset(preset: string): Promise<void> {
+    if (this.bitrateDebounceTimer !== -1) {
+      clearTimeout(this.bitrateDebounceTimer);
+      this.bitrateDebounceTimer = -1;
+    }
+    this.pendingBitrateCommit = null;
     if (preset === '自动') {
       await this.handleToggleAbr(true);
       return;

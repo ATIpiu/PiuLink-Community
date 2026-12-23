@@ -23,6 +23,14 @@ const ENC_PREFIX = 'huks-aesgcm-v1:';
 const GCM_NONCE_BYTES = 12;
 const GCM_TAG_BYTES = 16;
 
+export type AutoUnlockCredentialState = 'ok' | 'empty' | 'decrypt_error';
+
+export interface AutoUnlockCredentialReadResult {
+  state: AutoUnlockCredentialState;
+  credential: string;
+  error?: string;
+}
+
 export interface AutoUnlockResult {
   ok: boolean;
   message: string;
@@ -135,12 +143,12 @@ export class AutoUnlockService {
     const body = encoded.substring(ENC_PREFIX.length);
     const sep = body.indexOf(':');
     if (sep <= 0) {
-      return '';
+      throw new Error('malformed encrypted credential payload');
     }
     const nonce = CryptoUtil.base64Decode(body.substring(0, sep));
     const combined = CryptoUtil.base64Decode(body.substring(sep + 1));
     if (nonce.length !== GCM_NONCE_BYTES || combined.length <= GCM_TAG_BYTES) {
-      return '';
+      throw new Error('corrupted encrypted credential nonce or auth tag');
     }
     const cipherBytes = combined.slice(0, combined.length - GCM_TAG_BYTES);
     const aeTag = combined.slice(combined.length - GCM_TAG_BYTES);
@@ -155,35 +163,57 @@ export class AutoUnlockService {
       { tag: huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, value: aad },
       { tag: huks.HuksTag.HUKS_TAG_AE_TAG, value: aeTag }
     ];
-    const session = await huks.initSession(HUKS_AES_ALIAS, { properties: decProps });
+    let session: huks.HuksSessionHandle;
+    try {
+      session = await huks.initSession(HUKS_AES_ALIAS, { properties: decProps });
+    } catch (error) {
+      const bizErr = error as BusinessError;
+      if (bizErr.code === HUKS_ITEM_NOT_EXIST) {
+        throw new Error(`HUKS key missing (${bizErr.code}): credential must be re-saved`);
+      }
+      throw new Error(`HUKS initSession failed (${bizErr.code ?? 'unknown'}): ${bizErr.message ?? error}`);
+    }
     try {
       const result = await huks.finishSession(session.handle, {
         properties: decProps,
         inData: cipherBytes
       });
-      if (!result.outData) {
-        return '';
+      if (!result.outData || result.outData.length === 0) {
+        throw new Error('HUKS decrypt returned empty plaintext');
       }
       return StringUtil.uint8ArrayToString(result.outData);
     } catch (error) {
       await huks.abortSession(session.handle, { properties: [] }).catch(() => {});
-      throw error as Error;
+      const bizErr = error as BusinessError;
+      throw new Error(`HUKS decrypt failed (${bizErr.code ?? 'unknown'}): ${bizErr.message ?? error}`);
     }
   }
 
-  static async getCredential(context: common.Context, hostUuid: string): Promise<string> {
+  static async readCredentialResult(
+    context: common.Context,
+    hostUuid: string
+  ): Promise<AutoUnlockCredentialReadResult> {
     if (!hostUuid || !hostUuid.trim()) {
-      return '';
+      return { state: 'empty', credential: '' };
     }
     try {
       const prefs = await preferences.getPreferences(context, PREFS_NAME);
       const key = AutoUnlockService.keyFor(hostUuid);
       const val = await prefs.get(key, '');
       if (typeof val !== 'string' || val.length === 0) {
-        return '';
+        return { state: 'empty', credential: '' };
       }
       if (val.startsWith(ENC_PREFIX)) {
-        return await AutoUnlockService.decryptCredential(hostUuid, val);
+        try {
+          const plaintext = await AutoUnlockService.decryptCredential(hostUuid, val);
+          return plaintext.length > 0
+            ? { state: 'ok', credential: plaintext }
+            : { state: 'decrypt_error', credential: '', error: 'empty decrypted credential' };
+        } catch (decErr) {
+          const msg = (decErr as Error).message || String(decErr);
+          Logger.warn(TAG, `decryptCredential failed for ${hostUuid}: ${msg}`);
+          return { state: 'decrypt_error', credential: '', error: msg };
+        }
       }
       // Seamless migration of legacy plaintext entry to HUKS AES-256-GCM.
       try {
@@ -193,11 +223,17 @@ export class AutoUnlockService {
       } catch (migrateErr) {
         Logger.warn(TAG, `legacy credential HUKS migration deferred: ${(migrateErr as Error).message}`);
       }
-      return val;
+      return { state: 'ok', credential: val };
     } catch (err) {
-      Logger.warn(TAG, `getCredential failed: ${(err as Error).message}`);
-      return '';
+      const msg = (err as Error).message || String(err);
+      Logger.warn(TAG, `readCredentialResult failed: ${msg}`);
+      return { state: 'decrypt_error', credential: '', error: msg };
     }
+  }
+
+  static async getCredential(context: common.Context, hostUuid: string): Promise<string> {
+    const res = await AutoUnlockService.readCredentialResult(context, hostUuid);
+    return res.state === 'ok' ? res.credential : '';
   }
 
   static async setCredential(context: common.Context, hostUuid: string, credential: string): Promise<void> {

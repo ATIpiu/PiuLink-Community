@@ -118,6 +118,7 @@ struct TransferPage {
 
   // 远程电脑目录浏览与下载状态
   @State remoteRoots: TransferRootEntry[] = [];
+  private dirRequestSeq: number = 0;
   @State remoteCurrentPath: string = '';
   @State remoteParentPath: string = '';
   @State remoteEntries: TransferFileEntry[] = [];
@@ -235,6 +236,7 @@ struct TransferPage {
     if (!this.host || !remotePath) {
       return;
     }
+    const reqSeq = ++this.dirRequestSeq;
     this.isLoadingRemoteDir = true;
     this.remoteBrowserMessage = '';
     try {
@@ -244,6 +246,9 @@ struct TransferPage {
         remotePath,
         this.serverCert
       );
+      if (reqSeq !== this.dirRequestSeq) {
+        return;
+      }
       if (!res) {
         this.remoteBrowserMessage = '读取远程目录失败';
         return;
@@ -259,10 +264,35 @@ struct TransferPage {
         this.remoteBrowserMessage = '当前文件夹为空';
       }
     } catch (err) {
+      if (reqSeq !== this.dirRequestSeq) {
+        return;
+      }
       this.remoteBrowserMessage = `读取目录异常: ${(err as Error).message}`;
     } finally {
-      this.isLoadingRemoteDir = false;
+      if (reqSeq === this.dirRequestSeq) {
+        this.isLoadingRemoteDir = false;
+      }
     }
+  }
+
+  private resolveUniqueDownloadPath(downloadDir: string, safeName: string): string {
+    const dotIdx = safeName.lastIndexOf('.');
+    const base = dotIdx > 0 ? safeName.substring(0, dotIdx) : safeName;
+    const ext = dotIdx > 0 ? safeName.substring(dotIdx) : '';
+    let candidate = `${downloadDir}/${safeName}`;
+    let idx = 1;
+    while (idx < 1000) {
+      try {
+        if (!fileIo.accessSync(candidate)) {
+          return candidate;
+        }
+      } catch (_e) {
+        return candidate;
+      }
+      candidate = `${downloadDir}/${base} (${idx})${ext}`;
+      idx++;
+    }
+    return `${downloadDir}/${base}_${Date.now()}${ext}`;
   }
 
   private async downloadRemoteFile(entry: TransferFileEntry): Promise<void> {
@@ -271,6 +301,7 @@ struct TransferPage {
     }
     this.downloadingRemotePath = entry.path;
     this.downloadProgressLabel = `正在下载 ${entry.name}...`;
+    let partPath = '';
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const downloadDir = `${ctx.filesDir}/downloads`;
@@ -280,12 +311,13 @@ struct TransferPage {
         // 已存在
       }
       const safeName = entry.name.replace(/[\\/:*?"<>|]/g, '_').trim() || 'download.bin';
-      const destPath = `${downloadDir}/${safeName}`;
+      const destPath = this.resolveUniqueDownloadPath(downloadDir, safeName);
+      partPath = `${destPath}.part`;
       const result = await HostCompanionService.downloadTransferFile(
         this.host,
         this.companionPort,
         entry.path,
-        destPath,
+        partPath,
         this.serverCert,
         (received: number, total: number) => {
           if (total > 0) {
@@ -297,15 +329,20 @@ struct TransferPage {
         }
       );
       if (result.ok) {
+        fileIo.renameSync(partPath, destPath);
+        partPath = '';
         const sizeStr = formatByteSize(result.bytesWritten ?? entry.size);
-        ToastQueue.show({ message: `已下载 ${safeName} (${sizeStr})`, duration: 2200 });
-        this.appendLog('file', `下载: ${safeName}`, `${sizeStr} · 已保存到 ${destPath}`, 'success');
+        const savedName = destPath.substring(destPath.lastIndexOf('/') + 1);
+        ToastQueue.show({ message: `已下载 ${savedName} (${sizeStr})`, duration: 2200 });
+        this.appendLog('file', `下载: ${savedName}`, `${sizeStr} · 已保存到 ${destPath}`, 'success');
       } else {
+        try { if (partPath) fileIo.unlinkSync(partPath); } catch (_cleanupErr) {}
         const errText = result.error || '未知错误';
         ToastQueue.show({ message: `下载失败: ${errText}`, duration: 2400 });
         this.appendLog('file', `下载失败: ${entry.name}`, errText, 'error');
       }
     } catch (err) {
+      try { if (partPath) fileIo.unlinkSync(partPath); } catch (_cleanupErr) {}
       const msg = (err as Error).message || '下载异常';
       ToastQueue.show({ message: `下载失败: ${msg}`, duration: 2400 });
       this.appendLog('file', `下载失败: ${entry.name}`, msg, 'error');
