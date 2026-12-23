@@ -120,6 +120,10 @@ namespace platf {
     bool
     high_resolution() const noexcept { return high_resolution_; }
 
+    /** True when the waitable event and timer handles were created successfully. */
+    bool
+    valid() const noexcept { return wake_ != nullptr && timer_ != nullptr; }
+
     /**
      * Hold an isochronous reply until the end of its slot.  The slot is
      * `packets` periods long and starts when the previous URB of the same
@@ -238,19 +242,22 @@ namespace platf {
       if (wake_) SetEvent(wake_);
     }
 
-    void
+    bool
     arm_timer(clock::duration delay) {
       const auto ticks = std::max<long long>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count() / 100);
       LARGE_INTEGER due;
       due.QuadPart = -ticks;
-      SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE);
+      return SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) != 0;
     }
 
     void
     run() {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
       const std::array<HANDLE, 2> handles { wake_, timer_ };
+      std::chrono::milliseconds wait_error_backoff(1);
+      constexpr std::chrono::milliseconds kMaxWaitErrorBackoff(50);
       for (;;) {
+        bool arm_failed = false;
         {
           /* The send happens under the lock so cancel() can tell a reply that
            * is still held from one that is already on the wire. */
@@ -281,13 +288,28 @@ namespace platf {
             armed_.reset();
           }
           else if (!armed_ || *armed_ != *wake || *armed_ <= now) {
-            arm_timer(*wake - now);
-            armed_ = *wake;
+            if (arm_timer(*wake - now)) {
+              armed_ = *wake;
+            }
+            else {
+              armed_.reset();
+              arm_failed = true;
+            }
           }
         }
+        if (arm_failed) {
+          std::this_thread::sleep_for(wait_error_backoff);
+          wait_error_backoff = std::min(wait_error_backoff * 2, kMaxWaitErrorBackoff);
+          continue;
+        }
         const DWORD wait = WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, INFINITE);
-        if (wait == WAIT_FAILED) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_OBJECT_0 + 1) {
+          wait_error_backoff = std::chrono::milliseconds(1);
+        }
+        else {
+          // WAIT_FAILED or unexpected status: back off instead of busy-spinning 100% CPU.
+          std::this_thread::sleep_for(wait_error_backoff);
+          wait_error_backoff = std::min(wait_error_backoff * 2, kMaxWaitErrorBackoff);
         }
       }
     }

@@ -102,7 +102,7 @@ pub fn handle_terminal_http(
             }
         };
 
-        return match manager.create_session(create_req) {
+        return match manager.create_session_for_peer(create_req, req.peer_fingerprint) {
             Ok(info) => {
                 write_http_json(stream, 201, &serde_json::to_value(info).unwrap_or_default())
             }
@@ -226,12 +226,13 @@ pub fn handle_terminal_http(
                 let cols = query.get("cols").and_then(|v| v.parse::<u16>().ok());
                 let rows = query.get("rows").and_then(|v| v.parse::<u16>().ok());
 
-                let attached = manager.attach_remote_stream(
+                let attached = manager.attach_remote_stream_for_peer(
                     &session_id,
                     stream,
                     req.initial_stream_bytes,
                     cols,
                     rows,
+                    req.peer_fingerprint,
                 )?;
                 if !attached {
                     return write_http_json(

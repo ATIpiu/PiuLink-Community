@@ -322,3 +322,67 @@ fn local_access_server_returns_promptly_on_external_shutdown_without_workers() {
     handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn revocation_commands_immediately_invalidate_active_sessions_and_rotate_transfer_token() {
+    let dir = std::env::temp_dir().join(format!("piulink-la-revoke-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = HostConfig::new(dir.clone());
+    let mut auth = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+    let peer_fp = "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB";
+    auth.register_device(peer_fp, "Phone", true).unwrap();
+    let rec = DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let mut rt = HostRuntimeState::new(cfg, auth, rec, Arc::new(AtomicBool::new(false)));
+
+    let initial_ft_token = rt.file_transfer.load_or_create().unwrap().token;
+    let events: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    rt.on_session_revoked = Some(Arc::new({
+        let events = events.clone();
+        move |fp| {
+            events.lock().unwrap().push(fp.map(ToOwned::to_owned));
+        }
+    }));
+
+    // 1. revokeDeviceTrust fires callback for that peer and clears active_stream_count.
+    rt.active_stream_count = 1;
+    let mut req = WireRequest::simple("revokeDeviceTrust");
+    req.device_fingerprint = Some(peer_fp.to_string());
+    assert!(rt.handle_request(req).error.is_none());
+    assert_eq!(rt.active_stream_count, 0);
+    assert_eq!(*events.lock().unwrap(), vec![Some(peer_fp.to_string())]);
+
+    // 2. removeDevice fires callback for that peer and clears active_stream_count.
+    rt.active_stream_count = 1;
+    let mut req = WireRequest::simple("removeDevice");
+    req.device_fingerprint = Some(peer_fp.to_string());
+    assert!(rt.handle_request(req).error.is_none());
+    assert_eq!(rt.active_stream_count, 0);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![Some(peer_fp.to_string()), Some(peer_fp.to_string())]
+    );
+
+    // 3. setPassword fires global revocation (None), clears active_stream_count, and rotates file transfer token.
+    rt.active_stream_count = 1;
+    let mut req = WireRequest::simple("setPassword");
+    req.new_password = Some("NewHostPass123!".to_string());
+    assert!(rt.handle_request(req).error.is_none());
+    assert_eq!(rt.active_stream_count, 0);
+    let token_after_set = rt.file_transfer.load_or_create().unwrap().token;
+    assert_ne!(token_after_set, initial_ft_token);
+    assert_eq!(events.lock().unwrap().last(), Some(&None));
+
+    // 4. clearPassword fires global revocation (None) and rotates file transfer token again.
+    rt.active_stream_count = 1;
+    let mut req = WireRequest::simple("clearPassword");
+    req.password = Some("NewHostPass123!".to_string());
+    assert!(rt.handle_request(req).error.is_none());
+    assert_eq!(rt.active_stream_count, 0);
+    let token_after_clear = rt.file_transfer.load_or_create().unwrap().token;
+    assert_ne!(token_after_clear, token_after_set);
+    assert_eq!(events.lock().unwrap().len(), 4);
+    assert_eq!(events.lock().unwrap().last(), Some(&None));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

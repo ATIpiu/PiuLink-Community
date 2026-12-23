@@ -34,6 +34,9 @@ pub struct HostRuntimeState {
     pub headless: bool,
     pub shutdown_requested: Arc<AtomicBool>,
     pub open_console_requested: Arc<AtomicBool>,
+    /// Callback invoked immediately when a peer's trust is revoked or removed (`Some(fp)`),
+    /// or when the host password is changed/cleared (`None`, meaning all peers).
+    pub on_session_revoked: Option<Arc<dyn Fn(Option<&str>) + Send + Sync>>,
 }
 
 impl HostRuntimeState {
@@ -108,6 +111,7 @@ impl HostRuntimeState {
             headless: true,
             shutdown_requested,
             open_console_requested: Arc::new(AtomicBool::new(false)),
+            on_session_revoked: None,
         }
     }
 

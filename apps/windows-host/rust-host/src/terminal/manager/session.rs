@@ -90,6 +90,9 @@ impl TerminalBackend {
 pub(super) struct SubscriberEntry {
     id: u64,
     tx: SyncSender<TerminalFrame>,
+    is_local_window: bool,
+    peer_fingerprint: Option<String>,
+    revoked: Arc<AtomicBool>,
 }
 
 pub(super) struct SessionMutableState {
@@ -115,6 +118,7 @@ pub struct LiveTerminalSession {
     pub(super) title: String,
     pub(super) shell: String,
     pub(super) mode: String,
+    pub(super) owner_fingerprint: Option<String>,
     pub(super) created_at_utc: String,
     pub(super) state: Mutex<SessionMutableState>,
     pub(super) next_sub_id: AtomicU64,
@@ -311,9 +315,11 @@ impl LiveTerminalSession {
     fn subscribe(
         &self,
         is_local_window: bool,
+        peer_fingerprint: Option<&str>,
     ) -> (
         u64,
         mpsc::Receiver<TerminalFrame>,
+        Arc<AtomicBool>,
         Vec<u8>,
         TerminalSessionInfo,
         bool,
@@ -321,6 +327,7 @@ impl LiveTerminalSession {
     ) {
         let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_QUEUE_CAPACITY);
+        let revoked = Arc::new(AtomicBool::new(false));
         let (scrollback, info, exited, exit_code, targets) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let scrollback = st.ring.snapshot(None);
@@ -330,6 +337,9 @@ impl LiveTerminalSession {
                 st.subscribers.push(SubscriberEntry {
                     id: sub_id,
                     tx,
+                    is_local_window,
+                    peer_fingerprint: peer_fingerprint.map(ToOwned::to_owned),
+                    revoked: revoked.clone(),
                 });
                 if is_local_window {
                     st.local_windows += 1;
@@ -346,7 +356,53 @@ impl LiveTerminalSession {
         if let Some(mgr) = self.manager.upgrade() {
             mgr.on_session_updated(self, false);
         }
-        (sub_id, rx, scrollback, info, exited, exit_code)
+        (sub_id, rx, revoked, scrollback, info, exited, exit_code)
+    }
+
+    /// Immediately disconnects remote subscribers matching `peer_fingerprint` (or all remote
+    /// subscribers when `peer_fingerprint` is `None`). Returns `(disconnected_count, should_terminate)`.
+    pub(super) fn revoke_remote_subscribers(&self, peer_fingerprint: Option<&str>) -> (usize, bool) {
+        let (disconnected, info, targets) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut disconnected = 0usize;
+            st.subscribers.retain(|sub| {
+                if sub.is_local_window {
+                    return true;
+                }
+                let matches = match peer_fingerprint {
+                    None => true,
+                    Some(fp) => sub
+                        .peer_fingerprint
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(fp)),
+                };
+                if matches {
+                    sub.revoked.store(true, Ordering::Release);
+                    disconnected += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            st.remote_clients = st.remote_clients.saturating_sub(disconnected);
+            let info = self.info_from_state(&st);
+            let targets: Vec<_> = st.subscribers.iter().map(|s| s.tx.clone()).collect();
+            (disconnected, info, targets)
+        };
+        if disconnected > 0 {
+            Self::send_meta_to(&targets, &info);
+            if let Some(mgr) = self.manager.upgrade() {
+                mgr.on_session_updated(self, false);
+            }
+        }
+        let owner_matches = match peer_fingerprint {
+            None => true,
+            Some(fp) => self
+                .owner_fingerprint
+                .as_deref()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(fp)),
+        };
+        (disconnected, owner_matches)
     }
 
     fn unsubscribe(&self, sub_id: u64, is_local_window: bool) {
@@ -468,6 +524,7 @@ impl LiveTerminalSession {
                                 &mut stream_io,
                                 Vec::new(),
                                 true,
+                                None,
                                 Some(&stop_clone),
                             );
                         });
@@ -486,9 +543,11 @@ impl LiveTerminalSession {
         stream: &mut S,
         initial_bytes: Vec<u8>,
         is_local_window: bool,
+        peer_fingerprint: Option<&str>,
         stop: Option<&AtomicBool>,
     ) -> std::io::Result<()> {
-        let (sub_id, rx, scrollback, meta, exited, exit_code) = self.subscribe(is_local_window);
+        let (sub_id, rx, revoked, scrollback, meta, exited, exit_code) =
+            self.subscribe(is_local_window, peer_fingerprint);
         let result = (|| -> std::io::Result<()> {
             if !is_local_window {
                 if let Ok(meta_bytes) = serde_json::to_vec(&meta) {
@@ -507,7 +566,9 @@ impl LiveTerminalSession {
             let mut last_ping = Instant::now();
 
             loop {
-                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                if revoked.load(Ordering::Acquire)
+                    || stop.is_some_and(|s| s.load(Ordering::Acquire))
+                {
                     break;
                 }
 

@@ -157,6 +157,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
             headers: &headers,
             body,
             initial_stream_bytes,
+            peer_fingerprint: peer_fp,
         };
         return handler(req, reader.into_inner());
     }
