@@ -351,6 +351,7 @@ impl HostRuntimeState {
             mic_ready,
             mic_has_package: self.cached_vdev.mic_has_package,
             mic_status,
+            vigembus_installed: self.cached_vdev.vigembus_installed,
             tailscale_ready: self.cached_tailscale_ready,
             tailscale_ip: self.cached_tailscale_ip.clone(),
             ssh_running,

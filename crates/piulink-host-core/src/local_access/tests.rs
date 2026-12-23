@@ -444,3 +444,25 @@ fn revocation_commands_immediately_invalidate_active_sessions_and_rotate_transfe
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wire_state_exposes_vigembus_installed_in_json() {
+    let dir = std::env::temp_dir().join(format!("piulink-la-vigem-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = HostConfig::new(dir.clone());
+    let authority = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+    let recovery = DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut rt = HostRuntimeState::new(config, authority, recovery, stop);
+
+    let state_false = rt.snapshot_state(false, false, None, false);
+    let json_false = serde_json::to_value(&state_false).unwrap();
+    assert_eq!(json_false.get("vigembusInstalled"), Some(&serde_json::Value::Bool(false)));
+
+    rt.cached_vdev.vigembus_installed = true;
+    let state_true = rt.snapshot_state(false, false, None, false);
+    let json_true = serde_json::to_value(&state_true).unwrap();
+    assert_eq!(json_true.get("vigembusInstalled"), Some(&serde_json::Value::Bool(true)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

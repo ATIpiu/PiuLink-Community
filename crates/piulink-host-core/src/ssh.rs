@@ -169,8 +169,61 @@ impl SshManager {
             out.push_str(line);
             out.push('\n');
         }
-        atomic_write(&self.authorized_keys_path, out.as_bytes())
+        atomic_write(&self.authorized_keys_path, out.as_bytes())?;
+        #[cfg(windows)]
+        if is_administrators_authorized_keys_path(&self.authorized_keys_path) {
+            harden_administrators_authorized_keys_acl(&self.authorized_keys_path)?;
+        }
+        Ok(())
     }
+}
+
+/// Returns `true` when `path` targets Windows OpenSSH's `administrators_authorized_keys`.
+pub fn is_administrators_authorized_keys_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("administrators_authorized_keys"))
+}
+
+/// Builds `icacls` arguments that restrict `administrators_authorized_keys` to SYSTEM and
+/// Administrators using well-known SIDs so the command works across all Windows UI locales.
+pub fn build_icacls_hardening_args(path: &Path) -> Vec<String> {
+    vec![
+        path.to_string_lossy().into_owned(),
+        "/inheritance:r".to_string(),
+        "/grant:r".to_string(),
+        "*S-1-5-18:(F)".to_string(),
+        "*S-1-5-32-544:(F)".to_string(),
+    ]
+}
+
+#[cfg(windows)]
+fn harden_administrators_authorized_keys_acl(path: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let args = build_icacls_hardening_args(path);
+    let output = Command::new("icacls")
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| anyhow::anyhow!("Failed to run icacls for {}: {e}", path.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        bail!(
+            "icacls failed for {} (exit {:?}): {detail}",
+            path.display(),
+            output.status.code()
+        );
+    }
+    Ok(())
 }
 
 pub fn default_authorized_keys_path() -> PathBuf {
@@ -609,5 +662,29 @@ mod tests {
                 assert!(decoded.contains("Stop-Service sshd"));
             }
         }
+    }
+
+    #[test]
+    fn icacls_hardening_args_use_well_known_sids() {
+        let admin_path = Path::new(r"C:\ProgramData\ssh\administrators_authorized_keys");
+        assert!(is_administrators_authorized_keys_path(admin_path));
+        assert!(is_administrators_authorized_keys_path(Path::new(
+            r"C:\ProgramData\ssh\ADMINISTRATORS_AUTHORIZED_KEYS"
+        )));
+        assert!(!is_administrators_authorized_keys_path(Path::new(
+            r"C:\Users\alice\.ssh\authorized_keys"
+        )));
+
+        let args = build_icacls_hardening_args(admin_path);
+        assert_eq!(
+            args,
+            vec![
+                r"C:\ProgramData\ssh\administrators_authorized_keys",
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(F)",
+                "*S-1-5-32-544:(F)",
+            ]
+        );
     }
 }
