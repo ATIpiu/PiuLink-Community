@@ -569,6 +569,7 @@ struct PcListPageV2 {
   private async loadComputerPreferences(list: ObservableComputer[]): Promise<void> {
     try {
       this.preferSuperScreen = await PreferencesUtil.get<boolean>('piulink.smartDisplay', false);
+      AppStorage.setOrCreate<boolean>('smartDisplay', this.preferSuperScreen);
       let changed = false;
       for (const c of list) {
         const saved = await PreferencesUtil.get<string>(`piulink.remark.${c.uuid}`, '');

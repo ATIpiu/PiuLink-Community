@@ -28,7 +28,15 @@ static NSString *PLGamepadKey(NSData *certificate) {
 NSString *PLRequestedGamepad(NSData *certificate, NSArray<NSString *> *available) {
     NSString *key = PLGamepadKey(certificate);
     NSString *choice = key ? [NSUserDefaults.standardUserDefaults stringForKey:key] : nil;
-    return choice && [available containsObject:choice] ? choice : nil;
+    if (choice && [available containsObject:choice]) return choice;
+    // Fall back to global Matte preference PiuLink.HostGamepadMode when no per-host override exists.
+    NSString *globalMode = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HostGamepadMode"];
+    if ([globalMode isEqualToString:@"xbox"] && [available containsObject:@"x360"]) return @"x360";
+    if ([globalMode isEqualToString:@"ps"]) {
+        if ([available containsObject:@"ds5"]) return @"ds5";
+        if ([available containsObject:@"ds4"]) return @"ds4";
+    }
+    return nil;
 }
 
 static void PLAnchor(UIAlertController *sheet, UIViewController *owner, UIView *source) {

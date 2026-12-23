@@ -112,7 +112,7 @@ public final class FileTransferClient implements AutoCloseable {
 
     private static String tokenForComputer(Context context, ComputerDetails computer) {
         if (computer.uuid == null) return null;
-        return context.getSharedPreferences("file_transfer", 0).getString("host:" + computer.uuid + ":token", null);
+        return FileTransferTokenStore.loadToken(context, computer.uuid);
     }
 
     private static boolean matchesAddress(ComputerDetails computer, String sourceAddress) {
@@ -225,8 +225,7 @@ public final class FileTransferClient implements AutoCloseable {
             int tokenBytes = issued.getBytes(StandardCharsets.UTF_8).length;
             if (tokenBytes < 32 || tokenBytes > 128 || receivedPort < 1 || receivedPort > 65535) throw new IOException("电脑返回了无效的传输参数");
             ensureOpen();
-            if (!context.getSharedPreferences("file_transfer", 0).edit()
-                    .putString("host:" + computer.uuid + ":token", issued).remove(host + ":token").remove(host + ":port").commit()) throw new IOException("无法保存电脑授权");
+            if (!FileTransferTokenStore.saveToken(context, computer.uuid, host, issued)) throw new IOException("无法保存电脑授权");
             token = issued; port = receivedPort;
             LimeLog.infoEvent("transfer.android.pair_completed", "file-transfer", "file transfer pairing completed", operationId, LimeLog.fields("port", receivedPort, "elapsed_ms", android.os.SystemClock.elapsedRealtime() - started));
             // A refresh is called BY this service. Do not recursively start it again.

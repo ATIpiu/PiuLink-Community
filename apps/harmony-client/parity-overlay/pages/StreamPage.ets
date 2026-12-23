@@ -496,20 +496,31 @@ struct StreamPage {
     this.connectingTip = pickRandomConnectingTip();
     // 主机息屏状态仅绑定当前主机与当前会话实测确认结果，不跨主机复用全局持久化键值
     this.hostScreenOff = false;
-    PreferencesUtil.get<boolean>('PiuLink.LockOnDisconnect', false).then((enabled: boolean) => {
+    PreferencesUtil.get<boolean>(this.hostPrefKey('lockOnDisconnect'), false).then((enabled: boolean) => {
       if (!this.pageDisposed) {
         this.lockOnDisconnect = enabled;
       }
     }).catch(() => {});
 
-    // 自动加载游戏关联的自定义按键配置
+    // 自动加载游戏关联的自定义按键配置（按 hostUuid + appId 隔离，避免跨主机同名 appId 互相覆盖）
     if (this.appId > 0) {
-      CustomKeyStore.loadGameProfile(this.appId).then((profile) => {
-        if (profile) {
+      const hostProfileKey = this.hostPrefKey(`customKeyProfile.${this.appId}`);
+      PreferencesUtil.get<string>(hostProfileKey, '').then(async (savedName: string) => {
+        if (this.pageDisposed) return;
+        if (savedName) {
+          const switched = await CustomKeyStore.switchProfile(savedName);
+          if (switched) {
+            this.customKeyProfileVersion++;
+            Logger.info('StreamPage', `[StreamPage] 自动加载主机专属游戏配置: ${switched.name}`);
+            return;
+          }
+        }
+        const profile = await CustomKeyStore.loadGameProfile(this.appId);
+        if (profile && !this.pageDisposed) {
           this.customKeyProfileVersion++;
           Logger.info('StreamPage', `[StreamPage] 自动加载游戏配置: ${profile.name}`);
         }
-      });
+      }).catch(() => {});
     }
     
     // 初始化 AI 按键推荐服务
@@ -1394,7 +1405,7 @@ struct StreamPage {
       const ack = MoonBridge.getPiuLinkControlAck(7);
       if (ack === expectedAck) {
         this.lockOnDisconnect = enabled;
-        PreferencesUtil.put('PiuLink.LockOnDisconnect', enabled).catch(() => {});
+        PreferencesUtil.put(this.hostPrefKey('lockOnDisconnect'), enabled).catch(() => {});
         ToastQueue.show({ message: enabled ? '断开后锁定主机 · 已开启' : '断开后锁定主机 · 已关闭', duration: 1800 });
         return true;
       }
@@ -1752,9 +1763,14 @@ struct StreamPage {
     });
   }
 
+  private hostPrefKey(key: string): string {
+    const hostId = (this.computerId || 'default').trim().toLowerCase();
+    return `piulink.host.${hostId}.${key}`;
+  }
+
   private setLocalCursorVisible(show: boolean): void {
     this.viewModel.showLocalCursor = show;
-    PreferencesUtil.put(SettingsKeys.SHOW_LOCAL_CURSOR, show).catch(() => {});
+    PreferencesUtil.put(this.hostPrefKey('showLocalCursor'), show).catch(() => {});
     try {
       pointer.setPointerVisibleSync(show);
     } catch (_) {}
@@ -1782,7 +1798,7 @@ struct StreamPage {
 
   private setAutoPipEnabled(enabled: boolean): void {
     this.autoPipEnabled = enabled;
-    PreferencesUtil.put('piulink.autoPip', enabled).catch(() => {});
+    PreferencesUtil.put(this.hostPrefKey('autoPip'), enabled).catch(() => {});
     ToastQueue.show({ message: enabled ? '已开启自动画中画' : '已关闭自动画中画', duration: 1600 });
   }
 
@@ -1905,9 +1921,9 @@ struct StreamPage {
         const profile = await CustomKeyStore.switchProfile(name);
         if (profile) {
           this.customKeyProfileVersion++;
-          // 保存游戏→配置关联
+          // 保存按 hostUuid + appId 隔离的游戏→配置关联
           if (this.appId > 0) {
-            CustomKeyStore.setGameProfile(this.appId, profile.name);
+            PreferencesUtil.put(this.hostPrefKey(`customKeyProfile.${this.appId}`), profile.name).catch(() => {});
           }
         }
       },
@@ -1942,7 +1958,7 @@ struct StreamPage {
       onTouchpadSensitivityChange: (sensitivity: number) => {
         this.touchpadSensitivity = sensitivity;
         this.touchInputHandler.setSensitivity(sensitivity);
-        PreferencesUtil.put('piulink.touchpadSensitivity', sensitivity).catch(() => {});
+        PreferencesUtil.put(this.hostPrefKey('touchpadSensitivity'), sensitivity).catch(() => {});
       },
       onToggleLocalCursor: (show: boolean) => {
         this.setLocalCursorVisible(show);
@@ -3232,9 +3248,15 @@ struct StreamPage {
       this.lifecycleManager.setDisableWarnings(this.disableWarnings);
       this.enableBackgroundTask = await PreferencesUtil.get<boolean>(SettingsKeys.ENABLE_BACKGROUND_TASK, true);
       this.lifecycleManager.setEnableBackgroundTask(this.enableBackgroundTask);
-      this.autoPipEnabled = await PreferencesUtil.get<boolean>('piulink.autoPip', false);
-      this.touchpadSensitivity = await PreferencesUtil.get<number>('piulink.touchpadSensitivity', 1.5);
+      const globalAutoPip = await PreferencesUtil.get<boolean>('piulink.autoPip', false);
+      this.autoPipEnabled = await PreferencesUtil.get<boolean>(this.hostPrefKey('autoPip'), globalAutoPip);
+      const globalSensitivity = await PreferencesUtil.get<number>('piulink.touchpadSensitivity', 1.5);
+      this.touchpadSensitivity = await PreferencesUtil.get<number>(this.hostPrefKey('touchpadSensitivity'), globalSensitivity);
       this.touchInputHandler.setSensitivity(this.touchpadSensitivity);
+      this.viewModel.showLocalCursor = await PreferencesUtil.get<boolean>(
+        this.hostPrefKey('showLocalCursor'),
+        this.viewModel.showLocalCursor
+      );
       this.useVirtualKeyboard = await PreferencesUtil.get<boolean>(SettingsKeys.ENABLE_ONSCREEN_KEYBOARD, false);
       this.controllerScaleValue = await VirtualControllerOverlay.loadScale();
       this.controllerOpacityValue = await VirtualControllerOverlay.loadOpacity();
@@ -3730,7 +3752,7 @@ struct StreamPage {
   }
 
   private async sendLockScreenShortcutBeforeDisconnect(): Promise<void> {
-    if (!this.viewModel.streamConfig?.lockScreenAfterDisconnect) {
+    if (!this.lockOnDisconnect) {
       return;
     }
 

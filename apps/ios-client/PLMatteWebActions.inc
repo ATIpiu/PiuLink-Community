@@ -242,9 +242,10 @@
     } else if ([key isEqualToString:@"list_fps"]) {
         NSInteger fpsVal = stringValue.integerValue;
         if (fpsVal < 24 || fpsVal > 240) return;
-        prefs.framerate = @(MIN(fpsVal, MAX(60, UIScreen.mainScreen.maximumFramesPerSecond)));
+        // Do not clamp to internal screen max FPS so 120Hz external displays and high-FPS hosts work.
+        prefs.framerate = @(fpsVal);
     } else if ([key isEqualToString:@"seekbar_bitrate_kbps"]) {
-        prefs.bitrate = @(MAX(2000, MIN(150000, stringValue.integerValue)));
+        prefs.bitrate = @(MAX(500, MIN(150000, stringValue.integerValue)));
     } else if ([key isEqualToString:@"video_format"]) {
         NSArray *codecs = @[@"auto", @"neverh265", @"forceh265", @"forceav1"];
         NSUInteger index = [codecs indexOfObject:stringValue];
@@ -798,10 +799,26 @@
         [_discMan removeHostFromDiscovery:host];
         [[[DataManager alloc] init] removeHost:host];
         [PiuLinkInvite saveLink:nil uuid:host.uuid];
+        NSString *lowerUuid = host.uuid.lowercaseString ?: @"";
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[PLDeviceAccess marker:host]];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:PLHostRemarkKey(host)];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plSavedRoutesKey:host]];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plRouteHistoryKey:host]];
+        if (lowerUuid.length) {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostDisplay." stringByAppendingString:host.uuid]];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostDisplay." stringByAppendingString:lowerUuid]];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostVideoMode." stringByAppendingString:host.uuid]];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostVideoMode." stringByAppendingString:lowerUuid]];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.WindowsPhysicalMode." stringByAppendingString:host.uuid]];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.WindowsPhysicalMode." stringByAppendingString:lowerUuid]];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostSettings." stringByAppendingString:lowerUuid]];
+        }
+        if (host.serverCert.length) {
+            NSString *certPin = MobileCertificatePin(host.serverCert, nil);
+            if (certPin.length == 64) {
+                [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostGamepad." stringByAppendingString:certPin]];
+            }
+        }
         @synchronized (hostList) { [hostList removeObject:host]; }
         [self plRefreshHostCards];
     } else if ([command isEqualToString:@"wakeComputer"]) {

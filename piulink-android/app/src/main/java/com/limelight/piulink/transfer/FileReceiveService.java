@@ -34,7 +34,7 @@ public final class FileReceiveService extends Service {
     public static void start(Context context) {
         // A paired streaming identity is enough to request a transfer token.
         // Start the receiver on the first launch after pairing or loss of its cache.
-        if (context.getSharedPreferences("file_transfer", 0).getAll().isEmpty() &&
+        if (!FileTransferTokenStore.hasAnyToken(context) &&
                 FileTransferTls.pairedComputers(context).isEmpty()) return;
         try {
             Intent service = new Intent(context, FileReceiveService.class);
@@ -234,7 +234,7 @@ public final class FileReceiveService extends Service {
             if (!device.equals(FileTransferClient.deviceId(this))) throw new IOException("Wrong device");
             if (SystemClock.elapsedRealtime() - headerStarted > 10000) throw new IOException("Handshake timeout");
             headerDeadline.cancel(false);
-            String savedToken = getSharedPreferences("file_transfer", 0).getString("host:" + sender.uuid + ":token", null);
+            String savedToken = FileTransferTokenStore.loadToken(this, sender.uuid);
             byte[] wireToken = token.getBytes(StandardCharsets.UTF_8);
             if (savedToken == null || !MessageDigest.isEqual(wireToken, savedToken.getBytes(StandardCharsets.UTF_8))) {
                 // The TLS peer has already matched this paired host. Refresh via
