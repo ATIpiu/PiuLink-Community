@@ -40,7 +40,26 @@ function Resolve-PythonExecutable {
     throw 'Cannot locate a real Python executable (not WindowsApps alias).'
 }
 
+function ConvertTo-PosixSingleQuoted([string]$Value) {
+    return "'" + $Value.Replace("'", "'\''") + "'"
+}
+
+function Assert-SafeSshHost([string]$HostName) {
+    if ([string]::IsNullOrWhiteSpace($HostName) -or $HostName -notmatch '^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$') {
+        throw "Unsafe SSH host name: '$HostName'"
+    }
+}
+
+function Assert-SafeReleaseSlug([string]$Slug) {
+    if ([string]::IsNullOrWhiteSpace($Slug) -or $Slug -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' -or $Slug.Contains('..')) {
+        throw "Unsafe release slug: '$Slug'"
+    }
+}
+
 function Deploy-VpsDelta([string]$DistDir, [string]$HostName, [string]$Slug) {
+    Assert-SafeSshHost -HostName $HostName
+    Assert-SafeReleaseSlug -Slug $Slug
+
     $indexHtml = Get-Content -LiteralPath (Join-Path $DistDir 'index.html') -Raw
     if ($indexHtml -notmatch 'src="/piulink/assets/' -or $indexHtml -notmatch 'href="/piulink/assets/') {
         throw 'Refusing VPS deployment: dist/index.html does not use /piulink/assets/.'
@@ -68,22 +87,26 @@ function Deploy-VpsDelta([string]$DistDir, [string]$HostName, [string]$Slug) {
     if ($hasAnnouncements) {
         $removeTargets += '"$rel/piulink/announcements.json"'
     }
-    $removeCmd = "rm -rf $($removeTargets -join ' ')"
+    $removeCmd = "rm -rf -- $($removeTargets -join ' ')"
     $deltaTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-delta-$Slug.tgz"
     $remoteTgz = "/tmp/piulink-delta-$Slug.tgz"
+    $slugQuoted = ConvertTo-PosixSingleQuoted $Slug
+    $remoteTgzQuoted = ConvertTo-PosixSingleQuoted $remoteTgz
     & tar -C $DistDir -czf $deltaTgz @includeItems
     if ($LASTEXITCODE -ne 0) { throw 'Failed to create VPS delta archive.' }
     try {
-        & scp $deltaTgz "${HostName}:$remoteTgz"
+        & scp -- $deltaTgz "${HostName}:$remoteTgz"
         if ($LASTEXITCODE -ne 0) { throw 'Failed to upload VPS delta archive.' }
         $remoteScript = @"
 set -euo pipefail
+slug=$slugQuoted
+remote_tgz=$remoteTgzQuoted
 suffix=`$(cut -d- -f1 /proc/sys/kernel/random/uuid)
-rel="/var/www/atipiu-blog/releases/piulink-$Slug-`$suffix"
-mkdir -p "`$rel"
+rel="/var/www/atipiu-blog/releases/piulink-`${slug}-`${suffix}"
+mkdir -p -- "`$rel"
 cp -al /var/www/atipiu-blog/current/. "`$rel/"
 $removeCmd
-tar -xzf "$remoteTgz" -C "`$rel/piulink"
+tar -xzf "`$remote_tgz" -C "`$rel/piulink"
 chmod -R a+rX "`$rel/piulink/assets"
 [ -d "`$rel/piulink/help" ] && chmod -R a+rX "`$rel/piulink/help"
 chmod 644 "`$rel/piulink/index.html"
@@ -91,15 +114,17 @@ chmod 644 "`$rel/piulink/index.html"
 [ -f "`$rel/piulink/announcements.json" ] && chmod 644 "`$rel/piulink/announcements.json"
 ln -sfn "`$rel" /var/www/atipiu-blog/current_tmp
 mv -Tf /var/www/atipiu-blog/current_tmp /var/www/atipiu-blog/current
-rm -f "$remoteTgz"
+rm -f -- "`$remote_tgz"
 cur_real=`$(readlink -f /var/www/atipiu-blog/current)
 ls -1dt /var/www/atipiu-blog/releases/piulink-* 2>/dev/null | tail -n +5 | while IFS= read -r old_rel; do
   [ "`$old_rel" = "`$cur_real" ] && continue
-  rm -rf "`$old_rel"
+  case "`$old_rel" in
+    /var/www/atipiu-blog/releases/piulink-*) rm -rf -- "`$old_rel" ;;
+  esac
 done
 readlink /var/www/atipiu-blog/current
 "@
-        & ssh $HostName ($remoteScript -replace "`r", '')
+        & ssh -- $HostName ($remoteScript -replace "`r", '')
         if ($LASTEXITCODE -ne 0) { throw 'Remote atomic VPS deployment failed.' }
     } finally {
         Remove-Item -LiteralPath $deltaTgz -Force -ErrorAction SilentlyContinue
