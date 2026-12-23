@@ -757,8 +757,21 @@ function getSelfCheckStats() {
   const hostRunning = hs.running !== false && summary.running !== false;
   const rvCount = (state.rendezvousServers || []).length;
   const netOk = hostRunning && rvCount > 0;
+  const appTranslocated = !!hs.appTranslocated;
+  const installWarning = hs.appInstallWarning || '';
   const okCount = [screenOk, inputOk, hostRunning, netOk].filter(Boolean).length;
-  return { screenOk, inputOk, hostRunning, netOk, rvCount, okCount, total: 4, allOk: okCount === 4 };
+  return {
+    screenOk,
+    inputOk,
+    hostRunning,
+    netOk,
+    appTranslocated,
+    installWarning,
+    rvCount,
+    okCount,
+    total: 4,
+    allOk: okCount === 4 && !appTranslocated,
+  };
 }
 function hostHomeCard() {
   const hs = state.hostSummary || {};
@@ -783,23 +796,30 @@ function hostHomeCard() {
     : !changing && running && hs.inviteStatus && !inviteLink
       ? '<div class="p-banner" role="status" style="margin:8px 0 0">' + glyph('CircleAlert') + '<span>' + esc(hs.inviteStatus) + '</span></div>'
       : '';
-  const permMissing = state.isMac && (hs.inputAccessAllowed === false || hs.screenAccessAllowed === false);
+  const hostSettings = state.hostSettings || {};
+  const appTranslocated = state.isMac && !!hostSettings.appTranslocated;
+  const permMissing = state.isMac && (hs.inputAccessAllowed === false || hs.screenAccessAllowed === false || appTranslocated);
   const permBannerHtml = permMissing
-    ? '<div class="p-banner is-warning" role="alert" style="margin:8px 0 0">' +
+    ? '<div class="p-banner ' + (appTranslocated ? 'p-error' : 'is-warning') + '" role="alert" style="margin:8px 0 0">' +
       '<span><strong>' +
-      (hs.screenAccessAllowed === false && hs.inputAccessAllowed === false
-        ? '缺少录屏与辅助功能权限'
-        : hs.screenAccessAllowed === false
-          ? '未开启录屏权限'
-          : '未开启辅助功能权限') +
+      (appTranslocated
+        ? '请先将 PiuLink.app 移入「应用程序」目录后再授权'
+        : hs.screenAccessAllowed === false && hs.inputAccessAllowed === false
+          ? '缺少录屏与辅助功能权限'
+          : hs.screenAccessAllowed === false
+            ? '未开启录屏权限'
+            : '未开启辅助功能权限') +
       '</strong></span>' +
       '<div class="p-banner-actions">' +
-      (hs.screenAccessAllowed === false
-        ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-screen-access">录屏设置</button>'
-        : '') +
-      (hs.inputAccessAllowed === false
-        ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="request-input-access" ' + disabled(!!hs.checkingPermissions) + '>授权键鼠</button>'
-        : '') +
+      (appTranslocated
+        ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="open-self-check">查看修复方法</button>'
+        : (hs.screenAccessAllowed === false
+            ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-screen-access">录屏设置</button>'
+            : '') +
+          (hs.inputAccessAllowed === false
+            ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="request-input-access" ' + disabled(!!hs.checkingPermissions) + '>授权键鼠</button>'
+            : '') +
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="reset-tcc-permissions">重置旧版权限</button>') +
       '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="host-settings-cmd" data-cmd="recheck-permissions" ' + disabled(!!hs.checkingPermissions) + '>重检</button>' +
       '</div></div>'
     : '';
@@ -1071,8 +1091,8 @@ function renderHostSettingsBody() {
   const selfCheckBanner = '<section class="v6-mac-selfcheck-bar' + (sc.allOk ? '' : ' is-warn') + '" aria-label="本机状态自查">' +
     '<div class="v6-mac-selfcheck-left">' +
       glyph('Shield', 22) +
-      '<div><strong>本机状态自查 · ' + (sc.allOk ? '全部就绪' : ('已通过 ' + sc.okCount + '/' + sc.total + ' 项检测')) + '</strong>' +
-      '<small>' + (sc.allOk ? '已通过 4 项 macOS 核心检测' : '请授权缺失的 macOS 权限或启动被控服务') + '</small></div>' +
+      '<div><strong>本机状态自查 · ' + (sc.allOk ? '全部就绪' : sc.appTranslocated ? '安装路径异常' : ('已通过 ' + sc.okCount + '/' + sc.total + ' 项检测')) + '</strong>' +
+      '<small>' + (sc.allOk ? '已通过 4 项 macOS 核心检测' : sc.appTranslocated ? '请先将 PiuLink.app 移入 /Applications 并清除隔离属性后再授权' : '请授权缺失的 macOS 权限或启动被控服务') + '</small></div>' +
     '</div>' +
     '<div class="v6-mac-selfcheck-pills">' +
       '<span class="v6-sc-pill' + (sc.screenOk ? '' : ' is-warn') + '">' + (sc.screenOk ? '✓' : '⚠') + ' 屏幕录制权限</span>' +
@@ -1081,6 +1101,7 @@ function renderHostSettingsBody() {
       '<span class="v6-sc-pill' + (sc.netOk ? '' : ' is-warn') + '">' + (sc.netOk ? '✓' : '⚠') + ' 局域网/P2P 正常</span>' +
       (!sc.screenOk ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-screen-access">录屏设置</button>' : '') +
       (!sc.inputOk ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="request-input-access">授权键鼠</button>' : '') +
+      ((!sc.screenOk || !sc.inputOk) ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="reset-tcc-permissions">重置旧版权限</button>' : '') +
       '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="recheck-permissions">重新自查</button>' +
     '</div>' +
   '</section>';
@@ -1650,26 +1671,37 @@ function selfCheckModal() {
       (actionHtml ? '<div class="v6-selfcheck-foot">' + actionHtml + '</div>' : '') +
     '</div>';
 
+  const installAlertHtml = sc.appTranslocated
+    ? '<div class="p-banner p-error" role="alert" style="margin-bottom:12px">' +
+        glyph('CircleAlert', 16) +
+        '<span><strong>安装路径异常（App Translocation）</strong>：' +
+          esc(sc.installWarning || '请先退出并将 PiuLink.app 拖入 /Applications 目录并清除隔离属性后再授权。') +
+        '</span></div>'
+    : '';
+
   return '<div class="p-modal-body">' +
-    '<p class="p-note" style="margin-top:0">实时检测 macOS 权限、VideoToolbox 硬件编码与局域网 / P2P 邀请通道健康度。</p>' +
+    '<p class="p-note" style="margin-top:0">实时检测 macOS 权限、VideoToolbox 硬件编码与局域网 / P2P 邀请通道健康度。若覆盖升级后系统设置开关已开但仍显示未授权，请先点击下方「重置旧版权限记录」。</p>' +
+    installAlertHtml +
     '<div class="v6-selfcheck-grid">' +
       checkCard('Monitor', '屏幕录制权限', sc.screenOk ? '已授权 · ScreenCaptureKit' : '未授权', sc.screenOk,
-        sc.screenOk ? '可正常采集 macOS 桌面与虚拟屏画面' : '未开启时远端连接将黑屏或无法采集桌面',
-        sc.screenOk ? '' : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-screen-access">打开隐私设置</button>') +
+        sc.screenOk ? '可正常采集 macOS 桌面与虚拟屏画面' : '未开启时远端连接将黑屏或无法采集桌面；开启后请点击系统提示的「退出并重新打开」',
+        sc.screenOk ? '' : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-screen-access" ' + disabled(sc.appTranslocated) + '>打开隐私设置</button>') +
       checkCard('Shield', '辅助功能权限', sc.inputOk ? '已授权 · 键鼠控制就绪' : '未授权', sc.inputOk,
         sc.inputOk ? '可正常接收远端键盘、鼠标与触控板控制' : '未开启时远端无法控制本机鼠标与键盘',
-        sc.inputOk ? '' : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="request-input-access">一键跳转授权</button>') +
+        sc.inputOk ? '' : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="request-input-access" ' + disabled(sc.appTranslocated) + '>一键跳转授权</button>') +
       checkCard('Sparkles', 'VideoToolbox 硬件编码', sc.hostRunning ? ('运行中 · ' + encMode) : '被控服务已暂停', sc.hostRunning,
         sc.hostRunning ? 'Apple Silicon / Intel VideoToolbox 编码通道就绪' : '启动被控服务后即可接收局域网与 P2P 串流',
         sc.hostRunning ? '' : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-toggle-service">启动被控服务</button>') +
       checkCard('Globe', '局域网与 P2P 邀请通道', sc.netOk ? (lanText + ' · ' + sc.rvCount + ' 节点') : '需检查密码或节点', sc.netOk,
-        (hs.hasPassword ? '访问密码已设置 · ' : '尚未设置访问密码 · ') + (summary.inviteActive ? 'P2P 邀请已开启' : '局域网直连可用'),
-        hs.hasPassword ? '' : '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-access">设置连接密码</button>') +
+        (hs.hasPassword ? '访问密码已设置 · ' : '尚未设置访问密码 · ') + (summary.inviteActive ? 'P2P 邀请已开启' : '局域网直连可用') + ' · macOS 15+ 请确认「隐私与安全性 → 本地网络」已允许 PiuLink',
+        (hs.hasPassword ? '' : '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-access">设置连接密码</button> ') +
+        '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="host-settings-cmd" data-cmd="open-local-network-settings">本地网络设置</button>') +
     '</div>' +
-    '<div class="p-summary-box" style="margin-top:12px">自查结果：' + sc.okCount + ' 项正常' + (sc.total - sc.okCount > 0 ? (' · ' + (sc.total - sc.okCount) + ' 项建议修复') : ' · 全部就绪') +
+    '<div class="p-summary-box" style="margin-top:12px">自查结果：' + sc.okCount + ' 项正常' + (sc.total - sc.okCount > 0 ? (' · ' + (sc.total - sc.okCount) + ' 项建议修复') : sc.appTranslocated ? ' · 需先移入 /Applications' : ' · 全部就绪') +
       (state.diagnosticsSummary ? ('<br>' + esc(state.diagnosticsSummary)) : '') + '</div>' +
   '</div>' +
   foot(
+    withAction('host-settings-cmd', '重置旧版权限记录', 'Shield', 'p-btn p-secondary', 'data-cmd="reset-tcc-permissions"') +
     withAction('host-settings-cmd', '重新自查', 'RefreshCw', 'p-btn p-secondary', 'data-cmd="recheck-permissions"') +
     withAction('export-skill', '导出诊断报告', 'ArrowDownToLine', 'p-btn p-secondary') +
     withAction('close-local-modal', '完成', null, 'p-btn p-primary')

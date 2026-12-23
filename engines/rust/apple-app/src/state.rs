@@ -512,6 +512,12 @@ pub struct HostSettingsState {
     pub audio_sink: String,
     #[serde(default)]
     pub virtual_gamepad_status: String,
+    #[serde(default)]
+    pub app_translocated: bool,
+    #[serde(default)]
+    pub app_install_warning: Option<String>,
+    #[serde(default)]
+    pub app_bundle_path: String,
 }
 
 fn default_true() -> bool {
@@ -570,6 +576,9 @@ impl Default for HostSettingsState {
             audio_route: "auto-surround".into(),
             audio_sink: String::new(),
             virtual_gamepad_status: "ViGEm 已就绪".into(),
+            app_translocated: false,
+            app_install_warning: None,
+            app_bundle_path: String::new(),
         }
     }
 }

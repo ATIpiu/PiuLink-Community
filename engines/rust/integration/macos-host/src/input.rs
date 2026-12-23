@@ -72,7 +72,6 @@ struct Bounds {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
-    fn CGRequestPostEventAccess() -> bool;
     fn CGMainDisplayID() -> DisplayId;
     fn CGDisplayIsActive(display: DisplayId) -> u32;
     fn CGDisplayBounds(display: DisplayId) -> Bounds;
@@ -98,8 +97,26 @@ extern "C" {
     fn pl_macos_visible_loginwindow() -> i32;
 }
 
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    static kAXTrustedCheckOptionPrompt: *const c_void;
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
     fn CFRelease(object: *const c_void);
 }
 
@@ -511,12 +528,37 @@ pub struct Input {
 impl Input {
     /// Checks Accessibility permission without displaying a system prompt.
     pub fn has_access() -> bool {
-        unsafe { CGPreflightPostEventAccess() }
+        unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() }
     }
 
     /// Call only in response to a user's request to allow remote input.
+    /// Uses `AXIsProcessTrustedWithOptions` (matching `macos_shell.m` and `input_focus.rs`)
+    /// so we do not write a separate `kTCCServicePostEvent` deny record when the user dismisses
+    /// the prompt.
     pub fn request_access() -> bool {
-        unsafe { CGRequestPostEventAccess() }
+        unsafe {
+            if AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() {
+                return true;
+            }
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let options = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                addr_of!(kCFTypeDictionaryKeyCallBacks).cast(),
+                addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
+            );
+            let trusted = if options.is_null() {
+                AXIsProcessTrustedWithOptions(std::ptr::null()) != 0
+            } else {
+                let result = AXIsProcessTrustedWithOptions(options) != 0;
+                CFRelease(options);
+                result
+            };
+            trusted || CGPreflightPostEventAccess()
+        }
     }
 
     pub fn new(display: Option<u32>, video: [u32; 2]) -> io::Result<Self> {

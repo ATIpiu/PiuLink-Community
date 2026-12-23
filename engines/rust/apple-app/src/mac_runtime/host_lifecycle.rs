@@ -1,8 +1,8 @@
 use super::awdl::{awdl_flag_path, spawn_awdl_toggle};
 use super::host_ipc::{append_disk_log, handle_host_stdout_line, CaptureDisplayJson};
 use super::paths::{
-    file_inbox_dir, home_dir, host_profile_dir, local_machine_name, local_rfc1918_ipv4s,
-    run_bounded_cmd,
+    current_app_install_check, file_inbox_dir, home_dir, host_profile_dir, local_machine_name,
+    local_rfc1918_ipv4s, resolved_app_bundle_path_for_launch_agent, run_bounded_cmd,
 };
 use super::persistence::{
     evaluate_host_onboarding_first_install, load_hosts_json, load_rendezvous_servers,
@@ -88,7 +88,15 @@ impl MacRuntime {
         }
     }
 
-    pub fn check_screen_access(&self, prompt: bool, state: &mut AppleAppState) -> bool {
+    pub fn check_app_install_location(&self, state: &mut AppleAppState) {
+        let (has_issue, warning, bundle_path) = current_app_install_check();
+        state.host_settings.app_translocated = has_issue;
+        state.host_settings.app_install_warning = warning;
+        state.host_settings.app_bundle_path = bundle_path;
+    }
+
+    pub fn check_screen_access(&mut self, prompt: bool, state: &mut AppleAppState) -> bool {
+        let was_allowed = state.host_settings.screen_access_allowed;
         let arg = if prompt { "--screen-access-request" } else { "--screen-access" };
         let allowed = run_bounded_cmd(&self.paths.capture_bin, &[arg], Duration::from_secs(4))
             .map(|out| out.trim().eq_ignore_ascii_case("true"))
@@ -99,6 +107,26 @@ impl MacRuntime {
         } else {
             "未授权".into()
         };
+        if allowed && !was_allowed {
+            let running = self
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ready;
+            if running {
+                let port = state.host_settings.port;
+                let machine_name = state.machine_name.clone();
+                self.stop_host();
+                if self.start_host(port, &machine_name).is_ok() {
+                    state.host_settings.running = true;
+                    state.host_summary.error = None;
+                }
+            }
+            state.toast = Some(
+                "屏幕录制权限已授权并已重启被控服务；若仍黑屏，请点击系统提示的「退出并重新打开」刷新采集令牌。"
+                    .into(),
+            );
+        }
         allowed
     }
 
@@ -140,6 +168,60 @@ impl MacRuntime {
             .unwrap_or(false)
     }
 
+    pub fn reset_tcc_permissions(&mut self, state: &mut AppleAppState) -> Result<String, String> {
+        let was_running = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready;
+        self.stop_host();
+
+        // Clear Gatekeeper quarantine attribute on /Applications/PiuLink.app if present
+        // to avoid App Translocation mismatch when the user re-opens or re-authorizes.
+        let std_app = Path::new("/Applications/PiuLink.app");
+        if std_app.exists() {
+            let _ = Command::new("/usr/bin/xattr")
+                .args(["-dr", "com.apple.quarantine", "/Applications/PiuLink.app"])
+                .output();
+        }
+
+        const RESET_TARGETS: &[(&str, &str)] = &[
+            ("ScreenCapture", "labs.atipiu.piulink.mac"),
+            ("Accessibility", "labs.atipiu.piulink.mac"),
+            ("PostEvent", "labs.atipiu.piulink.mac"),
+            ("ScreenCapture", "labs.atipiu.piulink.mac.host"),
+            ("Accessibility", "labs.atipiu.piulink.mac.host"),
+            ("PostEvent", "labs.atipiu.piulink.mac.host"),
+            ("ScreenCapture", "labs.atipiu.piulink.mac.capture"),
+        ];
+        let mut cleared = 0usize;
+        for (service, bundle_id) in RESET_TARGETS {
+            if let Ok(out) = Command::new("/usr/bin/tccutil")
+                .args(["reset", service, bundle_id])
+                .output()
+            {
+                if out.status.success() {
+                    cleared += 1;
+                }
+            }
+        }
+
+        if was_running || state.host_summary.can_start {
+            let port = state.host_settings.port;
+            let machine_name = state.machine_name.clone();
+            if self.start_host(port, &machine_name).is_ok() {
+                state.host_settings.running = true;
+                state.host_summary.error = None;
+            }
+        }
+
+        self.probe_helpers(state);
+        if cleared == 0 {
+            return Err("执行 tccutil 重置失败，请打开「终端」手动运行 tccutil reset ScreenCapture labs.atipiu.piulink.mac。".into());
+        }
+        Ok("已清空旧版失效权限记录（录屏 / 辅助功能 / PostEvent），请在系统设置中重新勾选 PiuLink 并重开应用。".into())
+    }
+
     pub fn refresh_diagnostics_summary(&self, state: &mut AppleAppState) {
         let host_state = if state.host_settings.running {
             format!("运行中 (端口 {})", state.host_settings.port)
@@ -150,8 +232,13 @@ impl MacRuntime {
         };
         let screen = if state.host_settings.screen_access_allowed { "已授权" } else { "未授权" };
         let input = if state.host_settings.input_access_allowed { "已授权" } else { "未授权" };
+        let install_note = if state.host_settings.app_translocated {
+            " · 安装路径：需移入 /Applications"
+        } else {
+            ""
+        };
         state.diagnostics_summary = format!(
-            "macOS 主机：{host_state} · 录屏权限：{screen} · 辅助功能：{input}"
+            "macOS 主机：{host_state} · 录屏权限：{screen} · 辅助功能：{input}{install_note}"
         );
     }
 
@@ -171,8 +258,14 @@ impl MacRuntime {
         let out_path = out_dir.join("PiuLink-Diagnostics-Skill.md");
         let logs = self.read_recent_logs();
         let report = format!(
-            "# PiuLink macOS 脱敏诊断摘要\n\n             - 机器名称：{}\n             - 主机状态：{}\n             - 监听端口：{}\n             - 录屏权限：{}\n             - 辅助功能：{}\n             - 最近错误：{}\n\n             ## 最近日志\n\n```text\n{}\n```\n",
+            "# PiuLink macOS 脱敏诊断摘要\n\n             - 机器名称：{}\n             - 安装路径：{}\n             - 路径异常 / App Translocation：{}\n             - 主机状态：{}\n             - 监听端口：{}\n             - 录屏权限：{}\n             - 辅助功能：{}\n             - 最近错误：{}\n\n             ## 最近日志\n\n```text\n{}\n```\n",
             state.machine_name,
+            if state.host_settings.app_bundle_path.is_empty() {
+                "未知"
+            } else {
+                &state.host_settings.app_bundle_path
+            },
+            if state.host_settings.app_translocated { "是（建议移入 /Applications 并清除隔离属性）" } else { "否" },
             if state.host_settings.running { "运行中" } else { "未运行" },
             state.host_settings.port,
             state.host_settings.screen_access_status,
@@ -186,6 +279,7 @@ impl MacRuntime {
     }
 
     pub fn probe_helpers(&mut self, state: &mut AppleAppState) {
+        self.check_app_install_location(state);
         let screen_allowed = self.check_screen_access(false, state);
         if screen_allowed {
             if let Ok(out) = run_bounded_cmd(&self.paths.capture_bin, &["--list-displays"], Duration::from_secs(4)) {
@@ -483,24 +577,8 @@ impl MacRuntime {
             .filter(|s| !s.is_empty());
         let domain = uid.as_deref().map(|u| format!("gui/{u}"));
         if enabled {
-            let exe = std::env::current_exe()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "/Applications/PiuLink.app/Contents/MacOS/piulink-mac".into());
-            let escaped_exe = exe
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;");
-            let plist = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-                 <plist version=\"1.0\"><dict>\n\
-                 <key>Label</key><string>labs.atipiu.piulink.mac</string>\n\
-                 <key>ProgramArguments</key><array><string>{escaped_exe}</string></array>\n\
-                 <key>RunAtLoad</key><true/>\n\
-                 </dict></plist>\n"
-            );
+            let bundle_path = resolved_app_bundle_path_for_launch_agent();
+            let plist = build_launch_agent_plist(&bundle_path);
             fs::write(&plist_path, plist).map_err(|e| format!("写入开机自启配置失败：{e}"))?;
             if let Some(ref dom) = domain {
                 let _ = Command::new("/bin/launchctl")
@@ -817,4 +895,37 @@ fn redact_ipv4_addresses(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn build_launch_agent_plist(bundle_path: &str) -> String {
+    let escaped_bundle = bundle_path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n\
+         <key>Label</key><string>labs.atipiu.piulink.mac</string>\n\
+         <key>AssociatedBundleIdentifiers</key><array><string>labs.atipiu.piulink.mac</string></array>\n\
+         <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-a</string><string>{escaped_bundle}</string></array>\n\
+         <key>RunAtLoad</key><true/>\n\
+         </dict></plist>\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_agent_plist_uses_open_and_associated_bundle_id() {
+        let plist = build_launch_agent_plist("/Applications/PiuLink.app");
+        assert!(plist.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(plist.contains("<string>labs.atipiu.piulink.mac</string>"));
+        assert!(plist.contains("<string>/usr/bin/open</string><string>-a</string><string>/Applications/PiuLink.app</string>"));
+        assert!(!plist.contains("Contents/MacOS/piulink-mac"));
+    }
 }

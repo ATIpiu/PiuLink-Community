@@ -126,6 +126,78 @@ pub fn custom_shortcuts_json_path() -> PathBuf {
     app_support_dir().join("custom_shortcuts.json")
 }
 
+/// Extracts the enclosing `.app` bundle path from an executable path, if any.
+pub(crate) fn enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
+    exe_path
+        .ancestors()
+        .find(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("app")))
+        .map(Path::to_path_buf)
+}
+
+/// Checks whether the running macOS app is launched from Gatekeeper App Translocation
+/// or outside `/Applications` (where TCC CDHash/path bindings easily break across updates).
+/// Returns `(has_issue, warning_message, display_bundle_path)`.
+pub(crate) fn detect_app_install_issue(exe_path: &Path) -> (bool, Option<String>, String) {
+    let full = exe_path.to_string_lossy();
+    let bundle = enclosing_app_bundle(exe_path);
+    let bundle_str = bundle
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| full.to_string());
+
+    if full.contains("/AppTranslocation/") {
+        return (
+            true,
+            Some(
+                "检测到 PiuLink 正在 macOS 临时沙盒路径（App Translocation）中运行，授权录屏或辅助功能将无法生效。请退出后将 PiuLink.app 拖入「应用程序（/Applications）」，并在终端执行 xattr -dr com.apple.quarantine /Applications/PiuLink.app 后重新打开。"
+                    .to_owned(),
+            ),
+            bundle_str,
+        );
+    }
+
+    if let Some(ref app_dir) = bundle {
+        let app_str = app_dir.to_string_lossy();
+        let in_system_apps = app_str.starts_with("/Applications/");
+        let in_user_apps = home_dir()
+            .join("Applications")
+            .to_str()
+            .is_some_and(|prefix| app_str.starts_with(prefix));
+        let in_dev_target = app_str.contains("/target/");
+        if !in_system_apps && !in_user_apps && !in_dev_target {
+            return (
+                true,
+                Some(format!(
+                    "当前 PiuLink.app 位于 {app_str}，未安装在 /Applications 目录。为避免路径漂移或覆盖升级导致系统权限失效，请先将其移入「应用程序（/Applications）」并清除隔离属性后再授权。"
+                )),
+                bundle_str,
+            );
+        }
+    }
+
+    (false, None, bundle_str)
+}
+
+pub(crate) fn current_app_install_check() -> (bool, Option<String>, String) {
+    match std::env::current_exe() {
+        Ok(exe) => detect_app_install_issue(&exe),
+        Err(_) => (false, None, "/Applications/PiuLink.app".into()),
+    }
+}
+
+/// Resolves the `.app` bundle path to register in LaunchAgents so `launchd` launches via
+/// LaunchServices (`/usr/bin/open -a <bundle>`) and preserves the outer `.app` TCC chain.
+pub(crate) fn resolved_app_bundle_path_for_launch_agent() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if !exe.to_string_lossy().contains("/AppTranslocation/") {
+            if let Some(bundle) = enclosing_app_bundle(&exe) {
+                return bundle.display().to_string();
+            }
+        }
+    }
+    "/Applications/PiuLink.app".into()
+}
+
 pub(super) fn run_bounded_cmd(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     if !bin.exists() {
         return Err(format!("missing helper: {}", bin.display()));
@@ -390,5 +462,28 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
                 Ipv4Addr::new(10, 20, 30, 40),
             ]
         );
+    }
+
+    #[test]
+    fn detect_app_install_issue_flags_translocation_and_downloads() {
+        let (translocated, warn, bundle) = detect_app_install_issue(Path::new(
+            "/private/var/folders/ab/cd/T/AppTranslocation/1234-5678/d/PiuLink.app/Contents/MacOS/piulink-mac",
+        ));
+        assert!(translocated);
+        assert!(warn.as_deref().unwrap_or("").contains("App Translocation"));
+        assert!(bundle.ends_with("PiuLink.app"));
+
+        let (downloads_issue, warn2, _) = detect_app_install_issue(Path::new(
+            "/Users/alice/Downloads/PiuLink.app/Contents/MacOS/piulink-mac",
+        ));
+        assert!(downloads_issue);
+        assert!(warn2.as_deref().unwrap_or("").contains("/Applications"));
+
+        let (ok_issue, warn3, ok_bundle) = detect_app_install_issue(Path::new(
+            "/Applications/PiuLink.app/Contents/MacOS/piulink-mac",
+        ));
+        assert!(!ok_issue);
+        assert!(warn3.is_none());
+        assert_eq!(ok_bundle, "/Applications/PiuLink.app");
     }
 }

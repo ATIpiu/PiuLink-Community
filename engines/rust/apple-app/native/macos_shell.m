@@ -504,9 +504,15 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     decide(isBlank ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 
+- (BOOL)isRunningFromAppTranslocation {
+    NSString *path = NSBundle.mainBundle.bundleURL.path ?: @"";
+    return [path containsString:@"/AppTranslocation/"];
+}
+
 - (NSURL *)resolvedMacAppBundleURL {
     NSURL *mainURL = NSBundle.mainBundle.bundleURL;
-    if (mainURL && [mainURL.pathExtension.lowercaseString isEqualToString:@"app"]) {
+    BOOL translocated = [self isRunningFromAppTranslocation];
+    if (!translocated && mainURL && [mainURL.pathExtension.lowercaseString isEqualToString:@"app"]) {
         NSString *plist = [mainURL.path stringByAppendingPathComponent:@"Contents/Info.plist"];
         if ([NSFileManager.defaultManager fileExistsAtPath:plist]) {
             return mainURL;
@@ -515,6 +521,12 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     NSString *fallback = @"/Applications/PiuLink.app";
     if ([NSFileManager.defaultManager fileExistsAtPath:[fallback stringByAppendingPathComponent:@"Contents/Info.plist"]]) {
         return [NSURL fileURLWithPath:fallback];
+    }
+    if (mainURL && [mainURL.pathExtension.lowercaseString isEqualToString:@"app"]) {
+        NSString *plist = [mainURL.path stringByAppendingPathComponent:@"Contents/Info.plist"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:plist]) {
+            return mainURL;
+        }
     }
     return nil;
 }
@@ -574,12 +586,18 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
 
     NSView *content = [[NSView alloc] initWithFrame:panelRect];
 
-    NSString *promptText = bundleURL
-        ? [NSString stringWithFormat:@"把下面的 PiuLink 拖到「%@」列表，然后打开它的开关。", pane]
-        : [NSString stringWithFormat:@"在「%@」列表点「＋」，选择 PiuLink 并打开开关。", pane];
+    BOOL translocated = [self isRunningFromAppTranslocation];
+    NSString *promptText = translocated
+        ? @"当前正运行在 macOS 临时沙盒路径（App Translocation），请先退出并将 PiuLink.app 移入 /Applications 后再授权。"
+        : (bundleURL
+            ? [NSString stringWithFormat:@"把下面的 PiuLink 拖到「%@」列表，然后打开它的开关。", pane]
+            : [NSString stringWithFormat:@"在「%@」列表点「＋」，选择 PiuLink 并打开开关。", pane]);
     NSTextField *prompt = [NSTextField wrappingLabelWithString:promptText];
     prompt.frame = NSMakeRect(18.0, 174.0, 276.0, 42.0);
     prompt.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    if (translocated) {
+        prompt.textColor = NSColor.systemOrangeColor;
+    }
     [content addSubview:prompt];
 
     PLPermissionDragTileView *tile = [[PLPermissionDragTileView alloc] initWithFrame:NSMakeRect(96.0, 82.0, 120.0, 84.0)

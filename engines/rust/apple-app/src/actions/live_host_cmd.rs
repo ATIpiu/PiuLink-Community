@@ -1250,6 +1250,37 @@ impl AppleAppController {
                 res.permission_guide = Some("accessibility".into());
                 res
             }
+            "reset-tcc-permissions" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    match rt.reset_tcc_permissions(&mut self.state) {
+                        Ok(msg) => {
+                            let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+                            self.state.last_external_url = Some(url.into());
+                            self.state.toast = Some(msg.clone());
+                            let mut res = DispatchResult::ok(cmd, msg);
+                            res.external_url = Some(url.into());
+                            res.permission_guide = Some("screen".into());
+                            return res;
+                        }
+                        Err(err) => {
+                            self.state.toast = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
+                DispatchResult::ok(cmd, "已重置旧版权限记录（仅 macOS 生效）。")
+            }
+            "open-local-network-settings" => {
+                let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
+                self.state.last_external_url = Some(url.into());
+                let mut res = DispatchResult::ok(
+                    cmd,
+                    "已打开 macOS 本地网络权限设置，请确认 PiuLink 开关已开启。",
+                );
+                res.external_url = Some(url.into());
+                res
+            }
             "mic-settings" => {
                 let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
                 self.state.last_external_url = Some(url.into());
