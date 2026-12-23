@@ -233,10 +233,10 @@ impl Viewport {
             self.y = bound(self.manual_y, h, self.top, self.bottom);
         } else if self.keyboard && !self.caret_x.is_finite() {
             // With keep-zoom off, opening the keyboard resets the presentation to
-            // a stable minimum full-width view instead of silently preserving the
-            // previous zoom. Center on the last pointer (or screen center).
+            // a stable full-width view instead of silently preserving the previous
+            // zoom. Center on the last pointer (or screen center).
             let width_fit = (self.right - self.left) / self.width;
-            self.scale = 1.0_f32.min(width_fit);
+            self.scale = width_fit;
             let focus_x = if self.pointer_x.is_finite() {
                 self.pointer_x
             } else {

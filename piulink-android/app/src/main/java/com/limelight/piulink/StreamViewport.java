@@ -212,10 +212,10 @@ public final class StreamViewport {
             y = bound(manualY, height * scale, top, bottom);
         } else if (keyboard && !Float.isFinite(caretX)) {
             // With keep-zoom off, opening the keyboard resets the presentation to
-            // a stable minimum full-width view instead of silently preserving the
-            // previous zoom. Center on the last pointer (or screen center).
+            // a stable full-width view instead of silently preserving the previous
+            // zoom. Center on the last pointer (or screen center).
             float widthFit = (right - left) / width;
-            scale = Math.min(1f, widthFit);
+            scale = widthFit;
             float focusX = Float.isFinite(pointerX) ? pointerX : 0.5f;
             float focusY = Float.isFinite(pointerY) ? pointerY : 0.5f;
             x = bound(follow(x, focusX * width * scale, left, right, true), width * scale, left, right);
