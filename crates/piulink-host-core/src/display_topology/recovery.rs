@@ -598,7 +598,10 @@ pub fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry)
                 .iter()
                 .all(|p| win32_dc::windows_name_for_monitor_path_impl(p).is_some());
         let ready_for_windows = all_expected_online && modes_restored && scales_restored;
-        let restored_windows = if ready_for_windows {
+        let recover_windows = crate::config::HostConfig::default().load_recover_windows();
+        let restored_windows = if !recover_windows {
+            0
+        } else if ready_for_windows {
             restore_windows_impl(&entry.window_placements)
         } else {
             eprintln!(

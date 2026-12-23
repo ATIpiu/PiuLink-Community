@@ -242,8 +242,10 @@ pub fn enter_super_screen_with_preexisting(
 
     // Clamp any off-screen or oversized app windows from the previous multi-monitor
     // desktop cleanly into the Super Screen work area (original placements are already
-    // saved in `journal` for restoration on exit).
-    let _ = gather_windows_to_primary();
+    // saved in `journal` for restoration on exit) when `smart_display` is enabled.
+    if crate::config::HostConfig::default().load_smart_display() {
+        let _ = gather_windows_to_primary();
+    }
 
     // The engine can replace the provisional UUID when the monitor's EDID
     // becomes available. Keep the original binding if this poll is transient

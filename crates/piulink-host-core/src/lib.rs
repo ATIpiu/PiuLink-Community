@@ -396,14 +396,27 @@ mod tests {
                 .is_some()
         );
 
-        // Local hostAction without password succeeds, while explicit wrong password fails
-        for action in ["createVdd", "disableVdd", "repairDesktop", "endStream"] {
+        // Local hostAction without password succeeds (or returns an honest elevation error
+        // for driver actions when allow_shell_launch=false), never a password error.
+        for action in ["createVdd", "repairDesktop", "endStream"] {
             let mut req = local_access::WireRequest::simple("hostAction");
             req.action_name = Some(action.into());
             let rep = local_access::LocalAccessClient::send(&pipe_name, &req, 5000).unwrap();
             assert!(
                 rep.error.is_none(),
                 "local hostAction '{action}' must not fail without password: {:?}",
+                rep.error
+            );
+        }
+        {
+            let mut req = local_access::WireRequest::simple("hostAction");
+            req.action_name = Some("disableVdd".into());
+            let rep = local_access::LocalAccessClient::send(&pipe_name, &req, 5000).unwrap();
+            assert!(
+                rep.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("elevated driver control")),
+                "local hostAction 'disableVdd' must return honest elevation error when allow_shell_launch=false: {:?}",
                 rep.error
             );
         }
