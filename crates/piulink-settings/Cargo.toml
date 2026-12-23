@@ -1,0 +1,24 @@
+[package]
+name = "piulink-settings"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Unified cross-platform v2 settings schema, 6-tier isolation model, sparse inheritance merge engine, crash-safe atomic store, and legacy config migration for PiuLink."
+
+# Standalone workspace marker so this crate builds and tests independently
+# without modifying the root workspace Cargo.toml during parallel development.
+[workspace]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+fs2 = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"

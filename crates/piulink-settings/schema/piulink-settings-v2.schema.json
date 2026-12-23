@@ -1,0 +1,599 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://piulink.org/schemas/settings-v2.schema.json",
+  "title": "PiuLink Unified Settings Schema v2",
+  "description": "Unified cross-platform configuration schema for PiuLink Client, Host, and Suite with strict per-controlled-host isolation (client.hosts[]), inheritable defaults (client.defaults), reusable input/layout presets (client.presets), multi-controller host policy isolation (host.clientPolicies[]), and external vault secret references.",
+  "type": "object",
+  "required": ["schemaVersion", "revision"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 2,
+      "description": "Monotonic schema version for deterministic migrations."
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic CAS (Compare-And-Swap) revision counter incremented on every atomic commit."
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "client": {
+      "$ref": "#/$defs/ClientNamespace"
+    },
+    "host": {
+      "$ref": "#/$defs/HostNamespace"
+    }
+  },
+  "$defs": {
+    "ClientNamespace": {
+      "type": "object",
+      "required": ["global", "defaults", "hosts", "presets"],
+      "additionalProperties": false,
+      "properties": {
+        "global": {
+          "$ref": "#/$defs/ClientGlobalSettings",
+          "description": "Tier G-Client: Shared across all controlled hosts on this client device."
+        },
+        "defaults": {
+          "$ref": "#/$defs/HostStreamProfile",
+          "description": "Base template inherited by newly added hosts and any unset fields in client.hosts[i].settings."
+        },
+        "hosts": {
+          "type": "array",
+          "description": "Tier H-Profile: Isolated per-controlled-host entries keyed by hostUuid.",
+          "items": {
+            "$ref": "#/$defs/ControlledHostEntry"
+          }
+        },
+        "presets": {
+          "$ref": "#/$defs/ClientPresetPools",
+          "description": "Tier T-Preset: Reusable key-mapping, shortcut bar, right dock, and virtual controller presets."
+        }
+      }
+    },
+    "ClientGlobalSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "language": { "type": "string", "default": "system" },
+        "theme": { "type": "string", "enum": ["system", "light", "dark"], "default": "dark" },
+        "matteTransparent": { "type": "boolean", "default": true },
+        "reducedMotion": { "type": "boolean", "default": false },
+        "smallIconMode": { "type": "boolean", "default": false },
+        "backgroundImageType": { "type": "string", "enum": ["default", "custom", "api"], "default": "default" },
+        "backgroundImageUrl": { "type": "string", "default": "" },
+        "traySilentStart": { "type": "boolean", "default": true },
+        "defaultHttpPort": { "type": "integer", "minimum": 1024, "maximum": 65514, "default": 48989 },
+        "rendezvousServers": {
+          "type": "array",
+          "items": { "type": "string", "format": "uri" },
+          "default": [
+            "https://47.93.41.226:8443/piulink/",
+            "https://atipiu.org:8443/piulink/"
+          ]
+        },
+        "directInviteNetwork": { "type": "boolean", "default": true },
+        "precheckSavedHosts": { "type": "boolean", "default": true },
+        "enableStun": { "type": "boolean", "default": false },
+        "p2pBackgroundKeepalive": { "type": "boolean", "default": true },
+        "backgroundTimeoutMinutes": { "type": "integer", "minimum": 0, "maximum": 1440, "default": 15 },
+        "enableBackgroundTask": { "type": "boolean", "default": true },
+        "resumeStreamOnForeground": { "type": "boolean", "default": false },
+        "audioSink": { "type": "string", "default": "default" },
+        "enableAudioFx": { "type": "boolean", "default": false },
+        "enableSpatializer": { "type": "boolean", "default": false },
+        "muteOnFocusLoss": { "type": "boolean", "default": false },
+        "clipboardPrivacyFilter": { "type": "boolean", "default": true },
+        "hudMode": { "type": "string", "enum": ["off", "simple", "detailed"], "default": "off" },
+        "perfOverlay": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "orientation": { "type": "string", "enum": ["horizontal", "vertical"], "default": "vertical" },
+            "position": { "type": "string", "enum": ["top_left", "top_right", "bottom_left", "bottom_right"], "default": "top_right" },
+            "locked": { "type": "boolean", "default": false },
+            "fontSize": { "type": "integer", "minimum": 8, "maximum": 24, "default": 12 },
+            "bgOpacityPercent": { "type": "integer", "minimum": 0, "maximum": 100, "default": 47 },
+            "items": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "postStreamLatencyToast": { "type": "boolean", "default": false },
+        "disableWarnings": { "type": "boolean", "default": false },
+        "showReminderDialogs": { "type": "boolean", "default": true },
+        "keyboardInterceptor": { "type": "boolean", "default": false },
+        "enableEscMenu": { "type": "boolean", "default": true },
+        "escMenuKey": { "type": "string", "default": "ESC" },
+        "enableStartKeyMenu": { "type": "boolean", "default": true },
+        "gcButtonHomeMapping": { "type": "string", "default": "guide" },
+        "localDeviceHardware": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sharedRustEngine": { "type": "boolean", "default": true },
+            "enginePath": { "type": "string", "default": "" },
+            "reduceDeviceRefreshRate": { "type": "boolean", "default": false },
+            "decoderBufferCount": { "type": "integer", "minimum": 0, "maximum": 8, "default": 0 },
+            "enableSyncDecode": { "type": "boolean", "default": false },
+            "enableVrr": { "type": "boolean", "default": false },
+            "performanceMode": { "type": "boolean", "default": false },
+            "usbDriverEnabled": { "type": "boolean", "default": false },
+            "usbBindAll": { "type": "boolean", "default": false },
+            "forceUsbDriverOnly": { "type": "boolean", "default": false },
+            "ddkHighSpeedPolling": { "type": "boolean", "default": false },
+            "usbForwardingEnabled": { "type": "boolean", "default": false },
+            "enableVibration": { "type": "boolean", "default": true },
+            "vibrationMode": { "type": "string", "enum": ["auto", "controller_only", "device_only", "cooperative"], "default": "auto" },
+            "vibrateFallbackStrength": { "type": "integer", "minimum": 0, "maximum": 200, "default": 100 },
+            "enableAudioVibration": { "type": "boolean", "default": false },
+            "audioVibrationStrength": { "type": "integer", "minimum": 0, "maximum": 100, "default": 60 },
+            "audioVibrationSceneMode": { "type": "string", "default": "game_movie" },
+            "btMouseSupport": { "type": "boolean", "default": true }
+          }
+        },
+        "notices": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "skippedUpdateVersion": { "type": ["string", "null"], "default": null },
+            "dismissedAnnouncementIds": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "hostOnboardingCompleted": { "type": "boolean", "default": false },
+            "developerMode": { "type": "boolean", "default": false }
+          }
+        },
+        "vaultRefs": {
+          "type": "object",
+          "description": "Tier S-Vault: References to OS Keystore/Keychain/DPAPI/HUKS aliases. Never store raw private keys here.",
+          "additionalProperties": false,
+          "properties": {
+            "clientIdentityKeyAlias": { "type": "string", "default": "piulink.client.mtls.v1" },
+            "sshDeviceKeyAlias": { "type": "string", "default": "piulink.client.ssh.v1" }
+          }
+        }
+      }
+    },
+    "ControlledHostEntry": {
+      "type": "object",
+      "required": ["hostUuid", "name", "routing", "settings"],
+      "additionalProperties": false,
+      "properties": {
+        "hostUuid": { "type": "string", "description": "Canonical Host uniqueid (UUID)." },
+        "name": { "type": "string" },
+        "remark": { "type": "string", "default": "" },
+        "favorite": { "type": "boolean", "default": false },
+        "pairState": { "type": "string", "enum": ["not_paired", "paired", "pin_wrong", "revoked"], "default": "not_paired" },
+        "lastSeenEpochMs": { "type": "integer", "minimum": 0 },
+        "routing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "localAddress": { "type": ["string", "null"], "default": null },
+            "remoteAddress": { "type": ["string", "null"], "default": null },
+            "manualAddress": { "type": ["string", "null"], "default": null },
+            "ipv6Address": { "type": ["string", "null"], "default": null },
+            "preferredRoute": { "type": "string", "enum": ["auto", "lan", "wan", "manual", "ipv6", "p2p"], "default": "auto" },
+            "savedRoutes": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "macAddress": { "type": ["string", "null"], "default": null },
+            "httpPort": { "type": "integer", "minimum": 1024, "maximum": 65514, "default": 48989 },
+            "httpsPort": { "type": "integer", "minimum": 1024, "maximum": 65514, "default": 48984 },
+            "companionPort": { "type": "integer", "minimum": 1024, "maximum": 65535, "default": 48011 },
+            "fileTransferPort": { "type": "integer", "minimum": 1024, "maximum": 65535, "default": 48012 }
+          }
+        },
+        "vaultRefs": {
+          "type": "object",
+          "description": "Tier S-Vault per-host secret pointers (pinned cert fingerprint & OS vault aliases; zero plaintext secrets).",
+          "additionalProperties": false,
+          "properties": {
+            "pinnedServerCertSha256": { "type": ["string", "null"], "default": null },
+            "accessCredentialVaultKey": { "type": ["string", "null"], "default": null },
+            "autoUnlockVaultKey": { "type": ["string", "null"], "default": null },
+            "inviteTicketVaultKey": { "type": ["string", "null"], "default": null },
+            "sshHostFingerprint": { "type": ["string", "null"], "default": null }
+          }
+        },
+        "settings": {
+          "$ref": "#/$defs/HostStreamProfile",
+          "description": "Sparse per-host overrides merged on top of client.defaults at stream launch. Any in-stream menu/dock change writes ONLY here."
+        },
+        "appCatalogPrefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "favoriteAppIds": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "hiddenAppIds": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "recentAppIds": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "customKeyProfileByAppId": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} }
+          }
+        }
+      }
+    },
+    "HostStreamProfile": {
+      "type": "object",
+      "description": "Complete stream, display, audio, input, and preset-binding profile. All fields optional when used as sparse per-host override.",
+      "additionalProperties": false,
+      "properties": {
+        "video": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "resolution": { "type": "string", "default": "1920x1080" },
+            "resolutionMode": { "type": "string", "enum": ["fixed", "match_host", "match_client", "smart_display"], "default": "fixed" },
+            "customResolutions": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "reverseResolution": { "type": "boolean", "default": false },
+            "rotableScreen": { "type": "boolean", "default": false },
+            "fps": { "type": "integer", "minimum": 10, "maximum": 480, "default": 60 },
+            "unlockFps": { "type": "boolean", "default": false },
+            "bitrateKbps": { "type": "integer", "minimum": 500, "maximum": 500000, "default": 20000 },
+            "autoBitrate": { "type": "boolean", "default": true },
+            "autoBitrateMode": { "type": "string", "enum": ["balanced", "quality", "stable"], "default": "balanced" },
+            "holdQualityOnLoss": { "type": "boolean", "default": true },
+            "saveMeteredData": { "type": "boolean", "default": false },
+            "bandwidthProbeEnabled": { "type": "boolean", "default": false },
+            "meteredBandwidthProbeEnabled": { "type": "boolean", "default": false },
+            "wanOverride": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "resolution": { "type": ["string", "null"], "default": null },
+                "fps": { "type": ["integer", "null"], "default": null },
+                "bitrateKbps": { "type": ["integer", "null"], "default": null }
+              }
+            },
+            "videoFecMode": { "type": "string", "enum": ["follow_host", "fixed"], "default": "follow_host" },
+            "videoFecFixedPercentage": { "type": "integer", "minimum": 1, "maximum": 255, "default": 20 },
+            "codec": { "type": "string", "enum": ["auto", "h264", "hevc", "av1"], "default": "auto" },
+            "enableHdr": { "type": "boolean", "default": false },
+            "hdrMode": { "type": "string", "enum": ["hdr10", "hlg"], "default": "hdr10" },
+            "enableHdrHighBrightness": { "type": "boolean", "default": false },
+            "hdrPeakNitsOverride": { "type": ["integer", "null"], "minimum": 100, "maximum": 10000, "default": null },
+            "enableYuv444": { "type": "boolean", "default": false },
+            "colorRange": { "type": "string", "enum": ["auto", "limited", "full"], "default": "auto" },
+            "sdrToHdr": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mode": { "type": "string", "enum": ["off", "shader", "aihdr"], "default": "off" },
+                "peakNits": { "type": "integer", "default": 500 },
+                "saturation": { "type": "integer", "default": 130 },
+                "contrast": { "type": "integer", "default": 100 }
+              }
+            },
+            "upscale": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mode": { "type": "integer", "default": 0 },
+                "sharpness": { "type": "integer", "minimum": 0, "maximum": 100, "default": 50 },
+                "postProcessDither": { "type": "boolean", "default": false }
+              }
+            },
+            "enableVsync": { "type": "boolean", "default": false },
+            "framePacing": { "type": "string", "enum": ["lowest_latency", "balanced", "cap_fps", "smoothest"], "default": "balanced" },
+            "hostPacedPresentation": { "type": "boolean", "default": true },
+            "windowDisplayMode": { "type": "string", "enum": ["fullscreen", "borderless", "windowed"], "default": "fullscreen" },
+            "stretchVideo": { "type": "boolean", "default": false },
+            "screenPosition": { "type": "string", "default": "center" },
+            "screenOffsetXPercent": { "type": "number", "default": 0 },
+            "screenOffsetYPercent": { "type": "number", "default": 0 }
+          }
+        },
+        "hostDisplayAndSession": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "targetDisplayId": { "type": ["string", "null"], "default": null },
+            "preferDisplayMode": { "type": "string", "enum": ["physical", "virtual", "super_screen"], "default": "physical" },
+            "preferPortraitSuperScreen": { "type": "boolean", "default": false },
+            "exclusiveDisplay": { "type": "boolean", "default": false },
+            "virtualResolution": { "type": ["string", "null"], "default": null },
+            "virtualRefreshRate": { "type": ["integer", "null"], "default": null },
+            "displayScalePercent": { "type": "integer", "default": 0 },
+            "screenCombinationMode": { "type": "string", "default": "host_default" },
+            "gatherWindows": { "type": "boolean", "default": false },
+            "optimizeGameSettingsSops": { "type": "boolean", "default": true },
+            "privacyScreenOff": { "type": "boolean", "default": false },
+            "lockOnDisconnect": { "type": "boolean", "default": false },
+            "autoUnlockOnConnect": { "type": "boolean", "default": false }
+          }
+        },
+        "audio": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "channels": { "type": "string", "enum": ["stereo", "surround_51", "surround_71"], "default": "stereo" },
+            "playAudioOnHost": { "type": "boolean", "default": false },
+            "controlOnly": { "type": "boolean", "default": false },
+            "enableMic": { "type": "boolean", "default": false },
+            "autoMicrophoneOnDemand": { "type": "boolean", "default": false },
+            "microphoneBackend": { "type": "string", "enum": ["auto", "wasapi", "usbip"], "default": "auto" },
+            "micBitrateKbps": { "type": "integer", "minimum": 16, "maximum": 256, "default": 64 },
+            "audioCompatMode": { "type": "boolean", "default": false }
+          }
+        },
+        "input": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "desktopMouseMode": { "type": "boolean", "default": true },
+            "gameMouseMode": { "type": "boolean", "default": false },
+            "touchMode": { "type": "string", "enum": ["trackpad", "direct_touch", "absolute_mouse", "ds5_touchpad"], "default": "trackpad" },
+            "touchpadPointerSpeed": { "type": "integer", "minimum": 25, "maximum": 400, "default": 100 },
+            "nativeMultiTouch": { "type": "boolean", "default": false },
+            "showLocalCursor": { "type": "boolean", "default": false },
+            "lowLatencyTouch": { "type": "boolean", "default": false },
+            "doubleTapDrag": { "type": "boolean", "default": false },
+            "doubleTapThresholdMs": { "type": "integer", "minimum": 50, "maximum": 500, "default": 125 },
+            "threeFingerIme": { "type": "boolean", "default": true },
+            "autoTextKeyboard": { "type": "boolean", "default": true },
+            "keepKeyboardZoom": { "type": "boolean", "default": false },
+            "mouseNavButtons": { "type": "boolean", "default": false },
+            "externalKeyboardEscPassthrough": { "type": "boolean", "default": true },
+            "captureSystemKeys": { "type": "string", "enum": ["never", "fullscreen", "always"], "default": "fullscreen" },
+            "hostGamepad": { "type": "string", "enum": ["auto", "x360", "ds4", "ds5"], "default": "auto" },
+            "nativeDualSense": { "type": "boolean", "default": false },
+            "multiController": { "type": "boolean", "default": true },
+            "backgroundGamepad": { "type": "boolean", "default": false },
+            "swapGamepadFaceButtons": { "type": "boolean", "default": false },
+            "gamepadDeadzonePercent": { "type": "integer", "minimum": 0, "maximum": 20, "default": 7 },
+            "mouseEmulation": { "type": "boolean", "default": true },
+            "analogScrolling": { "type": "string", "enum": ["off", "left", "right"], "default": "right" },
+            "oscRightStickMouseLook": { "type": "boolean", "default": false },
+            "gamepadTouchpadAsMouse": { "type": "boolean", "default": false },
+            "gamepadMotionSensors": { "type": "boolean", "default": true },
+            "gamepadMotionFallback": { "type": "boolean", "default": false },
+            "ds5TouchpadZoneRect": { "type": "string", "default": "" },
+            "gyroAssist": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "sensitivity": { "type": "number", "default": 1.0 },
+                "invertX": { "type": "boolean", "default": false },
+                "invertY": { "type": "boolean", "default": false },
+                "activationKey": { "type": "integer", "default": -1 }
+              }
+            }
+          }
+        },
+        "collaborationAndLifecycle": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "shareClipboardText": { "type": "boolean", "default": true },
+            "shareClipboardImage": { "type": "boolean", "default": false },
+            "virtualFileDrag": { "type": "boolean", "default": true },
+            "enablePip": { "type": "boolean", "default": true },
+            "streamOrientation": { "type": "string", "enum": ["auto", "landscape", "portrait"], "default": "auto" },
+            "ssh": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "host": { "type": ["string", "null"], "default": null },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 22 },
+                "user": { "type": ["string", "null"], "default": null },
+                "platform": { "type": ["string", "null"], "default": null }
+              }
+            }
+          }
+        },
+        "boundPresets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "keyMappingPresetId": { "type": "string", "default": "default" },
+            "shortcutBarPresetId": { "type": "string", "default": "default" },
+            "rightDockPresetId": { "type": "string", "default": "default" },
+            "oscPresetId": { "type": "string", "default": "default" },
+            "showOnscreenControls": { "type": "boolean", "default": false },
+            "showOnscreenKeyboard": { "type": "boolean", "default": false },
+            "showCustomKeys": { "type": "boolean", "default": false },
+            "showVirtualWasd": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "ClientPresetPools": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keyMappings": { "type": "array", "items": { "type": "object" }, "default": [] },
+        "shortcutBars": { "type": "array", "items": { "type": "object" }, "default": [] },
+        "rightDocks": { "type": "array", "items": { "type": "object" }, "default": [] },
+        "virtualControllers": { "type": "array", "items": { "type": "object" }, "default": [] },
+        "customScreenKeys": { "type": "array", "items": { "type": "object" }, "default": [] }
+      }
+    },
+    "HostNamespace": {
+      "type": "object",
+      "required": ["global", "clientPolicies", "apps"],
+      "additionalProperties": false,
+      "properties": {
+        "global": {
+          "type": "object",
+          "description": "Tier G-Host: Machine-wide Host configuration.",
+          "additionalProperties": false,
+          "properties": {
+            "hostName": { "type": "string", "default": "PiuLink Host" },
+            "httpPort": { "type": "integer", "minimum": 1024, "maximum": 65514, "default": 48989 },
+            "companionPort": { "type": "integer", "default": 48011 },
+            "fileTransferPort": { "type": "integer", "default": 48012 },
+            "sshPort": { "type": "integer", "default": 22 },
+            "addressFamily": { "type": "string", "enum": ["ipv4", "both"], "default": "ipv4" },
+            "bindAddress": { "type": ["string", "null"], "default": null },
+            "upnp": { "type": "boolean", "default": false },
+            "fecPercentage": { "type": "integer", "minimum": 1, "maximum": 255, "default": 20 },
+            "pingTimeoutMs": { "type": "integer", "minimum": 1000, "maximum": 300000, "default": 20000 },
+            "publicDirectEnabled": { "type": "boolean", "default": false },
+            "inviteEnabled": { "type": "boolean", "default": false },
+            "rendezvousServers": { "type": "array", "items": { "type": "string" } },
+            "service": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "autoStart": { "type": "boolean", "default": true },
+                "silentStart": { "type": "boolean", "default": false },
+                "sessionGuardian": { "type": "boolean", "default": true },
+                "autoUnlockEnabled": { "type": "boolean", "default": true },
+                "recoverWindows": { "type": "boolean", "default": true },
+                "language": { "type": "string", "default": "zh-CN" },
+                "linuxSuiteMode": { "type": "string", "enum": ["desktop", "niri", "headless"], "default": "desktop" }
+              }
+            },
+            "captureAndDisplay": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "captureBackend": { "type": "string", "enum": ["auto", "wgc", "ddx", "sck", "kms"], "default": "auto" },
+                "adapterName": { "type": ["string", "null"], "default": null },
+                "outputName": { "type": ["string", "null"], "default": null },
+                "smartDisplay": { "type": "boolean", "default": true },
+                "staticLowHz": { "type": "boolean", "default": false },
+                "virtualDisplaysEnabled": { "type": "boolean", "default": true },
+                "superScreenIsolate": { "type": "boolean", "default": true },
+                "ddConfigurationOption": { "type": "string", "enum": ["disabled", "verify_only", "ensure_active", "ensure_primary", "ensure_only_display"], "default": "disabled" },
+                "ddResolutionOption": { "type": "string", "default": "auto" },
+                "ddRefreshRateOption": { "type": "string", "default": "auto" },
+                "ddHdrOption": { "type": "string", "enum": ["auto", "disabled"], "default": "auto" },
+                "ddConfigRevertDelayMs": { "type": "integer", "default": 3000 },
+                "ddConfigRevertOnDisconnect": { "type": "boolean", "default": true },
+                "vddPresetResolutions": { "type": "array", "items": { "type": "string" } },
+                "vddCustomEdid": { "type": "boolean", "default": false }
+              }
+            },
+            "encoder": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "backend": { "type": "string", "enum": ["auto", "nvenc", "amdvce", "quicksync", "videotoolbox", "vaapi", "software"], "default": "auto" },
+                "hevcMode": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+                "av1Mode": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+                "nvencPreset": { "type": "integer", "minimum": 1, "maximum": 7, "default": 1 },
+                "nvencTwopass": { "type": "string", "enum": ["disabled", "quarter_res", "full_res"], "default": "quarter_res" },
+                "nvencSplitEncode": { "type": "string", "enum": ["driver_decides", "enabled", "disabled"], "default": "driver_decides" },
+                "nvencRealtimeHags": { "type": "boolean", "default": false },
+                "nvencLatencyOverPower": { "type": "boolean", "default": true },
+                "nvencOpenGlVulkanOnDxgi": { "type": "boolean", "default": true },
+                "amdQuality": { "type": "string", "enum": ["balanced", "quality", "speed"], "default": "balanced" },
+                "amdUsage": { "type": "string", "enum": ["lowlatency", "lowlatency_high_quality", "transcoding", "ultralowlatency", "webcam"], "default": "ultralowlatency" },
+                "amdRc": { "type": "string", "enum": ["cbr", "cqp", "vbr_latency", "vbr_peak"], "default": "cbr" },
+                "amdCoder": { "type": "string", "enum": ["auto", "cabac", "cavlc"], "default": "auto" },
+                "amdPreanalysis": { "type": "boolean", "default": false },
+                "amdVbaq": { "type": "boolean", "default": true },
+                "amdEnforceHrd": { "type": "boolean", "default": false },
+                "amdMaxAuSize": { "type": "integer", "default": -1 },
+                "qsvPreset": { "type": "string", "default": "medium" },
+                "qsvCoder": { "type": "string", "enum": ["auto", "cabac", "cavlc"], "default": "auto" },
+                "qsvLowPower": { "type": "boolean", "default": false },
+                "swPreset": { "type": "string", "default": "11" }
+              }
+            },
+            "audio": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "streamAudio": { "type": "boolean", "default": true },
+                "audioSink": { "type": ["string", "null"], "default": null },
+                "virtualSink": { "type": ["string", "null"], "default": null },
+                "installSteamAudioDrivers": { "type": "boolean", "default": true },
+                "microphoneDevice": { "type": ["string", "null"], "default": null },
+                "microphoneDefaultInput": { "type": "boolean", "default": false }
+              }
+            },
+            "input": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mouse": { "type": "boolean", "default": true },
+                "keyboard": { "type": "boolean", "default": true },
+                "highResolutionScrolling": { "type": "boolean", "default": true },
+                "nativePenTouch": { "type": "boolean", "default": true },
+                "alwaysSendScancodes": { "type": "boolean", "default": true },
+                "keyRightAltToKeyWin": { "type": "boolean", "default": false },
+                "keyRepeatDelayMs": { "type": ["integer", "null"], "default": null },
+                "keyRepeatFrequencyHz": { "type": ["number", "null"], "default": null },
+                "keybindings": { "type": "array", "items": { "type": "integer" }, "default": [] },
+                "controller": { "type": "boolean", "default": true },
+                "clientGamepadOverride": { "type": "boolean", "default": true },
+                "defaultGamepadType": { "type": "string", "enum": ["auto", "x360", "ds4", "ds5"], "default": "auto" },
+                "motionAsDs4": { "type": "boolean", "default": true },
+                "touchpadAsDs4": { "type": "boolean", "default": true },
+                "ds4BackAsTouchpadClick": { "type": "boolean", "default": true },
+                "backButtonTimeoutMs": { "type": "integer", "default": -1 }
+              }
+            },
+            "fileTransfer": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "inboxDir": { "type": "string" },
+                "maxFileSizeMb": { "type": "integer", "minimum": 1, "default": 4096 }
+              }
+            },
+            "vaultRefs": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "hostIdentityId": { "type": "string" },
+                "hostTlsKeyAlias": { "type": "string", "default": "piulink.host.tls.v1" },
+                "accessPasswordConfigured": { "type": "boolean", "default": false },
+                "inviteOwnerTokenVaultKey": { "type": ["string", "null"], "default": null },
+                "adminCredentialVaultKey": { "type": "string", "default": "piulink.host.admin.v1" }
+              }
+            }
+          }
+        },
+        "clientPolicies": {
+          "type": "array",
+          "description": "Tier C-Policy: Per-controlling-client isolated permissions and remembered display geometry on this Host.",
+          "items": {
+            "type": "object",
+            "required": ["clientUuid", "certFingerprint", "name", "trusted"],
+            "additionalProperties": false,
+            "properties": {
+              "clientUuid": { "type": "string" },
+              "certFingerprint": { "type": "string" },
+              "name": { "type": "string" },
+              "trusted": { "type": "boolean", "default": true },
+              "lastConnected": { "type": "string" },
+              "permissions": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "allowInput": { "type": "boolean", "default": true },
+                  "allowDisplayTopologyChange": { "type": "boolean", "default": true },
+                  "allowAudioMuteAndMic": { "type": "boolean", "default": true },
+                  "allowClipboard": { "type": "boolean", "default": true },
+                  "allowFileTransfer": { "type": "boolean", "default": true },
+                  "allowSshTerminal": { "type": "boolean", "default": false },
+                  "allowAutoUnlock": { "type": "boolean", "default": true }
+                }
+              },
+              "rememberedVirtualDisplay": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "width": { "type": "integer", "default": 1920 },
+                  "height": { "type": "integer", "default": 1080 },
+                  "fps": { "type": "integer", "default": 60 },
+                  "scalePercent": { "type": "integer", "default": 100 },
+                  "preferSuperScreen": { "type": "boolean", "default": false }
+                }
+              }
+            }
+          }
+        },
+        "apps": {
+          "type": "array",
+          "description": "Unified published application catalog (replaces separate apps.json / published-apps-v1.json).",
+          "items": { "type": "object" },
+          "default": []
+        }
+      }
+    }
+  }
+}
