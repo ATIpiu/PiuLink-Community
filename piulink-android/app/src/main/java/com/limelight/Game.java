@@ -889,6 +889,11 @@ PerformanceOverlayView performanceOverlayView;
             startHudTicker();
             refreshRustHudNow(false);
         }
+        // setupStreamMenu()/setupShortcutRail() ran before hudMode was restored above,
+        // so their picker, quick tile and right-dock HUD button were initialized as Off.
+        // Re-sync them now so the saved HUD mode and every HUD control agree on first open.
+        updateStreamMenuSettingStates();
+        refreshRightDock();
 
         decoderRenderer = new MediaCodecDecoderRenderer(
                 this,
@@ -6497,6 +6502,8 @@ private String hudModeKey(int mode) {
                 : new DecelerateInterpolator();
         if (open) {
             if (shortcutRailOpen) setShortcutRailOpen(false, false);
+            updateStreamMenuSettingStates();
+            refreshRightDock();
             streamMenuHandle.setVisibility(View.GONE);
             streamMenuPanel.setVisibility(View.VISIBLE);
             streamMenuPanel.setTranslationX(animate ? travel : restingOffset);
