@@ -194,7 +194,7 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                     label { class: "p-setting-row",
                         span {
                             "启用串流音频采集 (stream_audio)"
-                            small { "关闭后仅串流画面，不采集并回传被控端系统声音" }
+                            small { "关闭后仅串流画面，不采集并回传被控端系统声音（修改后需重启串流引擎生效）" }
                         }
                         input {
                             class: "p-switch",
@@ -208,9 +208,16 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                                 match settings::save_host_engine_config(&cfg) {
                                     Ok(()) => announce(
                                         state,
-                                        if checked { "已开启串流音频采集" } else { "已关闭串流音频采集" },
+                                        if checked {
+                                            "已开启串流音频采集（重启串流引擎后生效）"
+                                        } else {
+                                            "已关闭串流音频采集（重启串流引擎后生效）"
+                                        },
                                     ),
-                                    Err(err) => announce(state, format!("保存失败：{err}")),
+                                    Err(err) => {
+                                        state.write().host_engine_cfg.stream_audio = !checked;
+                                        announce(state, format!("保存失败：{err}"));
+                                    }
                                 }
                             },
                         }
@@ -237,7 +244,7 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                                 onclick: move |_| {
                                     let cfg = state.read().host_engine_cfg.clone();
                                     match settings::save_host_engine_config(&cfg) {
-                                        Ok(()) => announce(state, "已保存音频输出设备设置（下次串流生效）"),
+                                        Ok(()) => announce(state, "已保存音频输出设备设置（重启串流引擎后生效）"),
                                         Err(err) => announce(state, format!("保存失败：{err}")),
                                     }
                                 },
@@ -443,7 +450,7 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                     label { class: "p-setting-row",
                         span {
                             "启用高级自定义被控端口"
-                            small { "默认端口 {crate::devices::DEFAULT_PORT}，修改后会重启本机串流服务" }
+                            small { "默认端口 {crate::devices::DEFAULT_PORT}，修改后需重启本机串流服务生效" }
                         }
                         for _k in [format!("{port_rev}-{host_port_custom}")] {
                             {
@@ -476,7 +483,7 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                                                     let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
                                                         kind: HostUpdateKind::Port,
                                                         result,
-                                                        notice: "已恢复默认被控端口，正在重启串流服务",
+                                                        notice: "已恢复默认被控端口，请重启串流服务生效",
                                                         clear_passwords: false,
                                                     });
                                                 });
@@ -540,7 +547,7 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                                             let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
                                                 kind: HostUpdateKind::Port,
                                                 result,
-                                                notice: "被控端口已保存，正在重启串流服务",
+                                                notice: "被控端口已保存，请重启串流服务生效",
                                                 clear_passwords: false,
                                             });
                                         });
@@ -581,7 +588,7 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                     label { class: "p-setting-row",
                         span {
                             "UPnP 自动端口映射 (upnp)"
-                            small { "尝试通过路由器 UPnP/IGD 自动开放串流端口" }
+                            small { "尝试通过路由器 UPnP/IGD 自动开放串流端口（修改后需重启串流引擎生效；IPv6 映射在租约到期后失效）" }
                         }
                         input {
                             class: "p-switch",
@@ -677,7 +684,7 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                                         st.host_engine_cfg.clone()
                                     };
                                     match settings::save_host_engine_config(&cfg) {
-                                        Ok(()) => announce(state, "引擎传输调优已保存至 host.conf"),
+                                        Ok(()) => announce(state, "引擎传输调优已保存至 host.conf，重启串流引擎后生效"),
                                         Err(err) => {
                                             state.write().host_engine_error = err.clone();
                                             announce(state, format!("保存失败：{err}"));
