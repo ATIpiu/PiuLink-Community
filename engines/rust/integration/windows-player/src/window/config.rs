@@ -26,6 +26,9 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) auto_bitrate: bool,
     #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) auto_bitrate_preference: String,
+    #[serde(default)]
     pub(super) hold_quality_on_loss: bool,
     pub(super) audio_channels: u8,
     pub(super) display_mode: String,

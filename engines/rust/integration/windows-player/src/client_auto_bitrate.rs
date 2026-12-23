@@ -27,7 +27,7 @@ impl ThroughputHistory {
         while self
             .samples
             .front()
-            .is_some_and(|&(time, _)| now_ms.wrapping_sub(time) >= THROUGHPUT_WINDOW_MS)
+            .is_some_and(|&(time, _)| now_ms.saturating_sub(time) >= THROUGHPUT_WINDOW_MS)
         {
             self.samples.pop_front();
         }

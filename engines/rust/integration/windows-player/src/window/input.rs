@@ -64,7 +64,11 @@ impl State {
                 b'X' => {
                     self.release_keys();
                     self.toggle_fullscreen(window);
-                    super::state::save_display_mode_preference(self.windowed.get().is_some());
+                    super::state::save_display_mode_preference(if self.windowed.get().is_some() {
+                        self.fullscreen_mode_name
+                    } else {
+                        "windowed"
+                    });
                 }
                 b'P' => {
                     self.release_keys();
@@ -268,7 +272,7 @@ impl State {
         self.absolute_clip.update(window, video);
     }
 
-    fn release_keys(&self) {
+    pub(super) fn release_keys(&self) {
         for code in std::mem::take(&mut *self.keys.borrow_mut()) {
             self.map_key(code, true, 0, 0);
         }

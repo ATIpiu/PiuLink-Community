@@ -423,6 +423,19 @@ unsafe fn wndproc_inner(
             revoke_drop_target(window);
             PostQuitMessage(0);
         }
+        WM_ACTIVATE => {
+            let active = (wparam & 0xffff) != WA_INACTIVE as usize;
+            state.controls.focused.store(active, Ordering::Relaxed);
+            state.update_system_keys(window);
+            if active {
+                state.sync_auto_relative_mouse(window);
+                state.update_pointer_lock(window);
+            } else {
+                state.release(window);
+                state.shortcut_keys.borrow_mut().clear();
+                state.hotkey_keys.borrow_mut().clear();
+            }
+        }
         WM_SETFOCUS => {
             state.controls.focused.store(true, Ordering::Relaxed);
             state.update_system_keys(window);
@@ -550,7 +563,11 @@ unsafe fn wndproc_inner(
                         HotkeyAction::ToggleFullscreen => {
                             state.toggle_fullscreen(window);
                             super::state::save_display_mode_preference(
-                                state.windowed.get().is_some(),
+                                if state.windowed.get().is_some() {
+                                    state.fullscreen_mode_name
+                                } else {
+                                    "windowed"
+                                },
                             );
                         }
                     }

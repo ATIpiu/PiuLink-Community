@@ -197,6 +197,10 @@ pub fn run() -> io::Result<()> {
         start_wait_animation(window);
         ShowWindow(window, SW_SHOWNORMAL);
         UpdateWindow(window);
+        state
+            .controls
+            .focused
+            .store(GetForegroundWindow() == window, Ordering::Relaxed);
         let hdr_ready = if config.hdr {
             let frame = letterbox(
                 state.viewport(window),

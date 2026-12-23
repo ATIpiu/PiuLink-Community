@@ -57,6 +57,8 @@ impl State {
             Button::None => {}
             Button::Controls => self.open_menu(window),
             Button::Minimize => {
+                self.release_keys();
+                self.release(window);
                 ShowWindow(window, SW_MINIMIZE);
             }
             Button::Maximize => {
@@ -70,12 +72,18 @@ impl State {
             }
             Button::ExitFullscreen => {
                 self.toggle_fullscreen(window);
-                super::state::save_display_mode_preference(self.windowed.get().is_some());
+                super::state::save_display_mode_preference(if self.windowed.get().is_some() {
+                    self.fullscreen_mode_name
+                } else {
+                    "windowed"
+                });
             }
             Button::DismissGuide => {
                 self.dismiss_guide(window);
             }
             Button::Close | Button::Leave => {
+                self.release_keys();
+                self.release(window);
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
         }
@@ -149,6 +157,7 @@ impl State {
                 _ => if state.fullscreen { "全屏模式" } else { "窗口模式" }.to_string(),
             }
         };
+        let custom_shortcuts = stream_bar::load_custom_shortcuts();
         let panel_snap = crate::stream_panel::PanelSnapshot {
             fullscreen: state.fullscreen,
             hud_mode: match controls.hud_mode_value() {
@@ -167,6 +176,7 @@ impl State {
             mic_enabled: microphone.as_ref().is_some_and(|m| m.enabled),
             has_quality_submenu: state.live_display || state.ceiling_kbps > 0,
             status_summary,
+            custom_shortcuts: custom_shortcuts.clone(),
         };
         let mut action = crate::stream_panel::show_stream_panel(window, anchor, panel_snap);
         if action.kind == crate::stream_panel::OPEN_LEGACY_QUALITY_MENU {
@@ -191,8 +201,13 @@ impl State {
         self.update_system_keys(window);
         match action.kind {
             1 => {
+                self.release_keys();
                 self.toggle_fullscreen(window);
-                super::state::save_display_mode_preference(self.windowed.get().is_some());
+                super::state::save_display_mode_preference(if self.windowed.get().is_some() {
+                    self.fullscreen_mode_name
+                } else {
+                    "windowed"
+                });
             }
             2 => {
                 let next = controls.cycle_hud_mode();
@@ -215,12 +230,14 @@ impl State {
             3 => {
                 let was_muted = controls.muted.fetch_xor(true, Ordering::Relaxed);
                 stream_bar::push_hot_apply_toast(if was_muted {
-                    "串流音频 · 已恢复"
+                    "本地串流音频 · 已恢复"
                 } else {
-                    "串流音频 · 已静音"
+                    "本地串流音频 · 已静音"
                 });
             }
             4 => {
+                self.release_keys();
+                self.release(window);
                 ShowWindow(window, SW_MINIMIZE);
             }
             5 => {
@@ -258,13 +275,18 @@ impl State {
                 value: 2,
             }),
             8 => {
+                self.release_keys();
+                self.release(window);
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
             9 => {
-                let enable = mic.is_some_and(|mic| {
-                    matches!(mic.state, MicrophoneState::Off | MicrophoneState::Failed)
-                });
-                self.change_microphone(enable);
+                if let Some(mic) = mic {
+                    let enable =
+                        matches!(mic.state, MicrophoneState::Off | MicrophoneState::Failed);
+                    self.change_microphone(enable);
+                } else {
+                    stream_bar::push_hot_apply_toast("当前会话不支持麦克风回传或正在初始化");
+                }
             }
             stream_bar::TOGGLE_COMPACT => self.toggle_compact(window),
             stream_bar::TOGGLE_VIEW_ONLY => {
@@ -282,9 +304,9 @@ impl State {
                     value: u32::from(next),
                 }) {
                     stream_bar::push_hot_apply_toast(if next {
-                        "隐私屏已开启 · 被控端屏幕已隐藏"
+                        "隐私屏 · 正在请求开启…"
                     } else {
-                        "隐私屏已关闭 · 已恢复被控端画面"
+                        "隐私屏 · 正在请求关闭…"
                     });
                 } else {
                     stream_bar::push_hot_apply_toast("隐私屏 · 发送失败");
@@ -308,36 +330,50 @@ impl State {
             }
             stream_bar::SEND_CUSTOM_SHORTCUT => {
                 if !self.view_only() {
-                    let custom = stream_bar::load_custom_shortcuts();
-                    if let Some(item) = custom.get(action.value as usize) {
+                    if let Some(item) = custom_shortcuts.get(action.value as usize) {
                         self.send_key_chord(item.vk, item.modifiers, &item.label);
                     }
                 }
             }
             stream_bar::OPEN_FILE_TRANSFER => {
-                controls.file_transfer_intent.store(true, Ordering::Release);
-                stream_bar::push_hot_apply_toast("正在打开文件传输窗口…");
+                if self.view_only() {
+                    stream_bar::push_hot_apply_toast("只看模式下已禁用文件传输");
+                } else {
+                    controls.file_transfer_intent.store(true, Ordering::Release);
+                    stream_bar::push_hot_apply_toast("正在打开文件传输窗口…");
+                }
             }
             stream_bar::TOGGLE_LOCK_ON_DISCONNECT => {
                 let next = !controls.lock_on_disconnect.load(Ordering::Acquire);
-                if !self.try_enqueue(Input::Extension {
+                if self.try_enqueue(Input::Extension {
                     operation: 7,
                     value: u32::from(next),
                 }) {
+                    stream_bar::push_hot_apply_toast(if next {
+                        "断开后锁定主机 · 正在请求开启…"
+                    } else {
+                        "断开后锁定主机 · 正在请求关闭…"
+                    });
+                } else {
                     stream_bar::push_hot_apply_toast("断开后锁定主机 · 发送失败");
                 }
             }
             stream_bar::TOGGLE_SYSTEM_KEYS => {
                 use crate::system_keys::Policy as SystemKeyPolicy;
-                let active = self
-                    .key_policy
-                    .get()
-                    .captures(self.windowed.get().is_some());
+                let current = self.key_policy.get();
+                let active = current.captures(self.windowed.get().is_some());
                 if active {
+                    if !matches!(current, SystemKeyPolicy::Never) {
+                        self.prev_active_key_policy.set(current);
+                    }
                     self.key_policy.set(SystemKeyPolicy::Never);
                     stream_bar::push_hot_apply_toast("完全发送本机按键 · 已关闭");
                 } else {
-                    self.key_policy.set(SystemKeyPolicy::Always);
+                    let restored = match self.prev_active_key_policy.get() {
+                        SystemKeyPolicy::Never => SystemKeyPolicy::Always,
+                        policy => policy,
+                    };
+                    self.key_policy.set(restored);
                     stream_bar::push_hot_apply_toast("完全发送本机按键 · 已开启");
                 }
                 self.update_system_keys(window);

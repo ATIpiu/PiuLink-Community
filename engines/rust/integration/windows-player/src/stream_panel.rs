@@ -71,6 +71,7 @@ pub struct PanelSnapshot {
     pub mic_enabled: bool,
     pub has_quality_submenu: bool,
     pub status_summary: String,
+    pub custom_shortcuts: Vec<stream_bar::CustomShortcut>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +86,7 @@ pub enum PanelItem {
     MouseDesktop,
     MouseLocked,
     Shortcut(usize),
+    CustomShortcut(usize),
     ViewOnly,
     LockOnDisconnect,
     SystemKeys,
@@ -130,6 +132,10 @@ impl PanelItem {
             },
             Self::Shortcut(idx) => MenuAction {
                 kind: stream_bar::SEND_SHORTCUT_PRESET,
+                value: idx as i32,
+            },
+            Self::CustomShortcut(idx) => MenuAction {
+                kind: stream_bar::SEND_CUSTOM_SHORTCUT,
                 value: idx as i32,
             },
             Self::ViewOnly => MenuAction {
@@ -267,7 +273,22 @@ impl PanelLayout {
                 bounds: rect(pad + col * (k_w + k_gap), y + row * (k_h + k_gap), k_w, k_h),
             });
         }
-        y += k_h * 2 + k_gap + s(14);
+        y += k_h * 2 + k_gap;
+        let custom_count = snap.custom_shortcuts.len().min(12);
+        if custom_count > 0 {
+            y += k_gap;
+            let c_rows = custom_count.div_ceil(3) as i32;
+            for idx in 0..custom_count {
+                let row = (idx / 3) as i32;
+                let col = (idx % 3) as i32;
+                slots.push(HitSlot {
+                    item: PanelItem::CustomShortcut(idx),
+                    bounds: rect(pad + col * (k_w + k_gap), y + row * (k_h + k_gap), k_w, k_h),
+                });
+            }
+            y += c_rows * k_h + (c_rows - 1) * k_gap;
+        }
+        y += s(14);
 
         // Row 5: Toggles & Tools (2 columns)
         let t_gap = s(8);
@@ -664,6 +685,17 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                 let label = SHORTCUT_LABELS.get(idx).copied().unwrap_or("");
                 text(dc, r, state.small_font, label, FG, DT_CENTER);
             }
+            PanelItem::CustomShortcut(idx) => {
+                let bg = if is_hover { BG_CARD_HOVER } else { BG_CARD };
+                let rim = if is_hover { ACCENT } else { BORDER };
+                rounded(dc, r, s(8), bg, Some(rim));
+                let label = snap
+                    .custom_shortcuts
+                    .get(idx)
+                    .map(|sc| sc.label.as_str())
+                    .unwrap_or("");
+                text(dc, r, state.small_font, label, ACCENT, DT_CENTER);
+            }
             PanelItem::ViewOnly => {
                 paint_toggle_pill(dc, state, r, "只看模式", snap.view_only, is_hover);
             }
@@ -871,6 +903,12 @@ mod tests {
             mic_enabled: false,
             has_quality_submenu: true,
             status_summary: "2560x1440 · 120Hz".into(),
+            custom_shortcuts: vec![stream_bar::CustomShortcut {
+                id: "sc-1".into(),
+                label: "Ctrl+Alt+F12".into(),
+                vk: 0x7B,
+                modifiers: stream_bar::MOD_CTRL | stream_bar::MOD_ALT,
+            }],
         };
         let layout = PanelLayout::build(96, &snap);
         assert!(layout.width > 300 && layout.height > 360);
@@ -879,6 +917,17 @@ mod tests {
             let cy = (slot.bounds.top + slot.bounds.bottom) / 2;
             assert_eq!(layout.hit(cx, cy), Some(slot.item));
         }
+        assert!(layout
+            .slots
+            .iter()
+            .any(|slot| slot.item == PanelItem::CustomShortcut(0)));
+        assert_eq!(
+            PanelItem::CustomShortcut(0).to_action(),
+            MenuAction {
+                kind: stream_bar::SEND_CUSTOM_SHORTCUT,
+                value: 0
+            }
+        );
         assert_eq!(
             PanelItem::HudDetailed.to_action(),
             MenuAction {
