@@ -27,10 +27,11 @@ pub enum Policy {
 
 impl Policy {
     pub fn from_setting(setting: &str) -> Self {
-        match setting {
-            "never" => Self::Never,
+        match setting.trim().to_ascii_lowercase().as_str() {
+            "never" | "off" | "false" => Self::Never,
             "always" => Self::Always,
-            _ => Self::Fullscreen,
+            "fullscreen" | "" => Self::Fullscreen,
+            _ => Self::Never,
         }
     }
 

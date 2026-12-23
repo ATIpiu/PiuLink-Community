@@ -404,9 +404,7 @@ fn run_stream(
     let needs_host_primary = request
         .unlock_profile
         .is_some_and(|id| !crate::devices::profile_has_saved_settings(id));
-    if needs_host_primary
-        || (request.settings.resolution == "1920x1080" && request.settings.frames_per_second == 60)
-    {
+    if needs_host_primary {
         if let Some(target) = inventory
             .displays
             .iter()

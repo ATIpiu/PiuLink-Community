@@ -179,7 +179,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                         .map_err(|e| format!("{e}"))?;
                 }
                 "createVdd" => {
-                    piulink_host_core::virtual_devices::set_vdd_enabled(true)
+                    piulink_host_core::virtual_devices::set_vdd_enabled_elevated(true)
                         .map_err(|e| format!("启用虚拟屏失败：{e}"))?;
                 }
                 "disableVdd" => {
