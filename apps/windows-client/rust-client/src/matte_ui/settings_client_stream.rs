@@ -889,6 +889,28 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                                 },
                             }
                         }
+                        div { class: "p-setting-row",
+                            span {
+                                "键盘按键重映射"
+                                small { "自定义串流时的键盘按键映射规则（独立窗口管理并保存）" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-ghost v6-sm",
+                                "data-act": "open-key-mappings",
+                                onclick: move |_| {
+                                    spawn(async move {
+                                        let res = tokio::task::spawn_blocking(crate::stream::edit_key_mappings).await;
+                                        match res {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(err)) => announce(state, err),
+                                            Err(err) => announce(state, format!("无法打开按键映射窗口：{err}")),
+                                        }
+                                    });
+                                },
+                                "打开按键映射"
+                            }
+                        }
                     }
                 }
             }

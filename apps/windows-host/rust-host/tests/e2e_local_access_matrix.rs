@@ -356,7 +356,11 @@ fn e2e_local_access_every_command_and_button_matrix() {
             "autoUnlockEnabled" => assert!(!s.auto_unlock_enabled),
             // exclusiveDisplay persists user preference without faking driver active state
             "exclusiveDisplay" => assert!(!s.vdd_status.is_empty()),
-            "smartDisplay" => assert!(s.recover_windows),
+            // smartDisplay must not blindly overwrite recoverWindows
+            "smartDisplay" => {
+                assert!(s.smart_display);
+                assert!(!s.recover_windows);
+            }
             _ => unreachable!(),
         }
     }
@@ -393,25 +397,35 @@ fn e2e_local_access_every_command_and_button_matrix() {
     ] {
         let mut r = WireRequest::simple("hostAction");
         r.action_name = Some(action.into());
+        if matches!(
+            action,
+            "disableVdd"
+                | "wingetVdd"
+                | "installMic"
+                | "openSoundSettings"
+                | "enableSsh"
+                | "disableSsh"
+                | "openWebAccess"
+        ) {
+            let err = send_err(&pipe, r);
+            assert!(
+                !err.is_empty(),
+                "expected honest error for '{action}' when allow_shell_launch=false"
+            );
+            continue;
+        }
         let rep = send_ok(&pipe, r);
         let st = rep.state.as_ref().unwrap();
         let msg = rep.action_message.as_deref().unwrap_or("");
         match action {
             // Honest OS status reporting: never fake Active/Installed/Running overrides!
-            "createVdd" | "disableVdd" => {
+            "createVdd" => {
                 assert_eq!(st.vdd_enabled, initial_vdev.vdd_enabled);
                 assert_eq!(st.vdd_installed, initial_vdev.vdd_installed);
                 assert!(!msg.is_empty());
             }
             "openVddReleases" => {
                 assert_eq!(msg, VIRTUAL_DISPLAY_DRIVER_RELEASES);
-            }
-            "installMic" => {
-                assert_eq!(st.mic_ready, initial_vdev.mic_ready);
-                assert!(msg.contains("elevated") || msg.contains("live status"));
-            }
-            "enableSsh" | "disableSsh" => {
-                assert!(!msg.is_empty());
             }
             "openHostLogs" => assert!(data_dir.join("logs").is_dir()),
             _ => assert!(!msg.is_empty()),

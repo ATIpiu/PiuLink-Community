@@ -40,12 +40,23 @@ pub fn validate_single_line_command(command: &str) -> Result<(), &'static str> {
     if command.contains('`') {
         return Err("command must not contain backtick escape");
     }
+    if command.contains('|') {
+        return Err("command must not contain pipe operator '|'");
+    }
+    if command.contains('&') {
+        return Err("command must not contain operator '&'");
+    }
+    if command.contains('>') {
+        return Err("command must not contain redirection operator '>'");
+    }
     let lower = command.to_ascii_lowercase();
     for token in lower.split(|c: char| {
-        c.is_ascii_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | '|' | '&')
+        c.is_ascii_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | '|' | '&' | '>')
     }) {
         if let Some(flag) = token.strip_prefix('-') {
-            if flag.len() >= 3 && "encodedcommand".starts_with(flag) {
+            if matches!(flag, "e" | "ec" | "en")
+                || (flag.len() >= 3 && "encodedcommand".starts_with(flag))
+            {
                 return Err("command must not use encoded PowerShell arguments");
             }
         }
@@ -484,7 +495,13 @@ mod tests {
         assert!(validate_single_line_command("echo $(whoami)").is_err());
         assert!(validate_single_line_command("echo `whoami`").is_err());
         assert!(validate_single_line_command("powershell -enc ZQBjAGgAbwA=").is_err());
+        assert!(validate_single_line_command("powershell -ec ZQBjAGgAbwA=").is_err());
+        assert!(validate_single_line_command("powershell -e ZQBjAGgAbwA=").is_err());
+        assert!(validate_single_line_command("powershell -en ZQBjAGgAbwA=").is_err());
         assert!(validate_single_line_command("powershell -EncodedCommand ZQBjAGgAbwA=").is_err());
+        assert!(validate_single_line_command("Get-Service | Out-File x.txt").is_err());
+        assert!(validate_single_line_command("cmd /c echo ok & calc").is_err());
+        assert!(validate_single_line_command("echo secret > out.txt").is_err());
         assert!(validate_single_line_command("iex 'whoami'").is_err());
         assert!(validate_single_line_command("Get-Content x | IEX").is_err());
         assert!(validate_single_line_command("Invoke-Expression 'whoami'").is_err());

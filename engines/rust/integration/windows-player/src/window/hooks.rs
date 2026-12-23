@@ -227,6 +227,7 @@ impl PlaybackHooks for Hooks {
                 .lock()
                 .map(|mut queue| queue.drain(..).collect())
                 .unwrap_or_default();
+            let allow_file_ops = !self.controls.view_only.load(Ordering::Relaxed);
             let sent = (if microphone != 0 {
                 pipe.request_microphone(
                     microphone > 0,
@@ -236,7 +237,7 @@ impl PlaybackHooks for Hooks {
                 Ok(())
             })
             .and_then(|()| {
-                if open_file_transfer {
+                if open_file_transfer && allow_file_ops {
                     pipe.request_open_file_transfer()
                 } else {
                     Ok(())
@@ -251,12 +252,14 @@ impl PlaybackHooks for Hooks {
                         target.fullscreen,
                     )?;
                 }
-                for drop_event in pending_drops {
-                    pipe.send_dropped_files(
-                        &drop_event.paths,
-                        drop_event.drop_nx,
-                        drop_event.drop_ny,
-                    )?;
+                if allow_file_ops {
+                    for drop_event in pending_drops {
+                        pipe.send_dropped_files(
+                            &drop_event.paths,
+                            drop_event.drop_nx,
+                            drop_event.drop_ny,
+                        )?;
+                    }
                 }
                 Ok(())
             });

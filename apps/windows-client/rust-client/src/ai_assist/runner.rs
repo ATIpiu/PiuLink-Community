@@ -469,7 +469,7 @@ mod tests {
 {
   "reply": "先检查一下本机 48989 端口有没有正常监听。",
   "command": {
-    "cmd": "netstat -ano | Select-String 48989",
+    "cmd": "netstat -ano",
     "explanation": "只读检查 48989 串流端口是否处于监听状态",
     "risk": "read_only"
   },

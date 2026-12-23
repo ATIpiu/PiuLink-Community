@@ -58,7 +58,7 @@ pub(super) fn save_lock_on_disconnect(enabled: bool) {
     save_bool_setting_at(CLIENT_SETTINGS_KEY, LOCK_ON_DISCONNECT_VALUE, enabled);
 }
 
-pub(super) fn save_display_mode_preference(fullscreen: bool) {
+pub(super) fn save_display_mode_preference(mode: &str) {
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
         return;
     };
@@ -71,10 +71,10 @@ pub(super) fn save_display_mode_preference(fullscreen: bool) {
         .filter(|value| !value.is_empty());
     if let Some(profile_id) = profile_id {
         let path = client_dir.join("player-display-modes.json");
-        save_profile_display_mode_to_path(&path, &profile_id, fullscreen);
+        save_profile_display_mode_to_path(&path, &profile_id, mode);
     } else {
         let path = client_dir.join("default-stream-settings.json");
-        save_display_mode_preference_to_path(&path, fullscreen);
+        save_display_mode_preference_to_path(&path, mode);
     }
 }
 
@@ -218,20 +218,30 @@ fn save_default_hud_mode_to_path(path: &std::path::Path, mode: piulink_client_ap
     }
 }
 
+fn normalize_display_mode(mode: &str) -> &'static str {
+    match mode {
+        "borderless" => "borderless",
+        "fullscreen" => "fullscreen",
+        _ => "windowed",
+    }
+}
+
 fn save_profile_display_mode_to_path(
     path: &std::path::Path,
     profile_id: &str,
-    fullscreen: bool,
+    mode: &str,
 ) {
     let key = profile_id.trim().to_ascii_lowercase();
     if key.is_empty() {
         return;
     }
     if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            eprintln!("WARN: failed to create display mode directory: {err}");
             return;
         }
     }
+    let _lock = JsonFileLock::acquire(path);
     let mut value = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -240,31 +250,33 @@ fn save_profile_display_mode_to_path(
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
             key,
-            serde_json::Value::String(
-                if fullscreen { "fullscreen" } else { "windowed" }.to_string(),
-            ),
+            serde_json::Value::String(normalize_display_mode(mode).to_string()),
         );
         let Ok(updated) = serde_json::to_string_pretty(&value) else {
             return;
         };
         let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
         if std::fs::write(&tmp_path, &updated).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_err() {
-                let _ = std::fs::write(path, &updated);
+            if let Err(err) = std::fs::rename(&tmp_path, path) {
+                if let Err(fallback_err) = std::fs::write(path, &updated) {
+                    eprintln!("WARN: failed to persist display mode ({err}; fallback: {fallback_err})");
+                }
                 let _ = std::fs::remove_file(&tmp_path);
             }
-        } else {
-            let _ = std::fs::write(path, &updated);
+        } else if let Err(err) = std::fs::write(path, &updated) {
+            eprintln!("WARN: failed to persist display mode: {err}");
         }
     }
 }
 
-fn save_display_mode_preference_to_path(path: &std::path::Path, fullscreen: bool) {
+fn save_display_mode_preference_to_path(path: &std::path::Path, mode: &str) {
     if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            eprintln!("WARN: failed to create display mode directory: {err}");
             return;
         }
     }
+    let _lock = JsonFileLock::acquire(path);
     let mut value = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -273,21 +285,21 @@ fn save_display_mode_preference_to_path(path: &std::path::Path, fullscreen: bool
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
             "displayMode".to_string(),
-            serde_json::Value::String(
-                if fullscreen { "fullscreen" } else { "windowed" }.to_string(),
-            ),
+            serde_json::Value::String(normalize_display_mode(mode).to_string()),
         );
         let Ok(updated) = serde_json::to_string_pretty(&value) else {
             return;
         };
         let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
         if std::fs::write(&tmp_path, &updated).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_err() {
-                let _ = std::fs::write(path, &updated);
+            if let Err(err) = std::fs::rename(&tmp_path, path) {
+                if let Err(fallback_err) = std::fs::write(path, &updated) {
+                    eprintln!("WARN: failed to persist default display mode ({err}; fallback: {fallback_err})");
+                }
                 let _ = std::fs::remove_file(&tmp_path);
             }
-        } else {
-            let _ = std::fs::write(path, &updated);
+        } else if let Err(err) = std::fs::write(path, &updated) {
+            eprintln!("WARN: failed to persist default display mode: {err}");
         }
     }
 }
@@ -481,6 +493,7 @@ pub(super) struct State {
     pub(super) menu_open: Cell<bool>,
     pub(super) pending_close: Cell<bool>,
     pub(super) fullscreen_pointer_lock: bool,
+    pub(super) fullscreen_mode_name: &'static str,
     pub(super) pointer_video_size: Cell<Option<(u32, u32)>>,
     pub(super) absolute: Cell<bool>,
     pub(super) windowed: Cell<Option<WINDOWPLACEMENT>>,
@@ -511,6 +524,7 @@ pub(super) struct State {
     pub(super) full_color_range: bool,
     pub(super) enable_vsync: bool,
     pub(super) key_policy: Cell<SystemKeyPolicy>,
+    pub(super) prev_active_key_policy: Cell<SystemKeyPolicy>,
     pub(super) system_keys: RefCell<Option<SystemKeys>>,
     pub(super) codec_alignment: piulink_client_app::CodecAlignment,
     pub(super) auto_fit_debouncer: RefCell<piulink_client_app::AdaptiveResizeDebouncer>,
@@ -691,6 +705,11 @@ pub(super) fn new_state(
         menu_open: Cell::new(false),
         pending_close: Cell::new(false),
         fullscreen_pointer_lock: config.display_mode == "fullscreen",
+        fullscreen_mode_name: if config.display_mode == "borderless" {
+            "borderless"
+        } else {
+            "fullscreen"
+        },
         pointer_video_size: Cell::new(None),
         absolute: Cell::new(config.desktop_mouse_mode),
         windowed: Cell::new(None),
@@ -721,6 +740,14 @@ pub(super) fn new_state(
         full_color_range: config.color_range == "full",
         enable_vsync: config.enable_vsync.unwrap_or(true),
         key_policy: Cell::new(SystemKeyPolicy::from_setting(&config.capture_system_keys)),
+        prev_active_key_policy: Cell::new({
+            let parsed = SystemKeyPolicy::from_setting(&config.capture_system_keys);
+            if matches!(parsed, SystemKeyPolicy::Never) {
+                SystemKeyPolicy::Always
+            } else {
+                parsed
+            }
+        }),
         system_keys: RefCell::new(None),
         codec_alignment: piulink_client_app::CodecAlignment::from_codec_name(&config.codec),
         auto_fit_debouncer: RefCell::new(piulink_client_app::AdaptiveResizeDebouncer::default()),
@@ -755,7 +782,7 @@ mod tests {
         ));
         let path = dir.join("Client").join("default-stream-settings.json");
 
-        save_display_mode_preference_to_path(&path, false);
+        save_display_mode_preference_to_path(&path, "windowed");
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed["displayMode"], "windowed");
@@ -769,11 +796,16 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        save_display_mode_preference_to_path(&path, true);
+        save_display_mode_preference_to_path(&path, "fullscreen");
         let updated: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(updated["resolution"], "2560x1440");
         assert_eq!(updated["displayMode"], "fullscreen");
+
+        save_display_mode_preference_to_path(&path, "borderless");
+        let borderless: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(borderless["displayMode"], "borderless");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -790,13 +822,13 @@ mod tests {
         ));
         let path = dir.join("Client").join("player-display-modes.json");
 
-        save_profile_display_mode_to_path(&path, "11111111-1111-1111-1111-111111111111", false);
-        save_profile_display_mode_to_path(&path, "22222222-2222-2222-2222-222222222222", true);
+        save_profile_display_mode_to_path(&path, "11111111-1111-1111-1111-111111111111", "windowed");
+        save_profile_display_mode_to_path(&path, "22222222-2222-2222-2222-222222222222", "borderless");
 
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed["11111111-1111-1111-1111-111111111111"], "windowed");
-        assert_eq!(parsed["22222222-2222-2222-2222-222222222222"], "fullscreen");
+        assert_eq!(parsed["22222222-2222-2222-2222-222222222222"], "borderless");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

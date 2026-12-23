@@ -350,13 +350,25 @@ pub(super) fn render_script_core(
 
     document.getElementById('btn-toggle-theme').addEventListener('click', async () => {{
       applyTheme(CURRENT_THEME === 'dark' ? 'light' : 'dark');
-      if (TOKEN) await api('ui-prefs', {{ theme: CURRENT_THEME, language: CURRENT_LANG }}).catch(() => {{}});
+      if (TOKEN) {{
+        try {{
+          await api('ui-prefs', {{ theme: CURRENT_THEME, language: CURRENT_LANG }});
+        }} catch (e) {{
+          toast((e && e.message) || 'Failed to save theme preference', true);
+        }}
+      }}
     }});
 
     document.getElementById('btn-toggle-lang').addEventListener('click', async () => {{
       CURRENT_LANG = CURRENT_LANG.startsWith('en') ? 'zh-CN' : 'en-US';
       applyI18n();
-      if (TOKEN) await api('ui-prefs', {{ theme: CURRENT_THEME, language: CURRENT_LANG }}).catch(() => {{}});
+      if (TOKEN) {{
+        try {{
+          await api('ui-prefs', {{ theme: CURRENT_THEME, language: CURRENT_LANG }});
+        }} catch (e) {{
+          toast((e && e.message) || 'Failed to save language preference', true);
+        }}
+      }}
     }});
 
     function closeAuthModal() {{
@@ -676,13 +688,15 @@ pub(super) fn render_script_core(
       const sessionId = activeControlSessionId();
       if (!sessionId) {{
         toast(CURRENT_LANG.startsWith('zh') ? '当前没有运行中的串流会话' : 'No active stream session', true);
-        return;
+        return false;
       }}
       try {{
         await api('stream/control', Object.assign({{ sessionId }}, payload));
         if (okMsg) toast(okMsg);
+        return true;
       }} catch (e) {{
         toast(e.message, true);
+        return false;
       }}
     }}
 

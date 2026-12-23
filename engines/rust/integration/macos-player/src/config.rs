@@ -58,6 +58,10 @@ pub struct PlayerConfig {
     pub hdr: bool,
     #[serde(default)]
     pub enable_yuv444: bool,
+    #[serde(default = "default_color_range")]
+    pub color_range: String,
+    #[serde(default)]
+    pub content_adaptive: bool,
     #[serde(default)]
     pub show_performance_overlay: bool,
     #[serde(default)]
@@ -109,6 +113,9 @@ fn default_audio_channels() -> u8 {
 fn default_display_mode() -> String {
     "windowed".to_string()
 }
+fn default_color_range() -> String {
+    "auto".to_string()
+}
 fn default_true() -> bool {
     true
 }
@@ -143,6 +150,8 @@ impl Default for PlayerConfig {
             app_version: default_app_version(),
             hdr: false,
             enable_yuv444: false,
+            color_range: default_color_range(),
+            content_adaptive: false,
             show_performance_overlay: false,
             title: None,
             headless: false,
@@ -297,6 +306,31 @@ impl PlayerConfig {
                         self.ipc_socket = Some(PathBuf::from(env_sock.trim()));
                         break;
                     }
+                }
+            }
+        }
+        if self.color_range.trim().is_empty() || self.color_range.trim().eq_ignore_ascii_case("auto") {
+            if let Ok(env_range) = std::env::var("PIULINK_COLOR_RANGE") {
+                let normalized = env_range.trim().to_ascii_lowercase();
+                if matches!(normalized.as_str(), "auto" | "limited" | "full") {
+                    self.color_range = normalized;
+                }
+            }
+        } else {
+            let normalized = self.color_range.trim().to_ascii_lowercase();
+            if !matches!(normalized.as_str(), "auto" | "limited" | "full") {
+                return Err(format!(
+                    "invalid color_range '{}', expected auto|limited|full",
+                    self.color_range
+                ));
+            }
+            self.color_range = normalized;
+        }
+        if !self.content_adaptive {
+            if let Ok(env_adapt) = std::env::var("PIULINK_CONTENT_ADAPTIVE") {
+                let v = env_adapt.trim().to_ascii_lowercase();
+                if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+                    self.content_adaptive = true;
                 }
             }
         }
@@ -724,6 +758,15 @@ fn parse_direct_flags(args: &[String]) -> Result<CliAction, String> {
             "--relative-mouse" => cfg.desktop_mouse_mode = false,
             "--hdr" => cfg.hdr = true,
             "--yuv444" => cfg.enable_yuv444 = true,
+            "--color-range" => {
+                i += 1;
+                cfg.color_range = args
+                    .get(i)
+                    .ok_or("--color-range requires auto|limited|full")?
+                    .to_string();
+            }
+            "--content-adaptive" => cfg.content_adaptive = true,
+            "--no-content-adaptive" => cfg.content_adaptive = false,
             "--stats-overlay" => cfg.show_performance_overlay = true,
             "--headless" | "--headless-smoke" => cfg.headless = true,
             "--headless-frames" => {

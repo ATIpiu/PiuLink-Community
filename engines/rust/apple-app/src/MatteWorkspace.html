@@ -1349,13 +1349,14 @@ function settings() {
   '</div>';
 
   const devices = state.devices || [];
-  const deviceScopeSelect = devices.length
-    ? '<select class="p-field" id="p-settings-device-scope" aria-label="当前配置设备作用域" style="min-width:140px;max-width:200px;height:34px;min-height:34px;padding:4px 24px 4px 10px">' +
-        devices.map(d => '<option value="' + esc(d.id) + '"' + (state.selected && d.id === state.selected.id ? ' selected' : '') + '>' + esc(d.name) + '</option>').join('') +
-      '</select>'
-    : '';
+  const activeScope = $('#p-settings-device-scope')?.value || (window.__settingsDeviceScope || '__global__');
+  const deviceScopeSelect = '<select class="p-field" id="p-settings-device-scope" aria-label="当前配置设备作用域" style="min-width:140px;max-width:200px;height:34px;min-height:34px;padding:4px 24px 4px 10px">' +
+      '<option value="__global__"' + (activeScope === '__global__' ? ' selected' : '') + '>全局默认</option>' +
+      devices.map(d => '<option value="' + esc(d.id) + '"' + (activeScope === d.id ? ' selected' : '') + '>' + esc(d.name) + '</option>').join('') +
+    '</select>';
 
-  const s = streamDraft || state.stream || {};
+  const scopedDevice = activeScope !== '__global__' ? devices.find(d => d.id === activeScope) : null;
+  const s = streamDraft || (scopedDevice && scopedDevice.streamOverride) || state.stream || {};
   const ls = state.liveStream || {};
   const isStreaming = !!(ls.active || ls.available);
   const reconfigBanner = isStreaming
@@ -2425,7 +2426,7 @@ document.addEventListener('click', event => {
       if (!streamDraft) streamDraft = { ...(state.stream || {}) };
       streamDraft[key] = val;
       if (state.liveStream?.active || state.liveStream?.available) streamSettingsDirty = true;
-      if (state.selected && !state.busy) msg('save-settings', { draft: streamDraft });
+      if (state.selected && !state.busy) msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
       paintWorkspace();
     }
     return;
@@ -2448,7 +2449,7 @@ document.addEventListener('click', event => {
       streamDraft.resolution = val;
     }
     if (state.liveStream?.active || state.liveStream?.available) streamSettingsDirty = true;
-    if (state.selected && !state.busy) msg('save-settings', { draft: streamDraft });
+    if (state.selected && !state.busy) msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
     paintWorkspace();
     return;
   }
@@ -2461,7 +2462,6 @@ document.addEventListener('click', event => {
     if (Number.isInteger(rw) && Number.isInteger(rh)) {
       const spec = rw + 'x' + rh + '@' + fpsNum;
       msg('live-apply-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
-      msg('set-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
     }
     modal();
     return;
@@ -2474,7 +2474,6 @@ document.addEventListener('click', event => {
     const rw = Number(parts[0]) || 1920, rh = Number(parts[1]) || 1080;
     const spec = rw + 'x' + rh + '@' + fpsNum;
     msg('live-apply-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
-    msg('set-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
     modal();
     return;
   }
@@ -2725,7 +2724,6 @@ document.addEventListener('click', event => {
     liveResDraft = rw + 'x' + rh;
     liveFpsDraft = String(fpsNum);
     msg('live-apply-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
-    msg('set-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
     toast('已请求切换自定义画面 ' + spec);
     modal();
     return;
@@ -2752,7 +2750,6 @@ document.addEventListener('click', event => {
     const spec = rw + 'x' + rh + '@' + fpsNum;
     liveResDraft = ''; liveFpsDraft = '';
     msg('live-apply-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
-    msg('set-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
     return;
   }
   if(action==='host-paired-toggle') { msg(action,{id:button.dataset.id,enabled:button.dataset.enabled==='1'});return; }
@@ -2793,7 +2790,17 @@ document.addEventListener('change', event => {
     return;
   }
   if(event.target.id==='p-settings-device-scope') {
-    msg('select', { id: event.target.value });
+    const scope = event.target.value || '__global__';
+    window.__settingsDeviceScope = scope;
+    if (scope === '__global__') {
+      streamDraft = { ...(state.stream || {}) };
+    } else {
+      const dev = (state.devices || []).find(d => d.id === scope);
+      streamDraft = { ...((dev && dev.streamOverride) || state.stream || {}) };
+      msg('select', { id: scope });
+    }
+    streamSettingsDirty = false;
+    paintWorkspace();
     return;
   }
   if(event.target.id==='p-bitrate-slider') {

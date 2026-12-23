@@ -514,6 +514,27 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
             })
             .unwrap_or_default();
 
+        let stream_override = if obj
+            .get("hasStreamOverride")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Some(ss) = obj.get("streamSettings").and_then(Value::as_object) {
+                let mut dev_stream = state.stream.clone();
+                apply_stream_settings_json(&mut dev_stream, ss);
+                if let Some(did) = obj.get("displayId").and_then(Value::as_str) {
+                    if !did.is_empty() {
+                        dev_stream.display_id = did.to_owned();
+                    }
+                }
+                Some(dev_stream)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         devices.push(DeviceEntry {
             id,
             name: display_name,
@@ -533,6 +554,7 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
             routes,
             history,
             apps,
+            stream_override,
         });
     }
 
@@ -663,51 +685,53 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
                     .collect(),
             ),
         );
-        if !stream.display_id.is_empty() {
-            obj.insert("displayId".into(), json!(stream.display_id));
+        let effective = dev.stream_override.as_ref().unwrap_or(stream);
+        obj.insert("hasStreamOverride".into(), json!(dev.stream_override.is_some()));
+        if !effective.display_id.is_empty() {
+            obj.insert("displayId".into(), json!(effective.display_id));
         }
         obj.insert(
             "streamSettings".into(),
             json!({
-                "resolution": stream.resolution,
-                "framesPerSecond": stream.fps.parse::<u32>().unwrap_or(60),
-                "bitrateKbps": stream.bitrate,
-                "displayMode": stream.display_mode,
-                "videoCodec": stream.codec,
-                "enableHdr": stream.hdr,
-                "desktopMouseMode": stream.desktop_mouse,
-                "gatherWindows": stream.gather_windows,
-                "autoBitrate": stream.bitrate_mode != "manual" && stream.bitrate_mode != "fixed",
-                "contentAdaptive": stream.content_adaptive,
-                "showPerformanceOverlay": stream.show_perf_overlay,
-                "showVirtualGamepad": stream.show_virtual_gamepad,
-                "enableVsync": stream.vsync,
-                "framePacing": stream.frame_pacing,
-                "audioConfiguration": stream.audio_mode,
-                "audioSink": stream.audio_sink,
-                "multiController": stream.multiple_gamepads,
-                "playAudioOnHost": stream.audio_on_host,
-                "muteOnFocusLoss": stream.mute_on_blur,
-                "backgroundGamepad": stream.background_gamepad,
-                "swapGamepadFaceButtons": stream.swap_gamepad_face_buttons,
-                "enableYuv444": stream.yuv444,
-                "captureSystemKeys": stream.capture_system_keys,
-                "colorRange": stream.color_range,
-                "gamepadDeadzonePercent": stream.gamepad_deadzone_percent,
-                "displayScalePercent": stream.display_scale_percent,
-                "shareClipboard": stream.share_clipboard,
-                "clipboardPrivacyFilter": stream.clipboard_privacy_filter,
-                "virtualFileDrag": stream.virtual_file_drag,
-                "privacyScreen": stream.privacy_screen,
-                "portraitSuperScreen": stream.portrait_super_screen,
-                "smartDisplay": stream.smart_display,
-                "autoBitratePreference": stream.bitrate_mode,
-                "holdQualityOnLoss": stream.hold_quality_on_loss,
-                "hostGamepad": stream.host_gamepad,
-                "hostMicrophone": stream.host_microphone,
-                "autoMicrophoneOnDemand": stream.auto_microphone_on_demand,
-                "customRendezvousServers": stream.custom_rendezvous_servers,
-                "macSharedRustReceiver": stream.shared_rust,
+                "resolution": effective.resolution,
+                "framesPerSecond": effective.fps.parse::<u32>().unwrap_or(60),
+                "bitrateKbps": effective.bitrate,
+                "displayMode": effective.display_mode,
+                "videoCodec": effective.codec,
+                "enableHdr": effective.hdr,
+                "desktopMouseMode": effective.desktop_mouse,
+                "gatherWindows": effective.gather_windows,
+                "autoBitrate": effective.bitrate_mode != "manual" && effective.bitrate_mode != "fixed",
+                "contentAdaptive": effective.content_adaptive,
+                "showPerformanceOverlay": effective.show_perf_overlay,
+                "showVirtualGamepad": effective.show_virtual_gamepad,
+                "enableVsync": effective.vsync,
+                "framePacing": effective.frame_pacing,
+                "audioConfiguration": effective.audio_mode,
+                "audioSink": effective.audio_sink,
+                "multiController": effective.multiple_gamepads,
+                "playAudioOnHost": effective.audio_on_host,
+                "muteOnFocusLoss": effective.mute_on_blur,
+                "backgroundGamepad": effective.background_gamepad,
+                "swapGamepadFaceButtons": effective.swap_gamepad_face_buttons,
+                "enableYuv444": effective.yuv444,
+                "captureSystemKeys": effective.capture_system_keys,
+                "colorRange": effective.color_range,
+                "gamepadDeadzonePercent": effective.gamepad_deadzone_percent,
+                "displayScalePercent": effective.display_scale_percent,
+                "shareClipboard": effective.share_clipboard,
+                "clipboardPrivacyFilter": effective.clipboard_privacy_filter,
+                "virtualFileDrag": effective.virtual_file_drag,
+                "privacyScreen": effective.privacy_screen,
+                "portraitSuperScreen": effective.portrait_super_screen,
+                "smartDisplay": effective.smart_display,
+                "autoBitratePreference": effective.bitrate_mode,
+                "holdQualityOnLoss": effective.hold_quality_on_loss,
+                "hostGamepad": effective.host_gamepad,
+                "hostMicrophone": effective.host_microphone,
+                "autoMicrophoneOnDemand": effective.auto_microphone_on_demand,
+                "customRendezvousServers": effective.custom_rendezvous_servers,
+                "macSharedRustReceiver": effective.shared_rust,
             }),
         );
         out_arr.push(Value::Object(obj));
@@ -899,6 +923,7 @@ mod tests {
             }],
             history: Vec::new(),
             apps: Vec::new(),
+            stream_override: None,
         }
     }
 

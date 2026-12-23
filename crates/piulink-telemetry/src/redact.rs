@@ -114,8 +114,9 @@ fn parse_ip_lenient(s: &str) -> Option<IpAddr> {
     None
 }
 
-/// Redact secrets across Bearer tokens, URLs (userinfo + sensitive query params),
-/// JSON quoted `"key":"value"` pairs, and unquoted `key=value` / `key: value` pairs.
+/// Redact secrets across Bearer tokens, URLs (userinfo + sensitive query/fragment params),
+/// JSON quoted `"key":"value"` pairs, unquoted `key=value` / `key: value` pairs,
+/// user directory names, MAC addresses, and IPv4/IPv6 addresses.
 pub fn redact_str(input: &str) -> String {
     if input.is_empty() {
         return String::new();
@@ -123,7 +124,10 @@ pub fn redact_str(input: &str) -> String {
     let s = redact_bearer(input);
     let s = redact_urls(&s);
     let s = redact_json_quoted_pairs(&s);
-    redact_kv_pairs(&s)
+    let s = redact_kv_pairs(&s);
+    let s = redact_user_paths(&s);
+    let s = redact_mac_addresses(&s);
+    redact_ip_addresses(&s)
 }
 
 /// Redact string values recursively inside a `serde_json::Value`.
@@ -268,36 +272,231 @@ fn redact_single_url(url: &str, scheme_len: usize, out: &mut String) {
         out.push_str(authority);
     }
 
-    // Scrub query string values for sensitive keys
+    // Scrub query string and fragment values for sensitive keys / credentials
     if let Some(q_pos) = tail.find('?') {
         out.push_str(&tail[..q_pos + 1]);
         let after_q = &tail[q_pos + 1..];
         let (query, frag) = match after_q.find('#') {
-            Some(f) => (&after_q[..f], &after_q[f..]),
-            None => (after_q, ""),
+            Some(f) => (&after_q[..f], Some(&after_q[f + 1..])),
+            None => (after_q, None),
         };
-        let mut first = true;
-        for part in query.split('&') {
-            if !first {
-                out.push('&');
-            }
-            first = false;
-            if let Some((k, _v)) = part.split_once('=') {
-                out.push_str(k);
-                out.push('=');
-                if is_sensitive_key(k) || k.eq_ignore_ascii_case("key") || k.eq_ignore_ascii_case("code") {
-                    out.push_str(REDACTED);
-                } else {
-                    out.push_str(_v);
-                }
-            } else {
-                out.push_str(part);
-            }
+        redact_url_params(query, out);
+        if let Some(fragment) = frag {
+            redact_url_fragment(fragment, out);
         }
-        out.push_str(frag);
+    } else if let Some(f_pos) = tail.find('#') {
+        out.push_str(&tail[..f_pos]);
+        redact_url_fragment(&tail[f_pos + 1..], out);
     } else {
         out.push_str(tail);
     }
+}
+
+fn redact_url_params(query: &str, out: &mut String) {
+    let mut first = true;
+    for part in query.split('&') {
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        if let Some((k, v)) = part.split_once('=') {
+            out.push_str(k);
+            out.push('=');
+            if is_sensitive_key(k)
+                || k.eq_ignore_ascii_case("key")
+                || k.eq_ignore_ascii_case("code")
+                || k.eq_ignore_ascii_case("auth")
+            {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(v);
+            }
+        } else {
+            out.push_str(part);
+        }
+    }
+}
+
+fn redact_url_fragment(fragment: &str, out: &mut String) {
+    out.push('#');
+    if fragment.is_empty() {
+        return;
+    }
+    if fragment.contains('=') {
+        redact_url_params(fragment, out);
+    } else if fragment.len() >= 4 {
+        out.push_str(REDACTED);
+    } else {
+        out.push_str(fragment);
+    }
+}
+
+fn redact_user_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        let rem = &bytes[i..];
+        let matched = if rem.len() >= 8
+            && (rem[..8].eq_ignore_ascii_case(b":\\users\\")
+                || rem[..8].eq_ignore_ascii_case(b":/users/"))
+        {
+            Some(8)
+        } else if rem.len() >= 7 && rem[..7].eq_ignore_ascii_case(b"/users/") {
+            Some(7)
+        } else if rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"/home/") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(prefix_len) = matched {
+            out.push_str(&input[i..i + prefix_len]);
+            i += prefix_len;
+            let start = i;
+            while i < n {
+                let b = bytes[i];
+                if b == b'\\'
+                    || b == b'/'
+                    || b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'>')
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i > start {
+                out.push_str("<USER>");
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_mac_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if i + 17 <= n
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && (i + 17 == n || !bytes[i + 17].is_ascii_alphanumeric())
+        {
+            let sep = bytes[i + 2];
+            if (sep == b':' || sep == b'-') && is_mac_at(&bytes[i..i + 17], sep) {
+                out.push_str("[MAC]");
+                i += 17;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_mac_at(slice: &[u8], sep: u8) -> bool {
+    for group in 0..6 {
+        let base = group * 3;
+        if !slice[base].is_ascii_hexdigit() || !slice[base + 1].is_ascii_hexdigit() {
+            return false;
+        }
+        if group < 5 && slice[base + 2] != sep {
+            return false;
+        }
+    }
+    true
+}
+
+fn redact_ip_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        // Bracketed IPv6: [2001:db8::1]
+        if bytes[i] == b'[' {
+            if let Some(rel_end) = input[i + 1..].find(']') {
+                let candidate = &input[i + 1..i + 1 + rel_end];
+                if candidate.contains(':') && candidate.parse::<std::net::Ipv6Addr>().is_ok() {
+                    out.push('[');
+                    out.push_str("[IP]");
+                    out.push(']');
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        // Unbracketed IPv4 or IPv6 token
+        let is_start = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.' || bytes[i - 1] == b':');
+        if is_start && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let mut end = i;
+            while end < n && (bytes[end].is_ascii_hexdigit() || bytes[end] == b'.' || bytes[end] == b':') {
+                end += 1;
+            }
+            let raw = &input[i..end];
+            // Ignore trailing punctuation ':' or '.'
+            let trimmed = raw.trim_end_matches(['.', ':']);
+            let trim_len = trimmed.len();
+            if let Ok(v4) = trimmed.parse::<std::net::Ipv4Addr>() {
+                let o = v4.octets();
+                if !v4.is_loopback() && !v4.is_unspecified() {
+                    let is_private = v4.is_private()
+                        || v4.is_link_local()
+                        || (o[0] == 100 && (64..=127).contains(&o[1]));
+                    if is_private {
+                        out.push_str("[IP]");
+                    } else {
+                        out.push_str(&format!("{}.{}.x.x", o[0], o[1]));
+                    }
+                    i += trim_len;
+                    continue;
+                }
+            } else if trimmed.contains(':') {
+                if let Ok(v6) = trimmed.parse::<std::net::Ipv6Addr>() {
+                    if !v6.is_loopback() && !v6.is_unspecified() {
+                        out.push_str("[IP]");
+                        i += trim_len;
+                        continue;
+                    }
+                }
+            }
+            // Also handle IPv4:port attached together
+            if trimmed.matches(':').count() == 1 {
+                if let Some((host, port)) = trimmed.rsplit_once(':') {
+                    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+                            let o = v4.octets();
+                            if !v4.is_loopback() && !v4.is_unspecified() {
+                                let is_private = v4.is_private()
+                                    || v4.is_link_local()
+                                    || (o[0] == 100 && (64..=127).contains(&o[1]));
+                                if is_private {
+                                    out.push_str("[IP]");
+                                } else {
+                                    out.push_str(&format!("{}.{}.x.x", o[0], o[1]));
+                                }
+                                out.push(':');
+                                out.push_str(port);
+                                i += trim_len;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn redact_json_quoted_pairs(input: &str) -> String {
@@ -579,6 +778,33 @@ mod tests {
         assert!(out.contains(r#""password":"[REDACTED]""#), "got: {out}");
         assert!(out.contains(r#""invite":"[REDACTED]""#), "got: {out}");
         assert!(out.contains(r#""ok":"keep_me""#), "got: {out}");
+    }
+
+    #[test]
+    fn redact_url_fragments_paths_mac_and_ips() {
+        let frag1 = redact_str("https://example.com/invite#code=SECRET123&ok=1");
+        assert!(!frag1.contains("SECRET123"), "got: {frag1}");
+        assert!(frag1.contains("code=[REDACTED]"), "got: {frag1}");
+        assert!(frag1.contains("ok=1"), "got: {frag1}");
+
+        let frag2 = redact_str("piulink://pair#SUPERSECRETINVITE");
+        assert!(!frag2.contains("SUPERSECRETINVITE"), "got: {frag2}");
+        assert!(frag2.contains("#[REDACTED]"), "got: {frag2}");
+
+        let meta = redact_str(
+            r#"path=C:\Users\Alice\Desktop home=/home/bob/work mac=AA:BB:CC:DD:EE:FF wan=47.93.41.226 lan=192.168.1.30 v6=2001:4860:4860::8888 loop=127.0.0.1"#,
+        );
+        assert!(!meta.contains("Alice"), "got: {meta}");
+        assert!(!meta.contains("bob"), "got: {meta}");
+        assert!(meta.contains(r"C:\Users\<USER>\Desktop"), "got: {meta}");
+        assert!(meta.contains("/home/<USER>/work"), "got: {meta}");
+        assert!(!meta.contains("AA:BB:CC:DD:EE:FF"), "got: {meta}");
+        assert!(meta.contains("[MAC]"), "got: {meta}");
+        assert!(!meta.contains("47.93.41.226"), "got: {meta}");
+        assert!(meta.contains("47.93.x.x"), "got: {meta}");
+        assert!(!meta.contains("192.168.1.30"), "got: {meta}");
+        assert!(!meta.contains("2001:4860:4860::8888"), "got: {meta}");
+        assert!(meta.contains("127.0.0.1"), "got: {meta}");
     }
 
     #[test]

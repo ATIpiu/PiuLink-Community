@@ -170,6 +170,8 @@ pub struct DeviceEntry {
     pub routes: Vec<RouteEntry>,
     pub history: Vec<String>,
     pub apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_override: Option<StreamSettingsState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

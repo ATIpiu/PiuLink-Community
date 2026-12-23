@@ -178,11 +178,24 @@ impl MacRuntime {
 
         // Clear Gatekeeper quarantine attribute on /Applications/PiuLink.app if present
         // to avoid App Translocation mismatch when the user re-opens or re-authorizes.
+        let mut notes: Vec<String> = Vec::new();
         let std_app = Path::new("/Applications/PiuLink.app");
         if std_app.exists() {
-            let _ = Command::new("/usr/bin/xattr")
+            match Command::new("/usr/bin/xattr")
                 .args(["-dr", "com.apple.quarantine", "/Applications/PiuLink.app"])
-                .output();
+                .output()
+            {
+                Ok(out) if !out.status.success() => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    eprintln!("[piulink-mac] xattr quarantine clear failed: {stderr}");
+                    notes.push("清除隔离属性失败".into());
+                }
+                Err(err) => {
+                    eprintln!("[piulink-mac] xattr invocation failed: {err}");
+                    notes.push(format!("无法调用 xattr：{err}"));
+                }
+                _ => {}
+            }
         }
 
         const RESET_TARGETS: &[(&str, &str)] = &[
@@ -195,23 +208,38 @@ impl MacRuntime {
             ("ScreenCapture", "labs.atipiu.piulink.mac.capture"),
         ];
         let mut cleared = 0usize;
+        let mut failed_primary: Vec<String> = Vec::new();
+        let mut failed_helper: Vec<String> = Vec::new();
         for (service, bundle_id) in RESET_TARGETS {
-            if let Ok(out) = Command::new("/usr/bin/tccutil")
+            let is_primary = *bundle_id == "labs.atipiu.piulink.mac";
+            let ok = Command::new("/usr/bin/tccutil")
                 .args(["reset", service, bundle_id])
                 .output()
-            {
-                if out.status.success() {
-                    cleared += 1;
-                }
+                .is_ok_and(|out| out.status.success());
+            if ok {
+                cleared += 1;
+            } else if is_primary {
+                failed_primary.push(format!("{service} ({bundle_id})"));
+            } else {
+                failed_helper.push(format!("{service} ({bundle_id})"));
             }
         }
 
         if was_running || state.host_summary.can_start {
             let port = state.host_settings.port;
             let machine_name = state.machine_name.clone();
-            if self.start_host(port, &machine_name).is_ok() {
-                state.host_settings.running = true;
-                state.host_summary.error = None;
+            match self.start_host(port, &machine_name) {
+                Ok(()) => {
+                    state.host_settings.running = true;
+                    state.host_summary.error = None;
+                }
+                Err(err) => {
+                    state.host_settings.running = false;
+                    let msg = format!("重置后重启主机失败：{err}");
+                    eprintln!("[piulink-mac] {msg}");
+                    state.host_summary.error = Some(msg.clone());
+                    notes.push(msg);
+                }
             }
         }
 
@@ -219,7 +247,26 @@ impl MacRuntime {
         if cleared == 0 {
             return Err("执行 tccutil 重置失败，请打开「终端」手动运行 tccutil reset ScreenCapture labs.atipiu.piulink.mac。".into());
         }
-        Ok("已清空旧版失效权限记录（录屏 / 辅助功能 / PostEvent），请在系统设置中重新勾选 PiuLink 并重开应用。".into())
+        if !failed_primary.is_empty() {
+            return Err(format!(
+                "主应用权限记录未全部重置（失败：{}；已重置 {cleared}/{} 项）。请在系统设置中核对并重新授权。",
+                failed_primary.join("、"),
+                RESET_TARGETS.len()
+            ));
+        }
+        let mut msg = if failed_helper.is_empty() {
+            format!("已清空全部 {cleared}/{} 项权限记录（录屏 / 辅助功能 / PostEvent），请在系统设置中重新勾选 PiuLink 并重开应用。", RESET_TARGETS.len())
+        } else {
+            format!(
+                "已重置主应用权限记录（共 {cleared}/{} 项成功，辅助组件未重置：{}），请在系统设置中重新勾选 PiuLink。",
+                RESET_TARGETS.len(),
+                failed_helper.join("、")
+            )
+        };
+        if !notes.is_empty() {
+            msg.push_str(&format!("（注意：{}）", notes.join("；")));
+        }
+        Ok(msg)
     }
 
     pub fn refresh_diagnostics_summary(&self, state: &mut AppleAppState) {

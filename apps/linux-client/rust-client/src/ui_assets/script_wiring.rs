@@ -99,13 +99,15 @@ pub(super) fn render_script_wiring() -> String {
         (CURRENT_LANG.startsWith('zh') ? '已调整码率至 ' : 'Bitrate set to ') + kbps + ' kbps'
       );
     }});
-    document.getElementById('btn-ctrl-mute').addEventListener('click', (e) => {{
-      e.currentTarget.classList.toggle('p-primary');
-      sendStreamControl({{ command: 'toggleMute' }}, CURRENT_LANG.startsWith('zh') ? '已切换静音状态' : 'Toggled mute');
+    document.getElementById('btn-ctrl-mute').addEventListener('click', async (e) => {{
+      const btn = e.currentTarget;
+      const ok = await sendStreamControl({{ command: 'toggleMute' }}, CURRENT_LANG.startsWith('zh') ? '已切换静音状态' : 'Toggled mute');
+      if (ok) btn.classList.toggle('p-primary');
     }});
-    document.getElementById('btn-ctrl-view-only').addEventListener('click', (e) => {{
-      e.currentTarget.classList.toggle('p-primary');
-      sendStreamControl({{ command: 'toggleViewOnly' }}, CURRENT_LANG.startsWith('zh') ? '已切换仅观看模式' : 'Toggled view-only mode');
+    document.getElementById('btn-ctrl-view-only').addEventListener('click', async (e) => {{
+      const btn = e.currentTarget;
+      const ok = await sendStreamControl({{ command: 'toggleViewOnly' }}, CURRENT_LANG.startsWith('zh') ? '已切换仅观看模式' : 'Toggled view-only mode');
+      if (ok) btn.classList.toggle('p-primary');
     }});
     document.getElementById('btn-ctrl-stats').addEventListener('click', () => {{
       sendStreamControl({{ command: 'toggleStats' }}, CURRENT_LANG.startsWith('zh') ? '已切换性能 HUD' : 'Toggled stats HUD');

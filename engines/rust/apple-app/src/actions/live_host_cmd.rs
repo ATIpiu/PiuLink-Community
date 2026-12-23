@@ -1063,8 +1063,13 @@ impl AppleAppController {
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.host_settings.idle_low_fps);
                 self.state.host_settings.idle_low_fps = next;
-                self.state.toast = Some(if next { "已开启静态 10Hz 降帧" } else { "已关闭静态 10Hz 降帧" }.into());
-                DispatchResult::ok(cmd, "已切换静态 10Hz 降帧。")
+                let msg = if next {
+                    "已记录静态 10Hz 降帧偏好（仅当前会话，暂未持久化到 macOS 主机引擎）。"
+                } else {
+                    "已关闭静态 10Hz 降帧偏好（仅当前会话）。"
+                };
+                self.state.toast = Some(msg.into());
+                DispatchResult::ok(cmd, msg)
             }
             "toggle-unlock-agent" => {
                 let next = payload
@@ -1072,8 +1077,13 @@ impl AppleAppController {
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.host_settings.unlock_agent_enabled);
                 self.state.host_settings.unlock_agent_enabled = next;
-                self.state.toast = Some(if next { "已开启锁屏无感唤醒代理" } else { "已关闭锁屏无感唤醒代理" }.into());
-                DispatchResult::ok(cmd, "已切换锁屏无感唤醒代理。")
+                let msg = if next {
+                    "已记录锁屏无感唤醒代理偏好（仅当前会话，暂未持久化）。"
+                } else {
+                    "已关闭锁屏无感唤醒代理偏好（仅当前会话）。"
+                };
+                self.state.toast = Some(msg.into());
+                DispatchResult::ok(cmd, msg)
             }
             "toggle-awdl-suppress" => {
                 let next = payload
@@ -1112,8 +1122,9 @@ impl AppleAppController {
                     .and_then(Value::as_str)
                     .unwrap_or("auto");
                 self.state.host_settings.hardware_encoder = enc.to_owned();
-                self.state.toast = Some(format!("硬件编码已切换为 {enc}"));
-                DispatchResult::ok(cmd, "已切换硬件编码器。")
+                let msg = format!("已记录编码器偏好 {enc}（仅当前会话，macOS 主机后端暂未支持热切换或持久化）。");
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(cmd, msg)
             }
             "set-audio-route" => {
                 let route = payload
@@ -1122,7 +1133,9 @@ impl AppleAppController {
                     .and_then(Value::as_str)
                     .unwrap_or("auto-surround");
                 self.state.host_settings.audio_route = route.to_owned();
-                DispatchResult::ok(cmd, "已更新音频路由。")
+                let msg = format!("已记录音频路由偏好 {route}（仅当前会话，暂未持久化）。");
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(cmd, msg)
             }
             "set-audio-sink" => {
                 let raw = payload
@@ -1269,7 +1282,7 @@ impl AppleAppController {
                         }
                     }
                 }
-                DispatchResult::ok(cmd, "已重置旧版权限记录（仅 macOS 生效）。")
+                DispatchResult::err(cmd, "当前环境不支持重置 macOS TCC 权限。")
             }
             "open-local-network-settings" => {
                 let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";

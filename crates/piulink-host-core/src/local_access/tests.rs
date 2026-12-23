@@ -104,11 +104,33 @@ fn local_access_password_policy_only_blocks_public_invite_and_trusted_devices_wi
         let rep = rt.handle_request(req);
         assert!(rep.error.is_none(), "setHostPref({pref}) must succeed without password: {:?}", rep.error);
     }
-    for action in ["createVdd", "disableVdd", "installMic", "repairDesktop"] {
+    for action in ["createVdd", "repairDesktop"] {
         let mut req = WireRequest::simple("hostAction");
         req.action_name = Some(action.into());
         let rep = rt.handle_request(req);
         assert!(rep.error.is_none(), "hostAction({action}) must succeed without password: {:?}", rep.error);
+    }
+    for action in [
+        "disableVdd",
+        "wingetVdd",
+        "installMic",
+        "openSoundSettings",
+        "enableSsh",
+        "disableSsh",
+        "openWebAccess",
+    ] {
+        let mut req = WireRequest::simple("hostAction");
+        req.action_name = Some(action.into());
+        let rep = rt.handle_request(req);
+        assert!(
+            rep.error.is_some(),
+            "hostAction({action}) must fail honestly when allow_shell_launch=false"
+        );
+        assert_ne!(
+            rep.error.as_deref(),
+            Some("Host password is required for this operation."),
+            "hostAction({action}) must not fail with password error"
+        );
     }
     let mut pub_off = WireRequest::simple("setPublic");
     pub_off.public_enabled = Some(false);
@@ -277,6 +299,42 @@ fn open_file_name_buffer_parses_single_and_multi_selection_and_static_low_hz_per
     req.pref_value = Some(true);
     assert!(rt.handle_request(req).error.is_none());
     assert!(cfg.load_preferences().static_low_hz);
+    assert!(cfg.load_static_low_hz());
+
+    // #073: smartDisplay must NOT overwrite recoverWindows.
+    let mut rec_on = WireRequest::simple("setHostPref");
+    rec_on.pref_name = Some("recoverWindows".into());
+    rec_on.pref_value = Some(true);
+    assert!(rt.handle_request(rec_on).error.is_none());
+    let mut smart_off = WireRequest::simple("setHostPref");
+    smart_off.pref_name = Some("smartDisplay".into());
+    smart_off.pref_value = Some(false);
+    assert!(rt.handle_request(smart_off).error.is_none());
+    assert!(!cfg.load_smart_display());
+    assert!(cfg.load_recover_windows());
+
+    // #074: disableVdd under !allow_shell_launch must NOT clear exclusiveDisplay.
+    let mut excl_on = WireRequest::simple("setHostPref");
+    excl_on.pref_name = Some("exclusiveDisplay".into());
+    excl_on.pref_value = Some(true);
+    assert!(rt.handle_request(excl_on).error.is_none());
+    let mut dis_vdd = WireRequest::simple("hostAction");
+    dis_vdd.action_name = Some("disableVdd".into());
+    assert!(rt.handle_request(dis_vdd).error.is_some());
+    assert!(cfg.load_preferences().exclusive_display);
+
+    // #060: revealPassword must be refused while a remote stream is active.
+    let mut set_pwd = WireRequest::simple("setPassword");
+    set_pwd.new_password = Some("CorrectHorseBattery9!".into());
+    assert!(rt.handle_request(set_pwd).error.is_none());
+    rt.active_stream_count = 1;
+    let reveal = rt.handle_request(WireRequest::simple("revealPassword"));
+    assert!(
+        reveal.error.as_deref().is_some_and(|e| e.contains("active")),
+        "expected active stream refusal, got: {:?}",
+        reveal.error
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

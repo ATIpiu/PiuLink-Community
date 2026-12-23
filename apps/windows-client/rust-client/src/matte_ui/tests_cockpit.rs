@@ -133,7 +133,8 @@ use super::tests_helpers::*;
             "bento-default-display",
             "bento-encoder-auto",
             "bento-encoder-nvenc",
-            "bento-encoder-qsv",
+            "bento-encoder-quicksync",
+            "bento-encoder-amdvce",
             "bento-encoder-software",
             "bento-device-action",
             "bento-edit-password",
@@ -263,7 +264,8 @@ use super::tests_helpers::*;
         dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
             let sig = probe.lock().unwrap().expect("signal captured");
             assert_eq!(sig.read().host_encoder_mode, "nvenc");
-            assert_eq!(sig.read().draft_settings.video_codec, "hevc");
+            assert_eq!(sig.read().host_engine_cfg.encoder, "nvenc");
+            assert_ne!(sig.read().draft_settings.video_codec, "hevc");
         });
 
         // Dispatch real click event on `bento-edit-password` -> opens HostPassword modal

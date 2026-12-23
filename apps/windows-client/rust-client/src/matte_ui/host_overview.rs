@@ -133,7 +133,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                     {
                                         let mut st = state.write();
                                         st.settings_menu_open = false;
-                                        st.sync_draft_from_selected();
+                                        st.sync_draft_if_clean_or_device_changed();
                                         st.set_settings_scope(SettingsScope::Client);
                                         if !matches!(st.settings_tab, SettingsTab::Stream | SettingsTab::Input) {
                                             st.set_settings_tab(SettingsTab::Stream);
@@ -493,6 +493,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                                     run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
                                                         {
                                                             let mut st = state.write();
+                                                            st.local_host_prev_enabled = Some(st.local_host.enabled);
                                                             st.local_host.enabled = true;
                                                             st.local_host_busy = true;
                                                             st.invite_copied = false;
@@ -510,6 +511,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                                 } else {
                                                     {
                                                         let mut st = state.write();
+                                                        st.local_host_prev_enabled = Some(st.local_host.enabled);
                                                         st.local_host.enabled = false;
                                                         st.local_host_busy = true;
                                                         st.invite_copied = false;
@@ -569,12 +571,20 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
     let auth_devices = s.auth_devices.clone();
     let auth_loading = s.auth_devices_loading;
     let auth_err = s.auth_devices_error.clone();
-    let encoder_mode = s.host_encoder_mode.clone();
-    let draft_display = s.draft_display.clone().unwrap_or_else(|| "DISPLAY1".to_string());
+    let encoder_mode = {
+        let enc = s.host_engine_cfg.encoder.trim();
+        if enc.is_empty() {
+            "auto".to_string()
+        } else {
+            enc.to_string()
+        }
+    };
+    let host_output_name = s.host_engine_cfg.output_name.clone();
     let displays = s.displays_for_selected().to_vec();
-    let audio_cfg = s.draft_settings.audio_configuration.clone();
+    let stream_audio_on = s.host_engine_cfg.stream_audio;
     let upd_busy = s.update_busy;
     let upd_status = s.update_status.clone();
+    let upd_is_error = s.update_status_is_error;
     let public_rev = s.public_toggle_rev;
     let tx = s.tx.clone();
     drop(s);
@@ -585,22 +595,16 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
     let exe_upd = exe_path;
     let tx_p2p = tx;
 
-    let display_options: Vec<(String, String)> = if displays.is_empty() {
-        vec![
-            ("DISPLAY1".to_string(), "DISPLAY1 · 2560×1440".to_string()),
-            ("VDD_SUPER".to_string(), "超级屏 · 虚拟桌面".to_string()),
-        ]
-    } else {
-        displays
-            .iter()
-            .map(|d| {
-                let res = match (d.width, d.height) {
-                    (Some(w), Some(h)) => format!("{} · {w}×{h}", d.name),
-                    _ => d.name.clone(),
-                };
-                (d.device_id.clone(), res)
-            })
-            .collect()
+    let display_options: Vec<(String, String)> = {
+        let mut opts = vec![(String::new(), "自动选择默认显示器".to_string())];
+        for d in &displays {
+            let res = match (d.width, d.height) {
+                (Some(w), Some(h)) => format!("{} · {w}×{h}", d.name),
+                _ => d.name.clone(),
+            };
+            opts.push((d.device_id.clone(), res));
+        }
+        opts
     };
 
     rsx! {
@@ -652,38 +656,68 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                         class: "p-bento-select",
                         "data-act": "bento-default-display",
                         "aria-label": "默认显示器",
-                        value: "{draft_display}",
+                        value: "{host_output_name}",
                         onchange: move |e| {
                             let val = e.value();
-                            state.write().draft_display = Some(val);
-                            persist_draft_settings(state);
-                            announce(state, "已更新默认显示器");
+                            let prev = {
+                                let mut st = state.write();
+                                let prev = st.host_engine_cfg.output_name.clone();
+                                st.host_engine_cfg.output_name = val;
+                                prev
+                            };
+                            let cfg = state.read().host_engine_cfg.clone();
+                            match settings::save_host_engine_config(&cfg) {
+                                Ok(()) => {
+                                    state.write().host_engine_error.clear();
+                                    announce(state, "已保存被控端默认显示器（重启串流引擎后生效）");
+                                }
+                                Err(err) => {
+                                    let mut st = state.write();
+                                    st.host_engine_cfg.output_name = prev;
+                                    st.host_engine_error = err.clone();
+                                    drop(st);
+                                    announce(state, err);
+                                }
+                            }
                         },
                         for (id, label) in display_options.iter() {
-                            option { value: "{id}", selected: draft_display == *id, "{label}" }
+                            option { value: "{id}", selected: host_output_name == *id, "{label}" }
                         }
                     }
                 }
                 div { class: "p-bento-control-row",
                     span { "硬件编码" }
                     div { class: "p-bento-seg", role: "group", "aria-label": "硬件编码",
-                        for (code, label) in [("auto", "自动"), ("nvenc", "NVENC"), ("qsv", "QSV"), ("software", "软件")] {
+                        for (code, label) in [("auto", "自动"), ("nvenc", "NVENC"), ("quicksync", "QSV"), ("amdvce", "AMF"), ("software", "软件")] {
                             button {
                                 r#type: "button",
                                 class: if encoder_mode == code { "p-bento-seg-btn is-active" } else { "p-bento-seg-btn" },
                                 "data-act": "bento-encoder-{code}",
                                 onclick: move |_| {
-                                    {
+                                    let next_enc = if code == "auto" { String::new() } else { code.to_string() };
+                                    let (prev_mode, prev_enc) = {
                                         let mut st = state.write();
+                                        let prev_mode = st.host_encoder_mode.clone();
+                                        let prev_enc = st.host_engine_cfg.encoder.clone();
                                         st.host_encoder_mode = code.to_string();
-                                        st.draft_settings.video_codec = match code {
-                                            "auto" => "auto".to_string(),
-                                            "nvenc" | "qsv" => "hevc".to_string(),
-                                            _ => "h264".to_string(),
-                                        };
+                                        st.host_engine_cfg.encoder = next_enc;
+                                        (prev_mode, prev_enc)
+                                    };
+                                    let cfg = state.read().host_engine_cfg.clone();
+                                    match settings::save_host_engine_config(&cfg) {
+                                        Ok(()) => {
+                                            state.write().host_engine_error.clear();
+                                            announce(state, format!("已保存编码器：{label}（重启串流引擎后生效）"));
+                                        }
+                                        Err(err) => {
+                                            let mut st = state.write();
+                                            st.host_encoder_mode = prev_mode;
+                                            st.host_engine_cfg.encoder = prev_enc;
+                                            st.host_engine_error = err.clone();
+                                            drop(st);
+                                            announce(state, err);
+                                        }
                                     }
-                                    persist_draft_settings(state);
-                                    announce(state, format!("已切换编码模式：{label}"));
                                 },
                                 "{label}"
                             }
@@ -901,20 +935,37 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                         span { "音频、网络与驱动引擎" }
                     }
                     div { class: "p-bento-control-row", style: "padding-top: 2px;",
-                        span { "音频路由" }
+                        span { "系统音频串流" }
                         select {
                             class: "p-bento-select",
                             "data-act": "bento-audio-route",
-                            "aria-label": "音频路由",
-                            value: "{audio_cfg}",
+                            "aria-label": "系统音频串流",
+                            value: if stream_audio_on { "on" } else { "off" },
                             onchange: move |e| {
-                                state.write().draft_settings.audio_configuration = e.value();
-                                persist_draft_settings(state);
-                                announce(state, "已更新音频路由配置");
+                                let on = e.value() == "on";
+                                let prev = {
+                                    let mut st = state.write();
+                                    let prev = st.host_engine_cfg.stream_audio;
+                                    st.host_engine_cfg.stream_audio = on;
+                                    prev
+                                };
+                                let cfg = state.read().host_engine_cfg.clone();
+                                match settings::save_host_engine_config(&cfg) {
+                                    Ok(()) => {
+                                        state.write().host_engine_error.clear();
+                                        announce(state, "已保存被控端音频串流设置（重启串流引擎后生效）");
+                                    }
+                                    Err(err) => {
+                                        let mut st = state.write();
+                                        st.host_engine_cfg.stream_audio = prev;
+                                        st.host_engine_error = err.clone();
+                                        drop(st);
+                                        announce(state, err);
+                                    }
+                                }
                             },
-                            option { value: "stereo", selected: audio_cfg == "stereo" || audio_cfg.is_empty(), "自动 · 支持 5.1/7.1" }
-                            option { value: "5.1-surround", selected: audio_cfg == "5.1-surround", "5.1 环绕声" }
-                            option { value: "7.1-surround", selected: audio_cfg == "7.1-surround", "7.1 环绕声" }
+                            option { value: "on", selected: stream_audio_on, "开启系统声音" }
+                            option { value: "off", selected: !stream_audio_on, "关闭系统声音" }
                         }
                     }
                     div { class: "p-bento-control-row",
@@ -925,10 +976,18 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                             "data-act": "bento-vigem-status",
                             onclick: move |_| {
                                 spawn_refresh_host_all(state);
-                                announce(state, "已刷新虚拟手柄与驱动引擎状态");
+                                announce(state, "正在刷新被控端与驱动状态…");
                             },
-                            span { class: "p-dot online" }
-                            span { "ViGEm 已就绪" }
+                            span { class: if host.ready { "p-dot online" } else { "p-dot" } }
+                            span {
+                                if !host.installed {
+                                    "未检测到服务"
+                                } else if host.ready {
+                                    "待探测 ViGEm（点击刷新）"
+                                } else {
+                                    "服务未就绪"
+                                }
+                            }
                         }
                     }
                     div { class: "p-bento-engine-footer",
@@ -1021,6 +1080,7 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                     {
                                         let mut st = state.write();
                                         st.update_busy = true;
+                                        st.update_status_is_error = false;
                                         st.update_status = "正在检查更新…".to_string();
                                     }
                                     let exe = exe_upd.clone();
@@ -1053,7 +1113,11 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                         }
                     }
                     if !upd_status.is_empty() {
-                        p { class: "p-note", style: "margin-top: 8px;", "{upd_status}" }
+                        p {
+                            class: if upd_is_error { "p-form-error" } else { "p-note" },
+                            style: "margin-top: 8px;",
+                            "{upd_status}"
+                        }
                     }
                 }
             }

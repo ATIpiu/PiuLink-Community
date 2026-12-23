@@ -139,10 +139,11 @@ pub(super) fn handle_ui_event(
                                     applied: false,
                                 };
                                 if let Some(snap) = unsafe {
-                                    crate::clipboard::exchange(
+                                    crate::clipboard::exchange_with_privacy(
                                         hwnd,
                                         prompt.sequence,
                                         incoming.as_deref(),
+                                        true,
                                     )
                                 } {
                                     answer.sequence = Some(snap.sequence);
@@ -611,6 +612,7 @@ pub(super) fn handle_ui_event(
                                             || summary.authorized_device_count.is_some_and(|n| n as usize != s.auth_devices.len())
                                             || approval_cleared);
                                     s.local_host = summary;
+                                    s.local_host_prev_enabled = None;
                                     if new_approval {
                                         #[cfg(windows)]
                                         crate::tray::show_main_window(false);
@@ -628,6 +630,9 @@ pub(super) fn handle_ui_event(
                                     let detail = err.clone();
                                     std::thread::spawn(move || settings::record_event_detail("app.error", detail));
                                     let localized = localize_host_error(&err, current_ui_locale(&s));
+                                    if let Some(prev_enabled) = s.local_host_prev_enabled.take() {
+                                        s.local_host.enabled = prev_enabled;
+                                    }
                                     s.local_host_error = localized.clone();
                                     s.public_toggle_rev = s.public_toggle_rev.saturating_add(1);
                                     drop(s);
@@ -663,6 +668,7 @@ pub(super) fn handle_ui_event(
                                             || summary.authorized_device_count.is_some_and(|n| n as usize != s.auth_devices.len())
                                             || approval_cleared);
                                     s.local_host = summary;
+                                    s.local_host_prev_enabled = None;
                                     if new_approval {
                                         #[cfg(windows)]
                                         crate::tray::show_main_window(false);
@@ -1074,6 +1080,7 @@ pub(super) fn handle_ui_event(
                             s.prepared_update = None;
                             match res {
                                 Ok(Some(rel)) => {
+                                    s.update_status_is_error = false;
                                     s.update_status = format!(
                                         "发现新版本 {}（{:.1} MB）",
                                         rel.version,
@@ -1082,10 +1089,12 @@ pub(super) fn handle_ui_event(
                                     s.update_release = Some(rel);
                                 }
                                 Ok(None) => {
+                                    s.update_status_is_error = false;
                                     s.update_release = None;
                                     s.update_status = "当前已是最新版本。".to_string();
                                 }
                                 Err(err) => {
+                                    s.update_status_is_error = true;
                                     s.update_status = err;
                                 }
                             }
@@ -1095,6 +1104,7 @@ pub(super) fn handle_ui_event(
                             {
                                 let mut s = state.write();
                                 s.update_busy = false;
+                                s.update_status_is_error = result.is_err();
                                 s.update_status = match result {
                                     Ok(()) => "已打开安装程序，客户端将自动退出以完成升级…".into(),
                                     Err(err) => {
@@ -1119,10 +1129,12 @@ pub(super) fn handle_ui_event(
                             s.update_busy = false;
                             match res {
                                 Ok((msg, path)) => {
+                                    s.update_status_is_error = false;
                                     s.update_status = msg;
                                     s.prepared_update = Some(path);
                                 }
                                 Err(err) => {
+                                    s.update_status_is_error = true;
                                     s.update_status = err;
                                     s.prepared_update = None;
                                 }

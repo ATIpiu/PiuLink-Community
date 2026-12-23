@@ -262,6 +262,22 @@ impl HostConfig {
         let bytes = serde_json::to_vec_pretty(prefs)?;
         atomic_write(&path, &bytes)
     }
+
+    pub fn load_static_low_hz(&self) -> bool {
+        self.load_preferences().static_low_hz
+    }
+
+    pub fn load_recover_windows(&self) -> bool {
+        self.load_preferences().recover_windows
+    }
+
+    pub fn load_session_guardian(&self) -> bool {
+        self.load_preferences().session_guardian
+    }
+
+    pub fn load_smart_display(&self) -> bool {
+        self.load_preferences().smart_display
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

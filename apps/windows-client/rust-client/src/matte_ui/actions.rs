@@ -78,10 +78,7 @@ pub(super) fn announce(mut state: Signal<MatteUiState>, msg: impl Into<String>) 
 
 pub(super) fn copy_text(text: &str) -> bool {
     let hwnd = current_hwnd();
-    unsafe {
-        let seq = GetClipboardSequenceNumber();
-        crate::clipboard::exchange(hwnd, Some(seq), Some(text)).is_some_and(|s| s.applied)
-    }
+    unsafe { crate::clipboard::write_local_text(hwnd, text) }
 }
 
 pub(super) fn read_clipboard_text() -> Option<String> {
@@ -264,36 +261,73 @@ pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
 }
 
 pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
-    let (dev_id, stgs, disp) = {
+    let (dev_id, stgs, disp, prev_entry) = {
         let mut st = state.write();
         let stgs = st.draft_settings.clone();
         let disp = st.draft_display.clone();
         let id = st.selected_device().and_then(|d| d.id.clone());
-        if let Some(ref id) = id {
-            if let Some(entry) = st.devices.iter_mut().find(|d| d.id.as_deref() == Some(id.as_str())) {
-                entry.stream_settings = Some(stgs.clone());
-                entry.display_id = disp.clone();
-            }
-        }
-        (id, stgs, disp)
+        let prev_entry = id.as_deref().and_then(|target_id| {
+            st.devices
+                .iter()
+                .find(|d| d.id.as_deref() == Some(target_id))
+                .map(|d| (d.stream_settings.clone(), d.display_id.clone()))
+        });
+        st.draft_dirty = true;
+        (id, stgs, disp, prev_entry)
     };
+    if let Err(err) = crate::devices::validate_settings(&stgs) {
+        announce(state, err);
+        return;
+    }
     let Some(dev_id) = dev_id else {
         let mut defaults = stgs;
         defaults.extras.host_gamepad.clear();
         defaults.extras.microphone_backend.clear();
-        let _ = crate::devices::save_default_stream_settings(&defaults);
+        match crate::devices::save_default_stream_settings(&defaults) {
+            Ok(()) => {
+                state.write().draft_dirty = false;
+            }
+            Err(err) => {
+                announce(state, err);
+            }
+        }
         return;
     };
-    // Persist synchronously (pure local JSON write) so rapid setting changes
-    // (e.g. resolution -> 2K followed by displayMode -> windowed) cannot race
-    // across detached threads or be lost if the user connects/exits immediately.
-    let cancel = AtomicBool::new(false);
-    if let Ok(Reply::Configured(device)) =
-        crate::devices::handle(Action::Configure(dev_id, stgs, disp), &cancel)
+    // Optimistically reflect validated settings, then roll back if persistence fails.
     {
         let mut st = state.write();
-        if let Some(entry) = st.devices.iter_mut().find(|d| d.id == device.id) {
-            *entry = device;
+        if let Some(entry) = st
+            .devices
+            .iter_mut()
+            .find(|d| d.id.as_deref() == Some(dev_id.as_str()))
+        {
+            entry.stream_settings = Some(stgs.clone());
+            entry.display_id = disp.clone();
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    match crate::devices::handle(Action::Configure(dev_id.clone(), stgs, disp), &cancel) {
+        Ok(Reply::Configured(device)) => {
+            let mut st = state.write();
+            if let Some(entry) = st.devices.iter_mut().find(|d| d.id == device.id) {
+                *entry = device;
+            }
+            st.draft_dirty = false;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            if let Some((prev_settings, prev_display)) = prev_entry {
+                let mut st = state.write();
+                if let Some(entry) = st
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.id.as_deref() == Some(dev_id.as_str()))
+                {
+                    entry.stream_settings = prev_settings;
+                    entry.display_id = prev_display;
+                }
+            }
+            announce(state, err);
         }
     }
 }
