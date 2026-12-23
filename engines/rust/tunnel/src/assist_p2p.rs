@@ -241,7 +241,12 @@ fn expand_candidates(raw: &[String]) -> Vec<SocketAddr> {
                 out.push(addr);
             }
             if !is_rfc1918(addr.ip()) {
-                for delta in [1i32, -1, 2, -2, 3, -3] {
+                // Symmetric/CGNAT port allocations frequently drift upward by 4..32+
+                // ports between the STUN probe and the direct peer destination.
+                for delta in -16i32..=48i32 {
+                    if delta == 0 {
+                        continue;
+                    }
                     let p = addr.port() as i32 + delta;
                     if (1024..=65535).contains(&p) {
                         let extra = SocketAddr::new(addr.ip(), p as u16);
