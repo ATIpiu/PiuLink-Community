@@ -1619,16 +1619,19 @@ mod tests {
         assert_eq!(ring.pull_resampled(&mut out), PullResult::Audio);
         assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-5));
 
-        // Overflow: push > 120ms with distinct tag value; oldest frames dropped cleanly.
-        let tagged: Vec<f32> = (0..(RING_CAPACITY_FRAMES + 500) * 2)
-            .map(|i| (i / 2) as f32)
+        // Overflow: push > 120ms with distinct normalized tag value; oldest frames dropped cleanly.
+        let total_tagged = RING_CAPACITY_FRAMES + 500;
+        let denom = total_tagged as f32;
+        let tagged: Vec<f32> = (0..total_tagged * 2)
+            .map(|i| (i / 2) as f32 / denom)
             .collect();
         ring.push_interleaved(&tagged);
         assert_eq!(ring.available_frames(), RING_CAPACITY_FRAMES);
         let mut first_out = vec![0.0f32; 2];
         assert_eq!(ring.pull_resampled(&mut first_out), PullResult::Audio);
-        assert!((first_out[0] - 500.0).abs() < 1e-3);
-        assert!((first_out[1] - 500.0).abs() < 1e-3);
+        let expected_first = 500.0 / denom;
+        assert!((first_out[0] - expected_first).abs() < 1e-5);
+        assert!((first_out[1] - expected_first).abs() < 1e-5);
 
         // Drain to underrun -> re-enters unprimed state.
         let mut drain = vec![0.0f32; (RING_CAPACITY_FRAMES + 100) * 2];
