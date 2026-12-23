@@ -15,6 +15,7 @@ pub use manager::{
     classify_device_name, MsiDeviceAction, SavedAudioSnapshot, SetupAudioAction,
     VirtualDeviceInstallState, VirtualDeviceManager, VirtualDeviceStatus,
 };
+pub use probe::vigembus_installed;
 pub use vdd::{
     inspect_vdd, install_vdd_from_winget, is_allowed_vdd_instance_id, is_vdd_enabled,
     is_vdd_installed, set_vdd_enabled, set_vdd_enabled_elevated, VddDeviceInfo,

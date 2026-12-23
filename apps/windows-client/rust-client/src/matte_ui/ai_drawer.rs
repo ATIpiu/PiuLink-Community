@@ -418,8 +418,11 @@ pub(super) fn AiAssistDrawer(mut state: Signal<MatteUiState>) -> Element {
                                                             r#type: "button",
                                                             class: "p-ai-mini-btn",
                                                             onclick: move |_| {
-                                                                let _ = copy_text(&cmd_copy);
-                                                                announce(state, "命令已复制到剪贴板");
+                                                                if copy_text(&cmd_copy) {
+                                                                    announce(state, "命令已复制到剪贴板");
+                                                                } else {
+                                                                    announce(state, "复制命令失败，请手动选择复制");
+                                                                }
                                                             },
                                                             "复制"
                                                         }

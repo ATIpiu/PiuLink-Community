@@ -31,7 +31,7 @@ pub(crate) use host_bridge::{
     approve_local_request, change_authorized_device, disable_local_invite, enable_local_invite,
     list_authorized_devices, local_host_installed, local_host_languages,
     query_local_access_summary, reject_local_request, reveal_local_password, rotate_local_invite,
-    run_local_host_action, set_local_host_language, set_local_host_port, set_local_host_pref,
+    run_local_host_action, set_local_file_inbox, set_local_host_language, set_local_host_port, set_local_host_pref,
     set_local_password, set_local_public, set_local_rendezvous_servers, AuthorizedDeviceChange,
     AuthorizedDeviceSummary, HostLanguagesState, LocalHostPoll,
     LocalHostSummary,

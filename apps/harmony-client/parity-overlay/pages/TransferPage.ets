@@ -949,39 +949,30 @@ struct TransferPage {
       }
       .width('100%')
 
-      Text('通过系统文件选择器挑选文档、图片或压缩包发送至目标主机')
+      Text('当前版本暂不支持上传文件到主机，仅支持浏览下载和发送剪贴板文本')
         .fontSize(12.5)
         .fontColor(this.cSub())
         .width('100%')
 
       Button({ type: ButtonType.Normal }) {
         Row({ space: 8 }) {
-          if (this.isPickingFiles) {
-            LoadingProgress()
-              .width(16)
-              .height(16)
-              .color(this.cBlue())
-          } else {
-            Image($r('app.media.ic_add'))
-              .width(18)
-              .height(18)
-              .fillColor(this.cBlue())
-          }
-          Text(this.isPickingFiles ? '正在读取文件...' : '选择并发送文件')
+          Image($r('app.media.ic_add'))
+            .width(18)
+            .height(18)
+            .fillColor(this.cSub())
+          Text('暂不支持上传')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.cBlue())
+            .fontColor(this.cSub())
         }
         .justifyContent(FlexAlign.Center)
       }
       .width('100%')
       .height(42)
       .borderRadius(10)
-      .backgroundColor(this.cTint())
-      .enabled(!this.isPickingFiles)
-      .onClick(() => {
-        this.pickAndSendFiles();
-      })
+      .backgroundColor(this.cSoft())
+      .opacity(0.6)
+      .enabled(false)
 
       if (this.selectedFiles.length > 0) {
         Column({ space: 8 }) {

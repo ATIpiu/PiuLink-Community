@@ -231,6 +231,12 @@ impl Capture {
         self.pending_encoder_resize.take()
     }
 
+    pub fn restore_pending_resize(&mut self, size: (u32, u32)) {
+        if self.pending_encoder_resize.is_none() {
+            self.pending_encoder_resize = Some(size);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn content_size(&self) -> (u32, u32) {
         (self.size.Width.max(0) as u32, self.size.Height.max(0) as u32)

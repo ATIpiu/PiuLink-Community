@@ -159,7 +159,7 @@ fn apply_auto_fit_display_resize<FResize, FInject, FRefresh>(
     mut resize_ephemeral: FResize,
     mut inject_custom: FInject,
     mut refresh_vdd: FRefresh,
-) -> (&'static str, (u32, u32, u32))
+) -> (&'static str, Option<(u32, u32, u32)>)
 where
     FResize: FnMut(&str, u32, u32, Option<u32>) -> anyhow::Result<(u32, u32, u32)>,
     FInject: FnMut(u32, u32, Option<u32>) -> anyhow::Result<bool>,
@@ -167,7 +167,7 @@ where
 {
     if target.is_virtual {
         if let Ok(applied) = resize_ephemeral(&target.windows_name, aligned_w, aligned_h, req_fps) {
-            return ("virtual-exact", applied);
+            return ("virtual-exact", Some(applied));
         }
         if needs_dynamic_custom_mode(target, aligned_w, aligned_h) {
             if matches!(inject_custom(aligned_w, aligned_h, req_fps), Ok(true)) {
@@ -176,23 +176,25 @@ where
             if let Ok(applied) =
                 resize_ephemeral(&target.windows_name, aligned_w, aligned_h, req_fps)
             {
-                return ("virtual-custom", applied);
+                return ("virtual-custom", Some(applied));
             }
         }
         let fallback = select_closest_display_mode(target, aligned_w, aligned_h)
             .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
-        let applied = resize_ephemeral(&target.windows_name, fallback.0, fallback.1, req_fps)
-            .unwrap_or(fallback);
-        ("virtual-closest", applied)
+        match resize_ephemeral(&target.windows_name, fallback.0, fallback.1, req_fps) {
+            Ok(applied) => ("virtual-closest", Some(applied)),
+            Err(_) => ("virtual-failed", None),
+        }
     } else {
         match resize_ephemeral(&target.windows_name, aligned_w, aligned_h, None) {
-            Ok(applied) => ("physical-exact", applied),
+            Ok(applied) => ("physical-exact", Some(applied)),
             Err(_) => {
                 let fallback = select_closest_display_mode(target, aligned_w, aligned_h)
                     .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
-                let applied = resize_ephemeral(&target.windows_name, fallback.0, fallback.1, None)
-                    .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
-                ("physical-closest", applied)
+                match resize_ephemeral(&target.windows_name, fallback.0, fallback.1, None) {
+                    Ok(applied) => ("physical-closest", Some(applied)),
+                    Err(_) => ("physical-failed", None),
+                }
             }
         }
     }
@@ -273,22 +275,23 @@ pub(super) fn handle_auto_fit_stream(
         }
     });
 
-    let encoded_video = if let Some(fp) = peer_fp {
-        let target_fps = req_fps.unwrap_or(applied_mode.2.max(60));
-        crate::stream_admin::live_video_mode(
-            host_fp,
-            session_id,
-            fp,
-            Some((applied_mode.0 & !1, applied_mode.1 & !1, target_fps)),
-        )
-        .ok()
-    } else {
-        None
+    let encoded_video = match (peer_fp, applied_mode) {
+        (Some(fp), Some(mode)) => {
+            let target_fps = req_fps.unwrap_or(mode.2.max(60));
+            crate::stream_admin::live_video_mode(
+                host_fp,
+                session_id,
+                fp,
+                Some((mode.0 & !1, mode.1 & !1, target_fps)),
+            )
+            .ok()
+        }
+        _ => None,
     };
 
     Ok(AutoFitOutcome {
         resize_kind,
-        active_override: Some(applied_mode),
+        active_override: applied_mode,
         encoded_video,
         applied_dpi_percent,
     })
@@ -459,10 +462,26 @@ mod tests {
         );
 
         assert_eq!(kind, "virtual-custom");
-        assert_eq!(applied, (1420, 1180, 90));
+        assert_eq!(applied, Some((1420, 1180, 90)));
         assert_eq!(injected, vec![(1420, 1180, Some(90))]);
         assert_eq!(refreshed, 1);
         assert_eq!(resize_calls, 2);
+    }
+
+    #[test]
+    fn failed_display_resize_returns_honest_failed_status_without_guessed_mode() {
+        let disp = sample_display(vec![(1920, 1080, 60)]);
+        let (kind, applied) = apply_auto_fit_display_resize(
+            &disp,
+            2560,
+            1440,
+            Some(120),
+            |_name, _w, _h, _fps| anyhow::bail!("display switch rejected"),
+            |_w, _h, _fps| Ok(false),
+            || Ok(false),
+        );
+        assert_eq!(kind, "physical-failed");
+        assert_eq!(applied, None);
     }
 
     #[test]
@@ -498,7 +517,7 @@ mod tests {
         );
 
         assert_eq!(kind, "physical-closest");
-        assert_eq!(applied, (2560, 1600, 60));
+        assert_eq!(applied, Some((2560, 1600, 60)));
         assert!(!injected);
         assert!(!refreshed);
     }

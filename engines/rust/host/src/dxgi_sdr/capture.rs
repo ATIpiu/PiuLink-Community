@@ -771,6 +771,12 @@ impl Source {
         }
     }
 
+    pub(super) fn restore_pending_resize(&mut self, size: (u32, u32)) {
+        if let Self::Graphics(capture) = self {
+            capture.restore_pending_resize(size);
+        }
+    }
+
     pub(super) fn next_before(&mut self, deadline: Instant) -> Result<Option<DesktopFrame>> {
         match self {
             Self::Graphics(capture) => {

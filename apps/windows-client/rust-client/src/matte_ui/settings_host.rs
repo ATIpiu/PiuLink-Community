@@ -615,6 +615,33 @@ pub(super) fn spawn_host_action(
     });
 }
 
+pub(super) fn spawn_set_local_file_inbox(
+    mut state: Signal<MatteUiState>,
+    dir: String,
+    notice: &'static str,
+) {
+    let (exe, tx, pwd) = {
+        let s = state.read();
+        (
+            s.exe_path.clone(),
+            s.tx.clone(),
+            effective_host_action_password(&s),
+        )
+    };
+    state.write().local_host_busy = true;
+    std::thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let pwd_opt = (!pwd.is_empty()).then_some(pwd.as_str());
+        let result = settings::set_local_file_inbox(&exe, &dir, pwd_opt, &stop);
+        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+            kind: HostUpdateKind::General,
+            result,
+            notice,
+            clear_passwords: false,
+        });
+    });
+}
+
 pub(super) fn spawn_refresh_host_all(mut state: Signal<MatteUiState>) {
     let (exe, tx) = {
         let s = state.read();

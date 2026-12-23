@@ -745,6 +745,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
         } else if (([inAct isEqualToString:@"transfer"] ||
                     [inAct isEqualToString:@"transfer-folder"] ||
                     [inAct isEqualToString:@"host-send-files"] ||
+                    [inAct isEqualToString:@"send-file"] ||
                     (([inAct isEqualToString:@"host-settings-cmd"] ||
                       [inAct isEqualToString:@"host-settings-action"]) &&
                      [inDict[@"cmd"] isKindOfClass:NSString.class] &&

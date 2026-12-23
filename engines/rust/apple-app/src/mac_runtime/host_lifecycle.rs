@@ -5,8 +5,9 @@ use super::paths::{
     local_rfc1918_ipv4s, resolved_app_bundle_path_for_launch_agent, run_bounded_cmd,
 };
 use super::persistence::{
-    evaluate_host_onboarding_first_install, load_hosts_json, load_rendezvous_servers,
-    read_host_audio_sink, read_host_port, read_host_super_screen_isolate,
+    evaluate_host_onboarding_first_install, load_custom_port, load_hosts_json,
+    load_rendezvous_servers, read_host_audio_sink, read_host_port,
+    read_host_super_screen_isolate,
 };
 use super::MacRuntime;
 use crate::state::AppleAppState;
@@ -58,9 +59,10 @@ impl MacRuntime {
         // Probe helpers (non-fatal if absent or denied)
         self.probe_helpers(state);
 
-        // Load persisted hosts.json and rendezvous_servers.json
+        // Load persisted hosts.json, rendezvous_servers.json, and client custom_port.json
         load_hosts_json(state);
         state.rendezvous_servers = load_rendezvous_servers();
+        state.custom_port = load_custom_port();
 
         // Auto-start PiuLinkHost if available
         if state.host_summary.can_start {

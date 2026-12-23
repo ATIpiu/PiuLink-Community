@@ -321,16 +321,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         try createEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
     }
 
-    private func createEncoder(width: Int, height: Int, fps: Int, bitrate: Int) throws {
-        if codec == .av1 {
-            #if PIULINK_AV1
-            av1Encoder = try Av1Encoder(width: width, height: height, fps: fps, bitrate: bitrate)
-            return
-            #else
-            throw CaptureFailure("This capture helper was built without SVT-AV1.")
-            #endif
-        }
-
+    private func buildVideoToolboxEncoder(width: Int, height: Int, fps: Int, bitrate: Int) throws -> VTCompressionSession {
         var encoder: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height), codecType: codec.type,
@@ -368,30 +359,45 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             VTCompressionSessionInvalidate(encoder)
             throw error
         }
-        session = encoder
+        return encoder
+    }
+
+    private func createEncoder(width: Int, height: Int, fps: Int, bitrate: Int) throws {
+        if codec == .av1 {
+            #if PIULINK_AV1
+            let newAv1 = try Av1Encoder(width: width, height: height, fps: fps, bitrate: bitrate)
+            let oldAv1 = av1Encoder
+            av1Encoder = newAv1
+            if let oldAv1 {
+                try? oldAv1.finish { try writeAccessUnit($0, framed: framed) }
+            }
+            return
+            #else
+            throw CaptureFailure("This capture helper was built without SVT-AV1.")
+            #endif
+        }
+
+        let newSession = try buildVideoToolboxEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
+        let oldSession = session
+        session = newSession
+        if let oldSession {
+            _ = VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(oldSession)
+        }
     }
 
     /// Reconfigures the encoder and color converter in-place for new capture
     /// dimensions/FPS without tearing down the parent `SCStream`.
     /// Must be invoked on `captureQueue`.
+    /// Keeps the existing encoder active if creating or preparing the replacement fails.
     func reconfigure(width: Int, height: Int, fps: Int, bitrate: Int) throws {
         try Options.validateSize(width: width, height: height)
-        if let oldSession = session {
-            _ = VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
-            VTCompressionSessionInvalidate(oldSession)
-            session = nil
-        }
-        #if PIULINK_AV1
-        if let oldAv1 = av1Encoder {
-            av1Encoder = nil
-            try? oldAv1.finish { try writeAccessUnit($0, framed: framed) }
-        }
-        #endif
+        let newChromaInput = codec.fullChroma ? try FullChromaInput(codec, width: width, height: height) : nil
+        try createEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
         lastImage = nil
         dimensions = CGSize(width: width, height: height)
         currentFps = fps
-        chromaInput = codec.fullChroma ? try FullChromaInput(codec, width: width, height: height) : nil
-        try createEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
+        chromaInput = newChromaInput
         lock.lock()
         needsKeyframe = true
         lock.unlock()
@@ -1229,7 +1235,7 @@ private struct Capture {
                                         }
                                     } catch {
                                         FileHandle.standardError.write(
-                                            Data("PiuLink capture: in-place encoder reconfigure failed: \(error.localizedDescription)\n".utf8)
+                                            Data("PiuLink capture: in-place encoder reconfigure failed (keeping previous encoder): \(error.localizedDescription)\n".utf8)
                                         )
                                     }
                                 }

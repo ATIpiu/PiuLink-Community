@@ -29,6 +29,8 @@ pub struct VirtualDeviceStatus {
     pub mic_devices: Vec<String>,
     pub speaker_ready: bool,
     pub speaker_devices: Vec<String>,
+    #[serde(default)]
+    pub vigembus_installed: bool,
 }
 
 impl Default for VirtualDeviceStatus {
@@ -44,6 +46,7 @@ impl Default for VirtualDeviceStatus {
             mic_devices: Vec::new(),
             speaker_ready: false,
             speaker_devices: Vec::new(),
+            vigembus_installed: false,
         }
     }
 }
@@ -265,6 +268,7 @@ impl VirtualDeviceManager {
             mic_devices: probed.mic_devices,
             speaker_ready,
             speaker_devices: probed.speaker_devices,
+            vigembus_installed: super::probe::vigembus_installed(),
         }
     }
 

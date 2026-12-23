@@ -885,34 +885,65 @@ impl Encoder {
             // AMFComponentVtbl: Init=17, ReInit=18, Terminate=19, Drain=20, Flush=21.
             let flush: unsafe extern "system" fn(*mut AmfObject) -> AmfResult =
                 slot(self.component, 21);
-            let _ = flush(self.component);
+            let flush_res = flush(self.component);
+            if flush_res != AMF_OK {
+                eprintln!("AMF: Flush before reconfigure({width}x{height}) returned {flush_res}");
+            }
 
-            let _ = set_prop(
+            let size_res = set_prop(
                 self.component,
                 &wide(params.frame_size_key),
                 AmfVariant::size(width, height),
             );
-            let _ = set_prop(
+            ensure!(
+                size_res == AMF_OK,
+                "AMF encoder SetProperty({}={width}x{height}) failed: {size_res}",
+                params.frame_size_key
+            );
+            let target_res = set_prop(
                 self.component,
                 &wide(params.target_bitrate_key),
                 AmfVariant::int64(params.bps),
             );
-            let _ = set_prop(
+            if target_res != AMF_OK {
+                eprintln!(
+                    "AMF: warning SetProperty({}) failed during reconfigure({width}x{height}): {target_res}",
+                    params.target_bitrate_key
+                );
+            }
+            let peak_res = set_prop(
                 self.component,
                 &wide(params.peak_bitrate_key),
                 AmfVariant::int64(params.bps),
             );
-            let _ = set_prop(
+            if peak_res != AMF_OK {
+                eprintln!(
+                    "AMF: warning SetProperty({}) failed during reconfigure({width}x{height}): {peak_res}",
+                    params.peak_bitrate_key
+                );
+            }
+            let vbv_res = set_prop(
                 self.component,
                 &wide(params.vbv_key),
                 AmfVariant::int64(params.vbv),
             );
+            if vbv_res != AMF_OK {
+                eprintln!(
+                    "AMF: warning SetProperty({}) failed during reconfigure({width}x{height}): {vbv_res}",
+                    params.vbv_key
+                );
+            }
             if let Some(level) = params.hevc_level {
-                let _ = set_prop(
+                let level_res = set_prop(
                     self.component,
                     &wide("HevcProfileLevel"),
                     AmfVariant::int64(level),
                 );
+                if level_res != AMF_OK {
+                    eprintln!(
+                        "AMF: warning SetProperty(HevcProfileLevel) failed during reconfigure({width}x{height}): {level_res}"
+                    );
+                }
             }
 
             let reinit: unsafe extern "system" fn(*mut AmfObject, i32, i32) -> AmfResult =

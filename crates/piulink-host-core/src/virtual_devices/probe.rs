@@ -66,6 +66,23 @@ pub(super) fn query_default_audio_endpoints() -> (Option<String>, Option<String>
 #[cfg(not(windows))]
 pub(super) fn restore_default_audio_endpoints(_render_id: Option<&str>, _capture_id: Option<&str>) {}
 
+/// Read-only probe checking whether the ViGEmBus kernel driver is installed on this host.
+#[cfg(windows)]
+pub fn vigembus_installed() -> bool {
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::path::PathBuf::from(system_root)
+        .join("System32")
+        .join("drivers")
+        .join("ViGEmBus.sys")
+        .is_file()
+}
+
+/// Read-only probe checking whether the ViGEmBus kernel driver is installed on this host.
+#[cfg(not(windows))]
+pub fn vigembus_installed() -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub(super) fn query_default_audio_endpoints() -> (Option<String>, Option<String>) {
     use std::ffi::c_void;

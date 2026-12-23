@@ -17,6 +17,31 @@ const FINISHED: u8 = 3;
 const EXPIRED: u8 = 4;
 const WATCHDOG_EXIT: u32 = 79;
 
+fn parse_prefs_session_guardian(raw: &str) -> Option<bool> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    val.get("sessionGuardian")?.as_bool()
+}
+
+/// Reads the `sessionGuardian` preference from `PiuLink/RustHost/host-prefs.json`.
+/// Defaults to `true` when the preference file is absent or unparseable.
+pub(crate) fn session_guardian_enabled() -> bool {
+    let base = std::env::var_os("PIULINK_PROFILE_LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()));
+    let Some(base) = base else {
+        return true;
+    };
+    let path = std::path::PathBuf::from(base)
+        .join("PiuLink")
+        .join("RustHost")
+        .join("host-prefs.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .as_deref()
+        .and_then(parse_prefs_session_guardian)
+        .unwrap_or(true)
+}
+
 pub(crate) struct ServiceStop {
     pub(crate) event: std::os::windows::io::OwnedHandle,
     pub(crate) system_owned: bool,
@@ -373,5 +398,13 @@ mod tests {
         stop.finish();
         stop.start_media();
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn parse_prefs_session_guardian_respects_explicit_toggle_and_defaults_none() {
+        assert_eq!(parse_prefs_session_guardian(r#"{"sessionGuardian":false}"#), Some(false));
+        assert_eq!(parse_prefs_session_guardian(r#"{"sessionGuardian":true}"#), Some(true));
+        assert_eq!(parse_prefs_session_guardian(r#"{}"#), None);
+        assert_eq!(parse_prefs_session_guardian("not-json"), None);
     }
 }

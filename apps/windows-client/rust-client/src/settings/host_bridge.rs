@@ -472,6 +472,26 @@ pub(crate) fn run_local_host_action(
         .map(LocalHostSummary::from_state)
 }
 
+pub(crate) fn set_local_file_inbox(
+    executable: &Path,
+    dir: &str,
+    password: Option<&str>,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(
+            access::Command::SetFileInbox {
+                dir: dir.to_owned(),
+                password: password.map(|p| zeroize::Zeroizing::new(p.to_owned())),
+            },
+            stop,
+        )
+        .map(LocalHostSummary::from_state)
+}
+
 pub(crate) fn local_host_languages(
     executable: &Path,
     stop: &AtomicBool,

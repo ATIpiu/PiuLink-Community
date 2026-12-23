@@ -1,6 +1,6 @@
 use super::paths::{
-    custom_shortcuts_json_path, host_onboarding_json_path, host_profile_dir, hosts_json_path,
-    rendezvous_servers_json_path,
+    custom_port_json_path, custom_shortcuts_json_path, host_onboarding_json_path, host_profile_dir,
+    hosts_json_path, rendezvous_servers_json_path,
 };
 use crate::state::{AppleAppState, DeviceEntry, RouteEntry, StreamSettingsState};
 use serde_json::{json, Map, Value};
@@ -128,6 +128,37 @@ pub fn save_rendezvous_servers(servers: &[String]) -> Result<(), String> {
     let serialized = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("序列化打洞服务器列表失败：{e}"))?;
     atomic_write_private(&path, (serialized + "\n").as_bytes())
+}
+
+pub fn load_custom_port() -> Option<u16> {
+    let path = custom_port_json_path();
+    let raw = fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let port = val
+        .get("port")
+        .and_then(Value::as_u64)
+        .filter(|&p| p <= u16::MAX as u64)
+        .map(|p| p as u16)?;
+    crate::actions::AppleAppController::host_port_valid(port).then_some(port)
+}
+
+pub fn save_custom_port(port: Option<u16>) -> Result<(), String> {
+    let path = custom_port_json_path();
+    match port {
+        Some(p) => {
+            if !crate::actions::AppleAppController::host_port_valid(p) {
+                return Err("请输入 1029–65514 之间且不与服务冲突的端口。".into());
+            }
+            let serialized = serde_json::to_string_pretty(&json!({ "port": p }))
+                .map_err(|e| format!("序列化自定义发现端口失败：{e}"))?;
+            atomic_write_private(&path, (serialized + "\n").as_bytes())
+        }
+        None => match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("清除自定义发现端口失败：{e}")),
+        },
+    }
 }
 
 fn dom_keycode_to_vk(code: &str) -> u16 {
