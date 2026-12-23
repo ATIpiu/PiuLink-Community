@@ -23,7 +23,28 @@ mod tests {
         assert_eq!(protected.repair(3, 2), (2, 34));
         let large = FrameLayout::new(849 * 1024, 1024, 20).unwrap();
         assert_eq!((large.blocks, large.source_per_block), (4, 213));
-        assert_eq!(large.repair(213, 2), (0, 0));
+        assert_eq!(large.repair(213, 2), (41, 19));
+    }
+
+    #[test]
+    fn high_source_shard_counts_clamp_fec_parity_instead_of_dropping_to_zero() {
+        // 4K IDR frame with 213..=252 source shards/block and 20% requested FEC:
+        // sources + requested_parity > 255 must clamp parity within GF(2^8) (<= 255 - sources)
+        // instead of dropping FEC parity to 0.
+        for sources in 213..=252u32 {
+            let layout = FrameLayout::new(sources as usize * 4 * 1024, 1024, 20).unwrap();
+            let (parity, wire_pct) = layout.repair(sources, 2);
+            assert!(
+                parity > 0,
+                "sources={sources} should keep clamped FEC parity instead of dropping to 0"
+            );
+            assert!(sources + parity <= 255);
+            assert!(wire_pct > 0 && wire_pct <= 20);
+            assert_eq!((sources * wire_pct).div_ceil(100), parity);
+        }
+        // At 255 source shards, no GF(2^8) parity slots remain.
+        let max_layout = FrameLayout::new(255 * 4 * 1024, 1024, 20).unwrap();
+        assert_eq!(max_layout.repair(255, 2), (0, 0));
     }
 
     #[test]
@@ -56,10 +77,16 @@ impl FrameLayout {
         {
             return None;
         }
+        let source_per_block = plan.lengths[0].div_ceil(shard_size);
+        let effective_percent = if plan.percentage == 0 && percent > 0 && source_per_block < 255 {
+            percent
+        } else {
+            plan.percentage
+        };
         Some(Self {
             blocks: plan.blocks as usize,
-            source_per_block: plan.lengths[0].div_ceil(shard_size),
-            percent: plan.percentage,
+            source_per_block,
+            percent: effective_percent,
         })
     }
 
@@ -67,17 +94,26 @@ impl FrameLayout {
         if self.percent == 0 || sources == 0 || sources >= 255 {
             return (0, 0);
         }
+        let max_parity = 255 - sources;
         let parity = (sources * self.percent).div_ceil(100);
-        if parity > 255 - sources {
-            return (0, 0);
+        if parity > max_parity {
+            let mut pct = ((max_parity * 100) / sources).min(self.percent).min(255);
+            while pct > 0 && (sources * pct).div_ceil(100) > max_parity {
+                pct -= 1;
+            }
+            return if pct == 0 {
+                (0, 0)
+            } else {
+                ((sources * pct).div_ceil(100), pct)
+            };
         }
         // Saturate an impossible minimum at the limits of the code and the
         // eight-bit percentage field, then round the wire percentage up so the
         // receiver derives the exact same Cauchy parity count as the sender.
-        let target = minimum.min(255 - sources).min(255 * sources / 100);
+        let target = minimum.min(max_parity).min(255 * sources / 100);
         if parity < target {
             let mut pct = (target * 100 - 99).div_ceil(sources).min(255);
-            while pct > 0 && (sources * pct).div_ceil(100) > 255 - sources {
+            while pct > 0 && (sources * pct).div_ceil(100) > max_parity {
                 pct -= 1;
             }
             if pct == 0 {

@@ -1,9 +1,10 @@
 use std::{
+    collections::VecDeque,
     io,
     net::UdpSocket,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -51,10 +52,13 @@ pub(super) struct VideoRxStats {
     pub(super) rx_pkts: u64,
     pub(super) expired_frames: u64,
     pub(super) decode_q_drops: u64,
-    pub(super) idr_req_sent: u64,
+    pub(super) idr_req_queued: u64,
     pub(super) idr_req_dropped: u64,
     pub(super) udp_recv_errs: u64,
     pub(super) last_udp_errno: Option<i32>,
+    last_idr_sent: u64,
+    last_idr_failed: u64,
+    last_consumer_drops: u64,
     last_logged_at: Instant,
 }
 
@@ -64,32 +68,49 @@ impl VideoRxStats {
             rx_pkts: 0,
             expired_frames: 0,
             decode_q_drops: 0,
-            idr_req_sent: 0,
+            idr_req_queued: 0,
             idr_req_dropped: 0,
             udp_recv_errs: 0,
             last_udp_errno: None,
+            last_idr_sent: 0,
+            last_idr_failed: 0,
+            last_consumer_drops: 0,
             last_logged_at: now,
         }
     }
 
-    fn has_anomaly(&self) -> bool {
+    fn has_anomaly(&self, consumer_drops: u64, idr_failed: u64) -> bool {
         self.expired_frames > 0
             || self.decode_q_drops > 0
+            || consumer_drops > 0
             || self.idr_req_dropped > 0
+            || idr_failed > 0
             || self.udp_recv_errs > 0
     }
 
-    fn maybe_log_1hz(&mut self, now: Instant) {
+    fn maybe_log_1hz(&mut self, now: Instant, telemetry: &SharedTelemetry) {
         if now.saturating_duration_since(self.last_logged_at) < Duration::from_secs(1) {
             return;
         }
-        if self.has_anomaly() {
+        let total_idr_sent = telemetry.idr_req_sent.load(Ordering::Relaxed);
+        let total_idr_failed = telemetry.idr_req_failed.load(Ordering::Relaxed);
+        let total_consumer_drops = telemetry.decode_q_consumer_drops.load(Ordering::Relaxed);
+        let idr_sent = total_idr_sent.saturating_sub(self.last_idr_sent);
+        let idr_failed = total_idr_failed.saturating_sub(self.last_idr_failed);
+        let consumer_drops = total_consumer_drops.saturating_sub(self.last_consumer_drops);
+        self.last_idr_sent = total_idr_sent;
+        self.last_idr_failed = total_idr_failed;
+        self.last_consumer_drops = total_consumer_drops;
+        if self.has_anomaly(consumer_drops, idr_failed) {
             eprintln!(
-                "pl-client-engine: video-rx 1s rx_pkts={} expired={} dec_q_drops={} idr_sent={} idr_dropped={} udp_errs={} last_errno={:?}",
+                "pl-client-engine: video-rx 1s rx_pkts={} expired={} dec_q_drops={} dec_c_drops={} idr_queued={} idr_sent={} idr_failed={} idr_dropped={} udp_errs={} last_errno={:?}",
                 self.rx_pkts,
                 self.expired_frames,
                 self.decode_q_drops,
-                self.idr_req_sent,
+                consumer_drops,
+                self.idr_req_queued,
+                idr_sent,
+                idr_failed,
                 self.idr_req_dropped,
                 self.udp_recv_errs,
                 self.last_udp_errno,
@@ -98,7 +119,7 @@ impl VideoRxStats {
         self.rx_pkts = 0;
         self.expired_frames = 0;
         self.decode_q_drops = 0;
-        self.idr_req_sent = 0;
+        self.idr_req_queued = 0;
         self.idr_req_dropped = 0;
         self.udp_recv_errs = 0;
         self.last_udp_errno = None;
@@ -108,7 +129,7 @@ impl VideoRxStats {
 
 fn enqueue_idr(cmd_tx: &CommandSender, stats: &mut VideoRxStats) {
     if cmd_tx.enqueue(SessionCommand::RequestIdr, true).is_ok() {
-        stats.idr_req_sent += 1;
+        stats.idr_req_queued += 1;
     } else {
         stats.idr_req_dropped += 1;
     }
@@ -183,6 +204,127 @@ impl VideoStallWatchdog {
 pub(super) struct DecodeJob {
     pub(super) unit: AccessUnit,
     pub(super) recv_ms: i64,
+    pub(super) epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DecodePushResult {
+    Enqueued,
+    Superseded(u64),
+    Full,
+    Closed,
+}
+
+struct DecodeQueueInner {
+    queue: VecDeque<DecodeJob>,
+    capacity: usize,
+    epoch: u64,
+    closed: bool,
+}
+
+/// Unified bounded decode queue with IDR-superseding semantics.
+///
+/// When the queue is full and a keyframe arrives, only frames *older* than
+/// that keyframe (already buffered in the queue) are dropped; any P-frames
+/// enqueued *after* the keyframe stay strictly ordered behind it under the
+/// same epoch.
+pub(super) struct DecodeQueue {
+    inner: Mutex<DecodeQueueInner>,
+    not_empty: Condvar,
+}
+
+impl DecodeQueue {
+    pub(super) fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            inner: Mutex::new(DecodeQueueInner {
+                queue: VecDeque::with_capacity(capacity),
+                capacity,
+                epoch: 0,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+        }
+    }
+
+    pub(super) fn push(&self, mut job: DecodeJob) -> DecodePushResult {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return DecodePushResult::Closed;
+        }
+        if job.unit.keyframe {
+            inner.epoch = inner.epoch.wrapping_add(1);
+            job.epoch = inner.epoch;
+            if inner.queue.len() >= inner.capacity {
+                let dropped = inner.queue.len() as u64;
+                inner.queue.clear();
+                inner.queue.push_back(job);
+                self.not_empty.notify_one();
+                return DecodePushResult::Superseded(dropped);
+            }
+            inner.queue.push_back(job);
+            self.not_empty.notify_one();
+            return DecodePushResult::Enqueued;
+        }
+        if inner.queue.len() >= inner.capacity {
+            return DecodePushResult::Full;
+        }
+        job.epoch = inner.epoch;
+        inner.queue.push_back(job);
+        self.not_empty.notify_one();
+        DecodePushResult::Enqueued
+    }
+
+    pub(super) fn pop(&self) -> Option<DecodeJob> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = inner.queue.pop_front() {
+                return Some(job);
+            }
+            if inner.closed {
+                return None;
+            }
+            inner = self
+                .not_empty
+                .wait(inner)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(super) fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        self.not_empty.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_pop(&self) -> Option<DecodeJob> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.queue.pop_front()
+    }
+}
+
+fn should_decode_job(
+    job: &DecodeJob,
+    wait_idr: &mut bool,
+    active_epoch: &mut Option<u64>,
+    decode_needs_idr: &AtomicBool,
+    consumer_drops: &AtomicU64,
+) -> bool {
+    if job.unit.keyframe {
+        *wait_idr = false;
+        *active_epoch = Some(job.epoch);
+        true
+    } else if *wait_idr || active_epoch.is_some_and(|epoch| epoch != job.epoch) {
+        consumer_drops.fetch_add(1, Ordering::Relaxed);
+        if !*wait_idr {
+            *wait_idr = true;
+            decode_needs_idr.store(true, Ordering::Release);
+        }
+        false
+    } else {
+        true
+    }
 }
 
 pub(super) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
@@ -249,14 +391,13 @@ pub(super) fn run_video_loop(
     start_gate: Arc<(Mutex<StartState>, std::sync::Condvar)>,
 ) {
     let started = Instant::now();
-    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(DECODE_QUEUE_CAPACITY);
-    let pending_idr: Arc<Mutex<Option<DecodeJob>>> = Arc::new(Mutex::new(None));
+    let decode_queue = Arc::new(DecodeQueue::new(DECODE_QUEUE_CAPACITY));
     let first_frame_decoded = Arc::new(AtomicBool::new(false));
     let last_decode_submit_ms = Arc::new(AtomicU64::new(0));
     let last_decode_output_ms = Arc::new(AtomicU64::new(0));
 
     let dec_stopped = Arc::clone(&stopped);
-    let dec_pending_idr = Arc::clone(&pending_idr);
+    let dec_queue = Arc::clone(&decode_queue);
     let dec_first_decoded = Arc::clone(&first_frame_decoded);
     let dec_last_submit_ms = Arc::clone(&last_decode_submit_ms);
     let dec_last_output_ms = Arc::clone(&last_decode_output_ms);
@@ -274,23 +415,18 @@ pub(super) fn run_video_loop(
             };
             let mut prev_output_count = video_sink.decoded_frame_count();
             let mut wait_idr = false;
-            while let Ok(dequeued) = decode_rx.recv() {
+            let mut active_epoch: Option<u64> = None;
+            while let Some(job) = dec_queue.pop() {
                 if dec_stopped.load(Ordering::Acquire) {
                     break;
                 }
-                let latest_idr = dec_pending_idr
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
-                let job = if let Some(idr_job) = latest_idr {
-                    while decode_rx.try_recv().is_ok() {}
-                    idr_job
-                } else {
-                    dequeued
-                };
-                if job.unit.keyframe {
-                    wait_idr = false;
-                } else if wait_idr {
+                if !should_decode_job(
+                    &job,
+                    &mut wait_idr,
+                    &mut active_epoch,
+                    &dec_telemetry.decode_needs_idr,
+                    &dec_telemetry.decode_q_consumer_drops,
+                ) {
                     continue;
                 }
                 let enqueue_ms = monotonic_millis();
@@ -386,12 +522,12 @@ pub(super) fn run_video_loop(
     let mut stats = VideoRxStats::new(started);
 
     while !stopped.load(Ordering::Acquire) {
-        stats.maybe_log_1hz(Instant::now());
+        stats.maybe_log_1hz(Instant::now(), &telemetry);
         let first_decoded = first_frame_decoded.load(Ordering::Acquire);
         let dec_finished = decode_thread.is_finished();
         if dec_finished || (!first_decoded && started.elapsed() >= Duration::from_secs(12)) {
             eprintln!(
-                "pl-client-engine: video startup ended elapsed_ms={} any_traffic={} dec_finished={} first_decoded={} frames_seen={} frames_decoded={} rx_pkts={} expired={} dec_q_drops={} idr_sent={} idr_dropped={} udp_errs={} last_errno={:?}",
+                "pl-client-engine: video startup ended elapsed_ms={} any_traffic={} dec_finished={} first_decoded={} frames_seen={} frames_decoded={} rx_pkts={} expired={} dec_q_drops={} dec_c_drops={} idr_queued={} idr_sent={} idr_failed={} idr_dropped={} udp_errs={} last_errno={:?}",
                 started.elapsed().as_millis(),
                 any_traffic,
                 dec_finished,
@@ -401,7 +537,10 @@ pub(super) fn run_video_loop(
                 stats.rx_pkts,
                 stats.expired_frames,
                 stats.decode_q_drops,
-                stats.idr_req_sent,
+                telemetry.decode_q_consumer_drops.load(Ordering::Relaxed),
+                stats.idr_req_queued,
+                telemetry.idr_req_sent.load(Ordering::Relaxed),
+                telemetry.idr_req_failed.load(Ordering::Relaxed),
                 stats.idr_req_dropped,
                 stats.udp_recv_errs,
                 stats.last_udp_errno,
@@ -473,8 +612,7 @@ pub(super) fn run_video_loop(
                                 receiver,
                                 &mut needs_idr,
                                 recv_ms,
-                                &decode_tx,
-                                &pending_idr,
+                                &decode_queue,
                                 &cmd_tx,
                                 &mut last_idr_req,
                                 &mut stats,
@@ -576,8 +714,7 @@ pub(super) fn run_video_loop(
                             receiver,
                             &mut needs_idr,
                             recv_ms,
-                            &decode_tx,
-                            &pending_idr,
+                            &decode_queue,
                             &cmd_tx,
                             &mut last_idr_req,
                             &mut stats,
@@ -603,7 +740,7 @@ pub(super) fn run_video_loop(
         }
     }
 
-    drop(decode_tx);
+    decode_queue.close();
     let _ = decode_thread.join();
 }
 
@@ -614,21 +751,19 @@ pub(super) fn handle_receive_event(
     receiver: &mut VideoReceiver,
     needs_idr: &mut bool,
     recv_ms: i64,
-    decode_tx: &mpsc::SyncSender<DecodeJob>,
+    decode_queue: &DecodeQueue,
     cmd_tx: &CommandSender,
     last_idr_req: &mut Instant,
     _stopped: &AtomicBool,
     disconnected: &mut bool,
 ) -> Option<ReceiveEvent> {
-    let pending_idr = Mutex::new(None);
     let mut stats = VideoRxStats::new(Instant::now());
     handle_receive_event_with_stats(
         ev,
         receiver,
         needs_idr,
         recv_ms,
-        decode_tx,
-        &pending_idr,
+        decode_queue,
         cmd_tx,
         last_idr_req,
         &mut stats,
@@ -642,8 +777,7 @@ pub(super) fn handle_receive_event_with_stats(
     receiver: &mut VideoReceiver,
     needs_idr: &mut bool,
     recv_ms: i64,
-    decode_tx: &mpsc::SyncSender<DecodeJob>,
-    pending_idr: &Mutex<Option<DecodeJob>>,
+    decode_queue: &DecodeQueue,
     cmd_tx: &CommandSender,
     last_idr_req: &mut Instant,
     stats: &mut VideoRxStats,
@@ -658,31 +792,30 @@ pub(super) fn handle_receive_event_with_stats(
             if *needs_idr {
                 return receiver.pop_ready();
             }
-            let job = DecodeJob { unit, recv_ms };
-            match decode_tx.try_send(job) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(returned)) => {
-                    if is_keyframe {
-                        if let Ok(mut slot) = pending_idr.lock() {
-                            if slot.replace(returned).is_some() {
-                                stats.decode_q_drops += 1;
-                            }
-                        }
-                    } else {
-                        stats.decode_q_drops += 1;
-                        *needs_idr = true;
-                        receiver.require_keyframe();
-                        let next_ev = receiver.pop_ready();
-                        let next_is_idr =
-                            matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
-                        if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
-                            enqueue_idr(cmd_tx, stats);
-                            *last_idr_req = Instant::now();
-                        }
-                        return next_ev;
-                    }
+            let job = DecodeJob {
+                unit,
+                recv_ms,
+                epoch: 0,
+            };
+            match decode_queue.push(job) {
+                DecodePushResult::Enqueued => {}
+                DecodePushResult::Superseded(dropped) => {
+                    stats.decode_q_drops += dropped;
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
+                DecodePushResult::Full => {
+                    stats.decode_q_drops += 1;
+                    *needs_idr = true;
+                    receiver.require_keyframe();
+                    let next_ev = receiver.pop_ready();
+                    let next_is_idr =
+                        matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
+                    if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
+                        enqueue_idr(cmd_tx, stats);
+                        *last_idr_req = Instant::now();
+                    }
+                    return next_ev;
+                }
+                DecodePushResult::Closed => {
                     *disconnected = true;
                     return None;
                 }
@@ -926,7 +1059,7 @@ mod tests {
         );
         assert!(!sent);
         assert!(cmd_rx.receiver.try_recv().is_err());
-        assert_eq!(stats.idr_req_sent, 1);
+        assert_eq!(stats.idr_req_queued, 1);
     }
 
     #[test]
@@ -956,14 +1089,15 @@ mod tests {
     }
 
     #[test]
-    fn full_decode_queue_drops_pframe_and_stashes_idr_without_sleeping() {
-        use super::{handle_receive_event_with_stats, AccessUnit, DecodeJob, ReceiveEvent};
-        use std::sync::{mpsc, Mutex};
+    fn full_decode_queue_drops_pframe_and_supersedes_idr_without_sleeping() {
+        use super::{
+            handle_receive_event_with_stats, AccessUnit, DecodeJob, DecodePushResult, DecodeQueue,
+            ReceiveEvent,
+        };
 
-        let (decode_tx, _decode_rx) = mpsc::sync_channel::<DecodeJob>(1);
-        let pending_idr = Mutex::new(None);
-        decode_tx
-            .try_send(DecodeJob {
+        let decode_queue = DecodeQueue::new(1);
+        assert_eq!(
+            decode_queue.push(DecodeJob {
                 unit: AccessUnit {
                     number: 1,
                     timestamp_90khz: 3000,
@@ -972,8 +1106,10 @@ mod tests {
                     bytes: vec![1, 2, 3],
                 },
                 recv_ms: 0,
-            })
-            .unwrap();
+                epoch: 0,
+            }),
+            DecodePushResult::Enqueued
+        );
 
         let mut receiver =
             VideoReceiver::for_codec(None, 1024, [7, 1, 431, 0], crate::Codec::H264).unwrap();
@@ -995,8 +1131,7 @@ mod tests {
             &mut receiver,
             &mut needs_idr,
             10,
-            &decode_tx,
-            &pending_idr,
+            &decode_queue,
             &cmd_tx,
             &mut last_idr_req,
             &mut stats,
@@ -1006,13 +1141,13 @@ mod tests {
         assert!(needs_idr);
         assert!(!disconnected);
         assert_eq!(stats.decode_q_drops, 1);
-        assert_eq!(stats.idr_req_sent, 1);
+        assert_eq!(stats.idr_req_queued, 1);
         assert!(matches!(
             cmd_rx.receiver.try_recv(),
             Ok(SessionCommand::RequestIdr)
         ));
 
-        // IDR on full queue is stashed in pending_idr without sleeping or requesting another IDR.
+        // IDR on full queue supersedes the older buffered frame without sleeping or requesting another IDR.
         let next = handle_receive_event_with_stats(
             ReceiveEvent::Frame(AccessUnit {
                 number: 3,
@@ -1024,8 +1159,7 @@ mod tests {
             &mut receiver,
             &mut needs_idr,
             12,
-            &decode_tx,
-            &pending_idr,
+            &decode_queue,
             &cmd_tx,
             &mut last_idr_req,
             &mut stats,
@@ -1034,7 +1168,153 @@ mod tests {
         assert!(next.is_none());
         assert!(!needs_idr);
         assert!(!disconnected);
-        assert_eq!(stats.idr_req_sent, 1);
-        assert_eq!(pending_idr.lock().unwrap().as_ref().unwrap().unit.number, 3);
+        assert_eq!(stats.idr_req_queued, 1);
+        assert_eq!(stats.decode_q_drops, 2);
+        let popped = decode_queue.try_pop().unwrap();
+        assert_eq!(popped.unit.number, 3);
+        assert!(popped.unit.keyframe);
+    }
+
+    #[test]
+    fn interleaved_full_queue_idr_preserves_post_idr_pframe_in_exact_order() {
+        use super::{
+            should_decode_job, AccessUnit, DecodeJob, DecodePushResult, DecodeQueue,
+        };
+        use std::sync::{atomic::AtomicU64, Arc, Barrier};
+        use std::thread;
+
+        let make_job = |number: u32, keyframe: bool| DecodeJob {
+            unit: AccessUnit {
+                number,
+                timestamp_90khz: number * 3000,
+                host_latency_100us: 0,
+                keyframe,
+                bytes: vec![number as u8],
+            },
+            recv_ms: number as i64,
+            epoch: 0,
+        };
+
+        let queue = Arc::new(DecodeQueue::new(2));
+        let popped_first = Arc::new(Barrier::new(2));
+        let post_idr_enqueued = Arc::new(Barrier::new(2));
+        let decode_needs_idr = Arc::new(AtomicBool::new(false));
+        let consumer_drops = Arc::new(AtomicU64::new(0));
+
+        // Prime initial frame F0 so consumer pops it and pauses while decoding it.
+        assert_eq!(queue.push(make_job(0, true)), DecodePushResult::Enqueued);
+
+        let c_queue = Arc::clone(&queue);
+        let c_popped = Arc::clone(&popped_first);
+        let c_resume = Arc::clone(&post_idr_enqueued);
+        let c_needs_idr = Arc::clone(&decode_needs_idr);
+        let c_drops = Arc::clone(&consumer_drops);
+        let consumer = thread::spawn(move || {
+            let mut decoded = Vec::new();
+            let mut wait_idr = false;
+            let mut active_epoch = None;
+            while let Some(job) = c_queue.pop() {
+                if should_decode_job(&job, &mut wait_idr, &mut active_epoch, &c_needs_idr, &c_drops)
+                {
+                    decoded.push((job.unit.number, job.unit.keyframe));
+                }
+                if job.unit.number == 0 {
+                    c_popped.wait();
+                    c_resume.wait();
+                }
+            }
+            decoded
+        });
+
+        // Wait until consumer has popped old frame F0 and is busy decoding it.
+        popped_first.wait();
+
+        // Fill queue to capacity with old frames F1, F2.
+        assert_eq!(queue.push(make_job(1, false)), DecodePushResult::Enqueued);
+        assert_eq!(queue.push(make_job(2, false)), DecodePushResult::Enqueued);
+
+        // IDR F3 arrives while queue is full -> drops only older frames (F1, F2).
+        assert_eq!(
+            queue.push(make_job(3, true)),
+            DecodePushResult::Superseded(2)
+        );
+        // Producer enqueues P-frame F4 immediately after IDR F3 before consumer pops again.
+        assert_eq!(queue.push(make_job(4, false)), DecodePushResult::Enqueued);
+
+        // Let consumer proceed and close queue after F4.
+        post_idr_enqueued.wait();
+        queue.close();
+
+        let decoded = consumer.join().unwrap();
+        assert_eq!(
+            decoded,
+            vec![(0, true), (3, true), (4, false)],
+            "consumer must switch to IDR F3 without dropping post-IDR P-frame F4"
+        );
+        assert_eq!(consumer_drops.load(Ordering::Relaxed), 0);
+        assert!(!decode_needs_idr.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn consumer_wait_idr_drops_stale_pframes_and_counts_consumer_drops() {
+        use super::{should_decode_job, AccessUnit, DecodeJob};
+        use std::sync::atomic::AtomicU64;
+
+        let make_job = |number: u32, keyframe: bool, epoch: u64| DecodeJob {
+            unit: AccessUnit {
+                number,
+                timestamp_90khz: number * 3000,
+                host_latency_100us: 0,
+                keyframe,
+                bytes: vec![number as u8],
+            },
+            recv_ms: number as i64,
+            epoch,
+        };
+
+        let mut wait_idr = true;
+        let mut active_epoch = Some(1);
+        let decode_needs_idr = AtomicBool::new(false);
+        let consumer_drops = AtomicU64::new(0);
+
+        // Two P-frames while wait_idr is true are dropped and counted on consumer side.
+        assert!(!should_decode_job(
+            &make_job(10, false, 1),
+            &mut wait_idr,
+            &mut active_epoch,
+            &decode_needs_idr,
+            &consumer_drops,
+        ));
+        assert!(!should_decode_job(
+            &make_job(11, false, 1),
+            &mut wait_idr,
+            &mut active_epoch,
+            &decode_needs_idr,
+            &consumer_drops,
+        ));
+        assert_eq!(consumer_drops.load(Ordering::Relaxed), 2);
+
+        // IDR clears wait_idr and advances active_epoch.
+        assert!(should_decode_job(
+            &make_job(12, true, 2),
+            &mut wait_idr,
+            &mut active_epoch,
+            &decode_needs_idr,
+            &consumer_drops,
+        ));
+        assert!(!wait_idr);
+        assert_eq!(active_epoch, Some(2));
+
+        // Mismatched-epoch P-frame re-triggers wait_idr and decode_needs_idr and counts drop.
+        assert!(!should_decode_job(
+            &make_job(13, false, 1),
+            &mut wait_idr,
+            &mut active_epoch,
+            &decode_needs_idr,
+            &consumer_drops,
+        ));
+        assert!(wait_idr);
+        assert!(decode_needs_idr.load(Ordering::Acquire));
+        assert_eq!(consumer_drops.load(Ordering::Relaxed), 3);
     }
 }

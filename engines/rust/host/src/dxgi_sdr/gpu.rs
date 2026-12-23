@@ -237,6 +237,10 @@ impl Converter {
                     && desc.Height > 0,
                 "unsupported desktop texture format"
             );
+            ensure!(
+                width > 0 && height > 0,
+                "conversion output dimensions must be non-zero"
+            );
             let ten_bit = color.bit_depth == 10;
             ensure!(
                 !color.is_hdr() || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -361,14 +365,11 @@ impl Converter {
             };
             let plane = |div: u32, fmt, entry, black| {
                 let d = div as f32;
+                let (pw, ph) = plane_dimensions(width, height, div);
                 Plane::new(
                     &device,
                     &ctx,
-                    plane_desc(
-                        width.div_ceil(div).max(1),
-                        height.div_ceil(div).max(1),
-                        fmt,
-                    ),
+                    plane_desc(pw, ph, fmt),
                     entry,
                     D3D11_VIEWPORT {
                         TopLeftX: (width as f32 - fw) / (2. * d),
@@ -513,5 +514,24 @@ impl Converter {
             ctx.OMSetRenderTargets(None, None);
             ctx.PSSetShaderResources(0, Some(&[None]));
         }
+    }
+}
+
+fn plane_dimensions(width: u32, height: u32, div: u32) -> (u32, u32) {
+    let div = div.max(1);
+    (width.div_ceil(div).max(1), height.div_ceil(div).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plane_dimensions;
+
+    #[test]
+    fn uv_plane_dimensions_never_underflow_on_1x1_or_odd_sizes() {
+        assert_eq!(plane_dimensions(1, 1, 1), (1, 1));
+        assert_eq!(plane_dimensions(1, 1, 2), (1, 1));
+        assert_eq!(plane_dimensions(3, 1, 2), (2, 1));
+        assert_eq!(plane_dimensions(1921, 1081, 2), (961, 541));
+        assert_eq!(plane_dimensions(1920, 1080, 2), (960, 540));
     }
 }

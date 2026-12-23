@@ -5,10 +5,13 @@ use super::{
     NEW_FRAME,
 };
 use crate::{chrome::Chrome, ipc::MicrophoneState};
-use piulink_windows_player::{Packed444Format, VideoSurface};
+use piulink_windows_player::{Packed444Format, PresentOutcome, VideoSurface};
 use std::{
     ptr::null_mut,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -136,11 +139,11 @@ impl State {
         let hwnd = window as usize;
         handle.set_callbacks(
             Arc::new(move |_serial, elapsed| {
-                controls.first_presented.store(true, Ordering::Release);
-                if let Ok(mut render) = controls.render_measurement.lock() {
-                    render.0 = render.0.saturating_add(1);
-                    render.1 += elapsed;
-                }
+                record_present_outcome(
+                    &controls.first_presented,
+                    &controls.render_measurement,
+                    PresentOutcome::Presented(elapsed),
+                );
             }),
             Arc::new(move || unsafe {
                 PostMessageW(hwnd as HWND, NEW_FRAME, 0, 0);
@@ -637,6 +640,20 @@ impl Bitmap {
     }
 }
 
+fn record_present_outcome(
+    first_presented: &AtomicBool,
+    render_measurement: &Mutex<(u32, Duration)>,
+    outcome: PresentOutcome,
+) {
+    if let PresentOutcome::Presented(elapsed) = outcome {
+        first_presented.store(true, Ordering::Release);
+        if let Ok(mut render) = render_measurement.lock() {
+            render.0 = render.0.saturating_add(1);
+            render.1 += elapsed;
+        }
+    }
+}
+
 fn should_reconfigure_monitor(previous_monitor: isize, current_monitor: isize) -> bool {
     previous_monitor != current_monitor
 }
@@ -757,5 +774,28 @@ mod render_tests {
         };
         let bitmap = Bitmap::from_frame(&zero_copy_picture, false);
         assert!(!bitmap.has_complete_pixels());
+    }
+
+    #[test]
+    fn skipped_present_outcome_does_not_advance_first_presented_or_render_stats() {
+        let first_presented = AtomicBool::new(false);
+        let render_measurement = Mutex::new((0u32, Duration::ZERO));
+
+        record_present_outcome(&first_presented, &render_measurement, PresentOutcome::Skipped);
+        assert!(!first_presented.load(Ordering::Acquire));
+        assert_eq!(*render_measurement.lock().unwrap(), (0, Duration::ZERO));
+
+        let blit = Duration::from_millis(2);
+        record_present_outcome(
+            &first_presented,
+            &render_measurement,
+            PresentOutcome::Presented(blit),
+        );
+        assert!(first_presented.load(Ordering::Acquire));
+        assert_eq!(*render_measurement.lock().unwrap(), (1, blit));
+
+        // Subsequent Skipped must not increment rendered counters or alter accumulated time.
+        record_present_outcome(&first_presented, &render_measurement, PresentOutcome::Skipped);
+        assert_eq!(*render_measurement.lock().unwrap(), (1, blit));
     }
 }
