@@ -22,7 +22,7 @@ export const platforms = [
         version: "0.7.2",
         arch: "x64",
         format: "EXE",
-        bytes: 20093583,
+        bytes: 20101923,
         url: published("v0.7.2", "PiuLink-v0.7.2-win-x64.exe"),
       },
       {
