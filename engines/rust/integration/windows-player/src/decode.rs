@@ -485,7 +485,7 @@ impl Decoder {
                 Err(error) => return Err(error),
             }
         }
-        Err(Error::from(E_UNEXPECTED))
+        collect_exhausted_result(produced.max(frames.len()))
     }
 
     unsafe fn copy_frame<Pixel>(&mut self, sample: &IMFSample) -> Result<DecodedFrame<Pixel>> {
@@ -561,6 +561,17 @@ impl Decoder {
             gpu_frame: None,
             _pixel: PhantomData,
         })
+    }
+}
+
+/// Resolves the `Decoder::collect` loop exit when max output or stream-change
+/// iterations are reached: preserves already-decoded frames instead of discarding
+/// them with `E_UNEXPECTED`, returning an error only when zero frames were collected.
+fn collect_exhausted_result(collected_frames: usize) -> Result<()> {
+    if collected_frames > 0 {
+        Ok(())
+    } else {
+        Err(Error::from(E_UNEXPECTED))
     }
 }
 
@@ -852,5 +863,13 @@ mod tests {
         assert!(frame.bytes[y_len..]
             .iter()
             .all(|&chroma| (126..=130).contains(&chroma)));
+    }
+
+    #[test]
+    fn collect_exhausted_preserves_produced_frames_and_errors_on_zero() {
+        assert!(collect_exhausted_result(1).is_ok());
+        assert!(collect_exhausted_result(3).is_ok());
+        let err = collect_exhausted_result(0).unwrap_err();
+        assert_eq!(err.code(), E_UNEXPECTED);
     }
 }

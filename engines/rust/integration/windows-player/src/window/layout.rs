@@ -222,9 +222,11 @@ impl State {
         if immediate && !debouncer.is_in_interactive_drag() {
             KillTimer(window, super::AUTO_FIT_DEBOUNCE);
             if let Some(ready) = debouncer.observe_immediate(target, now) {
-                debouncer.mark_dispatched(ready);
                 if let Ok(mut slot) = self.controls.auto_fit_intent.lock() {
                     *slot = Some(ready);
+                    debouncer.mark_dispatched(ready, now);
+                } else {
+                    debouncer.mark_failed();
                 }
             }
         } else {
@@ -254,9 +256,11 @@ impl State {
         }
         KillTimer(window, super::AUTO_FIT_DEBOUNCE);
         if let Some(ready) = debouncer.end_interactive_drag(now) {
-            debouncer.mark_dispatched(ready);
             if let Ok(mut slot) = self.controls.auto_fit_intent.lock() {
                 *slot = Some(ready);
+                debouncer.mark_dispatched(ready, now);
+            } else {
+                debouncer.mark_failed();
             }
         }
     }
@@ -269,9 +273,11 @@ impl State {
         let now = std::time::Instant::now();
         let mut debouncer = self.auto_fit_debouncer.borrow_mut();
         if let Some(ready) = debouncer.poll_ready(now) {
-            debouncer.mark_dispatched(ready);
             if let Ok(mut slot) = self.controls.auto_fit_intent.lock() {
                 *slot = Some(ready);
+                debouncer.mark_dispatched(ready, now);
+            } else {
+                debouncer.mark_failed();
             }
         }
     }

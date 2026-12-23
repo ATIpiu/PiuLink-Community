@@ -25,8 +25,9 @@ pub use vdd_settings::{
     create_vdd_output, ensure_vdd_curated_settings, ensure_vdd_custom_mode,
     ensure_vdd_resolution_in_xml, get_vdd_monitor_count, get_vdd_settings_dir,
     inject_vdd_dynamic_custom_mode, inject_vdd_dynamic_custom_mode_in_xml,
-    parse_vdd_monitor_count, provision_vdd_settings_from_dir, refresh_vdd_display_modes,
-    send_vdd_pipe_command, set_vdd_monitor_count, MAX_DYNAMIC_CUSTOM_MODES,
+    parse_vdd_monitor_count, provision_vdd_settings_from_dir, refresh_and_verify_vdd_mode,
+    refresh_and_verify_vdd_mode_with, refresh_vdd_display_modes, send_vdd_pipe_command,
+    set_vdd_monitor_count, verify_vdd_mode_in_xml, VddModeRefreshStatus, MAX_DYNAMIC_CUSTOM_MODES,
 };
 
 #[cfg(test)]

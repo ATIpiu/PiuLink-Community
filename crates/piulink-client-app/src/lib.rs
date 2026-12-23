@@ -19,8 +19,9 @@ pub use prefs::{AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref};
 pub use registry::{ComputerRecord, ComputerRegistry, ComputerState, PairState};
 pub use viewport::{
     align_stream_dimensions, dpi_percent_from_dpi, dpi_percent_from_scale,
-    AdaptiveResizeDebouncer, AutoFitTarget, CodecAlignment, DEFAULT_MAX_ADAPTIVE_HEIGHT,
-    DEFAULT_MAX_ADAPTIVE_WIDTH, DEFAULT_RESIZE_DEBOUNCE, MIN_ADAPTIVE_HEIGHT, MIN_ADAPTIVE_WIDTH,
+    AdaptiveResizeDebouncer, AutoFitTarget, CodecAlignment, DEFAULT_DISPATCH_RETRY_COOLDOWN,
+    DEFAULT_MAX_ADAPTIVE_HEIGHT, DEFAULT_MAX_ADAPTIVE_WIDTH, DEFAULT_RESIZE_DEBOUNCE,
+    MIN_ADAPTIVE_HEIGHT, MIN_ADAPTIVE_WIDTH,
 };
 pub use wol::{build_wol_packet, parse_mac_address, send_wol, DEFAULT_WOL_PORT, WOL_PACKET_LEN};
 

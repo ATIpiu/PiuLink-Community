@@ -308,6 +308,94 @@ pub fn inject_vdd_dynamic_custom_mode(width: u32, height: u32, fps: Option<u32>)
     )
 }
 
+/// Diagnostic outcome of a dynamic MttVDD mode refresh and live mode-table verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VddModeRefreshStatus {
+    /// No active MttVDD monitor (`count > 0`) was configured in `vdd_settings.xml`.
+    SkippedNoActiveMonitor,
+    /// XML count matched, `SETDISPLAYCOUNT` was dispatched, and the target
+    /// `(width, height)` mode was verified in the live OS display mode table.
+    VerifiedInModeTable,
+    /// XML count matched and `SETDISPLAYCOUNT` was dispatched, but the target
+    /// `(width, height)` mode was not observed in the live OS display mode table
+    /// within the verification window (XML-updated only).
+    XmlUpdatedOnly,
+}
+
+impl VddModeRefreshStatus {
+    /// Returns `true` only when the refreshed mode was verified in the live mode table.
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::VerifiedInModeTable)
+    }
+
+    /// Short machine-readable diagnostic label for logs and telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SkippedNoActiveMonitor => "skipped_no_active_monitor",
+            Self::VerifiedInModeTable => "verified_in_mode_table",
+            Self::XmlUpdatedOnly => "xml_updated_only",
+        }
+    }
+}
+
+/// Checks whether `(width, height)` (and optional `fps`) is present in `xml_path`.
+pub fn verify_vdd_mode_in_xml(
+    xml_path: &Path,
+    width: u32,
+    height: u32,
+    fps: Option<u32>,
+) -> Result<bool> {
+    if !xml_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(xml_path)?;
+    let xml = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Some(res_end) = xml.find("</resolutions>") else {
+        return Ok(false);
+    };
+    let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
+    let res_slice = &xml[res_start..res_end];
+    let aligned_w = (width & !1).clamp(640, 8192);
+    let aligned_h = (height & !1).clamp(360, 8192);
+    let w_tag = format!("<width>{aligned_w}</width>");
+    let h_tag = format!("<height>{aligned_h}</height>");
+    let fps_tag = fps.map(|f| format!("<refresh_rate>{}</refresh_rate>", f.clamp(15, 480)));
+    Ok(res_slice.split("</resolution>").any(|block| {
+        block.contains(&w_tag)
+            && block.contains(&h_tag)
+            && fps_tag.as_ref().is_none_or(|tag| block.contains(tag))
+    }))
+}
+
+#[cfg(windows)]
+fn is_mode_present_on_device(device_name: &str, width: u32, height: u32) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW};
+
+    let dev_wide: Vec<u16> = OsStr::new(device_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut idx = 0u32;
+    loop {
+        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), idx, &mut dm) } == 0 {
+            return false;
+        }
+        if dm.dmPelsWidth == width && dm.dmPelsHeight == height {
+            return true;
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn is_mode_present_on_device(_device_name: &str, _width: u32, _height: u32) -> bool {
+    false
+}
+
 /// Triggers an MttVDD driver mode table refresh by re-sending the active
 /// `SETDISPLAYCOUNT` over `MTTVirtualDisplayPipe`.
 pub fn refresh_vdd_display_modes() -> Result<bool> {
@@ -316,6 +404,60 @@ pub fn refresh_vdd_display_modes() -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Refreshes MttVDD display modes (keeping the XML monitor-count check) and polls
+/// `is_mode_visible` to distinguish a mode verified in the live driver mode table
+/// (`VerifiedInModeTable`) from an XML-only refresh (`XmlUpdatedOnly`).
+pub fn refresh_and_verify_vdd_mode_with<FReadCount, FSendCount, FModeVisible>(
+    width: u32,
+    height: u32,
+    mut read_xml_count: FReadCount,
+    mut send_monitor_count: FSendCount,
+    mut is_mode_visible: FModeVisible,
+    max_polls: usize,
+    poll_interval: std::time::Duration,
+) -> Result<VddModeRefreshStatus>
+where
+    FReadCount: FnMut() -> Option<u32>,
+    FSendCount: FnMut(u32) -> Result<()>,
+    FModeVisible: FnMut(u32, u32) -> bool,
+{
+    let Some(count) = read_xml_count().filter(|&c| c > 0) else {
+        return Ok(VddModeRefreshStatus::SkippedNoActiveMonitor);
+    };
+    send_monitor_count(count)?;
+    let aligned_w = (width & !1).clamp(640, 8192);
+    let aligned_h = (height & !1).clamp(360, 8192);
+    let attempts = max_polls.max(1);
+    for attempt in 0..attempts {
+        if is_mode_visible(aligned_w, aligned_h) {
+            return Ok(VddModeRefreshStatus::VerifiedInModeTable);
+        }
+        if attempt + 1 < attempts && !poll_interval.is_zero() {
+            std::thread::sleep(poll_interval);
+        }
+    }
+    Ok(VddModeRefreshStatus::XmlUpdatedOnly)
+}
+
+/// Refreshes MttVDD display modes via `SETDISPLAYCOUNT` (retaining the XML count
+/// check) and polls `EnumDisplaySettingsW` on `device_name` so callers know whether
+/// `(width, height)` was verified in the live mode table or only updated in XML.
+pub fn refresh_and_verify_vdd_mode(
+    device_name: &str,
+    width: u32,
+    height: u32,
+) -> Result<VddModeRefreshStatus> {
+    refresh_and_verify_vdd_mode_with(
+        width,
+        height,
+        get_vdd_monitor_count,
+        set_vdd_monitor_count,
+        |w, h| is_mode_present_on_device(device_name, w, h),
+        10,
+        std::time::Duration::from_millis(50),
+    )
 }
 
 /// Ensures curated streaming resolutions and refresh rates (60/90/120/144 Hz) exist in `vdd_settings.xml`.

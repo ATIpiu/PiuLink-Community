@@ -473,3 +473,85 @@ fn setup_api_error_explains_untrusted_authenticode_publisher() {
     assert!(msg.contains("SetupCopyOEMInfW failed:"));
     assert!(vdd_setup::format_setup_api_code(Some(5)).is_none());
 }
+
+#[test]
+fn refresh_and_verify_vdd_mode_distinguishes_verified_vs_xml_only_vs_skipped() {
+    // No active monitor in XML -> SkippedNoActiveMonitor without sending pipe command.
+    let mut sent = Vec::new();
+    let skipped = refresh_and_verify_vdd_mode_with(
+        1720,
+        1080,
+        || Some(0),
+        |c| {
+            sent.push(c);
+            Ok(())
+        },
+        |_, _| true,
+        3,
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(skipped, VddModeRefreshStatus::SkippedNoActiveMonitor);
+    assert!(!skipped.is_verified());
+    assert_eq!(skipped.as_str(), "skipped_no_active_monitor");
+    assert!(sent.is_empty());
+
+    // Mode appears on 2nd poll -> VerifiedInModeTable.
+    let mut polls = 0usize;
+    let verified = refresh_and_verify_vdd_mode_with(
+        1721,
+        1081,
+        || Some(1),
+        |c| {
+            sent.push(c);
+            Ok(())
+        },
+        |w, h| {
+            assert_eq!((w, h), (1720, 1080));
+            polls += 1;
+            polls >= 2
+        },
+        4,
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(verified, VddModeRefreshStatus::VerifiedInModeTable);
+    assert!(verified.is_verified());
+    assert_eq!(verified.as_str(), "verified_in_mode_table");
+    assert_eq!(sent, vec![1]);
+    assert_eq!(polls, 2);
+
+    // Mode never appears in live table -> XmlUpdatedOnly.
+    let xml_only = refresh_and_verify_vdd_mode_with(
+        1720,
+        1080,
+        || Some(2),
+        |c| {
+            sent.push(c);
+            Ok(())
+        },
+        |_, _| false,
+        3,
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(xml_only, VddModeRefreshStatus::XmlUpdatedOnly);
+    assert!(!xml_only.is_verified());
+    assert_eq!(xml_only.as_str(), "xml_updated_only");
+    assert_eq!(sent, vec![1, 2]);
+
+    // XML verification helper confirms injected dynamic mode presence.
+    let dir = temp_dir("vdd-verify-xml");
+    let xml_path = dir.join("vdd_settings.xml");
+    fs::write(
+        &xml_path,
+        "<vdd_settings><monitors><count>1</count></monitors><global></global><resolutions></resolutions></vdd_settings>",
+    )
+    .unwrap();
+    assert!(!verify_vdd_mode_in_xml(&xml_path, 1720, 1080, Some(60)).unwrap());
+    assert!(inject_vdd_dynamic_custom_mode_in_xml(&xml_path, 1721, 1081, Some(60), 4).unwrap());
+    assert!(verify_vdd_mode_in_xml(&xml_path, 1720, 1080, Some(60)).unwrap());
+    assert!(verify_vdd_mode_in_xml(&xml_path, 1720, 1080, None).unwrap());
+    assert!(!verify_vdd_mode_in_xml(&xml_path, 1720, 1080, Some(120)).unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
