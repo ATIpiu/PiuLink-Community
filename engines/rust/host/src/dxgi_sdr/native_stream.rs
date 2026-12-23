@@ -883,6 +883,14 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     let mut recovered = false;
     let mut last_frame_fresh = true;
     let mut settle_refinements = 0u8;
+    let static_low_hz = load_static_low_hz_pref();
+    if static_low_hz {
+        eprintln!("Static low-Hz mode: enabled (~4 Hz idle keepalive)");
+    } else {
+        eprintln!("Static low-Hz mode: default (~10 Hz idle keepalive)");
+    }
+    const MAX_RESIZE_RETRIES: u8 = 3;
+    let mut resize_retry_state: Option<((u32, u32), u8)> = None;
     loop {
         let (is_local_dup, expected_size) = match &stream_input {
             StreamInput::Local(local, _, _) if local.is_duplication() => (true, local.expected_size),
@@ -1005,7 +1013,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         let keepalive_ticks = if settle_refinements > 0 {
             1
         } else {
-            static_keepalive_skip_limit(period)
+            static_keepalive_skip_limit_for(period, static_low_hz)
         };
         last_frame_fresh = false;
         for _ in 0..keepalive_ticks {
@@ -1020,6 +1028,12 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                     let step = if settings.codec == 2 { 8 } else { 2 };
                                     let new_w = ((raw_w / step) * step).clamp(64, 8192);
                                     let new_h = ((raw_h / step) * step).clamp(64, 8192);
+                                    let attempt = match resize_retry_state {
+                                        Some((prev, count)) if prev == (raw_w, raw_h) => {
+                                            count.saturating_add(1)
+                                        }
+                                        _ => 1,
+                                    };
                                     let mut next_surface = None;
                                     let alloc = unsafe {
                                         device.CreateTexture2D(
@@ -1040,9 +1054,10 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                             Some(&mut next_surface),
                                         )
                                     };
-                                    if alloc.is_ok() {
-                                        if let Some(new_surf) = next_surface {
-                                            if let Ok(new_conv) = Converter::with_texture(
+                                    let mut resize_err: Option<String> = None;
+                                    match alloc {
+                                        Ok(()) => match next_surface {
+                                            Some(new_surf) => match Converter::with_texture(
                                                 &texture,
                                                 new_w,
                                                 new_h,
@@ -1051,24 +1066,54 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                                 rotation,
                                                 Some(&new_surf),
                                             ) {
-                                                match encoder.reconfigure_resolution(
-                                                    new_w, new_h, &new_surf,
-                                                ) {
-                                                    Ok(()) => {
-                                                        _surface = new_surf;
-                                                        converter = new_conv;
-                                                        pending_idr = true;
-                                                        eprintln!(
-                                                            "PLRESIZE {new_w} {new_h}"
-                                                        );
-                                                    }
-                                                    Err(err) => {
-                                                        eprintln!(
-                                                            "Hot encoder resize to {new_w}x{new_h} declined: {err}"
-                                                        );
+                                                Ok(new_conv) => {
+                                                    match encoder.reconfigure_resolution(
+                                                        new_w, new_h, &new_surf,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            _surface = new_surf;
+                                                            converter = new_conv;
+                                                            pending_idr = true;
+                                                            resize_retry_state = None;
+                                                            eprintln!("PLRESIZE {new_w} {new_h}");
+                                                        }
+                                                        Err(err) => {
+                                                            resize_err = Some(format!(
+                                                                "encoder reconfigure failed: {err}"
+                                                            ));
+                                                        }
                                                     }
                                                 }
+                                                Err(err) => {
+                                                    resize_err = Some(format!(
+                                                        "converter creation failed: {err}"
+                                                    ));
+                                                }
+                                            },
+                                            None => {
+                                                resize_err = Some(
+                                                    "CreateTexture2D returned empty surface"
+                                                        .to_string(),
+                                                );
                                             }
+                                        },
+                                        Err(err) => {
+                                            resize_err =
+                                                Some(format!("CreateTexture2D failed: {err}"));
+                                        }
+                                    }
+                                    if let Some(reason) = resize_err {
+                                        if attempt < MAX_RESIZE_RETRIES {
+                                            eprintln!(
+                                                "Hot encoder resize to {new_w}x{new_h} failed (attempt {attempt}/{MAX_RESIZE_RETRIES}), will retry: {reason}"
+                                            );
+                                            resize_retry_state = Some(((raw_w, raw_h), attempt));
+                                            src.restore_pending_resize((raw_w, raw_h));
+                                        } else {
+                                            eprintln!(
+                                                "Hot encoder resize to {new_w}x{new_h} gave up after {attempt} attempts: {reason}"
+                                            );
+                                            resize_retry_state = None;
                                         }
                                     }
                                 }
@@ -1229,20 +1274,54 @@ fn next_settle_refinements(fresh: bool, remaining: u8, last_qp: u32, codec: u32)
     }
 }
 
-fn static_keepalive_skip_limit(period: Duration) -> u32 {
-    // Target ~10 Hz keepalive when the desktop is completely stationary so idle
-    // GPU NVENC usage does not scale linearly with 120/144/240 FPS while active
-    // frames still break out immediately on the very first tick.
+fn parse_prefs_static_low_hz(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|val| val.get("staticLowHz").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+fn load_static_low_hz_pref() -> bool {
+    let base = std::env::var_os("PIULINK_PROFILE_LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()));
+    let Some(base) = base else {
+        return false;
+    };
+    let path = std::path::PathBuf::from(base)
+        .join("PiuLink")
+        .join("RustHost")
+        .join("host-prefs.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|raw| parse_prefs_static_low_hz(&raw))
+        .unwrap_or(false)
+}
+
+fn static_keepalive_skip_limit_for(period: Duration, static_low_hz: bool) -> u32 {
+    // Target ~10 Hz keepalive by default, or ~4 Hz when `staticLowHz` is enabled,
+    // so idle GPU utilization stays low while active frames still break out immediately.
     let period_us = period.as_micros().max(1);
-    ((100_000u128 + period_us / 2) / period_us).clamp(2, 24) as u32
+    let (target_us, max_skip) = if static_low_hz {
+        (250_000u128, 60u128)
+    } else {
+        (100_000u128, 24u128)
+    };
+    ((target_us + period_us / 2) / period_us).clamp(2, max_skip) as u32
+}
+
+#[cfg(test)]
+fn static_keepalive_skip_limit(period: Duration) -> u32 {
+    static_keepalive_skip_limit_for(period, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         apply_invalidation_result, desktop_codec_color, logical_size_from_bounds,
-        next_settle_refinements, sample_shared_frame, should_skip_idle_wait,
-        static_keepalive_skip_limit, Colorspace, LocalDuplicationRecovery, MAX_SETTLE_REFINEMENTS,
+        next_settle_refinements, parse_prefs_static_low_hz, sample_shared_frame,
+        should_skip_idle_wait, static_keepalive_skip_limit, static_keepalive_skip_limit_for,
+        Colorspace, LocalDuplicationRecovery, MAX_SETTLE_REFINEMENTS,
     };
     use std::time::{Duration, Instant};
 
@@ -1252,6 +1331,26 @@ mod tests {
         assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 60.0)), 6);
         assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 120.0)), 12);
         assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 240.0)), 24);
+    }
+
+    #[test]
+    fn static_low_hz_pref_parses_and_lowers_idle_keepalive_near_four_hz() {
+        assert!(parse_prefs_static_low_hz(r#"{"staticLowHz":true}"#));
+        assert!(!parse_prefs_static_low_hz(r#"{"staticLowHz":false}"#));
+        assert!(!parse_prefs_static_low_hz(r#"{}"#));
+        assert!(!parse_prefs_static_low_hz("not-json"));
+        assert_eq!(
+            static_keepalive_skip_limit_for(Duration::from_secs_f64(1.0 / 60.0), true),
+            15
+        );
+        assert_eq!(
+            static_keepalive_skip_limit_for(Duration::from_secs_f64(1.0 / 120.0), true),
+            30
+        );
+        assert_eq!(
+            static_keepalive_skip_limit_for(Duration::from_secs_f64(1.0 / 240.0), true),
+            60
+        );
     }
 
     #[test]

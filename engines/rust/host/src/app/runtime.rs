@@ -672,7 +672,11 @@ pub(crate) fn run() -> Result<()> {
         diagnostics_history::open(&profile),
     )?;
     if stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
-        sessions.enable_teardown_watchdog()?;
+        if crate::teardown_watchdog::session_guardian_enabled() {
+            sessions.enable_teardown_watchdog()?;
+        } else {
+            eprintln!("Session guardian teardown watchdog disabled by sessionGuardian preference");
+        }
     }
     if !gated {
         sessions.recover_display_on_start();

@@ -1624,13 +1624,22 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
         let virtual_desktop = capture_disp
             .filter(|d| d.is_virtual)
             .and(capture_desktop.clone());
-        let encoded_json = encoded_video
-            .or_else(|| {
-                capture_disp.map(|d| {
-                    active_override.unwrap_or((d.width, d.height, d.refresh_rate))
-                })
+        let auto_fit_failed = matches!(auto_fit_kind, Some("virtual-failed" | "physical-failed"));
+        let encoded_json = if auto_fit_kind.is_some() {
+            // For auto-fit-stream, only report confirmed encoder video mode; never fabricate
+            // a guessed fallback resolution when display switch or encoder resize failed.
+            encoded_video
+        } else {
+            encoded_video.or_else(|| {
+                capture_disp.map(|d| active_override.unwrap_or((d.width, d.height, d.refresh_rate)))
             })
-            .map(|(w, h, f)| serde_json::json!({ "width": w, "height": h, "fps": f }));
+        }
+        .map(|(w, h, f)| serde_json::json!({ "width": w, "height": h, "fps": f }));
+        let response_status = if auto_fit_failed {
+            "failed"
+        } else {
+            "accepted"
+        };
 
         let vdd_managed = inv.managed_virtual_display.is_some();
         let super_screen_now = *ctx
@@ -1652,7 +1661,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
         );
 
         let mut resp = serde_json::json!({
-            "status": "accepted",
+            "status": response_status,
             "superScreenActive": super_screen_now,
             "outputs": outputs,
             "virtualCount": if vdd_managed { serde_json::Value::Null } else { serde_json::json!(updated_displays.iter().filter(|d| d.is_virtual).count()) },
