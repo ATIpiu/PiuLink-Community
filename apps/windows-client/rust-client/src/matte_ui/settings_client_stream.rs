@@ -65,24 +65,10 @@ fn save_custom_shortcuts(items: &[CustomShortcut]) -> Result<(), String> {
     let Some(path) = custom_shortcuts_path() else {
         return Err("无法定位本机配置目录。".into());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("无法创建配置目录（{err}）。"))?;
-    }
     let body = serde_json::to_string_pretty(items)
         .map_err(|err| format!("无法编码快捷组合键（{err}）。"))?;
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    if std::fs::write(&tmp, &body).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::write(&path, &body)
-                .map_err(|err| format!("无法保存快捷组合键（{err}）。"))?;
-        }
-    } else {
-        std::fs::write(&path, &body)
-            .map_err(|err| format!("无法保存快捷组合键（{err}）。"))?;
-    }
-    Ok(())
+    atomic_write_file(&path, body.as_bytes())
+        .map_err(|err| format!("无法保存快捷组合键（{err}）。"))
 }
 
 fn format_shortcut_combo(vk: u8, modifiers: u8) -> String {
@@ -182,7 +168,7 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                         if let Some(d) = dev {
                             div { class: "p-setting-row",
                                 span {
-                                    "当前配置设备：{d.name}（同时更新默认设置）"
+                                    "当前配置设备：{d.name}（独立配置，不影响其他设备或默认设置）"
                                     if let Some(active_disp) = display_caps.active_display.as_ref() {
                                         {
                                             let kind = if active_disp.is_virtual { "虚拟屏" } else { "物理屏" };

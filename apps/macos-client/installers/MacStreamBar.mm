@@ -67,18 +67,54 @@ static NSString* const kPiuLinkHostScreenOffDefaultsKey = @"PiuLinkHostScreenOff
 static NSString* const kPiuLinkLockOnDisconnectDefaultsKey = @"PiuLinkLockOnDisconnect";
 static NSString* const kPiuLinkMacCustomShortcutsKey = @"PiuLinkMacCustomShortcuts.v1";
 
+static NSString* customMacShortcutsJsonPath() {
+    NSString* home = NSHomeDirectory();
+    if (!home || home.length == 0) return nil;
+    return [home stringByAppendingPathComponent:@"Library/Application Support/PiuLink/custom_shortcuts.json"];
+}
+
 static NSArray<NSDictionary*>* loadCustomMacShortcuts() {
+    NSArray* result = nil;
     @autoreleasepool {
-        NSArray* arr = [[NSUserDefaults standardUserDefaults] arrayForKey:kPiuLinkMacCustomShortcutsKey];
-        if (![arr isKindOfClass:[NSArray class]]) return @[];
-        return arr;
+        NSString* jsonPath = customMacShortcutsJsonPath();
+        if (jsonPath) {
+            NSData* data = [NSData dataWithContentsOfFile:jsonPath];
+            if (data && data.length > 0) {
+                id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([parsed isKindOfClass:[NSArray class]]) {
+                    result = [(NSArray*)parsed retain];
+                }
+            }
+        }
+        if (!result) {
+            NSArray* arr = [[NSUserDefaults standardUserDefaults] arrayForKey:kPiuLinkMacCustomShortcutsKey];
+            if ([arr isKindOfClass:[NSArray class]]) {
+                result = [arr retain];
+            }
+        }
     }
+    return result ? [result autorelease] : @[];
 }
 
 static void saveCustomMacShortcuts(NSArray<NSDictionary*>* items) {
     @autoreleasepool {
+        NSArray* safeItems = items ?: @[];
+        NSString* jsonPath = customMacShortcutsJsonPath();
+        if (jsonPath) {
+            NSString* parent = [jsonPath stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:parent
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            NSData* data = [NSJSONSerialization dataWithJSONObject:safeItems
+                                                           options:NSJSONWritingPrettyPrinted
+                                                             error:nil];
+            if (data) {
+                [data writeToFile:jsonPath options:NSDataWritingAtomic error:nil];
+            }
+        }
         NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-        [defaults setObject:(items ?: @[]) forKey:kPiuLinkMacCustomShortcutsKey];
+        [defaults setObject:safeItems forKey:kPiuLinkMacCustomShortcutsKey];
         [defaults synchronize];
     }
 }
@@ -125,20 +161,56 @@ static void savePersistedBool(NSString* key, bool enabled) {
     }
 }
 
-static bool loadPersistedHostScreenOff() {
-    return loadPersistedBool(kPiuLinkHostScreenOffDefaultsKey);
+static NSString* scopedHostDefaultsKey(NSString* prefix, const std::string& hostKey) {
+    const char* envId = std::getenv("PIULINK_PROFILE_ID");
+    if (!envId || !*envId) {
+        envId = std::getenv("PIULINK_HOST_UUID");
+    }
+    std::string effective = (envId && *envId) ? std::string(envId) : hostKey;
+    if (effective.empty()) {
+        return prefix;
+    }
+    NSString* suffix = [NSString stringWithUTF8String:effective.c_str()];
+    if (!suffix || suffix.length == 0) {
+        return prefix;
+    }
+    return [NSString stringWithFormat:@"%@.%@", prefix, suffix];
 }
 
-static void savePersistedHostScreenOff(bool enabled) {
-    savePersistedBool(kPiuLinkHostScreenOffDefaultsKey, enabled);
+static bool loadPersistedHostScreenOff(const std::string& hostKey = {}) {
+    @autoreleasepool {
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        NSString* scoped = scopedHostDefaultsKey(kPiuLinkHostScreenOffDefaultsKey, hostKey);
+        if ([defaults objectForKey:scoped] != nil) {
+            return [defaults boolForKey:scoped];
+        }
+        return false;
+    }
 }
 
-static bool loadPersistedLockOnDisconnect() {
-    return loadPersistedBool(kPiuLinkLockOnDisconnectDefaultsKey);
+static void savePersistedHostScreenOff(bool enabled, const std::string& hostKey = {}) {
+    @autoreleasepool {
+        NSString* scoped = scopedHostDefaultsKey(kPiuLinkHostScreenOffDefaultsKey, hostKey);
+        savePersistedBool(scoped, enabled);
+    }
 }
 
-static void savePersistedLockOnDisconnect(bool enabled) {
-    savePersistedBool(kPiuLinkLockOnDisconnectDefaultsKey, enabled);
+static bool loadPersistedLockOnDisconnect(const std::string& hostKey = {}) {
+    @autoreleasepool {
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        NSString* scoped = scopedHostDefaultsKey(kPiuLinkLockOnDisconnectDefaultsKey, hostKey);
+        if ([defaults objectForKey:scoped] != nil) {
+            return [defaults boolForKey:scoped];
+        }
+        return false;
+    }
+}
+
+static void savePersistedLockOnDisconnect(bool enabled, const std::string& hostKey = {}) {
+    @autoreleasepool {
+        NSString* scoped = scopedHostDefaultsKey(kPiuLinkLockOnDisconnectDefaultsKey, hostKey);
+        savePersistedBool(scoped, enabled);
+    }
 }
 
 struct MacDisplayItem {
@@ -1338,8 +1410,8 @@ void ipcLoop() {
         gUiState.currentFps = prefs ? prefs->fps : 60;
         gUiState.bitrateKbps = prefs ? prefs->bitrateKbps : 20000;
         gUiState.ceilingKbps = std::max(gUiState.bitrateKbps, 20000);
-        gUiState.hostScreenOff = loadPersistedHostScreenOff();
-        gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect();
+        gUiState.hostScreenOff = loadPersistedHostScreenOff(gUiState.hostLabel);
+        gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect(gUiState.hostLabel);
     }
 
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -3233,8 +3305,8 @@ void piulinkMacStreamBarStart() {
     pl_client_stream_bitrate_reset(0, true, true, 0);
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
-        gUiState.hostScreenOff = loadPersistedHostScreenOff();
-        gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect();
+        gUiState.hostScreenOff = loadPersistedHostScreenOff(gUiState.hostLabel);
+        gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect(gUiState.hostLabel);
     }
     if (!isHeadlessLoopbackMode()) {
         gIpcThread = std::thread(ipcLoop);
@@ -3283,12 +3355,12 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
         const int ack6 = piulinkGetPiuLinkControlAck(6);
         if (ack6 == 2) {
             if (!gUiState.hostScreenOff) {
-                savePersistedHostScreenOff(true);
+                savePersistedHostScreenOff(true, gUiState.hostLabel);
             }
             gUiState.hostScreenOff = true;
         } else if (ack6 == 1) {
             if (gUiState.hostScreenOff) {
-                savePersistedHostScreenOff(false);
+                savePersistedHostScreenOff(false, gUiState.hostLabel);
             }
             gUiState.hostScreenOff = false;
         } else if (ack6 == 0) {
@@ -3297,12 +3369,12 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
         const int ack7 = piulinkGetPiuLinkControlAck(7);
         if (ack7 == 2) {
             if (!gUiState.lockOnDisconnect) {
-                savePersistedLockOnDisconnect(true);
+                savePersistedLockOnDisconnect(true, gUiState.hostLabel);
             }
             gUiState.lockOnDisconnect = true;
         } else if (ack7 == 1) {
             if (gUiState.lockOnDisconnect) {
-                savePersistedLockOnDisconnect(false);
+                savePersistedLockOnDisconnect(false, gUiState.hostLabel);
             }
             gUiState.lockOnDisconnect = false;
         } else if (ack7 == 0) {

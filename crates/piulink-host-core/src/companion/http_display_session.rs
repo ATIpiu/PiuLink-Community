@@ -554,7 +554,8 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     }
                 }
                 if !has_available_mttvdd_target() && inspect_vdd(None).enabled {
-                    let _ = set_vdd_monitor_count(1);
+                    let desired_vdd = (ctx.active_virtual_lease_count().saturating_add(1)).clamp(1, 16) as u32;
+                    let _ = set_vdd_monitor_count(desired_vdd);
                     for _ in 0..16 {
                         std::thread::sleep(Duration::from_millis(50));
                         if has_available_mttvdd_target() {
@@ -562,9 +563,13 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         }
                     }
                 }
-                *ctx.virtual_extension_active
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = true;
+                ctx.upsert_session_display_lease(
+                    &cmd.session_id,
+                    peer_fp,
+                    None,
+                    Some(true),
+                    None,
+                );
 
                 // Extending a virtual display MUST keep physical displays active and primary.
                 // 1. If we entered from Super Screen / exclusive mode (or no physical display
@@ -614,14 +619,20 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             Err(e) => format!("Err({e:#})"),
                         }
                     ));
-                    *ctx.exclusive_display
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = false;
-                    *ctx.super_screen_virtual_preexisting
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = false;
-                    if let Some(r) = ctx.recovery.as_ref() {
-                        let _ = r.set_super_screen_active(false);
+                    ctx.upsert_session_display_lease(
+                        &cmd.session_id,
+                        peer_fp,
+                        Some(false),
+                        Some(true),
+                        None,
+                    );
+                    if ctx.other_session_holds_exclusive(&cmd.session_id).is_none() {
+                        *ctx.super_screen_virtual_preexisting
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
+                        if let Some(r) = ctx.recovery.as_ref() {
+                            let _ = r.set_super_screen_active(false);
+                        }
                     }
                     // Keep the stream alive on the virtual display instead of running
                     // `restore_primary_scales_and_windows_verified` mid-stream, which can
@@ -763,21 +774,20 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     active_override = Some((target_w, target_h, target_fps));
                 }
 
-                let teardown_virtual = should_teardown_virtual_on_super_screen_exit(
-                    false,
-                    pending_before_close.as_ref(),
-                );
-                *ctx.virtual_extension_active
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = false;
-                *ctx.exclusive_display
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = false;
-                *ctx.super_screen_virtual_preexisting
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = false;
-                if let Some(r) = ctx.recovery.as_ref() {
-                    let _ = r.set_super_screen_active(false);
+                let other_holds_virtual = ctx.other_session_holds_virtual(&cmd.session_id);
+                ctx.release_session_display_lease(&cmd.session_id);
+                let teardown_virtual = !other_holds_virtual
+                    && should_teardown_virtual_on_super_screen_exit(
+                        false,
+                        pending_before_close.as_ref(),
+                    );
+                if !other_holds_virtual {
+                    *ctx.super_screen_virtual_preexisting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = false;
+                    if let Some(r) = ctx.recovery.as_ref() {
+                        let _ = r.set_super_screen_active(false);
+                    }
                 }
                 if teardown_virtual {
                     // Detach virtual path from CCD only; keep MttVDD PnP adapter warm until
@@ -789,7 +799,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     );
                 }
                 hold_guard.release_now();
-                if !hold_active {
+                if !hold_active && !other_holds_virtual {
                     finalize_physical_return(
                         host_fp,
                         false,
@@ -799,6 +809,20 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 }
             }
             "enter-super-screen" => {
+                if let Some(owner) = ctx.other_session_holds_exclusive(&cmd.session_id) {
+                    diag(&format!(
+                        "ENTER_SUPER_BUSY session={} owner={owner}",
+                        cmd.session_id
+                    ));
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({
+                            "error": "exclusive_display_busy",
+                            "detail": "another active session owns the exclusive display lease",
+                        }),
+                    );
+                }
                 let previous_baseline = ctx.recovery.as_ref().and_then(|r| r.load_pending());
                 let prev_exclusive = *ctx
                     .exclusive_display
@@ -908,7 +932,8 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     }
                 }
                 if vdd_enable_attempted_ok && !has_available_mttvdd_target() && inspect_vdd(None).enabled {
-                    let _ = set_vdd_monitor_count(1);
+                    let desired_vdd = (ctx.active_virtual_lease_count().saturating_add(1)).clamp(1, 16) as u32;
+                    let _ = set_vdd_monitor_count(desired_vdd);
                     for _ in 0..20 {
                         std::thread::sleep(Duration::from_millis(40));
                         if has_available_mttvdd_target() {
@@ -974,9 +999,13 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     Some(virtual_was_preexisting),
                 ) {
                     Ok(outcome) => {
-                        *ctx.exclusive_display
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = true;
+                        ctx.upsert_session_display_lease(
+                            &cmd.session_id,
+                            peer_fp,
+                            Some(true),
+                            None,
+                            Some(Some(outcome.active_display_id.clone())),
+                        );
                         *ctx.selected_display_id
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) =
@@ -1018,9 +1047,13 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                     Err(err) => {
                                         hold_guard.release_now();
                                         rollback();
-                                        *ctx.exclusive_display
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner()) = prev_exclusive;
+                                        ctx.upsert_session_display_lease(
+                                            &cmd.session_id,
+                                            peer_fp,
+                                            Some(prev_exclusive),
+                                            None,
+                                            Some(prev_selected.clone()),
+                                        );
                                         *ctx.selected_display_id
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner()) = prev_selected;
@@ -1063,15 +1096,31 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 }
             }
             "exit-super-screen" => {
+                if let Some(owner) = ctx.other_session_holds_exclusive(&cmd.session_id) {
+                    diag(&format!(
+                        "EXIT_SUPER_BUSY session={} owner={owner}",
+                        cmd.session_id
+                    ));
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({
+                            "error": "exclusive_display_busy",
+                            "detail": "another active session owns the exclusive display lease",
+                        }),
+                    );
+                }
+                let other_holds_virtual = ctx.other_session_holds_virtual(&cmd.session_id);
                 let pending_before_exit = ctx.recovery.as_ref().and_then(|r| r.load_pending());
                 let virtual_was_preexisting = *ctx
                     .super_screen_virtual_preexisting
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let teardown_virtual = should_teardown_virtual_on_super_screen_exit(
-                    virtual_was_preexisting,
-                    pending_before_exit.as_ref(),
-                );
+                let teardown_virtual = !other_holds_virtual
+                    && should_teardown_virtual_on_super_screen_exit(
+                        virtual_was_preexisting,
+                        pending_before_exit.as_ref(),
+                    );
                 let mut hold_guard =
                     acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000);
                 let hold_active = hold_guard.is_active();
@@ -1140,13 +1189,13 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             }
                         }
                         // 3. ONLY AFTER live_switch_capture succeeds, detach/disable virtual
-                        //    display (unless preexisting) and restore saved primary/DPI scales.
-                        *ctx.exclusive_display
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = false;
-                        *ctx.super_screen_virtual_preexisting
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = false;
+                        //    display (unless preexisting or leased by another session) and restore saved primary/DPI scales.
+                        ctx.release_session_display_lease(&cmd.session_id);
+                        if !other_holds_virtual {
+                            *ctx.super_screen_virtual_preexisting
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = false;
+                        }
                         *ctx.selected_display_id
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) =
@@ -1162,9 +1211,6 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         active_override =
                             Some((outcome.width, outcome.height, outcome.fps));
                         if teardown_virtual {
-                            *ctx.virtual_extension_active
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = false;
                             if !detach_now {
                                 // Detach virtual path from CCD synchronously so the HTTP response
                                 // immediately reflects physical-only displays, then disable the PnP
@@ -1176,69 +1222,66 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 );
                             }
                         }
-                        if let Some(r) = ctx.recovery.as_ref() {
-                            if let Err(err) = r.set_super_screen_active(false) {
-                                r.append_diag_line(&format!(
-                                    "EXIT_SUPER_CLEAR_FLAG_ERROR error={err}"
-                                ));
+                        if !other_holds_virtual {
+                            if let Some(r) = ctx.recovery.as_ref() {
+                                if let Err(err) = r.set_super_screen_active(false) {
+                                    r.append_diag_line(&format!(
+                                        "EXIT_SUPER_CLEAR_FLAG_ERROR error={err}"
+                                    ));
+                                }
                             }
                         }
-                        let bg_host_fp = ctx.host_fingerprint.clone();
-                        let bg_exclusive = ctx.exclusive_display.clone();
-                        let bg_pending = pending_before_exit.clone();
-                        let bg_recovery = ctx.recovery.clone();
-                        let bg_session_lock = ctx.session_displays_lock.clone();
-                        std::thread::spawn(move || {
-                            let _bg_guard = bg_session_lock
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let still_physical = !*bg_exclusive
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if still_physical {
-                                if let Some(expected_entry) = bg_pending.as_ref() {
-                                    let matches_current = bg_recovery.as_ref().is_none_or(|r| {
-                                        r.load_pending()
-                                            .is_some_and(|cur| cur.session_id == expected_entry.session_id)
-                                    });
-                                    if !matches_current {
-                                        if let Some(r) = bg_recovery.as_ref() {
-                                            r.append_diag_line(&format!(
-                                                "EXIT_SUPER_BG_SKIP_STALE session={}",
-                                                expected_entry.session_id
-                                            ));
-                                        }
-                                        return;
-                                    }
-                                }
-                                if detach_now {
-                                    // `restore_available_physical_displays()` has already detached the
-                                    // virtual display from the active Windows CCD desktop. Keep the
-                                    // MttVDD adapter PnP-enabled (detached/warm) for the rest of this
-                                    // active stream so there is ZERO 2nd DXGI topology reset / output
-                                    // renumbering during Exit, and re-entering Super Screen skips the
-                                    // ~2s PnP cold-start. Full PnP disable still runs automatically
-                                    // via `repair_desktop()` when the stream ends.
-                                    if let Some(entry) = bg_pending.as_ref() {
-                                        let (win_count, primary_ok, verified) =
-                                            crate::display_topology::restore_primary_scales_and_windows_verified(entry);
-                                        if let Some(r) = bg_recovery.as_ref() {
-                                            r.append_diag_line(&format!(
-                                                "EXIT_SUPER_BG_DETACHED session={} verified={verified} primary_ok={primary_ok} restored_windows={win_count}",
-                                                entry.session_id
-                                            ));
+                        if !other_holds_virtual {
+                            let bg_host_fp = ctx.host_fingerprint.clone();
+                            let bg_exclusive = ctx.exclusive_display.clone();
+                            let bg_pending = pending_before_exit.clone();
+                            let bg_recovery = ctx.recovery.clone();
+                            let bg_session_lock = ctx.session_displays_lock.clone();
+                            std::thread::spawn(move || {
+                                let _bg_guard = bg_session_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let still_physical = !*bg_exclusive
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if still_physical {
+                                    if let Some(expected_entry) = bg_pending.as_ref() {
+                                        let matches_current = bg_recovery.as_ref().is_none_or(|r| {
+                                            r.load_pending()
+                                                .is_some_and(|cur| cur.session_id == expected_entry.session_id)
+                                        });
+                                        if !matches_current {
+                                            if let Some(r) = bg_recovery.as_ref() {
+                                                r.append_diag_line(&format!(
+                                                    "EXIT_SUPER_BG_SKIP_STALE session={}",
+                                                    expected_entry.session_id
+                                                ));
+                                            }
+                                            return;
                                         }
                                     }
-                                } else {
-                                    finalize_physical_return(
-                                        Some(bg_host_fp.as_str()),
-                                        teardown_virtual,
-                                        bg_pending.as_ref(),
-                                        bg_recovery.as_ref(),
-                                    );
+                                    if detach_now {
+                                        if let Some(entry) = bg_pending.as_ref() {
+                                            let (win_count, primary_ok, verified) =
+                                                crate::display_topology::restore_primary_scales_and_windows_verified(entry);
+                                            if let Some(r) = bg_recovery.as_ref() {
+                                                r.append_diag_line(&format!(
+                                                    "EXIT_SUPER_BG_DETACHED session={} verified={verified} primary_ok={primary_ok} restored_windows={win_count}",
+                                                    entry.session_id
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        finalize_physical_return(
+                                            Some(bg_host_fp.as_str()),
+                                            teardown_virtual,
+                                            bg_pending.as_ref(),
+                                            bg_recovery.as_ref(),
+                                        );
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
                     Err(err) => {
                         hold_guard.release_now();
@@ -1254,6 +1297,20 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 }
             }
             "enable" => {
+                if let Some(owner) = ctx.other_session_holds_exclusive(&cmd.session_id) {
+                    diag(&format!(
+                        "ENABLE_EXCLUSIVE_BUSY session={} owner={owner}",
+                        cmd.session_id
+                    ));
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({
+                            "error": "exclusive_display_busy",
+                            "detail": "another active session owns the exclusive display lease",
+                        }),
+                    );
+                }
                 if super_screen_active {
                     return write_json_response(
                         reader.into_inner(),
@@ -1314,7 +1371,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         );
                     }
                     Err(err) => {
-                        if created_snapshot {
+                        if created_snapshot && !ctx.other_session_holds_virtual(&cmd.session_id) {
                             if let Some(r) = ctx.recovery.as_ref() {
                                 let _ = r.clear();
                             }
@@ -1332,13 +1389,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 *ctx.selected_display_id
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(target.device_id.clone());
-                *ctx.exclusive_display
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = true;
-                if !target.is_virtual {
-                    *ctx.virtual_extension_active
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = false;
+                ctx.upsert_session_display_lease(
+                    &cmd.session_id,
+                    peer_fp,
+                    Some(true),
+                    if !target.is_virtual { Some(false) } else { None },
+                    Some(Some(target.device_id.clone())),
+                );
+                if !target.is_virtual && !ctx.other_session_holds_virtual(&cmd.session_id) {
                     let vdd_enabled = if ctx.display_enumerator.is_some() {
                         false
                     } else {

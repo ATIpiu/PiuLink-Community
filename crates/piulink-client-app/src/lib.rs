@@ -24,7 +24,7 @@ pub use viewport::{
 };
 pub use wol::{build_wol_packet, parse_mac_address, send_wol, DEFAULT_WOL_PORT, WOL_PACKET_LEN};
 
-pub(crate) fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};

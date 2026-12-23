@@ -322,9 +322,9 @@ pub(super) fn save_audio_exclude_processes(value: &str) -> Result<(), String> {
                 continue;
             }
         }
-        match std::fs::write(&path, trimmed) {
+        match super::state::atomic_write_file(&path, trimmed.as_bytes()) {
             Ok(()) => saved_any = true,
-            Err(e) => last_err = Some(e.to_string()),
+            Err(e) => last_err = Some(e),
         }
     }
     if saved_any {

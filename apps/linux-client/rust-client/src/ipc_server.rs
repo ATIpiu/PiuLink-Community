@@ -751,19 +751,22 @@ fn dispatch_api(
             if local_host::is_self_host_address(host) {
                 anyhow::bail!("不能连接本机作为远程主机。");
             }
-            let prefs = load_prefs(&state.paths)?;
+            let global_prefs = load_prefs(&state.paths)?;
+            let prefs = rec.effective_stream_prefs(&global_prefs);
+            let ui_prefs = crate::load_ui_prefs(&state.paths);
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let pinned_fp = rec
                 .server_cert_pem
                 .as_deref()
                 .and_then(gamestream::cert_pem_fingerprint_bytes);
+            let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
             let prepared_id =
                 crate::device_access::DeviceKey::load_or_create(&state.paths.identity_dir())
                     .ok()
                     .and_then(|dev_key| {
                         companion::prepare_host_display_select(
                             host,
-                            DEFAULT_COMPANION_PORT,
+                            companion_port,
                             &identity,
                             &dev_key,
                             prefs.preferred_display_id.as_deref(),
@@ -780,7 +783,7 @@ fn dispatch_api(
                 .and_then(|(w, h)| {
                     Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
                 });
-            let cfg = gamestream::negotiate_stream_launch_with_client_size(
+            let mut cfg = gamestream::negotiate_stream_launch_with_client_size(
                 host,
                 rec.http_port,
                 rec.https_port,
@@ -793,6 +796,16 @@ fn dispatch_api(
                 prepared_id.as_deref(),
                 Duration::from_secs(8),
             )?;
+            cfg.smart_super_screen = rec
+                .smart_super_screen
+                .unwrap_or(ui_prefs.smart_super_screen);
+            cfg.privacy_screen = rec.privacy_screen.unwrap_or(ui_prefs.privacy_screen);
+            cfg.lock_on_disconnect = rec
+                .lock_on_disconnect
+                .unwrap_or(ui_prefs.lock_on_disconnect);
+            cfg.capture_system_keys = rec
+                .capture_system_keys
+                .unwrap_or(ui_prefs.capture_system_keys);
             let session = state
                 .players
                 .launch_for_host(&cfg, Some(uuid.to_string()))?;
@@ -857,7 +870,31 @@ fn dispatch_api(
                 return Ok(json!({ "ok": true, "command": command }));
             }
             send_res?;
-            persist_stream_control_pref(&state.paths, command, body)?;
+            let host_uuid = body
+                .get("hostUuid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let sessions = state.players.list();
+                    if let Some(sid) = session_id {
+                        sessions
+                            .into_iter()
+                            .find(|s| s.session_id == sid)
+                            .and_then(|s| s.host_uuid)
+                    } else {
+                        sessions
+                            .into_iter()
+                            .find(|s| s.running)
+                            .and_then(|s| s.host_uuid)
+                    }
+                });
+            persist_stream_control_pref_for_host(
+                &state.paths,
+                host_uuid.as_deref(),
+                command,
+                body,
+            )?;
             Ok(json!({ "ok": true, "command": command }))
         }
         "shortcuts" => {
@@ -1148,27 +1185,18 @@ fn dispatch_api(
         "prefs/save" => {
             let mut prefs = load_prefs(&state.paths)?;
             let prev_bitrate = prefs.bitrate_kbps;
+            if let Some(v) = body.get("width").and_then(Value::as_u64) {
+                prefs.width =
+                    u32::try_from(v).map_err(|_| anyhow::anyhow!("width out of range"))?;
+            }
+            if let Some(v) = body.get("height").and_then(Value::as_u64) {
+                prefs.height =
+                    u32::try_from(v).map_err(|_| anyhow::anyhow!("height out of range"))?;
+            }
             if let Some(v) = body.get("resolutionMode").and_then(Value::as_str) {
                 prefs.resolution_mode = match v.to_ascii_lowercase().as_str() {
                     "match_client" | "match-client" | "matchclient" => ResolutionMode::MatchClient,
                     "match_host" | "match-host" | "matchhost" => ResolutionMode::MatchHost,
-                    _ => ResolutionMode::Fixed,
-                };
-            }
-            if prefs.resolution_mode == ResolutionMode::Fixed {
-                if let Some(v) = body.get("width").and_then(Value::as_u64) {
-                    prefs.width =
-                        u32::try_from(v).map_err(|_| anyhow::anyhow!("width out of range"))?;
-                }
-                if let Some(v) = body.get("height").and_then(Value::as_u64) {
-                    prefs.height =
-                        u32::try_from(v).map_err(|_| anyhow::anyhow!("height out of range"))?;
-                }
-            }
-            if let Some(v) = body.get("resolutionMode").and_then(Value::as_str) {
-                prefs.resolution_mode = match v.to_ascii_lowercase().as_str() {
-                    "match_client" | "match-client" => ResolutionMode::MatchClient,
-                    "match_host" | "match-host" => ResolutionMode::MatchHost,
                     _ => ResolutionMode::Fixed,
                 };
             }
@@ -1331,9 +1359,8 @@ fn write_notices_state_atomic(path: &std::path::Path, saved: &Value) -> Result<(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(saved)?)?;
-    std::fs::rename(&tmp, path)?;
+    let json = serde_json::to_string_pretty(saved)?;
+    piulink_client_app::write_file_atomic(path, json.as_bytes())?;
     Ok(())
 }
 
@@ -1362,8 +1389,60 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
     Ok(())
 }
 
-/// Persists in-stream control changes back into the single authoritative local prefs stores
-/// (`stream-prefs.json` and `ui-prefs.json`) so global Settings and live controls never diverge.
+/// Persists in-stream control changes. When a `host_uuid` is present and registered in
+/// `hosts.json`, updates ONLY that host's per-host settings override so live adjustments never
+/// bleed across hosts or clobber global defaults. Falls back to global prefs only when no host
+/// context is available.
+fn persist_stream_control_pref_for_host(
+    paths: &ClientPaths,
+    host_uuid: Option<&str>,
+    command: &str,
+    body: &Value,
+) -> Result<()> {
+    if let Some(uuid) = host_uuid.filter(|u| !u.trim().is_empty()) {
+        if let Ok(mut reg) = load_registry(paths) {
+            if let Some(rec) = reg.get_by_uuid_mut(uuid) {
+                match command {
+                    "setBitrateKbps" => {
+                        if let Some(v) = body.get("value").and_then(Value::as_i64) {
+                            if v <= 0 {
+                                anyhow::bail!("bitrateKbps must be positive");
+                            }
+                            let mut prefs = match rec.stream_prefs.clone() {
+                                Some(existing) => existing,
+                                None => load_prefs(paths)?,
+                            };
+                            prefs.bitrate_kbps = u32::try_from(v)
+                                .map_err(|_| anyhow::anyhow!("bitrateKbps out of range"))?;
+                            prefs.validate()?;
+                            rec.stream_prefs = Some(prefs);
+                            save_registry(paths, &reg)?;
+                        }
+                        return Ok(());
+                    }
+                    "setPrivacyScreen" => {
+                        if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                            rec.privacy_screen = Some(enabled);
+                            save_registry(paths, &reg)?;
+                        }
+                        return Ok(());
+                    }
+                    "setLockOnDisconnect" => {
+                        if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                            rec.lock_on_disconnect = Some(enabled);
+                            save_registry(paths, &reg)?;
+                        }
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                }
+            }
+        }
+    }
+    persist_stream_control_pref(paths, command, body)
+}
+
+/// Persists global fallback stream control changes when no per-host session UUID is available.
 fn persist_stream_control_pref(paths: &ClientPaths, command: &str, body: &Value) -> Result<()> {
     match command {
         "setBitrateKbps" => {
@@ -1473,6 +1552,61 @@ mod tests {
         assert_eq!(reloaded.bitrate_kbps, 45000);
         assert_eq!(reloaded.preferred_display_id.as_deref(), Some("DP-1"));
         assert!(reloaded.play_audio_on_host);
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn stream_control_for_host_isolates_per_host_without_polluting_globals() {
+        use piulink_client_app::{ComputerRecord, ComputerRegistry};
+        let paths = test_paths("per-host-isolation");
+        let mut reg = ComputerRegistry::new();
+        reg.upsert(ComputerRecord::new("host-a", "Host A", "192.168.1.10"))
+            .unwrap();
+        reg.upsert(ComputerRecord::new("host-b", "Host B", "192.168.1.20"))
+            .unwrap();
+        save_registry(&paths, &reg).unwrap();
+
+        let global_before = load_prefs(&paths).unwrap();
+        let ui_before = crate::load_ui_prefs(&paths);
+
+        persist_stream_control_pref_for_host(
+            &paths,
+            Some("host-b"),
+            "setBitrateKbps",
+            &json!({ "value": 12000 }),
+        )
+        .unwrap();
+        persist_stream_control_pref_for_host(
+            &paths,
+            Some("host-b"),
+            "setPrivacyScreen",
+            &json!({ "enabled": true }),
+        )
+        .unwrap();
+        persist_stream_control_pref_for_host(
+            &paths,
+            Some("host-b"),
+            "setLockOnDisconnect",
+            &json!({ "enabled": true }),
+        )
+        .unwrap();
+
+        // Global defaults must remain untouched.
+        assert_eq!(load_prefs(&paths).unwrap().bitrate_kbps, global_before.bitrate_kbps);
+        assert_eq!(crate::load_ui_prefs(&paths).privacy_screen, ui_before.privacy_screen);
+        assert_eq!(crate::load_ui_prefs(&paths).lock_on_disconnect, ui_before.lock_on_disconnect);
+
+        // Host B has its isolated overrides; Host A remains clean.
+        let reloaded = load_registry(&paths).unwrap();
+        let a = reloaded.get_by_uuid("host-a").unwrap();
+        let b = reloaded.get_by_uuid("host-b").unwrap();
+        assert!(a.stream_prefs.is_none());
+        assert!(a.privacy_screen.is_none());
+        assert!(a.lock_on_disconnect.is_none());
+        assert_eq!(b.stream_prefs.as_ref().unwrap().bitrate_kbps, 12000);
+        assert_eq!(b.privacy_screen, Some(true));
+        assert_eq!(b.lock_on_disconnect, Some(true));
 
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }

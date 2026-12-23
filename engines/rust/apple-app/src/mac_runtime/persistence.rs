@@ -1,12 +1,58 @@
 use super::paths::{
-    host_onboarding_json_path, host_profile_dir, hosts_json_path, rendezvous_servers_json_path,
+    custom_shortcuts_json_path, host_onboarding_json_path, host_profile_dir, hosts_json_path,
+    rendezvous_servers_json_path,
 };
 use crate::state::{AppleAppState, DeviceEntry, RouteEntry, StreamSettingsState};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
 use uuid::Uuid;
+
+/// Crash-safe atomic file writer with `0o600` permissions (Unix), `File::sync_all()`,
+/// atomic rename, and parent-directory fsync (Unix).
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Err("无效的配置路径。".into());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时配置文件失败：{e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子替换配置文件失败：{e}"));
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
 
 /// Evaluates whether this macOS Host launch is a genuine first-time installation.
 /// Existing installations upgrading to this version are silently marked completed and skipped.
@@ -38,18 +84,9 @@ pub fn evaluate_host_onboarding_first_install() -> bool {
 
 pub fn write_host_onboarding_completed(completed: bool) -> Result<(), String> {
     let path = host_onboarding_json_path();
-    let Some(parent) = path.parent() else {
-        return Err("无效的新手引导配置路径。".into());
-    };
-    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
     let serialized = serde_json::to_string_pretty(&json!({ "completed": completed }))
         .map_err(|e| format!("序列化新手引导状态失败：{e}"))?;
-    let tmp = parent.join(format!(".host_onboarding.{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&tmp, serialized + "\n").map_err(|e| format!("写入新手引导状态失败：{e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("保存新手引导状态失败：{e}")
-    })
+    atomic_write_private(&path, (serialized + "\n").as_bytes())
 }
 
 pub fn load_rendezvous_servers() -> Vec<String> {
@@ -88,18 +125,122 @@ pub fn load_rendezvous_servers() -> Vec<String> {
 pub fn save_rendezvous_servers(servers: &[String]) -> Result<(), String> {
     let normalized = crate::state::normalize_rendezvous_server_list(servers);
     let path = rendezvous_servers_json_path();
-    let Some(parent) = path.parent() else {
-        return Err("无效的打洞服务器配置路径。".into());
-    };
-    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
     let serialized = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("序列化打洞服务器列表失败：{e}"))?;
-    let tmp = parent.join(format!(".rendezvous_servers.{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&tmp, serialized + "\n").map_err(|e| format!("写入打洞服务器配置失败：{e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("保存打洞服务器配置失败：{e}")
-    })
+    atomic_write_private(&path, (serialized + "\n").as_bytes())
+}
+
+fn dom_keycode_to_vk(code: &str) -> u16 {
+    let c = code.trim();
+    if let Some(ch) = c.strip_prefix("Key").and_then(|s| s.bytes().next()) {
+        if c.len() == 4 && ch.is_ascii_alphabetic() {
+            return u16::from(ch.to_ascii_uppercase());
+        }
+    }
+    if let Some(d) = c.strip_prefix("Digit").and_then(|s| s.bytes().next()) {
+        if c.len() == 6 && d.is_ascii_digit() {
+            return u16::from(d);
+        }
+    }
+    if let Some(fnum) = c.strip_prefix('F').and_then(|s| s.parse::<u16>().ok()) {
+        if (1..=12).contains(&fnum) {
+            return 0x6F + fnum;
+        }
+    }
+    match c {
+        "Escape" => 0x1B,
+        "Tab" => 0x09,
+        "Enter" => 0x0D,
+        "Space" => 0x20,
+        "Backspace" => 0x08,
+        "Delete" => 0x2E,
+        "Insert" => 0x2D,
+        "Home" => 0x24,
+        "End" => 0x23,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "PrintScreen" => 0x2C,
+        "ArrowUp" => 0x26,
+        "ArrowDown" => 0x28,
+        "ArrowLeft" => 0x25,
+        "ArrowRight" => 0x27,
+        _ => 0,
+    }
+}
+
+/// Persists custom shortcuts from MatteWorkspace into the shared `custom_shortcuts.json`
+/// consumed by native `MacStreamBar`, bridging DOM keycodes and Win32 VK/modifier masks.
+pub fn save_custom_shortcuts_json(raw: &Value) -> Result<(), String> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "自定义快捷键格式无效。".to_string())?;
+    let mut normalized = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let vk = obj
+            .get("vk")
+            .and_then(Value::as_u64)
+            .map(|v| v as u16)
+            .filter(|&v| v != 0)
+            .or_else(|| {
+                obj.get("keycode")
+                    .and_then(Value::as_str)
+                    .map(dom_keycode_to_vk)
+            })
+            .unwrap_or(0);
+        if vk == 0 {
+            continue;
+        }
+        let mods: u8 = if let Some(m) = obj
+            .get("mods")
+            .or_else(|| obj.get("modifiers"))
+            .and_then(Value::as_u64)
+        {
+            m as u8
+        } else if let Some(mobj) = obj.get("mods").and_then(Value::as_object) {
+            let mut mask = 0u8;
+            if mobj.get("shift").and_then(Value::as_bool).unwrap_or(false) {
+                mask |= 0x01;
+            }
+            if mobj.get("ctrl").and_then(Value::as_bool).unwrap_or(false) {
+                mask |= 0x02;
+            }
+            if mobj.get("alt").and_then(Value::as_bool).unwrap_or(false) {
+                mask |= 0x04;
+            }
+            if mobj.get("meta").and_then(Value::as_bool).unwrap_or(false) {
+                mask |= 0x08;
+            }
+            mask
+        } else {
+            0
+        };
+        let display_label = if label.is_empty() {
+            obj.get("keycode")
+                .and_then(Value::as_str)
+                .unwrap_or("Shortcut")
+        } else {
+            label
+        };
+        normalized.push(json!({
+            "label": display_label,
+            "vk": vk,
+            "mods": mods,
+            "modifiers": mods,
+            "keycode": obj.get("keycode").and_then(Value::as_str).unwrap_or(""),
+        }));
+    }
+    let path = custom_shortcuts_json_path();
+    let serialized = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("序列化自定义快捷键失败：{e}"))?;
+    atomic_write_private(&path, (serialized + "\n").as_bytes())
 }
 
 pub fn read_host_port(profile: &Path) -> u16 {
@@ -144,13 +285,8 @@ pub fn write_host_port(profile: &Path, port: Option<u16>) -> Result<(), String> 
     if let Some(p) = port {
         lines.push(format!("port = {p}"));
     }
-    fs::create_dir_all(profile).map_err(|e| format!("create profile dir failed: {e}"))?;
-    let tmp = profile.join(format!(".sunshine.{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write temp conf failed: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename conf failed: {e}")
-    })
+    let body = lines.join("\n") + "\n";
+    atomic_write_private(&path, body.as_bytes())
 }
 
 pub fn read_host_audio_sink(profile: &Path) -> String {
@@ -197,13 +333,8 @@ pub fn write_host_audio_sink(profile: &Path, sink: Option<&str>) -> Result<(), S
     if let Some(val) = normalized {
         lines.push(format!("audio_sink = {val}"));
     }
-    fs::create_dir_all(profile).map_err(|e| format!("create profile dir failed: {e}"))?;
-    let tmp = profile.join(format!(".sunshine.{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write temp conf failed: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename conf failed: {e}")
-    })
+    let body = lines.join("\n") + "\n";
+    atomic_write_private(&path, body.as_bytes())
 }
 
 pub fn read_host_super_screen_isolate(profile: &Path) -> bool {
@@ -243,13 +374,8 @@ pub fn write_host_super_screen_isolate(profile: &Path, enabled: bool) -> Result<
         Vec::new()
     };
     lines.push(format!("super_screen_isolate = {enabled}"));
-    fs::create_dir_all(profile).map_err(|e| format!("create profile dir failed: {e}"))?;
-    let tmp = profile.join(format!(".sunshine.{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write temp conf failed: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename conf failed: {e}")
-    })
+    let body = lines.join("\n") + "\n";
+    atomic_write_private(&path, body.as_bytes())
 }
 
 // --- hosts.json Persistence ---
@@ -588,15 +714,8 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
     }
 
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Array(out_arr)) {
-        let tmp = parent.join(format!(".hosts.{}.tmp", Uuid::new_v4().simple()));
-        if let Err(err) = fs::write(&tmp, serialized) {
-            eprintln!("[piulink-mac] failed to write temp hosts.json: {err}");
-            let _ = fs::remove_file(&tmp);
-            return;
-        }
-        if let Err(err) = fs::rename(&tmp, &path) {
-            eprintln!("[piulink-mac] failed to replace hosts.json: {err}");
-            let _ = fs::remove_file(&tmp);
+        if let Err(err) = atomic_write_private(&path, serialized.as_bytes()) {
+            eprintln!("[piulink-mac] failed to save hosts.json: {err}");
         }
     }
 }

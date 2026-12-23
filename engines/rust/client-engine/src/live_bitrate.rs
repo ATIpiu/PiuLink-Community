@@ -6,6 +6,7 @@ use piulink_wire::android_auto_bitrate::{
 
 const SET: i32 = 1;
 const READ: i32 = 2;
+const MAX_BITRATE_KBPS: i32 = 500_000;
 const ACK_TIMEOUT_MS: i64 = 8_000;
 const MAX_CONSECUTIVE_FAILURES: u8 = 4;
 const INITIAL_RETRY_BACKOFF_MS: i64 = 2_000;
@@ -165,7 +166,7 @@ impl LiveBitrate {
             if target <= 0 {
                 return None;
             }
-            let target = target.min(self.cap).min(150_000);
+            let target = target.min(self.cap).min(MAX_BITRATE_KBPS);
             if target == self.applied {
                 return None;
             }
@@ -184,7 +185,7 @@ impl LiveBitrate {
     }
 
     pub fn note_manual_set(&mut self, kbps: i32) {
-        if (500..=150_000).contains(&kbps) {
+        if (500..=MAX_BITRATE_KBPS).contains(&kbps) {
             if kbps > self.cap {
                 self.cap = kbps;
             }
@@ -204,7 +205,7 @@ impl LiveBitrate {
             return;
         }
         self.pending = None;
-        if !(500..=500_000).contains(&kbps) {
+        if !(500..=MAX_BITRATE_KBPS).contains(&kbps) {
             let now_ms = self.last_poll_ms.max(sent);
             self.record_failure(now_ms, "host returned no encoder rate");
             return;
@@ -298,5 +299,19 @@ mod tests {
         assert_eq!(rate.poll(2_000, Some(lossy), 15), None);
         rate.acknowledge(SET, 7_500);
         assert_eq!(rate.applied, 7_500);
+    }
+
+    #[test]
+    fn supports_high_bitrate_ceiling_up_to_500000_kbps() {
+        let mut rate = LiveBitrate::new_for_route(3840, 2160, 120, 300_000, 0, false).unwrap();
+        assert_eq!(rate.initial(), 300_000);
+        rate.note_manual_set(250_000);
+        assert_eq!(rate.applied, 250_000);
+        rate.note_manual_set(500_000);
+        assert_eq!(rate.applied, 500_000);
+        assert_eq!(rate.cap, 500_000);
+        // Above MAX_BITRATE_KBPS is rejected.
+        rate.note_manual_set(500_001);
+        assert_eq!(rate.applied, 500_000);
     }
 }

@@ -607,12 +607,47 @@ pub fn build_launch_request_path(
     surround: u32,
     prepared_request_id: Option<&str>,
 ) -> String {
+    build_launch_request_path_with_options(
+        verb,
+        request_uuid,
+        app_id,
+        width,
+        height,
+        fps,
+        key_hex,
+        ri_key_id,
+        hdr_enabled,
+        surround,
+        true,
+        false,
+        prepared_request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_launch_request_path_with_options(
+    verb: &str,
+    request_uuid: &str,
+    app_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    key_hex: &str,
+    ri_key_id: i32,
+    hdr_enabled: bool,
+    surround: u32,
+    optimize_game_settings: bool,
+    play_audio_on_host: bool,
+    prepared_request_id: Option<&str>,
+) -> String {
     let hdr_q = if hdr_enabled { "&hdrMode=1" } else { "" };
+    let sops = if optimize_game_settings { 1 } else { 0 };
+    let local_audio = if play_audio_on_host { 1 } else { 0 };
     let prepared_q = prepared_request_id
         .map(|id| format!("&piulinkPrepared={id}"))
         .unwrap_or_default();
     format!(
-        "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={request_uuid}&appid={app_id}&mode={width}x{height}x{fps}&additionalStates=1&sops=1&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode=0&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1{prepared_q}",
+        "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={request_uuid}&appid={app_id}&mode={width}x{height}x{fps}&additionalStates=1&sops={sops}&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode={local_audio}&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1{prepared_q}",
     )
 }
 
@@ -683,7 +718,7 @@ pub fn negotiate_stream_launch_with_client_size(
         resolve_effective_stream_resolution(prefs, live_client_size);
     let req_uuid = uuid::Uuid::new_v4().simple().to_string();
 
-    let path = build_launch_request_path(
+    let path = build_launch_request_path_with_options(
         verb,
         &req_uuid,
         app_id,
@@ -694,6 +729,8 @@ pub fn negotiate_stream_launch_with_client_size(
         ri_key_id,
         prefs.hdr_enabled,
         surround,
+        prefs.optimize_game_settings,
+        prefs.play_audio_on_host,
         prepared_request_id,
     );
 
@@ -725,6 +762,19 @@ pub fn negotiate_stream_launch_with_client_size(
     }
     .to_string();
 
+    let resolution_mode = match prefs.resolution_mode {
+        ResolutionMode::Fixed => "fixed",
+        ResolutionMode::MatchHost => "match_host",
+        ResolutionMode::MatchClient => "match_client",
+    }
+    .to_string();
+    let frame_pacing = match prefs.frame_pacing {
+        piulink_client_app::FramePacingPref::Balanced => "balanced",
+        piulink_client_app::FramePacingPref::LowestLatency => "lowest_latency",
+        piulink_client_app::FramePacingPref::SmoothestVideo => "smoothest_video",
+    }
+    .to_string();
+
     Ok(PlayerLaunchConfig {
         endpoint: format!("{host}:{http_port}"),
         peer_address: host.to_string(),
@@ -733,11 +783,21 @@ pub fn negotiate_stream_launch_with_client_size(
         ri_key_id,
         width: effective_width,
         height: effective_height,
+        resolution_mode,
         fps: prefs.fps as u16,
         codec,
         server_codec_modes: info.as_ref().and_then(|s| s.server_codec_modes),
         bitrate_kbps: prefs.bitrate_kbps,
         audio_channels: channels,
+        frame_pacing,
+        play_audio_on_host: prefs.play_audio_on_host,
+        optimize_game_settings: prefs.optimize_game_settings,
+        stretch_video: prefs.stretch_video,
+        preferred_display_id: prefs.preferred_display_id.clone(),
+        smart_super_screen: true,
+        privacy_screen: false,
+        lock_on_disconnect: false,
+        capture_system_keys: true,
         display_mode: "windowed".to_string(),
         desktop_mouse_mode: true,
         app_version: info.as_ref().and_then(|s| s.app_version.clone()),

@@ -191,6 +191,14 @@ impl MatteTheme {
             _ => Self::Light,
         }
     }
+
+    pub(crate) fn is_dark(self) -> bool {
+        match self {
+            Self::Dark => true,
+            Self::Light => false,
+            Self::System => system_prefers_dark(),
+        }
+    }
 }
 
 pub(crate) fn system_prefers_dark() -> bool {
@@ -203,7 +211,7 @@ pub(crate) fn load_matte_theme() -> MatteTheme {
     Key::open(HKEY_CURRENT_USER, APPEARANCE, 0)
         .and_then(|key| key.string("MatteTheme"))
         .map(|val| MatteTheme::from_attr(&val))
-        .unwrap_or(MatteTheme::Light)
+        .unwrap_or(MatteTheme::Dark)
 }
 
 pub(crate) fn save_matte_theme(theme: MatteTheme) -> Result<(), String> {
@@ -225,7 +233,15 @@ pub(crate) fn save_matte_theme(theme: MatteTheme) -> Result<(), String> {
         return Err(format!("无法打开本机外观设置（{result}）。"));
     }
     let key = Key(key);
-    key.set("MatteTheme", theme.as_attr())
+    key.set("MatteTheme", theme.as_attr())?;
+    // Keep legacy `Theme` value synchronized so older readers and subprocesses never split-brain.
+    let legacy = match theme {
+        MatteTheme::Dark => "Night",
+        MatteTheme::Light => "Day",
+        MatteTheme::System => "System",
+    };
+    let _ = key.set("Theme", legacy);
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,10 +260,18 @@ impl Appearance {
     pub(crate) fn load() -> Self {
         let key = Key::open(HKEY_CURRENT_USER, APPEARANCE, 0);
         let value = |field| key.as_ref().and_then(|key| key.string(field));
-        let theme = match value("Theme").as_deref() {
-            Some("System") => Theme::System,
-            Some("Day") => Theme::Day,
-            _ => Theme::Night,
+        let theme = if let Some(matte) = value("MatteTheme") {
+            match MatteTheme::from_attr(&matte) {
+                MatteTheme::Dark => Theme::Night,
+                MatteTheme::Light => Theme::Day,
+                MatteTheme::System => Theme::System,
+            }
+        } else {
+            match value("Theme").as_deref() {
+                Some("System") => Theme::System,
+                Some("Day") => Theme::Day,
+                _ => Theme::Night,
+            }
         };
         let layout = if value("Layout").as_deref() == Some("B") {
             Layout::Presets
