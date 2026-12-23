@@ -1,0 +1,943 @@
+diff --git a/Limelight/AppDelegate.m b/Limelight/AppDelegate.m
+index 0e34fc6..685793d 100644
+--- a/Limelight/AppDelegate.m
++++ b/Limelight/AppDelegate.m
+@@ -9,6 +9,7 @@
+ #import "AppDelegate.h"
+ #if !TARGET_OS_TV
+ #import "PLDiagnostics.h"
++#import "PLAndroidTheme.h"
+ 
+ @interface PLSceneDelegate : UIResponder <UIWindowSceneDelegate>
+ @property (strong, nonatomic) UIWindow *window;
+@@ -246,6 +247,10 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
+ #if !TARGET_OS_TV
+ @implementation PLSceneDelegate
+ 
++- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
++    self.window.overrideUserInterfaceStyle = PLPreferredInterfaceStyle();
++}
++
+ - (void)windowScene:(UIWindowScene *)windowScene
+ performActionForShortcutItem:(UIApplicationShortcutItem *)shortcutItem
+   completionHandler:(void (^)(BOOL succeeded))completionHandler {
+diff --git a/Limelight/Input/KeyboardSupport.m b/Limelight/Input/KeyboardSupport.m
+index 31fff01..5e6156e 100644
+--- a/Limelight/Input/KeyboardSupport.m
++++ b/Limelight/Input/KeyboardSupport.m
+@@ -104,6 +104,12 @@
+                 keyCode = 0x0D;
+                 break;
+             case UIKeyboardHIDUsageKeyboardEscape:
++#if !TARGET_OS_TV
++                if ([NSUserDefaults.standardUserDefaults objectForKey:@"PiuLink.EscPassthrough"] != nil &&
++                    ![NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.EscPassthrough"]) {
++                    return NO;
++                }
++#endif
+                 keyCode = 0x1B;
+                 break;
+             case UIKeyboardHIDUsageKeyboardDeleteOrBackspace:
+diff --git a/Limelight/Input/OnScreenControls.m b/Limelight/Input/OnScreenControls.m
+index a720e82..93001f3 100644
+--- a/Limelight/Input/OnScreenControls.m
++++ b/Limelight/Input/OnScreenControls.m
+@@ -10,6 +10,9 @@
+ #import "StreamView.h"
+ #import "ControllerSupport.h"
+ #import "Controller.h"
++#if !TARGET_OS_TV
++#import "../PLStreamEngine.h"
++#endif
+ #include "Limelight.h"
+ 
+ #define UPDATE_BUTTON(x, y) (buttonFlags = \
+@@ -58,6 +61,11 @@
+     
+     BOOL l3Set;
+     BOOL r3Set;
++#if !TARGET_OS_TV
++    CGPoint _rsLastTouchLocation;
++    CGFloat _rsMouseAccumX;
++    CGFloat _rsMouseAccumY;
++#endif
+     
+     BOOL _iPad;
+     CGRect _controlArea;
+@@ -603,6 +611,24 @@ static float L3_Y;
+             
+             _rightStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
+             
++#if !TARGET_OS_TV
++            if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.OscRightStickMouseLook"]) {
++                CGFloat dx = (touchLocation.x - _rsLastTouchLocation.x) * 2.2;
++                CGFloat dy = (touchLocation.y - _rsLastTouchLocation.y) * 2.2;
++                _rsLastTouchLocation = touchLocation;
++                _rsMouseAccumX += dx;
++                _rsMouseAccumY += dy;
++                short wholeX = (short)MAX(-32767.0, MIN(32767.0, trunc(_rsMouseAccumX)));
++                short wholeY = (short)MAX(-32767.0, MIN(32767.0, trunc(_rsMouseAccumY)));
++                if (wholeX != 0 || wholeY != 0) {
++                    _rsMouseAccumX -= wholeX;
++                    _rsMouseAccumY -= wholeY;
++                    PLSendMouseMoveEvent(wholeX, wholeY);
++                }
++                updated = true;
++                continue;
++            }
++#endif
+             float xStickVal = (xLoc - RS_CENTER_X) / (rsMaxX - RS_CENTER_X);
+             float yStickVal = (yLoc - RS_CENTER_Y) / (rsMaxY - RS_CENTER_Y);
+             
+@@ -774,6 +800,11 @@ static float L3_Y;
+                 }
+             }
+             _rsTouch = touch;
++#if !TARGET_OS_TV
++            _rsLastTouchLocation = touchLocation;
++            _rsMouseAccumX = 0;
++            _rsMouseAccumY = 0;
++#endif
+             stickTouch = true;
+         }
+         if (!updated && !stickTouch && [self isInDeadZone:touch]) {
+@@ -845,6 +876,10 @@ static float L3_Y;
+             updated = true;
+         } else if (touch == _rsTouch) {
+             _rightStick.frame = CGRectMake(RS_CENTER_X - STICK_INNER_SIZE / 2, RS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
++#if !TARGET_OS_TV
++            _rsMouseAccumX = 0;
++            _rsMouseAccumY = 0;
++#endif
+             [_controllerSupport updateRightStick:_controller x:0 y:0];
+             [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
+             r3TouchStart = [NSDate date];
+diff --git a/Limelight/Input/RelativeTouchHandler.m b/Limelight/Input/RelativeTouchHandler.m
+index 2dd6db7..4a760e2 100644
+--- a/Limelight/Input/RelativeTouchHandler.m
++++ b/Limelight/Input/RelativeTouchHandler.m
+@@ -65,7 +65,10 @@ static NSString *const PLTouchpadPointerSpeed = @"PiuLinkTouchpadPointerSpeed";
+     [self->view addGestureRecognizer:remotePressRecognizer];
+     [self->view addGestureRecognizer:remoteLongPressRecognizer];
+ #else
+-    NSInteger savedSpeed = [NSUserDefaults.standardUserDefaults integerForKey:PLTouchpadPointerSpeed];
++    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++    NSString *matteSpeed = [defaults stringForKey:@"PiuLink.TouchpadSpeed"];
++    NSInteger savedSpeed = matteSpeed.length ? (NSInteger)llround([matteSpeed doubleValue] * 100.0)
++                                             : [defaults integerForKey:PLTouchpadPointerSpeed];
+     _pointerSpeedPercent = [[RelativeTouchHandler supportedPointerSpeeds] containsObject:@(savedSpeed)] ? savedSpeed : 100;
+ #endif
+     
+@@ -74,7 +77,7 @@ static NSString *const PLTouchpadPointerSpeed = @"PiuLinkTouchpadPointerSpeed";
+ 
+ #if !TARGET_OS_TV
+ + (NSArray<NSNumber *> *)supportedPointerSpeeds {
+-    return @[@50, @75, @100, @150, @200, @300, @400];
++    return @[@50, @75, @100, @125, @150, @200, @300, @400];
+ }
+ 
+ - (NSInteger)pointerSpeedPercent {
+@@ -86,7 +89,14 @@ static NSString *const PLTouchpadPointerSpeed = @"PiuLinkTouchpadPointerSpeed";
+         ![[RelativeTouchHandler supportedPointerSpeeds] containsObject:@(pointerSpeedPercent)]) return;
+     _pointerSpeedPercent = pointerSpeedPercent;
+     pointerRemainder = CGPointZero;
+-    [NSUserDefaults.standardUserDefaults setInteger:pointerSpeedPercent forKey:PLTouchpadPointerSpeed];
++    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++    [defaults setInteger:pointerSpeedPercent forKey:PLTouchpadPointerSpeed];
++    NSDictionary<NSNumber *, NSString *> *matteMap = @{
++        @50: @"0.5", @75: @"0.75", @100: @"1.0", @125: @"1.25", @150: @"1.5", @200: @"2.0"
++    };
++    if (matteMap[@(pointerSpeedPercent)]) {
++        [defaults setObject:matteMap[@(pointerSpeedPercent)] forKey:@"PiuLink.TouchpadSpeed"];
++    }
+ }
+ #endif
+ 
+diff --git a/Limelight/Input/StreamView.h b/Limelight/Input/StreamView.h
+index 0cdbabb..605155c 100644
+--- a/Limelight/Input/StreamView.h
++++ b/Limelight/Input/StreamView.h
+@@ -36,6 +36,8 @@
+ - (CGSize)getVideoAreaSize;
+ 
+ #if !TARGET_OS_TV
++@property (nonatomic, copy) void (^onSingleTapEnded)(void);
++- (BOOL)isStreamKeyboardActive;
+ - (void)restoreStreamKeyboardFocus;
+ @property (nonatomic) NSInteger streamTouchpadSpeedPercent;
+ - (BOOL)isUsingAbsoluteStreamTouch;
+diff --git a/Limelight/Input/StreamView.m b/Limelight/Input/StreamView.m
+index 5983307..6535898 100644
+--- a/Limelight/Input/StreamView.m
++++ b/Limelight/Input/StreamView.m
+@@ -36,6 +36,10 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+     NSMutableSet<NSNumber *> *emittedModifiers;
+ #if !TARGET_OS_TV
+     UIButton *streamShortcutButton;
++    NSMapTable<UITouch *, NSNumber *> *nativeTouchIds;
++    uint32_t nextNativeTouchId;
++    CGPoint singleTapStartLocation;
++    BOOL singleTapCandidate;
+ #endif
+     
+     float streamAspectRatio;
+@@ -478,6 +482,57 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+ 
+ #endif
+ 
++#if !TARGET_OS_TV
++- (BOOL)isStreamKeyboardActive {
++    return keyInputField.isFirstResponder;
++}
++
++- (BOOL)plShouldUseNativeMultiTouch {
++    return [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.NativeMultiTouch"] &&
++        ((PLGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) != 0);
++}
++
++- (uint32_t)plPointerIdForTouch:(UITouch *)touch create:(BOOL)create {
++    if (!nativeTouchIds) {
++        nativeTouchIds = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsWeakMemory
++                                               valueOptions:NSPointerFunctionsStrongMemory];
++    }
++    NSNumber *existing = [nativeTouchIds objectForKey:touch];
++    if (existing) return existing.unsignedIntValue;
++    if (!create) return 0;
++    uint32_t pid = ++nextNativeTouchId;
++    if (pid == 0) pid = ++nextNativeTouchId;
++    [nativeTouchIds setObject:@(pid) forKey:touch];
++    return pid;
++}
++
++- (BOOL)plSendNativeTouches:(NSSet<UITouch *> *)touches eventType:(uint8_t)eventType {
++    if (![self plShouldUseNativeMultiTouch]) return NO;
++    CGSize videoSize = [self getVideoAreaSize];
++    if (videoSize.width <= 0 || videoSize.height <= 0) return NO;
++    BOOL sentAny = NO;
++    for (UITouch *touch in touches) {
++        if (@available(iOS 13.4, *)) {
++            if (touch.type == UITouchTypePencil || touch.type == UITouchTypeIndirectPointer) continue;
++        }
++        BOOL isDown = (eventType == LI_TOUCH_EVENT_DOWN);
++        uint32_t pid = [self plPointerIdForTouch:touch create:isDown];
++        if (pid == 0) continue;
++        CGPoint loc = [self adjustCoordinatesForVideoArea:[touch locationInView:self]];
++        float nx = (float)MAX(0.0, MIN(1.0, loc.x / videoSize.width));
++        float ny = (float)MAX(0.0, MIN(1.0, loc.y / videoSize.height));
++        float pressure = touch.maximumPossibleForce > 0 ? (float)(touch.force / touch.maximumPossibleForce) : 0.0f;
++        float radius = (float)(touch.majorRadius * 2.0);
++        PLSendTouchEvent(eventType, pid, nx, ny, pressure, radius, radius, LI_ROT_UNKNOWN);
++        if (eventType == LI_TOUCH_EVENT_UP || eventType == LI_TOUCH_EVENT_CANCEL) {
++            [nativeTouchIds removeObjectForKey:touch];
++        }
++        sentAny = YES;
++    }
++    return sentAny;
++}
++#endif
++
+ - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+     if ([self handleMouseButtonEvent:BUTTON_ACTION_PRESS
+                           forTouches:touches
+@@ -504,6 +559,20 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+ #endif
+     
+     if (![onScreenControls handleTouchDownEvent:touches]) {
++#if !TARGET_OS_TV
++        if ([[event allTouches] count] == 1 && touches.count == 1) {
++            UITouch *t = [touches anyObject];
++            singleTapStartLocation = [t locationInView:self];
++            singleTapCandidate = YES;
++        } else {
++            singleTapCandidate = NO;
++        }
++        if ([[event allTouches] count] == 3) {
++            [self toggleStreamKeyboard];
++        } else if ([self plSendNativeTouches:touches eventType:LI_TOUCH_EVENT_DOWN]) {
++            return;
++        }
++#endif
+         // We still inform the touch handler even if we're going trigger the
+         // keyboard activation gesture. This is important to ensure the touch
+         // handler has a consistent view of touch events to correctly suppress
+@@ -511,9 +580,11 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+         // is triggered.
+         [touchHandler touchesBegan:touches withEvent:event];
+         
++#if TARGET_OS_TV
+         if ([[event allTouches] count] == 3) {
+             [self toggleStreamKeyboard];
+         }
++#endif
+     }
+ }
+ 
+@@ -769,6 +840,17 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+     hasUserInteracted = YES;
+     
+     if (![onScreenControls handleTouchMovedEvent:touches]) {
++#if !TARGET_OS_TV
++        if (singleTapCandidate && touches.count == 1) {
++            CGPoint pt = [[touches anyObject] locationInView:self];
++            if (hypot(pt.x - singleTapStartLocation.x, pt.y - singleTapStartLocation.y) > 12.0) {
++                singleTapCandidate = NO;
++            }
++        }
++        if ([self plSendNativeTouches:touches eventType:LI_TOUCH_EVENT_MOVE]) {
++            return;
++        }
++#endif
+         [touchHandler touchesMoved:touches withEvent:event];
+     }
+ }
+@@ -828,6 +910,11 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+ - (void)releaseAllStreamInput {
+ #if !TARGET_OS_TV
+     PLReleaseHardwareKeys();
++    if (nativeTouchIds.count > 0) {
++        PLSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0, 0, 0, 0, 0, LI_ROT_UNKNOWN);
++        [nativeTouchIds removeAllObjects];
++    }
++    singleTapCandidate = NO;
+ #endif
+     if (lastMouseButtonMask != 0) {
+         if (lastMouseButtonMask & 1) PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+@@ -866,11 +953,26 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+ #endif
+     
+     if (![onScreenControls handleTouchUpEvent:touches]) {
++#if !TARGET_OS_TV
++        BOOL fireSingleTap = singleTapCandidate && [[event allTouches] count] == 1 && touches.count == 1 && !keyInputField.isFirstResponder;
++        singleTapCandidate = NO;
++        if (![self plSendNativeTouches:touches eventType:LI_TOUCH_EVENT_UP]) {
++            [touchHandler touchesEnded:touches withEvent:event];
++        }
++        if (fireSingleTap && self.onSingleTapEnded) {
++            self.onSingleTapEnded();
++        }
++#else
+         [touchHandler touchesEnded:touches withEvent:event];
++#endif
+     }
+ }
+ 
+ - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
++#if !TARGET_OS_TV
++    singleTapCandidate = NO;
++    [self plSendNativeTouches:touches eventType:LI_TOUCH_EVENT_CANCEL];
++#endif
+     [onScreenControls handleTouchUpEvent:touches];
+     [touchHandler touchesCancelled:touches withEvent:event];
+     [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
+diff --git a/Limelight/Network/DiscoveryManager.m b/Limelight/Network/DiscoveryManager.m
+index cefcb8a..2a8f1bc 100644
+--- a/Limelight/Network/DiscoveryManager.m
++++ b/Limelight/Network/DiscoveryManager.m
+@@ -577,7 +577,16 @@ static void PLStopDirectSessionOffLock(MobileSession *session) {
+     if (expected) {
+         NSString *error = nil;
+         NSArray<NSString *> *local = [PiuLinkInvite localAddresses:invitation];
+-        hostAddress = [self findAddressMatchingHostID:expected addresses:local serverInfo:&serverInfoResponse];
++#if !TARGET_OS_TV
++        BOOL directInviteNetwork = lanOnly ||
++            [NSUserDefaults.standardUserDefaults objectForKey:@"PiuLink.DirectInviteNetwork"] == nil ||
++            [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.DirectInviteNetwork"];
++#else
++        BOOL directInviteNetwork = YES;
++#endif
++        if (directInviteNetwork) {
++            hostAddress = [self findAddressMatchingHostID:expected addresses:local serverInfo:&serverInfoResponse];
++        }
+ #if !TARGET_OS_TV
+         if (!hostAddress && lanOnly) {
+             callback(nil, PLClientText(@"The invited host did not respond at its local endpoints. Connect to the same network or ask for a new invitation.",
+@@ -588,9 +597,12 @@ static void PLStopDirectSessionOffLock(MobileSession *session) {
+         if (!hostAddress) {
+             NSMutableOrderedSet<NSString *> *resolved = [NSMutableOrderedSet orderedSetWithArray:
+                 [PiuLinkInvite directoryAddresses:invitation errorText:&error]];
+-            [resolved removeObjectsInArray:local];
++            if (directInviteNetwork) [resolved removeObjectsInArray:local];
+             hostAddress = [self findAddressMatchingHostID:expected addresses:resolved.array serverInfo:&serverInfoResponse];
+         }
++        if (!hostAddress && !directInviteNetwork && local.count) {
++            hostAddress = [self findAddressMatchingHostID:expected addresses:local serverInfo:&serverInfoResponse];
++        }
+         if (!hostAddress) {
+             error = nil;
+             TemporaryHost* known = [self getHostInDiscovery:expected];
+diff --git a/Limelight/Stream/Connection.m b/Limelight/Stream/Connection.m
+index 93188cd..6f8c260 100644
+--- a/Limelight/Stream/Connection.m
++++ b/Limelight/Stream/Connection.m
+@@ -6,6 +6,9 @@
+ //  Copyright (c) 2015 Moonlight Stream. All rights reserved.
+ //
+ 
++#if !TARGET_OS_TV
++@import Network;
++#endif
+ #import "Connection.h"
+ #import "../PLStreamEngine.h"
+ #include <stdatomic.h>
+@@ -576,6 +579,28 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
+     } else if ([colorRangePref isEqualToString:@"limited"]) {
+         _streamConfig.colorRange = COLOR_RANGE_LIMITED;
+     }
++    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.SaveMeteredData"]) {
++        __block BOOL isMetered = NO;
++        nw_path_monitor_t monitor = nw_path_monitor_create();
++        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++        dispatch_queue_t q = dispatch_queue_create("labs.atipiu.piulink.metered-probe", DISPATCH_QUEUE_SERIAL);
++        __block BOOL signaled = NO;
++        nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
++            if (signaled) return;
++            signaled = YES;
++            isMetered = nw_path_is_expensive(path) || nw_path_is_constrained(path) ||
++                nw_path_uses_interface_type(path, nw_interface_type_cellular);
++            dispatch_semaphore_signal(sem);
++        });
++        nw_path_monitor_set_queue(monitor, q);
++        nw_path_monitor_start(monitor);
++        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)));
++        nw_path_monitor_cancel(monitor);
++        if (isMetered && _streamConfig.bitrate > 8000) {
++            Log(LOG_I, @"SaveMeteredData active on cellular/expensive network: capping bitrate from %d to 8000 kbps", _streamConfig.bitrate);
++            _streamConfig.bitrate = 8000;
++        }
++    }
+ #endif
+     
+     // Since we require iOS 12 or above, we're guaranteed to be running
+diff --git a/Limelight/Stream/StreamConfiguration.h b/Limelight/Stream/StreamConfiguration.h
+index fbc73ae..c8b8eaf 100644
+--- a/Limelight/Stream/StreamConfiguration.h
++++ b/Limelight/Stream/StreamConfiguration.h
+@@ -16,6 +16,7 @@
+ @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *videoModeDefaultsAtReconnect;
+ @property (nonatomic, copy) NSString *windowsPhysicalModePreferenceKey;
+ @property (nonatomic) BOOL requiresPrivateDisplay;
++@property (nonatomic) BOOL autoResolution;
+ @property (nonatomic) BOOL useSharedRustClient;
+ @property (nonatomic) uint16_t companionPort;
+ @property (nonatomic, copy) NSString *requestedHostGamepad;
+diff --git a/Limelight/Stream/StreamManager.m b/Limelight/Stream/StreamManager.m
+index c530e67..bb18ef4 100644
+--- a/Limelight/Stream/StreamManager.m
++++ b/Limelight/Stream/StreamManager.m
+@@ -149,6 +149,10 @@
+                 MobileHostDisplay *display = [inventory displayWithID:displayID];
+                 if (display && (!_config.requiresPrivateDisplay || display.managedVirtual)) {
+                     exclusive = display.managedVirtual;
++                    if (_config.autoResolution && display.width >= 320 && display.height >= 240) {
++                        _config.width = (int)MIN(8192, (display.width & ~1));
++                        _config.height = (int)MIN(8192, (display.height & ~1));
++                    }
+                 } else if (_config.requiresPrivateDisplay) {
+                     displayFailure = @"所选隐私屏当前不可用，请返回后重试。";
+                 } else {
+@@ -158,13 +162,28 @@
+         } else if (!error && companionPort && _config.accessPermit.length && !resuming && !displayID.length) {
+             MobileDisplayInventory *inventory = MobileReadDisplayInventory(address, companionPort, pin, certificate, key, NULL);
+             if (inventory && inventory.count > 0) {
+-                MobileHostDisplay *chosen = inventory.selectedDeviceID.length
+-                    ? [inventory displayWithID:inventory.selectedDeviceID] : nil;
+-                if (!chosen || chosen.width <= 0 || chosen.height <= 0) {
++                NSUserDefaults *plDefaults = NSUserDefaults.standardUserDefaults;
++                BOOL smartDisplayEnabled = [plDefaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil ||
++                    [plDefaults boolForKey:@"PiuLink.MatteSmartDisplay"];
++                MobileHostDisplay *chosen = nil;
++                if (smartDisplayEnabled) {
++                    for (NSInteger i = 0; i < inventory.count; i++) {
++                        MobileHostDisplay *candidate = [inventory displayAt:i];
++                        if (candidate.managedVirtual && candidate.deviceID.length) {
++                            chosen = candidate;
++                            break;
++                        }
++                    }
++                }
++                if (!chosen) {
++                    chosen = inventory.selectedDeviceID.length
++                        ? [inventory displayWithID:inventory.selectedDeviceID] : nil;
++                }
++                if (!chosen || (!chosen.managedVirtual && (chosen.width <= 0 || chosen.height <= 0))) {
+                     chosen = nil;
+                     for (NSInteger i = 0; i < inventory.count; i++) {
+                         MobileHostDisplay *candidate = [inventory displayAt:i];
+-                        if (candidate.width > 0 && candidate.height > 0 && candidate.isPrimary) {
++                        if (candidate.width > 0 && candidate.height > 0 && candidate.isPrimary && (smartDisplayEnabled || !candidate.managedVirtual)) {
+                             chosen = candidate;
+                             break;
+                         }
+@@ -182,7 +201,7 @@
+                 if (!chosen) {
+                     for (NSInteger i = 0; i < inventory.count; i++) {
+                         MobileHostDisplay *candidate = [inventory displayAt:i];
+-                        if (candidate.width > 0 && candidate.height > 0) {
++                        if (candidate.width > 0 && candidate.height > 0 && (smartDisplayEnabled || !candidate.managedVirtual)) {
+                             chosen = candidate;
+                             break;
+                         }
+@@ -191,9 +210,19 @@
+                 if (chosen.deviceID.length) {
+                     displayID = chosen.deviceID;
+                     exclusive = chosen.managedVirtual;
++                    if (_config.autoResolution && chosen.width >= 320 && chosen.height >= 240) {
++                        _config.width = (int)MIN(8192, (chosen.width & ~1));
++                        _config.height = (int)MIN(8192, (chosen.height & ~1));
++                    }
+                 }
+             }
+         }
++        if (exclusive && [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.PortraitSuperScreen"] &&
++            _config.width > _config.height) {
++            int tmp = _config.width;
++            _config.width = _config.height;
++            _config.height = tmp;
++        }
+         BOOL ready = !error && !displayFailure && companionPort && _config.accessPermit.length &&
+             MobilePrepareDesktopOnDisplay(address, companionPort, pin, certificate, key, _config.accessPermit, request,
+                                           displayID, exclusive, &error);
+@@ -458,6 +487,30 @@
+     if (interval <= 0.0f) {
+         return nil;
+     }
++#if !TARGET_OS_TV
++    NSString *hudMode = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HudMode"];
++    if ([hudMode isEqualToString:@"simple"]) {
++        NSString *rttCompact = PLGetEstimatedRttInfo(&rtt, &variance)
++            ? [NSString stringWithFormat:@"%u ms", rtt]
++            : @"N/A";
++        return [NSString stringWithFormat:@"%dx%d · %.0f FPS · RTT %@ · Drop %.1f%%",
++                _config.width,
++                _config.height,
++                stats.totalFrames / interval,
++                rttCompact,
++                stats.networkDroppedFrames / interval];
++    }
++    NSString *prefix = [hudMode isEqualToString:@"detailed"] ? @"● REC · " : @"";
++    return [NSString stringWithFormat:@"%@Video stream: %dx%d %.2f FPS (Codec: %@)\nFrames dropped by your network connection: %.2f%%\nAverage network latency: %@%@",
++            prefix,
++            _config.width,
++            _config.height,
++            stats.totalFrames / interval,
++            [connection getActiveCodecName],
++            stats.networkDroppedFrames / interval,
++            latencyString,
++            hostProcessingString];
++#else
+     return [NSString stringWithFormat:@"Video stream: %dx%d %.2f FPS (Codec: %@)\nFrames dropped by your network connection: %.2f%%\nAverage network latency: %@%@",
+             _config.width,
+             _config.height,
+@@ -466,6 +519,7 @@
+             stats.networkDroppedFrames / interval,
+             latencyString,
+             hostProcessingString];
++#endif
+ }
+ 
+ @end
+diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
+index 48d0c13..dca5113 100644
+--- a/Limelight/ViewControllers/MainFrameViewController.m
++++ b/Limelight/ViewControllers/MainFrameViewController.m
+@@ -1354,6 +1354,32 @@ static NSMutableSet* hostList;
+     
+     _streamConfig.height = height > 0 ? height : [streamSettings.height intValue];
+     _streamConfig.width = width > 0 ? width : [streamSettings.width intValue];
++#if !TARGET_OS_TV
++    NSUserDefaults *plDefaults = NSUserDefaults.standardUserDefaults;
++    BOOL autoRes = [plDefaults boolForKey:@"PiuLink.AutoResolution"];
++    if (autoRes && width <= 0 && height <= 0) {
++        _streamConfig.autoResolution = YES;
++        CGRect nativeBounds = UIScreen.mainScreen.nativeBounds;
++        int w = (int)MAX(nativeBounds.size.width, nativeBounds.size.height);
++        int h = (int)MIN(nativeBounds.size.width, nativeBounds.size.height);
++        w = MAX(320, MIN(8192, w & ~1));
++        h = MAX(240, MIN(8192, h & ~1));
++        if (w >= 320 && h >= 240) {
++            _streamConfig.width = w;
++            _streamConfig.height = h;
++        }
++    }
++    BOOL portraitSuperScreen = [plDefaults boolForKey:@"PiuLink.PortraitSuperScreen"];
++    BOOL smartDisplayEnabled = [plDefaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil ||
++        [plDefaults boolForKey:@"PiuLink.MatteSmartDisplay"];
++    if (portraitSuperScreen && (_streamConfig.requiresPrivateDisplay || (smartDisplayEnabled && !_streamConfig.hostDisplayID.length))) {
++        if (_streamConfig.width > _streamConfig.height) {
++            int tmp = _streamConfig.width;
++            _streamConfig.width = _streamConfig.height;
++            _streamConfig.height = tmp;
++        }
++    }
++#endif
+ #if TARGET_OS_TV
+     // Don't allow streaming 4K on the Apple TV HD
+     struct utsname systemInfo;
+diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
+index 79f59a3..f2988e9 100644
+--- a/Limelight/ViewControllers/StreamFrameViewController.m
++++ b/Limelight/ViewControllers/StreamFrameViewController.m
+@@ -112,6 +112,10 @@
+     UIButton *_streamMenuHandle;
+     PLRightDockView *_rightDockView;
+     PLBottomShortcutBarView *_bottomShortcutBar;
++    NSLayoutConstraint *_bottomShortcutBarBottomConstraint;
++    NSLayoutConstraint *_bottomShortcutBarTopConstraint;
++    UIBackgroundTaskIdentifier _plBackgroundTask;
++    NSTimer *_plAutoKeyboardDebounceTimer;
+     NSTimer *_streamHandleDimTimer;
+     NSLayoutConstraint *_leftHandleCenterYConstraint;
+     NSLayoutConstraint *_rightDockCenterYConstraint;
+@@ -365,9 +369,15 @@
+     [self.view addSubview:_spinner];
+     [self.view addSubview:_tipLabel];
+ #else
++    self.overrideUserInterfaceStyle = PLPreferredInterfaceStyle();
++    _plBackgroundTask = UIBackgroundTaskInvalid;
+     [self installMatteConnectingOverlay];
+-    _streamMenuWarnings = YES;
++    _streamMenuWarnings = ![NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.DisableWarnings"];
+     [self installStreamMenu];
++    __weak typeof(self) weakAutoKbSelf = self;
++    _streamView.onSingleTapEnded = ^{
++        [weakAutoKbSelf plScheduleAutoTextKeyboardCheck];
++    };
+ #endif
+ }
+ 
+@@ -535,6 +545,9 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     [_streamMenuHandle setImage:[UIImage systemImageNamed:@"chevron.right"] forState:UIControlStateNormal];
+     [_streamMenuHandle addTarget:self action:@selector(openStreamMenu) forControlEvents:UIControlEventTouchUpInside];
+     _streamMenuHandle.hidden = YES;
++    [_plAutoKeyboardDebounceTimer invalidate];
++    _plAutoKeyboardDebounceTimer = nil;
++    [self plEndBackgroundTaskIfNeeded];
+     [_streamHandleDimTimer invalidate];
+     _streamHandleDimTimer = nil;
+     _rightDockView.hidden = YES;
+@@ -735,6 +748,9 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     CGFloat savedRightOffsetY = [NSUserDefaults.standardUserDefaults doubleForKey:@"PiuLink.RightDockOffsetY"];
+     _leftHandleCenterYConstraint = [_streamMenuHandle.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor constant:savedLeftOffsetY];
+     _rightDockCenterYConstraint = [_rightDockView.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor constant:savedRightOffsetY];
++    _bottomShortcutBarBottomConstraint = [_bottomShortcutBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-46];
++    _bottomShortcutBarTopConstraint = [_bottomShortcutBar.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8];
++    BOOL shortcutTopDock = [[self plBottomShortcutMode] isEqualToString:@"top_dock"];
+     [NSLayoutConstraint activateConstraints:@[
+         [_streamMenuHandle.leftAnchor constraintEqualToAnchor:safe.leftAnchor],
+         _leftHandleCenterYConstraint,
+@@ -743,7 +759,7 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+         [_rightDockView.rightAnchor constraintEqualToAnchor:safe.rightAnchor constant:-4],
+         _rightDockCenterYConstraint,
+         [_bottomShortcutBar.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+-        [_bottomShortcutBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-46],
++        shortcutTopDock ? _bottomShortcutBarTopConstraint : _bottomShortcutBarBottomConstraint,
+         [_bottomShortcutBar.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24],
+         [_streamMenuScrim.leftAnchor constraintEqualToAnchor:self.view.leftAnchor],
+         [_streamMenuScrim.rightAnchor constraintEqualToAnchor:self.view.rightAnchor],
+@@ -1710,10 +1726,97 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+     }
+ }
+ 
+-- (BOOL)isStreamBottomBarEnabled {
++- (NSString *)plBottomShortcutMode {
+     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+-    return [defaults objectForKey:@"PiuLink.StreamBottomBar"] == nil ||
++    NSString *mode = [defaults stringForKey:@"PiuLink.BottomShortcutMode"];
++    if ([@[@"bottom_lifted", @"top_dock", @"off"] containsObject:mode]) return mode;
++    BOOL legacyEnabled = [defaults objectForKey:@"PiuLink.StreamBottomBar"] == nil ||
+         [defaults boolForKey:@"PiuLink.StreamBottomBar"];
++    return legacyEnabled ? @"bottom_lifted" : @"off";
++}
++
++- (void)plApplyBottomShortcutModePosition {
++    BOOL topDock = [[self plBottomShortcutMode] isEqualToString:@"top_dock"];
++    _bottomShortcutBarBottomConstraint.active = !topDock;
++    _bottomShortcutBarTopConstraint.active = topDock;
++}
++
++- (BOOL)isStreamBottomBarEnabled {
++    return ![[self plBottomShortcutMode] isEqualToString:@"off"];
++}
++
++- (NSString *)plHudMode {
++    NSString *mode = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HudMode"];
++    if ([@[@"off", @"simple", @"detailed"] containsObject:mode]) return mode;
++    return _settings.statsOverlay ? @"simple" : @"off";
++}
++
++- (NSTimeInterval)plBackgroundTimeoutSeconds {
++    NSString *raw = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.BackgroundTimeout"];
++    if (!raw.length) return 15.0 * 60.0;
++    NSInteger minutes = raw.integerValue;
++    if (minutes <= 0) return 0;
++    return (NSTimeInterval)(minutes * 60);
++}
++
++- (void)plEndBackgroundTaskIfNeeded {
++    if (_plBackgroundTask != UIBackgroundTaskInvalid) {
++        UIBackgroundTaskIdentifier task = _plBackgroundTask;
++        _plBackgroundTask = UIBackgroundTaskInvalid;
++        [UIApplication.sharedApplication endBackgroundTask:task];
++    }
++}
++
++- (void)plScheduleAutoTextKeyboardCheck {
++    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++    BOOL autoKb = [defaults objectForKey:@"PiuLink.AutoTextKeyboard"] == nil ||
++        [defaults boolForKey:@"PiuLink.AutoTextKeyboard"];
++    if (!autoKb || !_streamMenuReady || _streamMenuOpen || _stopped || [_streamView isStreamKeyboardActive]) return;
++    [_plAutoKeyboardDebounceTimer invalidate];
++    __weak typeof(self) weakSelf = self;
++    _plAutoKeyboardDebounceTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:NO block:^(NSTimer *timer) {
++        StreamFrameViewController *owner = weakSelf;
++        if (!owner || owner->_stopped || !owner->_streamMenuReady || owner->_streamMenuOpen ||
++            [owner->_streamView isStreamKeyboardActive]) return;
++        PLLiveMacDisplays *liveDisplays = owner->_streamMan.liveMacDisplays;
++        PLSessionMicrophone *mic = owner->_streamMan.sessionMicrophone;
++        if (liveDisplays) {
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++                BOOL focused = [liveDisplays queryTextInputFocus:NULL];
++                if (!focused) return;
++                dispatch_async(dispatch_get_main_queue(), ^{
++                    StreamFrameViewController *s = weakSelf;
++                    if (!s || s->_stopped || !s->_streamMenuReady || s->_streamMenuOpen ||
++                        [s->_streamView isStreamKeyboardActive]) return;
++                    [s->_streamView toggleStreamKeyboard];
++                });
++            });
++        } else if (mic) {
++            [mic queryViewportCaret:^(BOOL hasCaret, CGPoint normalizedCaret) {
++                StreamFrameViewController *s = weakSelf;
++                if (!hasCaret || !s || s->_stopped || !s->_streamMenuReady || s->_streamMenuOpen ||
++                    [s->_streamView isStreamKeyboardActive]) return;
++                [s->_streamView toggleStreamKeyboard];
++            }];
++        }
++    }];
++}
++
++- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++    if (@available(iOS 13.4, *)) {
++        BOOL escPassthrough = [NSUserDefaults.standardUserDefaults objectForKey:@"PiuLink.EscPassthrough"] == nil ||
++            [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.EscPassthrough"];
++        if (!escPassthrough) {
++            for (UIPress *press in presses) {
++                if (press.key.keyCode == UIKeyboardHIDUsageKeyboardEscape) {
++                    if (_streamMenuOpen) [self closeStreamMenu];
++                    else if (_streamMenuReady) [self openStreamMenu];
++                    return;
++                }
++            }
++        }
++    }
++    [super pressesBegan:presses withEvent:event];
+ }
+ 
+ - (BOOL)isRightDockVisible {
+@@ -1792,7 +1895,12 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+ }
+ 
+ - (void)changeStreamBottomBar:(UISwitch *)sender {
+-    [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"PiuLink.StreamBottomBar"];
++    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++    [defaults setBool:sender.isOn forKey:@"PiuLink.StreamBottomBar"];
++    NSString *curMode = [defaults stringForKey:@"PiuLink.BottomShortcutMode"];
++    [defaults setObject:(sender.isOn ? ([curMode isEqualToString:@"top_dock"] ? @"top_dock" : @"bottom_lifted") : @"off")
++                 forKey:@"PiuLink.BottomShortcutMode"];
++    [self plApplyBottomShortcutModePosition];
+     _bottomShortcutBar.hidden = !_streamMenuReady || _streamMenuOpen || !sender.isOn;
+ }
+ 
+@@ -1963,6 +2071,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+     [self.view bringSubviewToFront:_streamMenuScrim];
+     [self.view bringSubviewToFront:_streamMenuPanel];
+     _streamMenuHandle.hidden = YES;
++    [_plAutoKeyboardDebounceTimer invalidate];
++    _plAutoKeyboardDebounceTimer = nil;
++    [self plEndBackgroundTaskIfNeeded];
+     [_streamHandleDimTimer invalidate];
+     _streamHandleDimTimer = nil;
+     _rightDockView.hidden = YES;
+@@ -2033,13 +2144,19 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+ }
+ 
+ - (void)changeStreamMenuStats:(UISwitch *)control {
++    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+     if (control.on) {
++        NSString *cur = [defaults stringForKey:@"PiuLink.HudMode"];
++        if (![cur isEqualToString:@"detailed"]) {
++            [defaults setObject:@"simple" forKey:@"PiuLink.HudMode"];
++        }
+         if (!_statsUpdateTimer) {
+             _statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1 target:self
+                 selector:@selector(updateStatsOverlay) userInfo:nil repeats:YES];
+         }
+         [self updateStatsOverlay];
+     } else {
++        [defaults setObject:@"off" forKey:@"PiuLink.HudMode"];
+         [_statsUpdateTimer invalidate];
+         _statsUpdateTimer = nil;
+         [self updateOverlayText:nil];
+@@ -2048,6 +2165,7 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+ 
+ - (void)changeStreamMenuWarnings:(UISwitch *)control {
+     _streamMenuWarnings = control.on;
++    [NSUserDefaults.standardUserDefaults setBool:!control.on forKey:@"PiuLink.DisableWarnings"];
+     if (!_streamMenuWarnings && !_statsUpdateTimer) [self updateOverlayText:nil];
+ }
+ 
+@@ -2185,6 +2303,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+     _pictureInPictureStarting = YES;
+     _streamView.userInteractionEnabled = NO;
+     _streamMenuHandle.hidden = YES;
++    [_plAutoKeyboardDebounceTimer invalidate];
++    _plAutoKeyboardDebounceTimer = nil;
++    [self plEndBackgroundTaskIfNeeded];
+     [_streamHandleDimTimer invalidate];
+     _streamHandleDimTimer = nil;
+     _rightDockView.hidden = YES;
+@@ -2398,6 +2519,11 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+ 
+ - (void)updateStatsOverlay {
+     NSString* overlayText = [self->_streamMan getStatsOverlayText];
++#if !TARGET_OS_TV
++    if (overlayText.length && [[self plHudMode] isEqualToString:@"detailed"]) {
++        Log(LOG_I, @"[HUD] %@", [overlayText stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
++    }
++#endif
+     
+     dispatch_async(dispatch_get_main_queue(), ^{
+         [self updateOverlayText:overlayText];
+@@ -2459,6 +2585,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+     [_streamMan.sessionMicrophone stop];
+     _streamMenuReady = NO;
+     _streamMenuHandle.hidden = YES;
++    [_plAutoKeyboardDebounceTimer invalidate];
++    _plAutoKeyboardDebounceTimer = nil;
++    [self plEndBackgroundTaskIfNeeded];
+     [_streamHandleDimTimer invalidate];
+     _streamHandleDimTimer = nil;
+     _rightDockView.hidden = YES;
+@@ -2489,13 +2618,17 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+     }
+     
+ #if !TARGET_OS_TV
+-    // Terminate the stream if the app is inactive for 60 seconds
+-    Log(LOG_I, @"Starting inactivity termination timer");
+-    _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:60
+-                                                      target:self
+-                                                    selector:@selector(inactiveTimerExpired:)
+-                                                    userInfo:nil
+-                                                     repeats:NO];
++    NSTimeInterval timeout = [self plBackgroundTimeoutSeconds];
++    if (timeout > 0) {
++        Log(LOG_I, @"Starting inactivity termination timer (%.0f s)", timeout);
++        _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:timeout
++                                                          target:self
++                                                        selector:@selector(inactiveTimerExpired:)
++                                                        userInfo:nil
++                                                         repeats:NO];
++    } else {
++        Log(LOG_I, @"Background timeout disabled (always keep alive)");
++    }
+ #endif
+ }
+ 
+@@ -2528,6 +2661,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+         [_inactivityTimer invalidate];
+         _inactivityTimer = nil;
+     }
++#if !TARGET_OS_TV
++    [self plEndBackgroundTaskIfNeeded];
++#endif
+ }
+ 
+ // This fires when the home button is pressed
+@@ -2535,7 +2671,22 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+ #if !TARGET_OS_TV
+     UIScene *scene = self.viewIfLoaded.window.windowScene;
+     if (notification.object != scene) return;
+-    if (_pictureInPictureStarting || _pictureInPicture.isPictureInPictureActive) return;
++    NSTimeInterval timeout = [self plBackgroundTimeoutSeconds];
++    if (_pictureInPictureStarting || _pictureInPicture.isPictureInPictureActive) {
++        if (_inactivityTimer != nil) {
++            [_inactivityTimer invalidate];
++            _inactivityTimer = nil;
++        }
++        if (timeout > 0) {
++            Log(LOG_I, @"Scheduling PiP background timeout timer (%.0f s)", timeout);
++            _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:timeout
++                                                              target:self
++                                                            selector:@selector(inactiveTimerExpired:)
++                                                            userInfo:nil
++                                                             repeats:NO];
++        }
++        return;
++    }
+     if (_pictureInPicture.canStartPictureInPictureAutomaticallyFromInline &&
+         _pictureInPicture.isPictureInPicturePossible) {
+         // Scene notifications and AVKit's automatic transition can arrive in either order.
+@@ -2549,6 +2700,29 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+         });
+         return;
+     }
++    if (_inactivityTimer != nil) {
++        [_inactivityTimer invalidate];
++        _inactivityTimer = nil;
++    }
++    [self plEndBackgroundTaskIfNeeded];
++    __weak typeof(self) weakBgSelf = self;
++    _plBackgroundTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"PiuLinkBackgroundGrace" expirationHandler:^{
++        dispatch_async(dispatch_get_main_queue(), ^{
++            StreamFrameViewController *owner = weakBgSelf;
++            if (!owner || owner->_stopped) return;
++            [owner plEndBackgroundTaskIfNeeded];
++            [owner returnToMainFrame];
++        });
++    }];
++    if (timeout > 0) {
++        Log(LOG_I, @"Scheduling background timeout timer (%.0f s)", timeout);
++        _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:timeout
++                                                          target:self
++                                                        selector:@selector(inactiveTimerExpired:)
++                                                        userInfo:nil
++                                                         repeats:NO];
++    }
++    return;
+ #endif
+     Log(LOG_I, @"Terminating stream immediately for backgrounding");
+ 
+@@ -2594,7 +2768,12 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+         
+         [strongSelf->_controllerSupport connectionEstablished];
+         
+-        if (strongSelf->_settings.statsOverlay) {
++#if !TARGET_OS_TV
++        BOOL hudEnabled = ![[strongSelf plHudMode] isEqualToString:@"off"];
++#else
++        BOOL hudEnabled = strongSelf->_settings.statsOverlay;
++#endif
++        if (hudEnabled) {
+             [strongSelf->_statsUpdateTimer invalidate];
+             strongSelf->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
+                                                                        target:strongSelf
+@@ -2818,7 +2997,7 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+     dispatch_async(dispatch_get_main_queue(), ^{
+         if (self->_statsUpdateTimer != nil) return;
+ #if !TARGET_OS_TV
+-        if (!self->_streamMenuWarnings) return;
++        if (!self->_streamMenuWarnings || [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.DisableWarnings"]) return;
+ #endif
+         switch (status) {
+             case CONN_STATUS_OKAY:
+@@ -2978,6 +3157,10 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+     NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:@"PiuLink.StreamOrientation"];
+     if (mode == 1) return UIInterfaceOrientationMaskLandscape;
+     if (mode == 2) return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;
++    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.PortraitSuperScreen"] &&
++        self.streamConfig.height > self.streamConfig.width) {
++        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;
++    }
+     if ([NSUserDefaults.standardUserDefaults objectForKey:@"PiuLink.StreamOrientation"] != nil) {
+         return self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad
+             ? UIInterfaceOrientationMaskAll

@@ -42,6 +42,14 @@ static inline UIColor *PLClientGlassBorder(void) { return PLClientAlphaColor(0xD
 
 static NSString * const PLMatteSolidPreference = @"PiuLink.MatteSolid";
 static NSString * const PLMatteReducedMotionPreference = @"PiuLink.MatteReducedMotion";
+static NSString * const PLMatteThemePreference = @"PiuLink.MatteTheme";
+
+static inline UIUserInterfaceStyle PLPreferredInterfaceStyle(void) {
+    NSString *theme = [NSUserDefaults.standardUserDefaults stringForKey:PLMatteThemePreference];
+    if ([theme isEqualToString:@"dark"]) return UIUserInterfaceStyleDark;
+    if ([theme isEqualToString:@"system"]) return UIUserInterfaceStyleUnspecified;
+    return UIUserInterfaceStyleLight;
+}
 
 static inline BOOL PLMatteSolid(void) {
     return UIAccessibilityIsReduceTransparencyEnabled() ||

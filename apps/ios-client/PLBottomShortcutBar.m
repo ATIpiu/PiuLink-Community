@@ -182,9 +182,19 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
 }
 
 - (void)updateAppearance {
-    // Pearl Mist single-row frosted pill strip (matches Android & HarmonyOS)
-    _glassView.contentView.backgroundColor = [UIColor colorWithRed:0xF5/255.0 green:0xF7/255.0 blue:0xFB/255.0 alpha:PLMatteSolid() ? 0.98 : 0.95];
-    _glassView.layer.borderColor = [UIColor colorWithRed:0x0F/255.0 green:0x17/255.0 blue:0x2A/255.0 alpha:0.12].CGColor;
+    UIUserInterfaceStyle style = PLPreferredInterfaceStyle();
+    self.overrideUserInterfaceStyle = style;
+    BOOL isDark = style == UIUserInterfaceStyleDark ||
+        (style == UIUserInterfaceStyleUnspecified && self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+    if (!PLMatteSolid()) {
+        _glassView.effect = [UIBlurEffect effectWithStyle:isDark ? UIBlurEffectStyleSystemChromeMaterialDark : UIBlurEffectStyleSystemChromeMaterialLight];
+    }
+    _glassView.contentView.backgroundColor = isDark
+        ? [UIColor colorWithRed:0x18/255.0 green:0x1F/255.0 blue:0x2E/255.0 alpha:PLMatteSolid() ? 0.98 : 0.92]
+        : [UIColor colorWithRed:0xF5/255.0 green:0xF7/255.0 blue:0xFB/255.0 alpha:PLMatteSolid() ? 0.98 : 0.95];
+    _glassView.layer.borderColor = isDark
+        ? [UIColor colorWithRed:1.0 green:1.0 blue:1.0 alpha:0.14].CGColor
+        : [UIColor colorWithRed:0x0F/255.0 green:0x17/255.0 blue:0x2A/255.0 alpha:0.12].CGColor;
 }
 
 - (void)loadCustomShortcuts {

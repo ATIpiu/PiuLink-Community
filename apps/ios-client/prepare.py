@@ -951,6 +951,7 @@ def main():
             for old_c, new_c in v66_color_swaps:
                 vc_text = vc_text.replace(old_c, new_c)
             stream_vc.write_bytes(vc_text.encode("utf-8"))
+        apply_patch("matte-settings-wiring")
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")
