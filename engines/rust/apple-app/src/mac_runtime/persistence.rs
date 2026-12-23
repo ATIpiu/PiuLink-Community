@@ -1,13 +1,13 @@
 use super::paths::{
-    custom_port_json_path, custom_shortcuts_json_path, host_onboarding_json_path, host_profile_dir,
-    hosts_json_path, notices_json_path, rendezvous_servers_json_path,
+    app_support_dir, custom_port_json_path, custom_shortcuts_json_path, host_onboarding_json_path,
+    host_profile_dir, hosts_json_path, notices_json_path, rendezvous_servers_json_path,
 };
 use crate::state::{AppleAppState, DeviceEntry, RouteEntry, StreamSettingsState};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Crash-safe atomic file writer with `0o600` permissions (Unix), `File::sync_all()`,
