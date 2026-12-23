@@ -16,6 +16,20 @@ use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 impl HostRuntimeState {
+    fn revoke_active_sessions(&mut self, peer_fingerprint: Option<&str>) {
+        if peer_fingerprint.is_none() {
+            let _ = self.file_transfer.rotate_token();
+        }
+        if self.allow_shell_launch {
+            let admin_port = self.config.derived_ports().admin;
+            let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
+        }
+        self.active_stream_count = 0;
+        if let Some(cb) = self.on_session_revoked.as_ref() {
+            cb(peer_fingerprint);
+        }
+    }
+
     pub fn handle_request(&mut self, req: WireRequest) -> WireReply {
         if req.version != 1 {
             return WireReply::err("Unsupported LocalAccess protocol version.");
@@ -105,10 +119,8 @@ impl HostRuntimeState {
                 };
                 match outcome {
                     Ok(out) => {
-                        if req.command == "removeDevice" && self.allow_shell_launch {
-                            let admin_port = self.config.derived_ports().admin;
-                            let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
-                            self.active_stream_count = 0;
+                        if matches!(req.command.as_str(), "revokeDeviceTrust" | "removeDevice") {
+                            self.revoke_active_sessions(Some(fp));
                         }
                         WireReply::ok(self.snapshot_state(false, true, Some(out), false))
                     }
@@ -150,12 +162,9 @@ impl HostRuntimeState {
                 if let Err(err) = res {
                     return WireReply::err(err.to_string());
                 }
-                // Resetting or changing the host password must disconnect any active stream session.
-                if self.allow_shell_launch {
-                    let admin_port = self.config.derived_ports().admin;
-                    let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
-                }
-                self.active_stream_count = 0;
+                // Resetting or changing the host password must disconnect all active
+                // streaming, file-transfer, and terminal sessions immediately.
+                self.revoke_active_sessions(None);
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "clearPassword" => {
@@ -173,11 +182,7 @@ impl HostRuntimeState {
                         return WireReply::err(err.to_string());
                     }
                 }
-                if self.allow_shell_launch {
-                    let admin_port = self.config.derived_ports().admin;
-                    let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
-                }
-                self.active_stream_count = 0;
+                self.revoke_active_sessions(None);
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "setHostPort" => {

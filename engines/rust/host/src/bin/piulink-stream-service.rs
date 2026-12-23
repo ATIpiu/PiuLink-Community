@@ -851,7 +851,82 @@ enum PreloginSignInDecision {
 }
 
 #[cfg(windows)]
-const PRELOGIN_STREAM_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PRELOGIN_STREAM_PROBE_INITIAL: Duration = Duration::from_millis(250);
+#[cfg(windows)]
+const PRELOGIN_STREAM_PROBE_MAX: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const SESSION_CHANGE_GRACE: Duration = Duration::from_secs(3);
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct PreloginStreamProbeBackoff {
+    next_probe_at: Option<std::time::Instant>,
+    interval: Duration,
+}
+
+#[cfg(windows)]
+impl Default for PreloginStreamProbeBackoff {
+    fn default() -> Self {
+        Self {
+            next_probe_at: None,
+            interval: PRELOGIN_STREAM_PROBE_INITIAL,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl PreloginStreamProbeBackoff {
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.next_probe_at.is_none_or(|at| now >= at)
+    }
+
+    fn record_probe(&mut self, now: std::time::Instant) -> Duration {
+        let used = self.interval;
+        self.next_probe_at = Some(now + used);
+        self.interval = (used * 2).min(PRELOGIN_STREAM_PROBE_MAX);
+        used
+    }
+
+    fn reset(&mut self) {
+        self.next_probe_at = None;
+        self.interval = PRELOGIN_STREAM_PROBE_INITIAL;
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SessionChangeDebouncer {
+    mismatch_since: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+impl SessionChangeDebouncer {
+    /// Returns `true` only when `active_session` has differed from `worker_session`
+    /// continuously for at least `SESSION_CHANGE_GRACE`. This prevents transient
+    /// `0xFFFFFFFF` / lock-screen console transitions from killing an active stream.
+    fn should_teardown(
+        &mut self,
+        worker_session: u32,
+        active_session: Option<u32>,
+        now: std::time::Instant,
+    ) -> bool {
+        if active_session == Some(worker_session) {
+            self.mismatch_since = None;
+            return false;
+        }
+        let since = *self.mismatch_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= SESSION_CHANGE_GRACE {
+            self.mismatch_since = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.mismatch_since = None;
+    }
+}
 
 #[cfg(windows)]
 fn decide_prelogin_sign_in(
@@ -956,6 +1031,39 @@ fn worker_exit_backoff(failures: u32, exit_code: Option<u32>) -> Duration {
     } else {
         worker_restart_backoff(failures)
     }
+}
+
+#[cfg(windows)]
+const TRAY_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+#[cfg(windows)]
+fn is_host_tray_running_in_session(session: u32) -> Option<bool> {
+    let mut infos: *mut WTS_PROCESS_INFOW = null_mut();
+    let mut count: u32 = 0;
+    let ok = unsafe { WTSEnumerateProcessesW(null_mut(), 0, 1, &mut infos, &mut count) };
+    if ok == 0 || infos.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(infos, count as usize) };
+    let mut found = false;
+    for info in slice {
+        if info.SessionId != session || info.pProcessName.is_null() {
+            continue;
+        }
+        let mut len = 0usize;
+        unsafe {
+            while *info.pProcessName.add(len) != 0 && len < 260 {
+                len += 1;
+            }
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(info.pProcessName, len));
+            if name.eq_ignore_ascii_case("PiuLink.Host.exe") {
+                found = true;
+                break;
+            }
+        }
+    }
+    unsafe { WTSFreeMemory(infos.cast()) };
+    Some(found)
 }
 
 #[cfg(windows)]
@@ -1165,7 +1273,7 @@ struct Worker {
     prelogin_handoff_event_name: Option<String>,
     prelogin_bridge_state: BridgeRestartState,
     prelogin_tray_retry: PreloginTrayRetry,
-    prelogin_stream_check_at: Option<std::time::Instant>,
+    prelogin_stream_probe: PreloginStreamProbeBackoff,
 }
 
 #[cfg(windows)]
@@ -1343,7 +1451,7 @@ impl Worker {
             prelogin_handoff_event_name: None,
             prelogin_bridge_state: BridgeRestartState::default(),
             prelogin_tray_retry: PreloginTrayRetry::default(),
-            prelogin_stream_check_at: None,
+            prelogin_stream_probe: PreloginStreamProbeBackoff::default(),
         })
     }
 
@@ -1409,7 +1517,7 @@ impl Worker {
             prelogin_handoff_event_name: handoff_name_opt,
             prelogin_bridge_state,
             prelogin_tray_retry: PreloginTrayRetry::default(),
-            prelogin_stream_check_at: None,
+            prelogin_stream_probe: PreloginStreamProbeBackoff::default(),
         })
     }
 
@@ -1595,16 +1703,14 @@ impl Worker {
         let owner = owned_vdd_broker::user_sid(&user_token);
         let owner_matches = owner.is_ok_and(|sid| self.prelogin_owner.as_ref() == Some(&sid));
         let now = std::time::Instant::now();
-        if self.user_signed_in
-            && owner_matches
-            && self
-                .prelogin_stream_check_at
-                .is_some_and(|at| now.saturating_duration_since(at) < PRELOGIN_STREAM_IDLE_POLL_INTERVAL)
-        {
+        if owner_matches && !self.prelogin_stream_probe.due(now) {
+            return SignIn::Unchanged;
+        }
+        if !self.user_signed_in && !self.prelogin_tray_retry.ready(now) {
             return SignIn::Unchanged;
         }
         let active_stream = if owner_matches {
-            self.prelogin_stream_check_at = Some(now);
+            self.prelogin_stream_probe.record_probe(now);
             prelogin_worker_has_active_stream()
         } else {
             false
@@ -1678,6 +1784,7 @@ impl Worker {
             return SignIn::Adopted;
         }
         self.prelogin_tray_retry.reset();
+        self.prelogin_stream_probe.reset();
         self.user_signed_in = true;
         SignIn::Adopted
     }
@@ -1862,6 +1969,10 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let mut sign_in_restarts: u32 = 0;
     let mut log_suppressor = RepeatedLogSuppressor::default();
     let mut tray_session = None;
+    let mut tray_watchdog = BridgeRestartState::default();
+    let mut tray_check_at: Option<std::time::Instant> = None;
+    let mut tray_circuit_logged = false;
+    let mut session_debouncer = SessionChangeDebouncer::default();
     let mut retry = std::time::Instant::now();
     let allow_single_active_wts = ALLOW_SINGLE_ACTIVE_WTS.load(Ordering::Acquire);
     while !STOP.load(Ordering::Acquire) {
@@ -1881,11 +1992,15 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                 eprintln!("{summary}");
             }
         }
+        let now = std::time::Instant::now();
         if let Some((exited, worker_session, exit_code)) = worker.as_ref().and_then(|w| {
             let exited = w.exited();
-            (Some(w.session) != session || exited)
+            let session_changed =
+                !exited && session_debouncer.should_teardown(w.session, session, now);
+            (exited || session_changed)
                 .then(|| (exited, w.session, exited.then(|| w.exit_code()).flatten()))
         }) {
+            session_debouncer.reset();
             let healthy = worker_started_at.is_some_and(|at| at.elapsed() >= HEALTHY_UPTIME_RESET);
             if healthy || !exited {
                 start_failures = 0;
@@ -1895,6 +2010,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             if let Some(w) = worker.as_mut() {
                 w.suppress_recovery = exit_code == Some(EXIT_ALREADY_RUNNING)
                     || !should_run_worker_recovery(start_failures);
+            }
+            if !exited {
+                eprintln!(
+                    "Service: active console session changed away from worker session {worker_session} (now {session:?}) for >= {} s; recycling worker",
+                    SESSION_CHANGE_GRACE.as_secs()
+                );
             }
             worker.take();
             worker_started_at = None;
@@ -1952,7 +2073,11 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                 SignIn::Restart => {
                     worker.take();
                     worker_started_at = None;
+                    session_debouncer.reset();
                     tray_session = None;
+                    tray_watchdog.clear();
+                    tray_check_at = None;
+                    tray_circuit_logged = false;
                     sign_in_restarts = sign_in_restarts.saturating_add(1);
                     let delay = Duration::from_secs(match sign_in_restarts {
                         1 => 1,
@@ -1964,11 +2089,77 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                     thread::sleep(Duration::from_millis(250));
                     continue;
                 }
-                SignIn::Adopted => tray_session = Some(active.session),
+                SignIn::Adopted => {
+                    tray_session = Some(active.session);
+                    let now = std::time::Instant::now();
+                    tray_watchdog.clear();
+                    tray_watchdog.mark_started(now);
+                    tray_check_at = Some(now);
+                    tray_circuit_logged = false;
+                }
                 SignIn::Unchanged if !active.prelogin && Some(active.session) != tray_session => {
                     tray_session = Some(active.session);
-                    if let Err(error) = active.launch_tray() {
-                        eprintln!("Service: launch_tray(session={}) failed: {error:#}", active.session);
+                    let now = std::time::Instant::now();
+                    tray_watchdog.clear();
+                    tray_check_at = Some(now);
+                    tray_circuit_logged = false;
+                    match active.launch_tray() {
+                        Ok(()) => tray_watchdog.mark_started(now),
+                        Err(error) => {
+                            let delay = tray_watchdog.record_failure(now);
+                            eprintln!(
+                                "Service: launch_tray(session={}) failed (retry={delay:?}): {error:#}",
+                                active.session
+                            );
+                        }
+                    }
+                }
+                SignIn::Unchanged if !active.prelogin && Some(active.session) == tray_session => {
+                    let now = std::time::Instant::now();
+                    let due = tray_check_at.is_none_or(|at| {
+                        now.saturating_duration_since(at) >= TRAY_HEALTH_CHECK_INTERVAL
+                    });
+                    if due {
+                        tray_check_at = Some(now);
+                        if Worker::user_autostart_explicitly_disabled(&active.token) {
+                            tray_watchdog.clear();
+                            tray_circuit_logged = false;
+                        } else if let Some(running) = is_host_tray_running_in_session(active.session) {
+                            if running {
+                                if tray_watchdog.started_at.is_none() {
+                                    tray_watchdog.mark_started(now);
+                                }
+                                tray_watchdog.maybe_reset_healthy(now);
+                                tray_circuit_logged = false;
+                            } else if !tray_circuit_logged
+                                && (tray_watchdog.retry_at.is_none()
+                                    || tray_watchdog.should_restart(now))
+                            {
+                                match tray_watchdog.record_failure(now) {
+                                    Some(delay) => {
+                                        eprintln!(
+                                            "Service: PiuLink.Host.exe not running in session {} — relaunching (attempt={}, next backoff={}s)",
+                                            active.session,
+                                            tray_watchdog.failures,
+                                            delay.as_secs()
+                                        );
+                                        if let Err(error) = active.launch_tray() {
+                                            eprintln!(
+                                                "Service: watchdog launch_tray(session={}) failed: {error:#}",
+                                                active.session
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        tray_circuit_logged = true;
+                                        eprintln!(
+                                            "Service: PiuLink.Host.exe watchdog circuit breaker tripped after {} restarts in session {}",
+                                            tray_watchdog.failures, active.session
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 SignIn::Unchanged => {}
@@ -2281,6 +2472,53 @@ mod tests {
         ));
         assert!(parse_serverinfo_active_stream("<currentgame>1</currentgame>"));
         assert!(!parse_serverinfo_active_stream(""));
+    }
+
+    #[test]
+    fn session_change_debouncer_ignores_transient_console_drops_and_tears_down_after_grace() {
+        let mut debouncer = SessionChangeDebouncer::default();
+        let t0 = std::time::Instant::now();
+
+        // Transient 0xFFFFFFFF -> None for 2.5s must not kill the worker.
+        assert!(!debouncer.should_teardown(1, None, t0));
+        assert!(!debouncer.should_teardown(1, None, t0 + Duration::from_millis(2500)));
+
+        // Console returns to session 1 before grace expires -> resets timer.
+        assert!(!debouncer.should_teardown(1, Some(1), t0 + Duration::from_millis(2600)));
+
+        // A second transient drop starts a fresh grace window.
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(!debouncer.should_teardown(1, Some(2), t1));
+        assert!(!debouncer.should_teardown(1, Some(2), t1 + Duration::from_millis(2999)));
+        assert!(debouncer.should_teardown(1, Some(2), t1 + SESSION_CHANGE_GRACE));
+    }
+
+    #[test]
+    fn prelogin_stream_probe_backs_off_exponentially_up_to_cap() {
+        let mut probe = PreloginStreamProbeBackoff::default();
+        let t0 = std::time::Instant::now();
+        assert!(probe.due(t0));
+
+        assert_eq!(probe.record_probe(t0), Duration::from_millis(250));
+        assert!(!probe.due(t0 + Duration::from_millis(249)));
+        assert!(probe.due(t0 + Duration::from_millis(250)));
+
+        let t1 = t0 + Duration::from_millis(250);
+        assert_eq!(probe.record_probe(t1), Duration::from_millis(500));
+        let t2 = t1 + Duration::from_millis(500);
+        assert_eq!(probe.record_probe(t2), Duration::from_secs(1));
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(probe.record_probe(t3), Duration::from_secs(2));
+        let t4 = t3 + Duration::from_secs(2);
+        assert_eq!(probe.record_probe(t4), Duration::from_secs(4));
+        let t5 = t4 + Duration::from_secs(4);
+        assert_eq!(probe.record_probe(t5), Duration::from_secs(5));
+        let t6 = t5 + Duration::from_secs(5);
+        assert_eq!(probe.record_probe(t6), Duration::from_secs(5));
+
+        probe.reset();
+        assert!(probe.due(t6));
+        assert_eq!(probe.record_probe(t6), Duration::from_millis(250));
     }
 
     #[test]

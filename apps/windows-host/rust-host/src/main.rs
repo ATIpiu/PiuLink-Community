@@ -639,6 +639,17 @@ fn run() -> Result<()> {
     runtime.file_transfer_listening = ft_server.is_some();
     runtime.headless = true;
     runtime.invite_bridge = Some(invite_bridge);
+    runtime.on_session_revoked = Some(Arc::new({
+        let mgr = terminal_mgr.clone();
+        move |peer_fp| {
+            let terminated = mgr.revoke_peer_sessions(peer_fp);
+            if terminated > 0 {
+                eprintln!(
+                    "[piulink-host] Revoked and terminated {terminated} active terminal session(s) (peer={peer_fp:?})."
+                );
+            }
+        }
+    }));
     if real_host_mode {
         runtime.ssh = SshManager::new(default_authorized_keys_path(), default_sshd_config_path());
         runtime.virtual_devices = vdev_mgr;

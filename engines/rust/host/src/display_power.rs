@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     marker::PhantomData,
     mem::size_of,
     ptr::{null, null_mut},
@@ -64,15 +65,44 @@ pub(crate) fn wake() {
     }
 }
 
-// Win32 tracks this request on the thread that owns the capture loop.
+const DISPLAY_AWAKE_FLAGS: u32 = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED;
+
+thread_local! {
+    static DISPLAY_AWAKE_REFS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn acquire_display_awake_ref(refs: &Cell<usize>, mut set_state: impl FnMut(u32) -> u32) -> bool {
+    if set_state(DISPLAY_AWAKE_FLAGS) == 0 {
+        return false;
+    }
+    refs.set(refs.get().saturating_add(1));
+    true
+}
+
+fn release_display_awake_ref(refs: &Cell<usize>, mut set_state: impl FnMut(u32) -> u32) -> bool {
+    let prev = refs.get();
+    if prev == 0 {
+        return true;
+    }
+    let next = prev - 1;
+    refs.set(next);
+    if next == 0 {
+        set_state(ES_CONTINUOUS) != 0
+    } else {
+        true
+    }
+}
+
+// Win32 tracks SetThreadExecutionState per-thread; ref-count on the owning
+// thread so nested guards never prematurely clear ES_CONTINUOUS.
 pub(crate) struct DisplayAwake(PhantomData<Rc<()>>);
 
 impl DisplayAwake {
     pub(crate) fn acquire() -> Option<Self> {
-        if unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
-        } == 0
-        {
+        let acquired = DISPLAY_AWAKE_REFS.with(|refs| {
+            acquire_display_awake_ref(refs, |flags| unsafe { SetThreadExecutionState(flags) })
+        });
+        if !acquired {
             eprintln!("Could not keep the capture display awake");
             return None;
         }
@@ -82,7 +112,10 @@ impl DisplayAwake {
 
 impl Drop for DisplayAwake {
     fn drop(&mut self) {
-        if unsafe { SetThreadExecutionState(ES_CONTINUOUS) } == 0 {
+        let released = DISPLAY_AWAKE_REFS.with(|refs| {
+            release_display_awake_ref(refs, |flags| unsafe { SetThreadExecutionState(flags) })
+        });
+        if !released {
             eprintln!("Could not release the capture display power request");
         }
     }
@@ -612,6 +645,50 @@ mod tests {
             active: Some((0, dead_worker)),
         };
         assert!(!blanker.is_active());
+    }
+
+    #[test]
+    fn display_awake_refcount_keeps_es_continuous_until_last_guard_drops() {
+        let refs = Cell::new(0usize);
+        let mut calls = Vec::new();
+
+        assert!(acquire_display_awake_ref(&refs, |f| {
+            calls.push(f);
+            1
+        }));
+        assert_eq!(refs.get(), 1);
+        assert_eq!(calls, vec![DISPLAY_AWAKE_FLAGS]);
+
+        // Nested acquire on the same thread refreshes and increments refcount.
+        assert!(acquire_display_awake_ref(&refs, |f| {
+            calls.push(f);
+            1
+        }));
+        assert_eq!(refs.get(), 2);
+
+        // Failed acquire must not increment refcount.
+        assert!(!acquire_display_awake_ref(&refs, |f| {
+            calls.push(f);
+            0
+        }));
+        assert_eq!(refs.get(), 2);
+
+        // Dropping inner guard must NOT clear ES_CONTINUOUS while outer is active.
+        let calls_before_inner_drop = calls.len();
+        assert!(release_display_awake_ref(&refs, |f| {
+            calls.push(f);
+            1
+        }));
+        assert_eq!(refs.get(), 1);
+        assert_eq!(calls.len(), calls_before_inner_drop);
+
+        // Dropping final guard clears with ES_CONTINUOUS.
+        assert!(release_display_awake_ref(&refs, |f| {
+            calls.push(f);
+            1
+        }));
+        assert_eq!(refs.get(), 0);
+        assert_eq!(calls.last().copied(), Some(ES_CONTINUOUS));
     }
 
     #[test]

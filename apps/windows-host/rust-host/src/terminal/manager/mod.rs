@@ -131,9 +131,18 @@ impl RemoteTerminalManager {
         st.history.get(id).cloned()
     }
 
+    #[allow(dead_code)]
     pub fn create_session(
         self: &Arc<Self>,
         req: CreateTerminalSessionRequest,
+    ) -> Result<TerminalSessionInfo, CreateSessionError> {
+        self.create_session_for_peer(req, None)
+    }
+
+    pub fn create_session_for_peer(
+        self: &Arc<Self>,
+        req: CreateTerminalSessionRequest,
+        owner_fingerprint: Option<&str>,
     ) -> Result<TerminalSessionInfo, CreateSessionError> {
         let mode = match req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(m) => m.to_ascii_lowercase(),
@@ -198,6 +207,7 @@ impl RemoteTerminalManager {
             title,
             shell: shell_name,
             mode,
+            owner_fingerprint: owner_fingerprint.map(ToOwned::to_owned),
             created_at_utc: now.clone(),
             state: Mutex::new(SessionMutableState {
                 ring: TerminalRingBuffer::new(RING_BUFFER_CAPACITY_BYTES),
@@ -418,6 +428,7 @@ impl RemoteTerminalManager {
         true
     }
 
+    #[allow(dead_code)]
     pub fn attach_remote_stream(
         &self,
         id: &str,
@@ -425,6 +436,18 @@ impl RemoteTerminalManager {
         initial_bytes: Vec<u8>,
         initial_cols: Option<u16>,
         initial_rows: Option<u16>,
+    ) -> std::io::Result<bool> {
+        self.attach_remote_stream_for_peer(id, stream, initial_bytes, initial_cols, initial_rows, None)
+    }
+
+    pub fn attach_remote_stream_for_peer(
+        &self,
+        id: &str,
+        stream: &mut dyn TerminalHttpStream,
+        initial_bytes: Vec<u8>,
+        initial_cols: Option<u16>,
+        initial_rows: Option<u16>,
+        peer_fingerprint: Option<&str>,
     ) -> std::io::Result<bool> {
         let (live, archived) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,8 +496,35 @@ impl RemoteTerminalManager {
             }
         }
         stream.set_terminal_streaming_mode()?;
-        live.run_attached_loop(stream, initial_bytes, false, Some(&self.shutdown))?;
+        live.run_attached_loop(
+            stream,
+            initial_bytes,
+            false,
+            peer_fingerprint,
+            Some(&self.shutdown),
+        )?;
         Ok(true)
+    }
+
+    /// Immediately disconnects remote terminal streams and terminates live PTY sessions
+    /// for `peer_fingerprint` (or for ALL peers when `peer_fingerprint` is `None`, e.g.
+    /// after a host password change). Returns the number of live sessions terminated.
+    pub fn revoke_peer_sessions(&self, peer_fingerprint: Option<&str>) -> usize {
+        let sessions: Vec<Arc<LiveTerminalSession>> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.live_sessions.values().cloned().collect()
+        };
+        let mut terminated = 0usize;
+        for session in sessions {
+            let (_disconnected, should_terminate) =
+                session.revoke_remote_subscribers(peer_fingerprint);
+            if should_terminate {
+                self.write_transcript_tail(&session.id, &session.snapshot_transcript_tail());
+                session.terminate();
+                terminated += 1;
+            }
+        }
+        terminated
     }
 
     pub fn shutdown(&self) {

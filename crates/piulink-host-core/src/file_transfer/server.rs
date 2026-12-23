@@ -18,10 +18,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -318,6 +318,54 @@ fn commit_unique_file(temp_path: &Path, inbox_dir: &Path, file_name: &str) -> Re
     bail!("Exhausted unique filename attempts in inbox.");
 }
 
+fn is_peer_authorized_for_transfer(
+    authority: &Arc<Mutex<DeviceAccessAuthority>>,
+    manager: &FileTransferManager,
+    peer_fp: &str,
+) -> Result<(bool, super::FileTransferConfig)> {
+    let (is_trusted_in_authority, is_known_in_authority) = {
+        let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reload_from_disk();
+        let dev = guard
+            .devices()
+            .iter()
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(peer_fp));
+        (dev.is_some_and(|d| d.trusted), dev.is_some())
+    };
+    let cfg = manager.load_or_create()?;
+    // A peer removed from DeviceAccessAuthority or with revoked trust must not retain
+    // file-transfer access solely through a stale entry in file-transfer.json.
+    let is_paired_in_transfer_mgr = is_known_in_authority
+        && cfg.peers.iter().any(|p| {
+            !p.certificate_fingerprint.is_empty()
+                && p.certificate_fingerprint.eq_ignore_ascii_case(peer_fp)
+                && !p.token.is_empty()
+                && p.token.as_bytes().ct_eq(cfg.token.as_bytes()).unwrap_u8() == 1
+        });
+    Ok((is_trusted_in_authority || is_paired_in_transfer_mgr, cfg))
+}
+
+fn ensure_transfer_not_revoked(
+    authority: &Arc<Mutex<DeviceAccessAuthority>>,
+    manager: &FileTransferManager,
+    peer_fp: &str,
+    revocation_epoch: &AtomicU64,
+    password_epoch: &AtomicU64,
+    initial_revocation_epoch: u64,
+    initial_password_epoch: u64,
+) -> Result<()> {
+    if password_epoch.load(Ordering::Acquire) != initial_password_epoch {
+        bail!("File transfer aborted: host password changed.");
+    }
+    if revocation_epoch.load(Ordering::Acquire) != initial_revocation_epoch {
+        let (authorized, _) = is_peer_authorized_for_transfer(authority, manager, peer_fp)?;
+        if !authorized {
+            bail!("File transfer aborted: peer access revoked.");
+        }
+    }
+    Ok(())
+}
+
 fn handle_tls_transfer(
     stream: TcpStream,
     manager: &FileTransferManager,
@@ -338,26 +386,14 @@ fn handle_tls_transfer(
         return Ok(());
     };
     let peer_fp = compute_cert_sha256_upper(peer_cert);
-    let (is_trusted_in_authority, is_known_in_authority) = {
-        let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
-        guard.reload_from_disk();
-        let dev = guard
-            .devices()
-            .iter()
-            .find(|d| d.fingerprint.eq_ignore_ascii_case(&peer_fp));
-        (dev.is_some_and(|d| d.trusted), dev.is_some())
+    let (revocation_epoch, password_epoch) = {
+        let guard = authority.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.revocation_epoch(), guard.password_epoch())
     };
-    let cfg = manager.load_or_create()?;
-    // A peer removed from DeviceAccessAuthority must not retain file-transfer access
-    // solely through a stale entry in file-transfer.json.
-    let is_paired_in_transfer_mgr = is_known_in_authority
-        && cfg.peers.iter().any(|p| {
-            !p.certificate_fingerprint.is_empty()
-                && p.certificate_fingerprint.eq_ignore_ascii_case(&peer_fp)
-                && !p.token.is_empty()
-                && p.token.as_bytes().ct_eq(cfg.token.as_bytes()).unwrap_u8() == 1
-        });
-    if !is_trusted_in_authority && !is_paired_in_transfer_mgr {
+    let initial_revocation_epoch = revocation_epoch.load(Ordering::Acquire);
+    let initial_password_epoch = password_epoch.load(Ordering::Acquire);
+    let (authorized, cfg) = is_peer_authorized_for_transfer(authority, manager, &peer_fp)?;
+    if !authorized {
         let _ = tls.write_all(&[0u8]);
         return Ok(());
     }
@@ -449,16 +485,51 @@ fn handle_tls_transfer(
             .open(&temp_path)?;
         let mut remaining = size as u64;
         let mut buf = [0u8; 65536];
-        tls.sock.set_read_timeout(Some(Duration::from_secs(120)))?;
+        // Poll with a short read timeout so mid-transfer revocation aborts promptly
+        // even if the peer stalls, while preserving the 120s overall idle budget.
+        tls.sock.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let mut last_progress = Instant::now();
         while remaining > 0 {
+            ensure_transfer_not_revoked(
+                authority,
+                manager,
+                &peer_fp,
+                &revocation_epoch,
+                &password_epoch,
+                initial_revocation_epoch,
+                initial_password_epoch,
+            )?;
             let to_read = (remaining as usize).min(buf.len());
-            let n = tls.read(&mut buf[..to_read])?;
-            if n == 0 {
-                bail!("Transfer interrupted before EOF.");
+            match tls.read(&mut buf[..to_read]) {
+                Ok(0) => bail!("Transfer interrupted before EOF."),
+                Ok(n) => {
+                    out.write_all(&buf[..n])?;
+                    remaining -= n as u64;
+                    last_progress = Instant::now();
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if last_progress.elapsed() >= Duration::from_secs(120) {
+                        return Err(err.into());
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
             }
-            out.write_all(&buf[..n])?;
-            remaining -= n as u64;
         }
+        ensure_transfer_not_revoked(
+            authority,
+            manager,
+            &peer_fp,
+            &revocation_epoch,
+            &password_epoch,
+            initial_revocation_epoch,
+            initial_password_epoch,
+        )?;
         out.flush()?;
         out.sync_all()?;
         Ok(())
@@ -728,5 +799,85 @@ mod tests {
                 "expected invalid Windows path segment to be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn mid_transfer_revocation_aborts_active_transfer_on_trust_revoke_remove_and_password_change() {
+        let dir = std::env::temp_dir().join(format!("piulink-ft-revoke-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("device-access.json");
+        let ft_path = dir.join("file-transfer.json");
+        let staging_dir = dir.join("staging");
+
+        let mut auth = DeviceAccessAuthority::open(auth_path).unwrap();
+        let peer_fp = "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB";
+        auth.register_device(peer_fp, "TestPhone", true).unwrap();
+        let mgr = FileTransferManager::new(ft_path, staging_dir);
+        let cfg = mgr.load_or_create().unwrap();
+        mgr.register_paired_peer(
+            "dev-1".to_string(),
+            "TestPhone".to_string(),
+            "127.0.0.1".to_string(),
+            None,
+            peer_fp.to_string(),
+            cfg.token.clone(),
+        )
+        .unwrap();
+
+        let authority = Arc::new(Mutex::new(auth));
+        let (rev_epoch, pwd_epoch) = {
+            let g = authority.lock().unwrap();
+            (g.revocation_epoch(), g.password_epoch())
+        };
+
+        // 1. Initially authorized
+        let init_rev = rev_epoch.load(Ordering::Acquire);
+        let init_pwd = pwd_epoch.load(Ordering::Acquire);
+        assert!(is_peer_authorized_for_transfer(&authority, &mgr, peer_fp).unwrap().0);
+        assert!(ensure_transfer_not_revoked(
+            &authority, &mgr, peer_fp, &rev_epoch, &pwd_epoch, init_rev, init_pwd
+        )
+        .is_ok());
+
+        // 2. Revoking trust immediately invalidates the active transfer AND prunes file-transfer peer
+        authority.lock().unwrap().trust_device(peer_fp, false).unwrap();
+        let err = ensure_transfer_not_revoked(
+            &authority, &mgr, peer_fp, &rev_epoch, &pwd_epoch, init_rev, init_pwd
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("revoked"));
+        assert!(!is_peer_authorized_for_transfer(&authority, &mgr, peer_fp).unwrap().0);
+
+        // 3. Re-trust, snapshot epochs, then remove_device -> immediately aborts
+        authority.lock().unwrap().trust_device(peer_fp, true).unwrap();
+        let init_rev2 = rev_epoch.load(Ordering::Acquire);
+        let init_pwd2 = pwd_epoch.load(Ordering::Acquire);
+        assert!(is_peer_authorized_for_transfer(&authority, &mgr, peer_fp).unwrap().0);
+        authority.lock().unwrap().remove_device(peer_fp).unwrap();
+        let err2 = ensure_transfer_not_revoked(
+            &authority, &mgr, peer_fp, &rev_epoch, &pwd_epoch, init_rev2, init_pwd2
+        )
+        .unwrap_err();
+        assert!(err2.to_string().contains("revoked"));
+
+        // 4. Re-register as trusted, snapshot epochs, then change host password -> immediately aborts
+        authority
+            .lock()
+            .unwrap()
+            .register_device(peer_fp, "TestPhone", true)
+            .unwrap();
+        let init_rev3 = rev_epoch.load(Ordering::Acquire);
+        let init_pwd3 = pwd_epoch.load(Ordering::Acquire);
+        authority
+            .lock()
+            .unwrap()
+            .set_password_local("NewStrongPass123!")
+            .unwrap();
+        let err3 = ensure_transfer_not_revoked(
+            &authority, &mgr, peer_fp, &rev_epoch, &pwd_epoch, init_rev3, init_pwd3
+        )
+        .unwrap_err();
+        assert!(err3.to_string().contains("password changed"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

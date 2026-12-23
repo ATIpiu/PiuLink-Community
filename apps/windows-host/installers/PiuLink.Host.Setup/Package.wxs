@@ -242,7 +242,7 @@
           <Directory Id="ENGINEFOLDER" Name="engine">
             <Component Id="PiuLinkRustServiceComponent" Guid="39360C2C-30A1-4AE7-A9CD-D2EA4C2764B3">
               <File Id="RustServiceFile" Source="$(var.PublishDir)\engine\piulink-stream-service.exe" KeyPath="yes" />
-              <ServiceInstall Id="RustServiceInstall" Name="PiuLinkRustStream" DisplayName="PiuLink Rust Streaming Service" Description="Starts the PiuLink streaming Host in the signed-in console session." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
+              <ServiceInstall Id="RustServiceInstall" Name="PiuLinkRustStream" DisplayName="PiuLink Rust Streaming Service" Description="Starts the PiuLink streaming Host in the signed-in console session." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" Arguments="--allow-single-active-wts" />
               <ServiceControl Id="RustServiceControl" Name="PiuLinkRustStream" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
                 <firewall:FirewallException Id="RustEnginePairingTls" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48984" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
                 <firewall:FirewallException Id="RustEngineDiscovery" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48989" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />

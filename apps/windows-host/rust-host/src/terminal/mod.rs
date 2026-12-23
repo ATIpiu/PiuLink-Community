@@ -305,6 +305,7 @@ mod tests {
                 headers: &HashMap::new(),
                 body: Vec::new(),
                 initial_stream_bytes: Vec::new(),
+                peer_fingerprint: None,
             },
             &mut s,
         )
@@ -333,6 +334,7 @@ mod tests {
                 headers: &HashMap::new(),
                 body: create_body,
                 initial_stream_bytes: Vec::new(),
+                peer_fingerprint: None,
             },
             &mut s2,
         )
@@ -362,6 +364,7 @@ mod tests {
                     headers: &headers,
                     body: Vec::new(),
                     initial_stream_bytes: Vec::new(),
+                    peer_fingerprint: None,
                 },
                 &mut server_side,
             )
@@ -443,6 +446,7 @@ mod tests {
                 headers: &HashMap::new(),
                 body: Vec::new(),
                 initial_stream_bytes: Vec::new(),
+                peer_fingerprint: None,
             },
             &mut s_del,
         )
@@ -451,6 +455,124 @@ mod tests {
         assert!(mgr.get_session_info(&created.id).is_none());
         assert!(!temp_dir.join(format!("{}.log", created.id)).exists());
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn revoke_peer_sessions_immediately_disconnects_and_terminates_matching_pty_sessions() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "piulink-rust-host-term-revoke-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mgr = RemoteTerminalManager::new(temp_dir.clone(), false);
+
+        let peer_a = "AAAA111122223333444455556666777788889999AAAABBBBCCCCDDDDEEEEFFFF";
+        let peer_b = "BBBB111122223333444455556666777788889999AAAABBBBCCCCDDDDEEEEFFFF";
+
+        let session_a = mgr
+            .create_session_for_peer(
+                CreateTerminalSessionRequest {
+                    mode: Some("standard".to_string()),
+                    shell: Some("cmd".to_string()),
+                    title: Some("PeerA".to_string()),
+                    cols: Some(80),
+                    rows: Some(24),
+                    open_local_window: Some(false),
+                },
+                Some(peer_a),
+            )
+            .unwrap();
+        let session_b = mgr
+            .create_session_for_peer(
+                CreateTerminalSessionRequest {
+                    mode: Some("standard".to_string()),
+                    shell: Some("cmd".to_string()),
+                    title: Some("PeerB".to_string()),
+                    cols: Some(80),
+                    rows: Some(24),
+                    open_local_window: Some(false),
+                },
+                Some(peer_b),
+            )
+            .unwrap();
+
+        let (mut server_a, mut client_a) = DuplexChannelStream::pair();
+        let mgr_a = mgr.clone();
+        let sid_a = session_a.id.clone();
+        let attach_a = std::thread::spawn(move || {
+            let mut headers = HashMap::new();
+            headers.insert("upgrade".to_string(), UPGRADE_PROTOCOL.to_string());
+            headers.insert("connection".to_string(), "Upgrade".to_string());
+            let target = format!("/v1/terminal/sessions/{sid_a}/attach");
+            handle_terminal_http(
+                &mgr_a,
+                TerminalHttpRequest {
+                    method: "GET",
+                    raw_target: &target,
+                    headers: &headers,
+                    body: Vec::new(),
+                    initial_stream_bytes: Vec::new(),
+                    peer_fingerprint: Some(peer_a),
+                },
+                &mut server_a,
+            )
+        });
+
+        // Wait until the 101 Switching Protocols header is received on client_a.
+        let mut header_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !header_buf.ends_with(b"\r\n\r\n") {
+            client_a.read_exact(&mut byte).unwrap();
+            header_buf.push(byte[0]);
+        }
+
+        // Revoke peer_a only: session_a must terminate and attach_a must exit promptly,
+        // while session_b stays live.
+        let terminated_a = mgr.revoke_peer_sessions(Some(peer_a));
+        assert_eq!(terminated_a, 1);
+
+        let attach_res = attach_a.join().expect("attach thread panicked");
+        assert!(attach_res.is_ok(), "attach loop returned error: {attach_res:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if mgr
+                .get_session_info(&session_a.id)
+                .is_some_and(|i| i.status == "exited")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            mgr.get_session_info(&session_a.id).unwrap().status,
+            "exited"
+        );
+        assert_eq!(
+            mgr.get_session_info(&session_b.id).unwrap().status,
+            "live"
+        );
+
+        // Revoke all peers (password change): session_b must terminate too.
+        let terminated_all = mgr.revoke_peer_sessions(None);
+        assert_eq!(terminated_all, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if mgr
+                .get_session_info(&session_b.id)
+                .is_some_and(|i| i.status == "exited")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            mgr.get_session_info(&session_b.id).unwrap().status,
+            "exited"
+        );
+
+        drop(client_a);
+        mgr.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

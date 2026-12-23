@@ -398,6 +398,7 @@ pub struct TerminalHttpRequest<'a> {
     pub headers: &'a HashMap<String, String>,
     pub body: Vec<u8>,
     pub initial_stream_bytes: Vec<u8>,
+    pub peer_fingerprint: Option<&'a str>,
 }
 
 pub type TerminalRouteHandler = Arc<

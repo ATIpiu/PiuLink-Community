@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use time::format_description::well_known::Rfc3339;
@@ -205,6 +206,8 @@ pub struct DeviceAccessAuthority {
     pending_approval: Option<ApprovalRequest>,
     pending_approval_fingerprint: Option<String>,
     last_approval_decision: Option<(Uuid, bool)>,
+    revocation_epoch: Arc<AtomicU64>,
+    password_epoch: Arc<AtomicU64>,
 }
 
 impl DeviceAccessAuthority {
@@ -281,6 +284,8 @@ impl DeviceAccessAuthority {
             pending_approval: None,
             pending_approval_fingerprint: None,
             last_approval_decision: None,
+            revocation_epoch: Arc::new(AtomicU64::new(0)),
+            password_epoch: Arc::new(AtomicU64::new(0)),
         };
         let _ = authority.sync_runtime_host_identity();
         Ok(authority)
@@ -519,7 +524,10 @@ impl DeviceAccessAuthority {
         for dev in &mut self.state.devices {
             dev.trusted = false;
         }
-        self.persist()
+        self.persist()?;
+        self.password_epoch.fetch_add(1, Ordering::Release);
+        self.revocation_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// Local same-user owner password set/reset (does not require the old password).
@@ -542,7 +550,10 @@ impl DeviceAccessAuthority {
         for dev in &mut self.state.devices {
             dev.trusted = false;
         }
-        self.persist()
+        self.persist()?;
+        self.password_epoch.fetch_add(1, Ordering::Release);
+        self.revocation_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     pub fn clear_password(&mut self, current_password: Option<&str>) -> Result<()> {
@@ -560,7 +571,21 @@ impl DeviceAccessAuthority {
         for dev in &mut self.state.devices {
             dev.trusted = false;
         }
-        self.persist()
+        self.persist()?;
+        self.password_epoch.fetch_add(1, Ordering::Release);
+        self.revocation_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Monotonically incremented whenever any peer's trust is revoked, a peer is removed,
+    /// or the host password is changed/cleared. Active sessions can poll this lock-free.
+    pub fn revocation_epoch(&self) -> Arc<AtomicU64> {
+        self.revocation_epoch.clone()
+    }
+
+    /// Monotonically incremented whenever the host password is changed or cleared.
+    pub fn password_epoch(&self) -> Arc<AtomicU64> {
+        self.password_epoch.clone()
     }
 
     pub fn invite_enabled(&self) -> bool {
@@ -837,12 +862,20 @@ impl DeviceAccessAuthority {
             .state
             .devices
             .iter_mut()
-            .find(|d| d.fingerprint == fingerprint)
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(fingerprint))
         else {
             return Ok(DeviceOutcome::Declined);
         };
         dev.trusted = trusted;
         self.persist()?;
+        if !trusted {
+            let _ = self
+                .path
+                .parent()
+                .map(|dir| prune_file_transfer_peer(&dir.join("file-transfer.json"), fingerprint))
+                .transpose()?;
+            self.revocation_epoch.fetch_add(1, Ordering::Release);
+        }
         Ok(DeviceOutcome::Changed)
     }
 
@@ -868,6 +901,7 @@ impl DeviceAccessAuthority {
             .transpose()?
             .unwrap_or(false);
         if removed_from_authority || removed_from_state_json || removed_from_file_transfer {
+            self.revocation_epoch.fetch_add(1, Ordering::Release);
             Ok(DeviceOutcome::Changed)
         } else {
             Ok(DeviceOutcome::Declined)
