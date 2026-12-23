@@ -349,6 +349,10 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
             let prefs = load_prefs(&paths)?;
+            let ui_prefs = crate::load_ui_prefs(&paths);
+            let smart_super_screen = rec
+                .smart_super_screen
+                .unwrap_or(ui_prefs.smart_super_screen);
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
             let prepared_id = match crate::device_access::DeviceKey::load_or_create(&paths.identity_dir()) {
                 Ok(dev_key) => match crate::companion::prepare_host_display_select(
@@ -357,6 +361,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     &identity,
                     &dev_key,
                     prefs.preferred_display_id.as_deref(),
+                    smart_super_screen,
                     password.as_deref(),
                     Duration::from_secs(10),
                 ) {
@@ -762,12 +767,14 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 .ok_or_else(|| anyhow::anyhow!("remote host returned empty app list over P2P"))?;
 
             let prefs = load_prefs(&paths)?;
+            let ui_prefs = crate::load_ui_prefs(&paths);
             let prepared_id = crate::companion::prepare_host_display_select(
                 &addr,
                 DEFAULT_COMPANION_PORT,
                 &identity,
                 &dev_key,
                 prefs.preferred_display_id.as_deref(),
+                ui_prefs.smart_super_screen,
                 password.as_deref(),
                 Duration::from_secs(10),
             )?;

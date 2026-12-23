@@ -215,6 +215,7 @@ pub fn prepare_host_display_select(
     identity: &crate::gamestream::ClientIdentity,
     device_key: &crate::device_access::DeviceKey,
     preferred_display_id: Option<&str>,
+    smart_super_screen: bool,
     password: Option<&str>,
     timeout: Duration,
 ) -> Result<Option<String>> {
@@ -262,6 +263,7 @@ pub fn prepare_host_display_select(
     let body = serde_json::to_vec(&serde_json::json!({
         "deviceId": disp.device_id,
         "exclusive": false,
+        "smartSuperScreen": smart_super_screen,
         "requestId": request_id,
         "accessPermit": permit,
     }))?;

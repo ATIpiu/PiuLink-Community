@@ -314,14 +314,21 @@ pub(super) fn render_script_wiring() -> String {
     document.getElementById('btn-remote-up').addEventListener('click', () => {{
       if (REMOTE_PARENT_PATH) loadRemoteDir(REMOTE_PARENT_PATH);
     }});
-    document.getElementById('btn-file-enqueue').addEventListener('click', () => {{
+    document.getElementById('btn-file-enqueue').addEventListener('click', async () => {{
       const isZh = CURRENT_LANG.startsWith('zh');
-      toast(
-        isZh
-          ? '后台队列发送器暂未实现，请点击「立即上传」直接通过 mTLS 传输文件'
-          : 'Background queued transfer is not yet backed by a worker; use Upload Now instead',
-        true
-      );
+      const hostUuid = document.getElementById('file-target-host').value;
+      const localPath = document.getElementById('file-local-path').value.trim();
+      if (!localPath) {{
+        toast(isZh ? '请先输入本地文件路径' : 'Please enter a local file path', true);
+        return;
+      }}
+      try {{
+        await api('files/enqueue', {{ hostUuid, localPath }});
+        toast(isZh ? '已加入后台上传队列' : 'Added to background upload queue');
+        await refreshFiles();
+      }} catch (e) {{
+        toast(e.message, true);
+      }}
     }});
     document.getElementById('btn-files-clear').addEventListener('click', async () => {{
       await api('files/clear', {{}});

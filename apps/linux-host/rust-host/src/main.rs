@@ -104,6 +104,34 @@ fn notify_running_host_disconnect(
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+fn apply_access_password(
+    store: &mut piulink_linux_host::host_state::HostStateStore,
+    paths: &XdgPaths,
+    companion_port: u16,
+    json_output: bool,
+    pw: &str,
+) -> Result<()> {
+    let char_len = pw.chars().count();
+    if !(8..=128).contains(&char_len)
+        || pw.chars().all(char::is_whitespace)
+        || pw.chars().any(char::is_control)
+    {
+        bail!("Access password must be 8..=128 characters, not all whitespace, and contain no control characters.");
+    }
+    let hash = piulink_linux_host::host_state::hash_access_password(pw);
+    store.set_access_password_hash(Some(hash))?;
+    let disconnected = notify_running_host_disconnect(paths, companion_port, None);
+    if json_output {
+        print_value(&serde_json::json!({
+            "configured": true,
+            "disconnected": disconnected,
+        }))?;
+    } else {
+        println!("Host access password updated (disconnected={disconnected}).");
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_sig: i32) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
@@ -169,8 +197,8 @@ fn print_help() {
            displays                  Inspect detected X11/Niri displays & Companion inventory\n\
            apps                      List configured streaming applications\n\
            peers | clients           List paired client devices\n\
-           access-password [status|set <pw>|clear]\n\
-                                     Manage host device-access password (Windows/Android aligned)\n\
+           access-password [status|set [<pw>|--stdin]|clear]\n\
+                                     Manage host device-access password (reads --stdin or PIULINK_ACCESS_PASSWORD when <pw> omitted)\n\
            port                      Show active, configured, and derived streaming ports\n\
            set-port <default|port>   Persist custom HTTP port ({MIN_CUSTOM_PORT}-{MAX_CUSTOM_PORT}) and update config\n\
            invite [subcommand]       Manage invite link: status | enable | rotate | disable | service [url|official] | public-direct [on|off]\n\
@@ -1049,25 +1077,25 @@ fn run() -> Result<()> {
                 );
             }
         }
+        ["access-password", "set", "--stdin"] => {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("read access password from stdin")?;
+            let pw = buf.trim_end_matches(&['\r', '\n'][..]);
+            apply_access_password(&mut store, &paths, companion_port, opts.json, pw)?;
+        }
+        ["access-password", "set"] => {
+            let pw = std::env::var("PIULINK_ACCESS_PASSWORD").map_err(|_| {
+                anyhow::anyhow!(
+                    "Missing access password. Pass via PIULINK_ACCESS_PASSWORD env var, --stdin, or as an argument."
+                )
+            })?;
+            apply_access_password(&mut store, &paths, companion_port, opts.json, &pw)?;
+        }
         ["access-password", "set", pw] => {
-            let char_len = pw.chars().count();
-            if !(8..=128).contains(&char_len)
-                || pw.chars().all(char::is_whitespace)
-                || pw.chars().any(char::is_control)
-            {
-                bail!("Access password must be 8..=128 characters, not all whitespace, and contain no control characters.");
-            }
-            let hash = piulink_linux_host::host_state::hash_access_password(pw);
-            store.set_access_password_hash(Some(hash))?;
-            let disconnected = notify_running_host_disconnect(&paths, companion_port, None);
-            if opts.json {
-                print_value(&serde_json::json!({
-                    "configured": true,
-                    "disconnected": disconnected,
-                }))?;
-            } else {
-                println!("Host access password updated (disconnected={disconnected}).");
-            }
+            apply_access_password(&mut store, &paths, companion_port, opts.json, pw)?;
         }
         ["access-password", "clear"] => {
             store.set_access_password_hash(None)?;
