@@ -1,4 +1,4 @@
-use crate::{D3dPresenter, GpuFrame, VideoColor};
+use crate::{D3dPresenter, GpuFrame, PresentOutcome, VideoColor};
 use std::{
     io,
     ptr::{null, null_mut},
@@ -480,12 +480,9 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         } else {
             presenter.present_with_vsync(frame.bytes.as_bytes(), frame.source, target_size, vsync)
         };
-        match present_result
-        {
-            Ok(blit_duration) => {
-                if let Some(cb) = on_presented {
-                    cb(frame.serial, blit_duration);
-                }
+        match present_result {
+            Ok(outcome) => {
+                dispatch_present_outcome(outcome, frame.serial, on_presented.as_ref());
                 state = shared.state.lock().unwrap();
                 state.completed_seq = state.completed_seq.max(seq);
                 shared.done.notify_all();
@@ -538,6 +535,22 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+fn dispatch_present_outcome(
+    outcome: PresentOutcome,
+    serial: u64,
+    on_presented: Option<&Arc<dyn Fn(u64, Duration) + Send + Sync>>,
+) -> bool {
+    match outcome {
+        PresentOutcome::Presented(blit_duration) => {
+            if let Some(cb) = on_presented {
+                cb(serial, blit_duration);
+            }
+            true
+        }
+        PresentOutcome::Skipped => false,
+    }
+}
+
 fn rect_eq(a: RECT, b: RECT) -> bool {
     (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
 }
@@ -554,6 +567,30 @@ fn dimensions(area: RECT) -> io::Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_present_outcome_does_not_invoke_on_presented_callback() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let cb_calls = Arc::clone(&calls);
+        let cb: Arc<dyn Fn(u64, Duration) + Send + Sync> = Arc::new(move |serial, dur| {
+            cb_calls.lock().unwrap().push((serial, dur));
+        });
+
+        assert!(!dispatch_present_outcome(
+            PresentOutcome::Skipped,
+            42,
+            Some(&cb)
+        ));
+        assert!(calls.lock().unwrap().is_empty());
+
+        let elapsed = Duration::from_millis(3);
+        assert!(dispatch_present_outcome(
+            PresentOutcome::Presented(elapsed),
+            43,
+            Some(&cb)
+        ));
+        assert_eq!(*calls.lock().unwrap(), vec![(43, elapsed)]);
+    }
 
     #[test]
     #[ignore = "requires a DXGI graphics adapter and a Win32 desktop"]

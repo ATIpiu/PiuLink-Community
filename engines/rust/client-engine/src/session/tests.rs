@@ -164,17 +164,17 @@ fn make_modern_video_shard(
 #[test]
 fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_needs_keyframe()
 {
-    use super::media::{handle_receive_event, DecodeJob};
+    use super::media::{handle_receive_event, DecodeJob, DecodePushResult, DecodeQueue};
     use super::state::CommandSender;
     use crate::receive::{AccessUnit, ReceiveEvent, VideoReceiver};
     use crate::Codec;
-    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     let packet_size = 64u32;
     let mut receiver =
         VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
-    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(1);
+    let decode_queue = DecodeQueue::new(1);
     let (cmd_tx, cmd_rx) = CommandSender::channel();
     let stopped = AtomicBool::new(false);
     let mut needs_idr = false;
@@ -193,9 +193,9 @@ fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_
         make_modern_video_shard(3, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
     assert!(matches!(receiver.push(&mut f3_idr), ReceiveEvent::Pending));
 
-    // Fill decode_tx so P-frame 2 hits TrySendError::Full.
-    decode_tx
-        .try_send(DecodeJob {
+    // Fill decode_queue so P-frame 2 hits DecodePushResult::Full.
+    assert_eq!(
+        decode_queue.push(DecodeJob {
             unit: AccessUnit {
                 number: 0,
                 timestamp_90khz: 0,
@@ -204,8 +204,10 @@ fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_
                 bytes: vec![],
             },
             recv_ms: 0,
-        })
-        .unwrap();
+            epoch: 0,
+        }),
+        DecodePushResult::Enqueued
+    );
 
     // Frame 2 shard 1 completes P-frame 2 and promotes ready IDR 3 to receiver.frame.
     let mut f2_s1 = make_modern_video_shard(2, 1, 1, 2, packet_size as usize, &[0xaa]);
@@ -217,7 +219,7 @@ fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_
         &mut receiver,
         &mut needs_idr,
         10,
-        &decode_tx,
+        &decode_queue,
         &cmd_tx,
         &mut last_idr_req,
         &stopped,
@@ -230,14 +232,14 @@ fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_
         "no spurious RequestIdr when IDR 3 is already ready"
     );
 
-    // Free decode_tx slot and process promoted IDR 3.
-    let _ = decode_rx.recv().unwrap();
+    // Free decode_queue slot and process promoted IDR 3.
+    let _ = decode_queue.try_pop().unwrap();
     let after_idr = handle_receive_event(
         next.unwrap(),
         &mut receiver,
         &mut needs_idr,
         11,
-        &decode_tx,
+        &decode_queue,
         &cmd_tx,
         &mut last_idr_req,
         &stopped,
@@ -245,7 +247,7 @@ fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_
     );
     assert!(after_idr.is_none());
     assert!(!needs_idr);
-    let decoded_idr = decode_rx.recv().unwrap();
+    let decoded_idr = decode_queue.try_pop().unwrap();
     assert_eq!(decoded_idr.unit.number, 3);
     assert!(decoded_idr.unit.keyframe);
 
@@ -256,17 +258,17 @@ fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_
 
 #[test]
 fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
-    use super::media::{handle_receive_event, DecodeJob};
+    use super::media::{handle_receive_event, DecodeQueue};
     use super::state::CommandSender;
     use crate::receive::{ReceiveEvent, VideoReceiver};
     use crate::Codec;
-    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     let packet_size = 64u32;
     let mut receiver =
         VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
-    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+    let decode_queue = DecodeQueue::new(4);
     let (cmd_tx, cmd_rx) = CommandSender::channel();
     let stopped = AtomicBool::new(false);
     let mut needs_idr = true;
@@ -291,7 +293,7 @@ fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
         &mut receiver,
         &mut needs_idr,
         20,
-        &decode_tx,
+        &decode_queue,
         &cmd_tx,
         &mut last_idr_req,
         &stopped,
@@ -308,7 +310,7 @@ fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
         &mut receiver,
         &mut needs_idr,
         21,
-        &decode_tx,
+        &decode_queue,
         &cmd_tx,
         &mut last_idr_req,
         &stopped,
@@ -316,7 +318,7 @@ fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
     );
     assert!(after_idr.is_none());
     assert!(!needs_idr);
-    let queued = decode_rx.recv().unwrap();
+    let queued = decode_queue.try_pop().unwrap();
     assert_eq!(queued.unit.number, 2);
     assert!(queued.unit.keyframe);
 }
@@ -367,6 +369,8 @@ fn utf8_send_queue_error_propagates_fatal_without_dropping_leading_chunk() {
     let mut manual_op1_seen = false;
     let mut manual_op2_inflight = 0usize;
 
+    let idr_sent = std::sync::atomic::AtomicU64::new(0);
+    let idr_failed = std::sync::atomic::AtomicU64::new(0);
     let (flushed, send_fatal) = drain_control_commands(
         &mut sink,
         &rx,
@@ -374,6 +378,8 @@ fn utf8_send_queue_error_propagates_fatal_without_dropping_leading_chunk() {
         &mut sending_text,
         &mut manual_op1_seen,
         &mut manual_op2_inflight,
+        &idr_sent,
+        &idr_failed,
     );
 
     assert!(
@@ -395,19 +401,99 @@ fn utf8_send_queue_error_propagates_fatal_without_dropping_leading_chunk() {
 }
 
 #[test]
+fn idr_request_metrics_distinguish_queued_sent_and_failed() {
+    use super::control::{drain_control_commands, ControlCommandSink};
+    use super::state::CommandSender;
+    use super::SessionCommand;
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct ScriptedIdrSink {
+        results: std::collections::VecDeque<io::Result<()>>,
+    }
+
+    impl ControlCommandSink for ScriptedIdrSink {
+        fn send_input(&mut self, _body: &[u8], _channel: u8, _reliable: bool) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn send_piulink_control(&mut self, _op: i32, _val: i32) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn request_idr(&mut self) -> io::Result<()> {
+            self.results.pop_front().unwrap_or(Ok(()))
+        }
+    }
+
+    let (tx, rx) = CommandSender::channel();
+    tx.enqueue(SessionCommand::RequestIdr, true).unwrap();
+    tx.enqueue(SessionCommand::RequestIdr, true).unwrap();
+    tx.enqueue(SessionCommand::RequestIdr, true).unwrap();
+
+    let mut sink = ScriptedIdrSink {
+        results: std::collections::VecDeque::from([
+            Ok(()),
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "transient")),
+            Ok(()),
+            Err(io::Error::other("peer closed")),
+        ]),
+    };
+    let mut pending_cmd = None;
+    let mut sending_text = None;
+    let mut manual_op1_seen = false;
+    let mut manual_op2_inflight = 0usize;
+    let idr_sent = AtomicU64::new(0);
+    let idr_failed = AtomicU64::new(0);
+
+    // First drain: 1st RequestIdr succeeds (sent=1), 2nd hits WouldBlock (failed=1, stays pending).
+    let (flushed, send_fatal) = drain_control_commands(
+        &mut sink,
+        &rx,
+        &mut pending_cmd,
+        &mut sending_text,
+        &mut manual_op1_seen,
+        &mut manual_op2_inflight,
+        &idr_sent,
+        &idr_failed,
+    );
+    assert!(flushed);
+    assert!(!send_fatal);
+    assert!(matches!(pending_cmd, Some(SessionCommand::RequestIdr)));
+    assert_eq!(idr_sent.load(Ordering::Relaxed), 1);
+    assert_eq!(idr_failed.load(Ordering::Relaxed), 1);
+
+    // Second drain: retried 2nd RequestIdr succeeds (sent=2), 3rd hits fatal error (failed=2, send_fatal=true).
+    let (flushed, send_fatal) = drain_control_commands(
+        &mut sink,
+        &rx,
+        &mut pending_cmd,
+        &mut sending_text,
+        &mut manual_op1_seen,
+        &mut manual_op2_inflight,
+        &idr_sent,
+        &idr_failed,
+    );
+    assert!(flushed);
+    assert!(send_fatal);
+    assert_eq!(idr_sent.load(Ordering::Relaxed), 2);
+    assert_eq!(idr_failed.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn request_idr_bypasses_motion_backlog_limit_in_handle_receive_event() {
-    use super::media::{handle_receive_event, DecodeJob};
+    use super::media::{handle_receive_event, DecodeQueue};
     use super::state::CommandSender;
     use super::SessionCommand;
     use crate::receive::{ReceiveEvent, VideoReceiver};
     use crate::Codec;
-    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     let packet_size = 64u32;
     let mut receiver =
         VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
-    let (decode_tx, _decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+    let decode_queue = DecodeQueue::new(4);
     let (cmd_tx, cmd_rx) = CommandSender::channel();
     for _ in 0..512 {
         cmd_tx
@@ -436,7 +522,7 @@ fn request_idr_bypasses_motion_backlog_limit_in_handle_receive_event() {
         &mut receiver,
         &mut needs_idr,
         100,
-        &decode_tx,
+        &decode_queue,
         &cmd_tx,
         &mut last_idr_req,
         &stopped,

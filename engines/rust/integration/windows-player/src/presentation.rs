@@ -19,6 +19,12 @@ use windows::{
     },
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresentOutcome {
+    Presented(Duration),
+    Skipped,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum VideoColor {
     Bt709Limited,
@@ -250,7 +256,7 @@ impl D3dPresenter {
         frame: &GpuFrame,
         target: (u32, u32),
         vsync: bool,
-    ) -> Result<Duration> {
+    ) -> Result<PresentOutcome> {
         validate_size(target)?;
         if self.inner.is_none() {
             unsafe {
@@ -261,7 +267,7 @@ impl D3dPresenter {
         }
         self.sync_hdr_metadata();
         match self.present_gpu_inner(frame, target, vsync) {
-            Ok(blit_duration) => Ok(blit_duration),
+            Ok(outcome) => Ok(outcome),
             Err(err) if is_device_lost(err.code()) => {
                 if let Some(old) = self.inner.take() {
                     clear_shared_device_if(&old.renderer.device);
@@ -274,14 +280,15 @@ impl D3dPresenter {
                 self.sync_hdr_metadata();
                 // Retry presenting on the recreated presenter. If the current GPU frame still
                 // belongs to the lost device (DXGI_ERROR_UNSUPPORTED) or hits another transient
-                // device-lost error, return Ok(Duration::ZERO) so the render thread stays alive.
+                // device-lost error, return Ok(PresentOutcome::Skipped) so the render thread stays
+                // alive without falsely marking the frame as presented.
                 match self.present_gpu_inner(frame, target, vsync) {
-                    Ok(blit_duration) => Ok(blit_duration),
+                    Ok(outcome) => Ok(outcome),
                     Err(retry_err)
                         if retry_err.code() == DXGI_ERROR_UNSUPPORTED
                             || is_device_lost(retry_err.code()) =>
                     {
-                        Ok(Duration::ZERO)
+                        Ok(PresentOutcome::Skipped)
                     }
                     Err(retry_err) => Err(retry_err),
                 }
@@ -295,7 +302,7 @@ impl D3dPresenter {
         frame: &GpuFrame,
         target: (u32, u32),
         vsync: bool,
-    ) -> Result<Duration> {
+    ) -> Result<PresentOutcome> {
         validate_size((frame.width, frame.height))?;
         let needs_color_space = {
             let inner = self
@@ -323,7 +330,7 @@ impl D3dPresenter {
                             true
                         }
                         Err(err) if err.code() == DXGI_ERROR_INVALID_CALL => {
-                            return Ok(Duration::ZERO);
+                            return Ok(PresentOutcome::Skipped);
                         }
                         Err(err) => return Err(err),
                     }
@@ -361,20 +368,22 @@ impl D3dPresenter {
                 },
                 || inner.chain.Present(u32::from(vsync), present_flags).ok(),
             )
+            .map(PresentOutcome::Presented)
         }
     }
 
-    /// Upload and blit the frame, then present. Returns the duration spent on
-    /// texture upload and shader blit ONLY (excluding `IDXGISwapChain::Present`
-    /// VSync wait) so `render_ms` telemetry reflects GPU blit cost rather than
-    /// display refresh pacing.
+    /// Upload and blit the frame, then present. Returns `PresentOutcome::Presented`
+    /// with the duration spent on texture upload and shader blit ONLY (excluding
+    /// `IDXGISwapChain::Present` VSync wait) so `render_ms` telemetry reflects GPU
+    /// blit cost rather than display refresh pacing, or `PresentOutcome::Skipped`
+    /// when presentation was skipped due to a transient swap-chain resize refusal.
     pub fn present_with_vsync(
         &mut self,
         data: &[u8],
         source: (u32, u32),
         target: (u32, u32),
         vsync: bool,
-    ) -> Result<Duration> {
+    ) -> Result<PresentOutcome> {
         validate_size(target)?;
         if self.inner.is_none() {
             unsafe {
@@ -385,7 +394,7 @@ impl D3dPresenter {
         }
         self.sync_hdr_metadata();
         match self.present_inner(data, source, target, vsync) {
-            Ok(blit_duration) => Ok(blit_duration),
+            Ok(outcome) => Ok(outcome),
             Err(err) if is_device_lost(err.code()) => {
                 if let Some(old) = self.inner.take() {
                     clear_shared_device_if(&old.renderer.device);
@@ -409,7 +418,7 @@ impl D3dPresenter {
         source: (u32, u32),
         target: (u32, u32),
         vsync: bool,
-    ) -> Result<Duration> {
+    ) -> Result<PresentOutcome> {
         let needs_color_space = {
             let inner = self
                 .inner
@@ -430,7 +439,7 @@ impl D3dPresenter {
                             true
                         }
                         Err(err) if err.code() == DXGI_ERROR_INVALID_CALL => {
-                            return Ok(Duration::ZERO);
+                            return Ok(PresentOutcome::Skipped);
                         }
                         Err(err) => return Err(err),
                     }
@@ -468,6 +477,7 @@ impl D3dPresenter {
                 },
                 || inner.chain.Present(u32::from(vsync), present_flags).ok(),
             )
+            .map(PresentOutcome::Presented)
         }
     }
 

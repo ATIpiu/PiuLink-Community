@@ -1,7 +1,7 @@
 use std::{
     io,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -46,6 +46,7 @@ fn is_fatal_control_send_error(err: &io::Error) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn drain_control_commands<C: ControlCommandSink>(
     control: &mut C,
     cmd_rx: &CommandReceiver,
@@ -53,6 +54,8 @@ pub(super) fn drain_control_commands<C: ControlCommandSink>(
     sending_text: &mut Option<(String, usize)>,
     manual_op1_seen: &mut bool,
     manual_op2_inflight: &mut usize,
+    idr_req_sent: &AtomicU64,
+    idr_req_failed: &AtomicU64,
 ) -> (bool, bool) {
     let mut flushed = false;
     let mut send_fatal = false;
@@ -104,7 +107,13 @@ pub(super) fn drain_control_commands<C: ControlCommandSink>(
             }
             SessionCommand::RequestIdr => {
                 flushed = true;
-                control.request_idr()
+                let res = control.request_idr();
+                if res.is_ok() {
+                    idr_req_sent.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    idr_req_failed.fetch_add(1, Ordering::Relaxed);
+                }
+                res
             }
         };
         if let Err(err) = send_res {
@@ -168,6 +177,8 @@ pub(super) fn run_control_loop(
             &mut sending_text,
             &mut manual_op1_seen,
             &mut manual_op2_inflight,
+            &telemetry.idr_req_sent,
+            &telemetry.idr_req_failed,
         );
         if flushed {
             control.flush();
