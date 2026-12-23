@@ -212,8 +212,12 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                         .join("ATIPiu Labs")
                         .join("PiuLink Host")
                         .join("logs");
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("无法创建或访问被控端日志目录：{e}"))?;
+                    std::process::Command::new("explorer.exe")
+                        .arg(&dir)
+                        .spawn()
+                        .map_err(|e| format!("打开被控端日志目录失败：{e}"))?;
                 }
                 "openInbox" => {
                     let saved = super::host_config::load_local_file_inbox();

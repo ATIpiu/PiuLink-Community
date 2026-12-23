@@ -88,7 +88,10 @@ impl Dialog {
             button(ACCESS_QR),
             i32::from(idle && (state.link.is_some() || (!state.enabled && state.ready))),
         );
-        EnableWindow(button(ACCESS_QR_COPY), i32::from(state.link.is_some()));
+        EnableWindow(
+            button(ACCESS_QR_COPY),
+            i32::from(idle && state.link.is_some()),
+        );
         EnableWindow(
             button(ACCESS_APPROVE),
             i32::from(idle && state.approval.is_some()),
@@ -305,4 +308,72 @@ impl Dialog {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::Path,
+        ptr::{null, null_mut},
+        sync::{atomic::AtomicBool, Arc},
+    };
+    use windows_sys::Win32::{
+        System::LibraryLoader::GetModuleHandleW,
+        UI::Input::KeyboardAndMouse::IsWindowEnabled,
+    };
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn access_qr_copy_requires_idle_and_copy_log_rejects_empty_logs() {
+        unsafe {
+            let window = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("Settings fixture").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                752,
+                580,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!window.is_null());
+            let mut dialog = Dialog::new(
+                window,
+                null_mut(),
+                Path::new("SettingsFixture.exe"),
+                96,
+                Page::Access,
+                Context::Settings,
+            );
+            dialog.access_state.link = Some(Zeroizing::new("piulink://invite-test".into()));
+
+            // Busy worker must disable ACCESS_QR_COPY even when link is present (B0414).
+            dialog.cancellation = Some(Arc::new(AtomicBool::new(false)));
+            dialog.access_controls();
+            assert_eq!(
+                IsWindowEnabled(GetDlgItem(window, i32::from(ACCESS_QR_COPY))),
+                0
+            );
+
+            // Idle with link enables ACCESS_QR_COPY.
+            dialog.cancellation = None;
+            dialog.access_controls();
+            assert_ne!(
+                IsWindowEnabled(GetDlgItem(window, i32::from(ACCESS_QR_COPY))),
+                0
+            );
+
+            // Empty log_view must report empty status instead of claiming copy succeeded (B0400).
+            set_text(dialog.log_view, "   ");
+            dialog.command(COPY_LOG);
+            assert_eq!(get_text(dialog.status), "当前没有可复制的日志。");
+
+            DestroyWindow(window);
+        }
+    }
 }

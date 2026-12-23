@@ -161,7 +161,7 @@ impl Dialog {
         let files = Some(Page::SshFiles);
         self.text("远端目录", frame(28, 75, 115, 23), files);
         self.button("断开连接", FILES_DISCONNECT, frame(614, 69, 110, 35), files);
-        self.ssh_edit(FOLDER, frame(48, 136, 423, 35), 4096, Page::SshFiles);
+        self.ssh_edit(FOLDER, frame(48, 136, 423, 35), MAX_PATH_UNITS - 1, Page::SshFiles);
         self.button("打开目录", BROWSE, frame(481, 136, 111, 35), files);
         self.button("上一级", PARENT, frame(601, 136, 99, 35), files);
         self.boxed_list(
@@ -631,14 +631,20 @@ impl Dialog {
     }
 }
 
+const MAX_PATH_UNITS: usize = 32768;
+
 unsafe fn read_path(control: HWND) -> String {
-    let mut words = [0; 4097];
+    let length = GetWindowTextLengthW(control);
+    if length <= 0 {
+        return String::new();
+    }
+    let mut words = vec![0u16; (length as usize).min(MAX_PATH_UNITS - 1) + 1];
     let count = GetWindowTextW(control, words.as_mut_ptr(), words.len() as i32).max(0) as usize;
     String::from_utf16_lossy(&words[..count])
 }
 
 unsafe fn file_picker(owner: HWND, download: Option<&str>) -> Option<PathBuf> {
-    let mut buffer = vec![0u16; 32768];
+    let mut buffer = vec![0u16; MAX_PATH_UNITS];
     if let Some(default) = download {
         let safe =
             field_text(default, 180).replace(['<', '>', ':', '"', '/', '\\', '|', '?', '*'], "_");
@@ -796,5 +802,35 @@ mod tests {
             Some(&b"\x1bOA"[..])
         );
         assert!(terminal.screen().bracketed_paste());
+    }
+
+    #[test]
+    fn read_path_preserves_paths_longer_than_4096_units() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        let long_path = format!("/{}", "a".repeat(5000));
+        unsafe {
+            let edit = CreateWindowExW(
+                0,
+                wide("EDIT").as_ptr(),
+                null(),
+                WS_POPUP | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                200,
+                24,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!edit.is_null());
+            SendMessageW(edit, EM_SETLIMITTEXT, MAX_PATH_UNITS - 1, 0);
+            set_text(edit, &long_path);
+            let read_back = read_path(edit);
+            DestroyWindow(edit);
+            assert_eq!(read_back, long_path);
+        }
     }
 }

@@ -246,6 +246,16 @@ pub(super) unsafe fn get_text(child: HWND) -> String {
     String::from_utf16_lossy(&value[..length])
 }
 
+pub(super) unsafe fn get_text_large(child: HWND) -> String {
+    let length = GetWindowTextLengthW(child);
+    if length <= 0 {
+        return String::new();
+    }
+    let mut value = vec![0u16; length as usize + 1];
+    let copied = GetWindowTextW(child, value.as_mut_ptr(), value.len() as i32).max(0) as usize;
+    String::from_utf16_lossy(&value[..copied])
+}
+
 pub(super) unsafe fn confirm(owner: HWND, message: &str, title: &str) -> bool {
     crate::auth_dialog::confirm_connection(owner, title, message, "确定")
 }

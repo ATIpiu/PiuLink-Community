@@ -199,10 +199,11 @@ fn device_label(device: &access::AuthorizedDevice) -> String {
     } else {
         "需授权"
     };
+    let short_fp: String = device.fingerprint.chars().take(12).collect();
     format!(
         "{} · {} · {state}",
         field_text(&device.name, 80),
-        &device.fingerprint[..12]
+        short_fp
     )
 }
 
@@ -338,5 +339,24 @@ mod tests {
         assert!(label.contains("AAAAAAAAAAAA · 已信任"));
         let detail = device_detail(&device);
         assert!(detail.contains("2026-12-03 03:15 UTC"));
+    }
+
+    #[test]
+    fn device_label_handles_short_and_multibyte_fingerprints_safely() {
+        let short = access::AuthorizedDevice {
+            fingerprint: "abc".into(),
+            name: "Short".into(),
+            trusted: false,
+            last_connected: String::new(),
+        };
+        assert_eq!(device_label(&short), "Short · abc · 需授权");
+
+        let unicode = access::AuthorizedDevice {
+            fingerprint: "指纹测试1234567890".into(),
+            name: "Unicode".into(),
+            trusted: true,
+            last_connected: String::new(),
+        };
+        assert_eq!(device_label(&unicode), "Unicode · 指纹测试12345678 · 已信任");
     }
 }

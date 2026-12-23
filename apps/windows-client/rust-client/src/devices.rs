@@ -577,8 +577,10 @@ pub(crate) fn set_custom_port(port: Option<u16>) -> Result<(), String> {
         write_text_atomic(&path, &format!("{p}\n")).map_err(|_| "无法保存自定义端口。".to_owned())?;
         CUSTOM_PORT_CACHE.store(p, Ordering::Release);
     } else {
-        if path.exists() {
-            let _ = fs::remove_file(&path);
+        if let Err(err) = fs::remove_file(&path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("无法清除自定义端口配置：{err}"));
+            }
         }
         CUSTOM_PORT_CACHE.store(u16::MAX, Ordering::Release);
     }

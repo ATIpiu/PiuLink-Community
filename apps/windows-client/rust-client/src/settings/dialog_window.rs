@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::{DRAWITEMSTRUCT, EM_SETSEL},
+        Controls::DRAWITEMSTRUCT,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE},
         WindowsAndMessaging::*,
@@ -300,10 +300,14 @@ impl Dialog {
             }
             RELOAD_LOG => self.started("正在刷新日志…", |_| logs::recent().map(Work::Logs)),
             COPY_LOG => {
-                SendMessageW(self.log_view, EM_SETSEL, 0, -1);
-                SendMessageW(self.log_view, WM_COPY, 0, 0);
-                SendMessageW(self.log_view, EM_SETSEL, 0, 0);
-                self.status("已复制当前日志。");
+                let text = get_text_large(self.log_view);
+                if text.trim().is_empty() {
+                    self.status("当前没有可复制的日志。");
+                } else if crate::clipboard::write_local_text(self.hwnd, &text) {
+                    self.status("已复制当前日志。");
+                } else {
+                    self.status("暂时无法写入剪贴板，请重试。");
+                }
             }
             OPEN_LOGS => self.show_result(
                 logs::directory().and_then(|path| {
