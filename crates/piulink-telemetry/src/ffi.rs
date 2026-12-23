@@ -35,24 +35,34 @@ pub extern "C" fn pl_diag_init(log_dir: *const c_char, role: *const c_char) -> i
     }
 }
 
-/// Drain recently flushed redacted JSONL lines into `out_buf` (newline-separated).
+/// Drain complete recently flushed redacted JSONL lines that fit into
+/// `out_buf` (newline-separated, never truncating mid-line).
+/// Unconsumed lines are retained in the ring for subsequent calls.
 ///
 /// Always NUL-terminates when `out_cap > 0`.
-/// Returns number of bytes written (excluding NUL), `0` if empty, or negative on error.
+/// Returns number of bytes written (excluding NUL), `0` if empty or if the
+/// next line exceeds `out_cap - 1`, or negative on error.
 #[no_mangle]
 pub extern "C" fn pl_diag_drain_jsonl(out_buf: *mut c_char, out_cap: usize) -> isize {
     if out_buf.is_null() || out_cap == 0 {
         return -1;
     }
-    let lines = crate::drain_recent_jsonl();
-    if lines.is_empty() {
+    let max_bytes = out_cap.saturating_sub(1);
+    let joined = crate::drain_recent_jsonl_bounded(max_bytes);
+    if joined.is_empty() {
         unsafe {
             *out_buf = 0;
         }
         return 0;
     }
-    let joined = lines.join("\n");
     write_c_string(&joined, out_buf, out_cap)
+}
+
+/// Alias for [`pl_diag_drain_jsonl`] exporting only complete JSONL lines that
+/// fit within `out_cap - 1` while retaining unconsumed records in the ring.
+#[no_mangle]
+pub extern "C" fn pl_diag_export_recent(out_buf: *mut c_char, out_cap: usize) -> isize {
+    pl_diag_drain_jsonl(out_buf, out_cap)
 }
 
 /// Redact secrets in `input` and write the result into `out_buf`.
@@ -95,6 +105,8 @@ fn write_c_string(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::writer::drain_complete_lines_bounded;
+    use std::collections::VecDeque;
     use std::ffi::CString;
 
     #[test]
@@ -109,5 +121,84 @@ mod tests {
         assert!(!out.contains("tok123"));
         assert!(!out.contains("k999"));
         assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn ffi_redact_str_respects_utf8_char_boundaries_and_nul_termination() {
+        // "你好世界" is 4 chars x 3 bytes = 12 bytes; "🚀" is 4 bytes.
+        let inp = CString::new("你好世界🚀").unwrap();
+
+        // out_cap = 1 -> only NUL terminator fits
+        let mut buf = vec![0xAAu8; 1];
+        let n = pl_diag_redact_str(inp.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len());
+        assert_eq!(n, 0);
+        assert_eq!(buf[0], 0);
+
+        // out_cap = 3 -> max_bytes = 2, cannot fit 3-byte '你', must write 0 bytes + NUL
+        let mut buf = vec![0xAAu8; 3];
+        let n = pl_diag_redact_str(inp.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len());
+        assert_eq!(n, 0);
+        assert_eq!(buf[0], 0);
+
+        // out_cap = 6 -> max_bytes = 5, aligns back to 3 bytes ("你") + NUL
+        let mut buf = vec![0xAAu8; 6];
+        let n = pl_diag_redact_str(inp.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len());
+        assert_eq!(n, 3);
+        assert_eq!(buf[3], 0);
+        let out = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_str()
+            .unwrap();
+        assert_eq!(out, "你");
+
+        // out_cap = 15 -> max_bytes = 14, '🚀' starts at 12 (4 bytes), aligns back to 12 ("你好世界")
+        let mut buf = vec![0xAAu8; 15];
+        let n = pl_diag_redact_str(inp.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len());
+        assert_eq!(n, 12);
+        assert_eq!(buf[12], 0);
+        let out = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_str()
+            .unwrap();
+        assert_eq!(out, "你好世界");
+    }
+
+    #[test]
+    fn bounded_export_never_truncates_mid_jsonl_line_and_retains_unconsumed() {
+        let l1 = r#"{"msg":"line1"}"#.to_string(); // 15 bytes
+        let l2 = r#"{"msg":"你好"}"#.to_string(); // 16 bytes (6 bytes for 你好)
+        let l3 = r#"{"msg":"line3"}"#.to_string(); // 15 bytes
+        let mut ring = VecDeque::from([l1.clone(), l2.clone(), l3.clone()]);
+
+        // < 1 line fits (out_cap - 1 = 10 < 15): returns empty, retains all 3 lines.
+        let mut buf = vec![0xAAu8; 11];
+        let chunk = drain_complete_lines_bounded(&mut ring, buf.len() - 1);
+        let n = write_c_string(&chunk, buf.as_mut_ptr() as *mut c_char, buf.len());
+        assert_eq!(n, 0);
+        assert_eq!(buf[0], 0);
+        assert_eq!(ring.len(), 3);
+
+        // Exact 1 line fits (out_cap = 16 -> max_bytes = 15): drains l1, retains l2 & l3.
+        let mut buf = vec![0xAAu8; l1.len() + 1];
+        let chunk = drain_complete_lines_bounded(&mut ring, buf.len() - 1);
+        let n = write_c_string(&chunk, buf.as_mut_ptr() as *mut c_char, buf.len());
+        assert_eq!(n as usize, l1.len());
+        assert_eq!(buf[l1.len()], 0);
+        let out = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_str()
+            .unwrap();
+        assert_eq!(out, l1);
+        assert_eq!(ring.len(), 2);
+
+        // Multiple lines including Unicode: buffer fits l2 + '\n' + l3 exactly.
+        let total = l2.len() + 1 + l3.len();
+        let mut buf = vec![0xAAu8; total + 1];
+        let chunk = drain_complete_lines_bounded(&mut ring, buf.len() - 1);
+        let n = write_c_string(&chunk, buf.as_mut_ptr() as *mut c_char, buf.len());
+        assert_eq!(n as usize, total);
+        assert_eq!(buf[total], 0);
+        let out = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_str()
+            .unwrap();
+        assert_eq!(out, format!("{l2}\n{l3}"));
+        assert!(ring.is_empty());
     }
 }

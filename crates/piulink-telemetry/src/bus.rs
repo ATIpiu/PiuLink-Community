@@ -306,4 +306,37 @@ mod tests {
         let first = bus.pop().unwrap();
         assert_eq!(first.code, "connect.start");
     }
+
+    #[test]
+    fn bounded_queue_drop_releases_all_unconsumed_elements() {
+        use std::sync::Arc;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let q: BoundedQueue<DropCounter, 8> = BoundedQueue::new();
+            // Push and pop across wrap-around first.
+            for _ in 0..5 {
+                assert!(q.try_push(DropCounter(Arc::clone(&drops))).is_ok());
+            }
+            for _ in 0..5 {
+                assert!(q.try_pop().is_some());
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 5);
+
+            // Leave 6 unconsumed items spanning the ring wrap boundary.
+            for _ in 0..6 {
+                assert!(q.try_push(DropCounter(Arc::clone(&drops))).is_ok());
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 5);
+        }
+        // Dropping `q` must drop all 6 remaining items exactly once.
+        assert_eq!(drops.load(Ordering::SeqCst), 11);
+    }
 }
