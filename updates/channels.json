@@ -1,28 +1,4 @@
 {
-  "win-suite": {
-    "version": "0.7.2",
-    "tag": "v0.7.2",
-    "name": "PiuLink-v0.7.2-win-x64.exe",
-    "bytes": 20093583,
-    "sha256": "9305439955699da90893bcc056fca73340ca36d1ad55eb24db91ebc7d3603c51",
-    "mapSha256": "a8364e2eb3df520745c8bb2b30e6dfdcf166b3382b2a38a5b64c168278b8578d"
-  },
-  "win-client": {
-    "version": "0.7.2",
-    "tag": "v0.7.2",
-    "name": "PiuLink-v0.7.2-win-x64.exe",
-    "bytes": 20093583,
-    "sha256": "9305439955699da90893bcc056fca73340ca36d1ad55eb24db91ebc7d3603c51",
-    "mapSha256": "a8364e2eb3df520745c8bb2b30e6dfdcf166b3382b2a38a5b64c168278b8578d"
-  },
-  "win-host": {
-    "version": "0.7.2",
-    "tag": "v0.7.2",
-    "name": "PiuLink-v0.7.2-win-x64.exe",
-    "bytes": 20093583,
-    "sha256": "9305439955699da90893bcc056fca73340ca36d1ad55eb24db91ebc7d3603c51",
-    "mapSha256": "a8364e2eb3df520745c8bb2b30e6dfdcf166b3382b2a38a5b64c168278b8578d"
-  },
   "android-client": {
     "version": "0.7.2",
     "tag": "v0.7.2",
@@ -166,5 +142,29 @@
     "bytes": 2013159,
     "sha256": "220335b43fb70a40005a6fd900cad18e5cae107c9dde93759fd4868b8c662808",
     "mapSha256": "7dbaaea5b8c1e7345c377d35c37b878daa055a5655d9cb6c0f5ccb140f783184"
+  },
+  "win-suite": {
+    "version": "0.7.2",
+    "tag": "v0.7.2",
+    "name": "PiuLink-v0.7.2-win-x64.exe",
+    "bytes": 20101923,
+    "sha256": "997fa6e5b75c714f4c3628b43ec9f6c8f29b8d8dd4d5139c36bae1b34518e830",
+    "mapSha256": "2627f1a5b9ddf356e1f79a0955744b1a91535451806ae11f047bc93b550c252a"
+  },
+  "win-host": {
+    "version": "0.7.2",
+    "tag": "v0.7.2",
+    "name": "PiuLink-v0.7.2-win-x64.exe",
+    "bytes": 20101923,
+    "sha256": "997fa6e5b75c714f4c3628b43ec9f6c8f29b8d8dd4d5139c36bae1b34518e830",
+    "mapSha256": "2627f1a5b9ddf356e1f79a0955744b1a91535451806ae11f047bc93b550c252a"
+  },
+  "win-client": {
+    "version": "0.7.2",
+    "tag": "v0.7.2",
+    "name": "PiuLink-v0.7.2-win-x64.exe",
+    "bytes": 20101923,
+    "sha256": "997fa6e5b75c714f4c3628b43ec9f6c8f29b8d8dd4d5139c36bae1b34518e830",
+    "mapSha256": "2627f1a5b9ddf356e1f79a0955744b1a91535451806ae11f047bc93b550c252a"
   }
 }
