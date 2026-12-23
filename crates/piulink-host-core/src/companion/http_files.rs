@@ -2,13 +2,16 @@ use super::context::CompanionContext;
 use super::http::write_json_response;
 use super::types::{TerminalHttpStream, MAX_HTTP_BODY_BYTES};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const MAX_LIST_ENTRIES: usize = 1000;
 const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const MAX_UPLOAD_FILENAME_UTF16: usize = 240;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -528,6 +531,362 @@ pub(super) fn handle_transfer_download_route<S: TerminalHttpStream>(
     stream.flush()
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, &'static str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid_filename");
+            }
+            let hi = hex_val(bytes[i + 1]).ok_or("invalid_filename")?;
+            let lo = hex_val(bytes[i + 2]).ok_or("invalid_filename")?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid_filename")
+}
+
+fn is_reserved_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper.as_str(),
+            "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+}
+
+fn validate_upload_filename(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err("invalid_filename");
+    }
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("invalid_filename");
+    }
+    if raw
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err("invalid_filename");
+    }
+    let trimmed = raw.trim();
+    if trimmed == "." || trimmed == ".." || trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err("invalid_filename");
+    }
+    if trimmed != raw {
+        return Err("invalid_filename");
+    }
+    if is_reserved_windows_device_name(trimmed) {
+        return Err("invalid_filename");
+    }
+    if trimmed.encode_utf16().count() > MAX_UPLOAD_FILENAME_UTF16 {
+        return Err("invalid_filename");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_upload_filename(
+    headers: &HashMap<String, String>,
+    query: Option<&str>,
+) -> Result<String, &'static str> {
+    let raw = headers
+        .get("x-piulink-filename")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| query.and_then(|q| extract_query_param(q, "name")))
+        .ok_or("missing_filename")?;
+    let decoded = percent_decode_utf8(raw)?;
+    validate_upload_filename(&decoded)
+}
+
+fn resolve_upload_inbox_dir() -> PathBuf {
+    let configured = crate::config::HostConfig::default()
+        .load_preferences()
+        .file_inbox;
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        return home.join("Downloads").join("PiuLink");
+    }
+    std::env::temp_dir().join("PiuLink")
+}
+
+#[cfg(windows)]
+fn move_upload_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let old_w = wide(old);
+    let new_w = wide(new);
+    if unsafe { MoveFileExW(old_w.as_ptr(), new_w.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(80 | 183)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, error));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_upload_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
+    fs::hard_link(old, new)?;
+    fs::remove_file(old)
+}
+
+struct TempUploadGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for TempUploadGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UploadSavedFile {
+    file_name: String,
+    size: u64,
+    saved_path: PathBuf,
+}
+
+#[derive(Debug)]
+enum UploadError {
+    PayloadTooLarge,
+    Io(std::io::Error),
+    CollisionExhausted,
+}
+
+fn commit_upload_unique(
+    temp_path: &Path,
+    inbox_dir: &Path,
+    file_name: &str,
+) -> Result<(String, PathBuf), UploadError> {
+    let candidate = inbox_dir.join(file_name);
+    match move_upload_no_replace(temp_path, &candidate) {
+        Ok(()) => return Ok((file_name.to_string(), candidate)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(UploadError::Io(err)),
+    }
+
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file_name, None),
+    };
+    for idx in 1..=10_000u32 {
+        let next_name = match ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let next_path = inbox_dir.join(&next_name);
+        match move_upload_no_replace(temp_path, &next_path) {
+            Ok(()) => return Ok((next_name, next_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(UploadError::Io(err)),
+        }
+    }
+    Err(UploadError::CollisionExhausted)
+}
+
+fn save_upload_to_dir<R: Read>(
+    inbox_dir: &Path,
+    file_name: &str,
+    reader: &mut R,
+    content_length: u64,
+    max_bytes: u64,
+) -> Result<UploadSavedFile, UploadError> {
+    if content_length > max_bytes {
+        return Err(UploadError::PayloadTooLarge);
+    }
+    fs::create_dir_all(inbox_dir).map_err(UploadError::Io)?;
+
+    let temp_name = format!(".piulink-upload-{}.tmp", uuid::Uuid::new_v4());
+    let temp_path = inbox_dir.join(temp_name);
+    let mut temp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(UploadError::Io)?;
+    let mut guard = TempUploadGuard {
+        path: temp_path,
+        committed: false,
+    };
+
+    let mut remaining = content_length;
+    let mut written: u64 = 0;
+    let mut chunk = [0u8; 65536];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(chunk.len());
+        let n = reader.read(&mut chunk[..to_read]).map_err(UploadError::Io)?;
+        if n == 0 {
+            return Err(UploadError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading upload body",
+            )));
+        }
+        let next_written = written + n as u64;
+        if next_written > max_bytes {
+            return Err(UploadError::PayloadTooLarge);
+        }
+        temp_file
+            .write_all(&chunk[..n])
+            .map_err(UploadError::Io)?;
+        written = next_written;
+        remaining -= n as u64;
+    }
+    temp_file.flush().map_err(UploadError::Io)?;
+    temp_file.sync_all().map_err(UploadError::Io)?;
+    drop(temp_file);
+
+    let (saved_name, saved_path) = commit_upload_unique(&guard.path, inbox_dir, file_name)?;
+    guard.committed = true;
+    Ok(UploadSavedFile {
+        file_name: saved_name,
+        size: written,
+        saved_path,
+    })
+}
+
+pub(super) fn handle_transfer_upload_route<S: TerminalHttpStream>(
+    ctx: &CompanionContext,
+    mut reader: BufReader<&mut S>,
+    headers: &HashMap<String, String>,
+    query: Option<&str>,
+    content_length: u64,
+    paired_tls: bool,
+    peer_fp: Option<&str>,
+) -> std::io::Result<()> {
+    if !paired_tls {
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "paired_tls_required"}),
+        );
+    }
+    if !is_permanently_trusted_peer(ctx, peer_fp) {
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "permanent_trust_required"}),
+        );
+    }
+
+    let file_name = match resolve_upload_filename(headers, query) {
+        Ok(name) => name,
+        Err(code) => {
+            return write_json_response(
+                reader.into_inner(),
+                400,
+                &serde_json::json!({"error": code}),
+            );
+        }
+    };
+
+    if content_length > MAX_UPLOAD_BYTES {
+        return write_json_response(
+            reader.into_inner(),
+            413,
+            &serde_json::json!({
+                "error": "payload_too_large",
+                "maxBytes": MAX_UPLOAD_BYTES,
+            }),
+        );
+    }
+
+    let inbox_dir = resolve_upload_inbox_dir();
+    match save_upload_to_dir(
+        &inbox_dir,
+        &file_name,
+        &mut reader,
+        content_length,
+        MAX_UPLOAD_BYTES,
+    ) {
+        Ok(saved) => {
+            let saved_path = strip_windows_verbatim_prefix(&saved.saved_path);
+            write_json_response(
+                reader.into_inner(),
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "fileName": saved.file_name,
+                    "size": saved.size,
+                    "savedPath": saved_path,
+                }),
+            )
+        }
+        Err(UploadError::PayloadTooLarge) => write_json_response(
+            reader.into_inner(),
+            413,
+            &serde_json::json!({
+                "error": "payload_too_large",
+                "maxBytes": MAX_UPLOAD_BYTES,
+            }),
+        ),
+        Err(UploadError::CollisionExhausted) | Err(UploadError::Io(_)) => write_json_response(
+            reader.into_inner(),
+            500,
+            &serde_json::json!({"error": "upload_write_failed"}),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +1003,108 @@ mod tests {
                 Err("access_denied")
             );
         }
+    }
+
+    #[test]
+    fn upload_filename_validation_and_percent_decode() {
+        assert_eq!(percent_decode_utf8("hello%20world.txt").unwrap(), "hello world.txt");
+        assert_eq!(
+            percent_decode_utf8("%E6%B5%8B%E8%AF%95.txt").unwrap(),
+            "测试.txt"
+        );
+        assert!(percent_decode_utf8("%ZZ").is_err());
+        assert!(percent_decode_utf8("%E6%B5").is_err());
+
+        assert_eq!(validate_upload_filename("report_1.pdf").unwrap(), "report_1.pdf");
+        assert_eq!(validate_upload_filename("测试文件.txt").unwrap(), "测试文件.txt");
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../secret.txt",
+            "sub/file.txt",
+            r"sub\file.txt",
+            r"..\secret.txt",
+            "file\0.txt",
+            "file\n.txt",
+            "file:ads.txt",
+            "file.txt.",
+            "file.txt ",
+            "CON",
+            "con.txt",
+            "PRN",
+            "AUX.log",
+            "NUL",
+            "COM1",
+            "com9.bin",
+            "LPT1",
+            "lpt9.dat",
+        ] {
+            assert!(
+                validate_upload_filename(bad).is_err(),
+                "expected invalid upload filename to be rejected: {bad:?}"
+            );
+        }
+
+        let mut headers = HashMap::new();
+        headers.insert(
+            "x-piulink-filename".to_string(),
+            "%E6%96%87%E4%BB%B6.bin".to_string(),
+        );
+        assert_eq!(
+            resolve_upload_filename(&headers, Some("name=fallback.txt")).unwrap(),
+            "文件.bin"
+        );
+        headers.clear();
+        assert_eq!(
+            resolve_upload_filename(&headers, Some("foo=1&name=hello%202.txt")).unwrap(),
+            "hello 2.txt"
+        );
+        assert_eq!(
+            resolve_upload_filename(&headers, Some("name=..%2Fevil.txt")),
+            Err("invalid_filename")
+        );
+        assert_eq!(
+            resolve_upload_filename(&headers, None),
+            Err("missing_filename")
+        );
+    }
+
+    #[test]
+    fn upload_save_round_trip_collision_and_size_guard() {
+        let dir = std::env::temp_dir().join(format!("piulink-http-upload-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let data1 = b"first payload";
+        let saved1 = save_upload_to_dir(&dir, "note.txt", &mut Cursor::new(data1), data1.len() as u64, 1024).unwrap();
+        assert_eq!(saved1.file_name, "note.txt");
+        assert_eq!(saved1.size, data1.len() as u64);
+        assert_eq!(fs::read(&saved1.saved_path).unwrap(), data1);
+
+        let data2 = b"second payload!";
+        let saved2 = save_upload_to_dir(&dir, "note.txt", &mut Cursor::new(data2), data2.len() as u64, 1024).unwrap();
+        assert_eq!(saved2.file_name, "note (1).txt");
+        assert_eq!(saved2.size, data2.len() as u64);
+        assert_eq!(fs::read(&saved2.saved_path).unwrap(), data2);
+
+        let data3 = b"third";
+        let saved3 = save_upload_to_dir(&dir, "note.txt", &mut Cursor::new(data3), data3.len() as u64, 1024).unwrap();
+        assert_eq!(saved3.file_name, "note (2).txt");
+        assert_eq!(fs::read(&saved3.saved_path).unwrap(), data3);
+
+        let oversize = save_upload_to_dir(&dir, "big.bin", &mut Cursor::new(b"abcdef"), 6, 4);
+        assert!(matches!(oversize, Err(UploadError::PayloadTooLarge)));
+
+        // No stray temp files should remain.
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

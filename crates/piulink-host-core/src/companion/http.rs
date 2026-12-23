@@ -7,6 +7,7 @@ use super::http_aux::{
 use super::http_display_session::handle_displays_session_route;
 use super::http_files::{
     handle_transfer_download_route, handle_transfer_list_route, handle_transfer_roots_route,
+    handle_transfer_upload_route,
 };
 use super::inventory::{build_inventory_with_context, utc_rfc3339_plus_secs};
 use super::types::*;
@@ -62,9 +63,12 @@ pub(super) fn write_json_response<W: Write>(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
     };
@@ -113,10 +117,15 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
         }
     }
 
-    let content_length: usize = headers
+    let content_length_u64: u64 = headers
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let content_length: usize = content_length_u64.min(usize::MAX as u64) as usize;
+    let (route_path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
 
     // /v1/displays* and /v1/terminal* require paired mTLS.
     if (path.starts_with("/v1/displays") || path.starts_with("/v1/terminal")) && !paired_tls {
@@ -763,6 +772,15 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
         ("POST", "/v1/transfer/download") => {
             handle_transfer_download_route(ctx, reader, content_length, paired_tls, peer_fp)
         }
+        ("POST", _) if route_path == "/v1/transfer/upload" => handle_transfer_upload_route(
+            ctx,
+            reader,
+            &headers,
+            query,
+            content_length_u64,
+            paired_tls,
+            peer_fp,
+        ),
         ("POST", "/v1/diagnostics/upload") => {
             handle_joint_diagnostics_upload_route(reader, content_length, paired_tls)
         }

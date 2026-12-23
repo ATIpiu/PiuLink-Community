@@ -519,30 +519,41 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             let parsed: Result<DisplaySelectionRequest, _> = serde_json::from_slice(&body);
             match parsed {
                 Ok(sel) => {
+                    let raw_json = serde_json::from_slice::<serde_json::Value>(&body).ok();
+                    let smart_super_screen = raw_json.as_ref().and_then(|v| {
+                        v.get("smartSuperScreen")
+                            .or_else(|| v.get("smart_super_screen"))
+                            .and_then(serde_json::Value::as_bool)
+                    });
+                    let explicit_device_id = sel
+                        .device_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     let displays =
                         refresh_displays_if_configured(state, refresher, &snapshot.displays);
-                    let target = displays
-                        .iter()
-                        .find(|d| {
-                            sel.device_id
-                                .as_deref()
-                                .map(|id| d.device_id == id)
-                                .unwrap_or(d.is_primary)
-                        })
-                        .or_else(|| displays.first())
-                        .cloned();
+                    let target = if let Some(id) = explicit_device_id {
+                        displays.iter().find(|d| d.device_id == id)
+                    } else if smart_super_screen == Some(true) {
+                        displays
+                            .iter()
+                            .find(|d| d.is_virtual)
+                            .or_else(|| displays.iter().find(|d| d.is_primary))
+                    } else {
+                        displays.iter().find(|d| d.is_primary)
+                    }
+                    .or_else(|| displays.first())
+                    .cloned();
                     match target {
                         Some(disp) if validate_selection(&disp, &sel).is_ok() => {
-                            let req_request_id = serde_json::from_slice::<serde_json::Value>(&body)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("requestId")
-                                        .or_else(|| v.get("request_id"))
-                                        .and_then(|id| id.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string)
-                                });
+                            let req_request_id = raw_json.as_ref().and_then(|v| {
+                                v.get("requestId")
+                                    .or_else(|| v.get("request_id"))
+                                    .and_then(|id| id.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
                             let mut journal_written = false;
                             let mut conflict = false;
                             let mut acquired_lease: Option<ActiveDisplayLease> = None;
@@ -591,6 +602,27 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                     "selectedDeviceId": disp.device_id,
                                     "journalWritten": journal_written,
                                 });
+                                if let Some(smart) = smart_super_screen {
+                                    resp["smartSuperScreen"] = serde_json::Value::Bool(smart);
+                                    resp["selectedIsVirtual"] =
+                                        serde_json::Value::Bool(disp.is_virtual);
+                                    if smart {
+                                        let fallback =
+                                            explicit_device_id.is_none() && !disp.is_virtual;
+                                        resp["virtualDisplayFallback"] =
+                                            serde_json::Value::Bool(fallback);
+                                        resp["displaySelectionMode"] = serde_json::Value::String(
+                                            if explicit_device_id.is_some() {
+                                                "explicit"
+                                            } else if disp.is_virtual {
+                                                "virtual"
+                                            } else {
+                                                "primary_fallback"
+                                            }
+                                            .to_string(),
+                                        );
+                                    }
+                                }
                                 if let Some(lease) = acquired_lease {
                                     resp["leaseId"] = serde_json::Value::String(lease.lease_id);
                                     resp["leaseGeneration"] =
