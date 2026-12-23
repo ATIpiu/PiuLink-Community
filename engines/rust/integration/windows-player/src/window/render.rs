@@ -306,15 +306,24 @@ impl State {
         } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
             hud.hide();
         }
+        let drop_hover_panel = self
+            .drop_hover
+            .get()
+            .and_then(|_| chrome.as_ref()?.drop_hover_panel(viewport));
         let guide_panel = chrome
             .as_ref()
-            .filter(|_| self.show_guide.get())
+            .filter(|_| drop_hover_panel.is_none() && self.show_guide.get())
             .and_then(|skin| skin.guide_panel(viewport, fullscreen, toolbar));
-        let toast_panel = guide_panel.is_none().then(|| {
+        let toast_panel = (drop_hover_panel.is_none() && guide_panel.is_none()).then(|| {
             crate::stream_bar::current_hot_apply_toast()
                 .and_then(|_| chrome.as_ref()?.toast_panel(viewport))
         }).flatten();
-        let overlays = [toolbar, None, mic_panel, guide_panel.or(toast_panel)];
+        let overlays = [
+            toolbar,
+            None,
+            mic_panel,
+            drop_hover_panel.or(guide_panel).or(toast_panel),
+        ];
         let layout = ChromeLayout {
             client: rect_key(rect),
             viewport: rect_key(viewport),
@@ -395,11 +404,15 @@ impl State {
                 hud.hide();
             }
         }
+        let drop_hover = self
+            .drop_hover
+            .get()
+            .and_then(|hover| Some((hover, chrome.as_ref()?.drop_hover_panel(viewport)?)));
         let guide_panel = chrome
             .as_ref()
-            .filter(|_| self.show_guide.get())
+            .filter(|_| drop_hover.is_none() && self.show_guide.get())
             .and_then(|skin| skin.guide_panel(viewport, fullscreen, toolbar));
-        let toast = if guide_panel.is_none() {
+        let toast = if drop_hover.is_none() && guide_panel.is_none() {
             crate::stream_bar::current_hot_apply_toast()
                 .and_then(|msg| Some((msg, chrome.as_ref()?.toast_panel(viewport)?)))
         } else {
@@ -413,7 +426,10 @@ impl State {
                 stats.as_ref().map(|(panel, _)| *panel)
             },
             microphone.map(|(_, rect)| rect),
-            guide_panel.or_else(|| toast.as_ref().map(|(_, rect)| *rect)),
+            drop_hover
+                .map(|(_, rect)| rect)
+                .or(guide_panel)
+                .or_else(|| toast.as_ref().map(|(_, rect)| *rect)),
         ];
         let now = Instant::now();
         let presenting = print_dc.is_null() && self.controls.painting.load(Ordering::Relaxed);
@@ -498,7 +514,9 @@ impl State {
                 if let Some((label, panel)) = microphone {
                     skin.paint_microphone(dc, panel, label);
                 }
-                if let Some(panel) = guide_panel {
+                if let Some((hover, panel)) = drop_hover {
+                    skin.paint_drop_hover(dc, panel, hover.file_count);
+                } else if let Some(panel) = guide_panel {
                     skin.paint_guide(dc, panel, fullscreen, self.hovered.get());
                 } else if let Some((msg, panel)) = toast.as_ref() {
                     skin.paint_toast(dc, *panel, msg);
@@ -523,6 +541,9 @@ impl State {
                     self.tick.get(),
                     self.hovered.get(),
                 );
+                if let Some((hover, panel)) = drop_hover {
+                    skin.paint_drop_hover(dc, panel, hover.file_count);
+                }
             }
             if print_dc.is_null() {
                 self.last_chrome_layout.set(None);

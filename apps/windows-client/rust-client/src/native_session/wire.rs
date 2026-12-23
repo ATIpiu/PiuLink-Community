@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 const HEADER_LIMIT: usize = 32 * 1024;
 
+#[derive(Clone)]
 pub(super) struct Endpoint {
     pub host: String,
     pub port: u16,

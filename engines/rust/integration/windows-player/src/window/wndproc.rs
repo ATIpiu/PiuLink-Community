@@ -372,10 +372,18 @@ unsafe fn wndproc_inner(
                 .unwrap_or_else(|| state.viewport(window));
             for signal in signals {
                 match signal {
-                    DropSignal::Hover { screen_x, screen_y } => {
+                    DropSignal::Hover {
+                        screen_x,
+                        screen_y,
+                        file_count,
+                    } => {
                         let client_pt = screen_to_client(window, screen_x, screen_y);
                         let (nx, ny) = normalize_drop_point(client_pt, rect);
-                        let next = Some(DropHoverState { nx, ny });
+                        let next = Some(DropHoverState {
+                            nx,
+                            ny,
+                            file_count,
+                        });
                         if state.drop_hover.replace(next) != next {
                             needs_paint = true;
                         }

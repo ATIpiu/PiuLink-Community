@@ -1,3 +1,11 @@
+use crate::native_files::virtual_drag_bridge::{
+    place_remote_clipboard_files, read_local_clipboard_hdrop_paths, should_sync_local_hdrop,
+    RemoteClipboardFileSpec,
+};
+use piulink_file_transfer::virtual_drag::{
+    is_own_virtual_clipboard_sequence, system_clipboard_has_win_virtual_origin,
+    system_clipboard_sequence_number, VirtualFileClipboardSession,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -142,9 +150,12 @@ struct Request<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Snapshot {
     sequence: u32,
     text: Option<String>,
+    #[serde(default)]
+    files: Option<Vec<RemoteClipboardFileSpec>>,
     #[serde(default)]
     applied: bool,
 }
@@ -160,10 +171,20 @@ pub(super) fn sync(
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
     privacy_filter: bool,
+    virtual_file_drag: bool,
 ) {
     let mut cursor = Cursor::default();
+    let mut active_virtual_clipboard: Option<VirtualFileClipboardSession> = None;
     while !cancel.load(Ordering::Acquire) {
-        match poll(&mut cursor, lease, prompts, cancel, privacy_filter) {
+        match poll(
+            &mut cursor,
+            &mut active_virtual_clipboard,
+            lease,
+            prompts,
+            cancel,
+            privacy_filter,
+            virtual_file_drag,
+        ) {
             Ok(true) => {}
             Ok(false) => break,
             Err(()) if cancel.load(Ordering::Acquire) => break,
@@ -173,14 +194,17 @@ pub(super) fn sync(
             break;
         }
     }
+    drop(active_virtual_clipboard);
 }
 
 fn poll(
     cursor: &mut Cursor,
+    active_virtual_clipboard: &mut Option<VirtualFileClipboardSession>,
     lease: &Lease<'_>,
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
     privacy_filter: bool,
+    virtual_file_drag: bool,
 ) -> Result<bool, ()> {
     let deadline = Some(Instant::now() + REQUEST_TIME);
     let status = prompts
@@ -224,6 +248,29 @@ fn poll(
             } else if sequence != previous {
                 cursor.local = Some(sequence);
                 non_text = true;
+                if should_sync_local_hdrop(
+                    virtual_file_drag,
+                    system_clipboard_has_win_virtual_origin(),
+                    is_own_virtual_clipboard_sequence(u64::from(sequence)),
+                ) && lease.port != 0
+                {
+                    let paths = read_local_clipboard_hdrop_paths();
+                    if !paths.is_empty() {
+                        if let Err(err) = crate::native_files::send_dropped_files_on(
+                            lease.host,
+                            lease.port,
+                            &paths,
+                            -1.0,
+                            -1.0,
+                            cancel,
+                            |_progress| {},
+                        ) {
+                            eprintln!(
+                                "[piulink-client] WARN: local CF_HDROP clipboard sync failed: {err}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -251,10 +298,11 @@ fn poll(
     let received: Snapshot = display::parse(&body).map_err(|_| ())?;
     let suppress_remote_apply =
         non_text || should_gate_clipboard_sync(privacy_filter, system_clipboard_privacy_marked());
-    apply_snapshot(
+    apply_snapshot_with_files(
         cursor,
         pending.as_ref().map(|(sequence, _)| *sequence),
         suppress_remote_apply,
+        virtual_file_drag,
         &received,
         |text, local| {
             let result = prompts
@@ -271,15 +319,50 @@ fn poll(
                 .map_err(|_| ())?;
             Ok((result.sequence, result.applied))
         },
+        |files| {
+            match place_remote_clipboard_files(true, lease.host.clone(), lease.port, files) {
+                Ok(session) => {
+                    *active_virtual_clipboard = Some(session);
+                    Ok(system_clipboard_sequence_number().map(|s| s as u32))
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-client] WARN: remote virtual file clipboard placement failed: {err}"
+                    );
+                    Ok(None)
+                }
+            }
+        },
     )
 }
 
+#[cfg(test)]
 fn apply_snapshot(
     cursor: &mut Cursor,
     pending_sequence: Option<u32>,
     non_text: bool,
     received: &Snapshot,
+    apply_remote: impl FnMut(&str, Option<u32>) -> Result<(Option<u32>, bool), ()>,
+) -> Result<bool, ()> {
+    apply_snapshot_with_files(
+        cursor,
+        pending_sequence,
+        non_text,
+        false,
+        received,
+        apply_remote,
+        |_| Ok(None),
+    )
+}
+
+fn apply_snapshot_with_files(
+    cursor: &mut Cursor,
+    pending_sequence: Option<u32>,
+    non_text: bool,
+    virtual_file_drag: bool,
+    received: &Snapshot,
     mut apply_remote: impl FnMut(&str, Option<u32>) -> Result<(Option<u32>, bool), ()>,
+    mut apply_remote_files: impl FnMut(&[RemoteClipboardFileSpec]) -> Result<Option<u32>, ()>,
 ) -> Result<bool, ()> {
     if received.text.as_ref().is_some_and(|text| !valid(text))
         || (received.applied && (pending_sequence.is_none() || received.text.is_some()))
@@ -291,7 +374,15 @@ fn apply_snapshot(
             cursor.local = Some(sequence);
         }
     } else if !non_text && cursor.remote.is_some_and(|last| last != received.sequence) {
-        if let Some(text) = &received.text {
+        let remote_files = received
+            .files
+            .as_deref()
+            .filter(|files| virtual_file_drag && !files.is_empty());
+        if let Some(files) = remote_files {
+            if let Some(seq) = apply_remote_files(files)? {
+                cursor.local = Some(seq);
+            }
+        } else if let Some(text) = &received.text {
             let (Some(sequence), applied) = apply_remote(text, cursor.local)? else {
                 return Ok(true);
             };
@@ -321,6 +412,7 @@ mod tests {
         let rejected = Snapshot {
             sequence: 6,
             text: Some("host-text".into()),
+            files: None,
             applied: false,
         };
         let mut remote_applied = false;
@@ -339,6 +431,7 @@ mod tests {
         let accepted = Snapshot {
             sequence: 7,
             text: None,
+            files: None,
             applied: true,
         };
         assert_eq!(
@@ -361,6 +454,7 @@ mod tests {
         let accepted = Snapshot {
             sequence: 6,
             text: None,
+            files: None,
             applied: true,
         };
         assert_eq!(
@@ -376,6 +470,7 @@ mod tests {
         let echo = Snapshot {
             sequence: 6,
             text: Some("client-text".into()),
+            files: None,
             applied: false,
         };
         let mut echoed = false;
@@ -400,6 +495,7 @@ mod tests {
         let remote = Snapshot {
             sequence: 6,
             text: Some("from-host".into()),
+            files: None,
             applied: false,
         };
         let mut seen = None;
@@ -431,6 +527,7 @@ mod tests {
         let remote = Snapshot {
             sequence: 6,
             text: Some("from-host".into()),
+            files: None,
             applied: false,
         };
         let mut applied_remote = false;
@@ -474,5 +571,90 @@ mod tests {
         assert!(is_can_include_in_clipboard_history_denied(&0u32.to_le_bytes()));
         assert!(!is_can_include_in_clipboard_history_denied(&1u32.to_le_bytes()));
         assert!(!is_can_include_in_clipboard_history_denied(&[]));
+    }
+
+    #[test]
+    fn remote_file_clipboard_metadata_routes_to_virtual_clipboard_when_enabled() {
+        let payload = br#"{
+            "sequence": 9,
+            "text": null,
+            "files": [
+                {
+                    "path": "C:\\Users\\host\\Desktop\\demo.zip",
+                    "name": "demo.zip",
+                    "size": 4096,
+                    "modifiedUnixSecs": 1700000000
+                }
+            ],
+            "applied": false
+        }"#;
+        let snapshot: Snapshot = display::parse(payload).expect("parse remote file snapshot");
+        assert_eq!(snapshot.files.as_ref().map(Vec::len), Some(1));
+
+        // Enabled: places virtual files and updates both cursors without invoking text apply.
+        let mut cursor = Cursor {
+            local: Some(20),
+            remote: Some(8),
+        };
+        let mut placed_names = Vec::new();
+        let mut text_called = false;
+        assert_eq!(
+            apply_snapshot_with_files(
+                &mut cursor,
+                None,
+                false,
+                true,
+                &snapshot,
+                |_, _| {
+                    text_called = true;
+                    Ok((Some(21), true))
+                },
+                |files| {
+                    placed_names = files.iter().map(|f| f.name.clone()).collect();
+                    Ok(Some(25))
+                },
+            ),
+            Ok(true)
+        );
+        assert!(!text_called);
+        assert_eq!(placed_names, vec!["demo.zip"]);
+        assert_eq!(cursor.local, Some(25));
+        assert_eq!(cursor.remote, Some(9));
+
+        // Disabled: ignores remote files metadata and preserves normal text clipboard fallback.
+        let mut cursor_disabled = Cursor {
+            local: Some(20),
+            remote: Some(8),
+        };
+        let snapshot_with_text = Snapshot {
+            sequence: 10,
+            text: Some("fallback-text".into()),
+            files: snapshot.files.clone(),
+            applied: false,
+        };
+        let mut files_called = false;
+        let mut seen_text = None;
+        assert_eq!(
+            apply_snapshot_with_files(
+                &mut cursor_disabled,
+                None,
+                false,
+                false,
+                &snapshot_with_text,
+                |text, _| {
+                    seen_text = Some(text.to_owned());
+                    Ok((Some(22), true))
+                },
+                |_| {
+                    files_called = true;
+                    Ok(Some(26))
+                },
+            ),
+            Ok(true)
+        );
+        assert!(!files_called);
+        assert_eq!(seen_text.as_deref(), Some("fallback-text"));
+        assert_eq!(cursor_disabled.local, Some(22));
+        assert_eq!(cursor_disabled.remote, Some(10));
     }
 }

@@ -121,9 +121,51 @@ struct ManagedChild {
     ipc_stream: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
 }
 
+/// Dropped-file payload received from `piulink-linux-player` over the session Unix IPC socket.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DroppedFilesIpcEvent {
+    pub session_id: String,
+    pub host_uuid: Option<String>,
+    pub endpoint: String,
+    pub paths: Vec<String>,
+    pub drop_nx: f32,
+    pub drop_ny: f32,
+}
+
+pub type DropEventHandler = Arc<dyn Fn(DroppedFilesIpcEvent) + Send + Sync>;
+
+/// Parses a `sendDroppedFiles` JSON message emitted by `piulink-linux-player`.
+pub fn parse_dropped_files_ipc(val: &serde_json::Value) -> Option<(Vec<String>, f32, f32)> {
+    let payload = val.get("sendDroppedFiles")?;
+    let paths: Vec<String> = payload
+        .get("paths")
+        .and_then(|v| v.as_array())?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let drop_nx = payload
+        .get("dropNx")
+        .and_then(|v| v.as_f64())
+        .map(|v| (v as f32).clamp(0.0, 1.0))
+        .unwrap_or(-1.0);
+    let drop_ny = payload
+        .get("dropNy")
+        .and_then(|v| v.as_f64())
+        .map(|v| (v as f32).clamp(0.0, 1.0))
+        .unwrap_or(-1.0);
+    Some((paths, drop_nx, drop_ny))
+}
+
 #[derive(Default)]
 pub struct PlayerManager {
     sessions: Mutex<HashMap<String, ManagedChild>>,
+    drop_handler: Mutex<Option<DropEventHandler>>,
 }
 
 /// Locates `piulink-linux-player` in env override, sibling dir, `~/.local/bin`, `/usr/bin`, or `PATH`.
@@ -169,6 +211,12 @@ pub fn resolve_linux_player_binary() -> Option<PathBuf> {
 impl PlayerManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_drop_handler(&self, handler: DropEventHandler) {
+        if let Ok(mut guard) = self.drop_handler.lock() {
+            *guard = Some(handler);
+        }
     }
 
     /// Spawns a new `piulink-linux-player --stdin-config` window and passes `config` over stdin.
@@ -225,7 +273,14 @@ impl PlayerManager {
                     let slot_ref = Arc::clone(&stream_slot);
                     let tel_ref = Arc::clone(&telemetry_slot);
                     let err_ref = Arc::clone(&stderr_tail);
+                    let drop_cb = self
+                        .drop_handler
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
                     let sid_ipc = session_id.clone();
+                    let drop_host_uuid = host_uuid.clone();
+                    let drop_endpoint = config.endpoint.clone();
                     std::thread::spawn(move || {
                         if let Ok((stream, _)) = listener.accept() {
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -238,6 +293,23 @@ impl PlayerManager {
                                             continue;
                                         }
                                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                                            if let Some((paths, drop_nx, drop_ny)) =
+                                                parse_dropped_files_ipc(&val)
+                                            {
+                                                if let Some(ref handler) = drop_cb {
+                                                    let h = Arc::clone(handler);
+                                                    let ev = DroppedFilesIpcEvent {
+                                                        session_id: sid_ipc.clone(),
+                                                        host_uuid: drop_host_uuid.clone(),
+                                                        endpoint: drop_endpoint.clone(),
+                                                        paths,
+                                                        drop_nx,
+                                                        drop_ny,
+                                                    };
+                                                    std::thread::spawn(move || h(ev));
+                                                }
+                                                continue;
+                                            }
                                             if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                                                 let sanitized: String = err_msg.chars().take(240).collect();
                                                 crate::append_client_log(&format!(
@@ -493,5 +565,32 @@ impl PlayerManager {
 impl Drop for PlayerManager {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod drop_ipc_tests {
+    use super::*;
+
+    #[test]
+    fn parses_send_dropped_files_ipc_payload() {
+        let val = serde_json::json!({
+            "protocolVersion": 1,
+            "sendDroppedFiles": {
+                "paths": ["/home/user/demo.txt", "  ", "/home/user/pic.png"],
+                "dropNx": 0.3,
+                "dropNy": 1.5
+            }
+        });
+        let (paths, nx, ny) = parse_dropped_files_ipc(&val).expect("parsed drop payload");
+        assert_eq!(paths, vec!["/home/user/demo.txt", "/home/user/pic.png"]);
+        assert!((nx - 0.3).abs() < 1e-5);
+        assert!((ny - 1.0).abs() < 1e-5);
+
+        let empty = serde_json::json!({
+            "protocolVersion": 1,
+            "sendDroppedFiles": { "paths": [] }
+        });
+        assert!(parse_dropped_files_ipc(&empty).is_none());
     }
 }

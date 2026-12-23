@@ -8,35 +8,70 @@
 //! - Registers `#[implement(IDropTarget)]` via `RegisterDragDrop` and revokes on `WM_DESTROY`.
 //! - Extracts `CF_HDROP` file/directory paths without blocking Explorer and forwards
 //!   `{ paths, drop_nx, drop_ny }` over the control bridge.
+//! - When `CF_HDROP` is absent and virtual file drop is enabled (e.g., dragging from a ZIP
+//!   archive or browser), extracts `CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS` into a
+//!   unique temp staging directory — asynchronously via `IDataObjectAsyncCapability` on a
+//!   background COM thread when supported so Explorer never blocks.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use windows::Win32::Foundation::{HWND, POINT, POINTL};
+use windows::Win32::Foundation::{E_FAIL, HWND, POINT, POINTL, S_OK};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Com::Marshal::{
+    CoMarshalInterThreadInterfaceInStream, CoUnmarshalInterface,
+};
 use windows::Win32::System::Com::{
-    IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL, TYMED_ISTREAM,
+    CoInitializeEx, CoUninitialize, IDataObject, IStream, COINIT_APARTMENTTHREADED,
+    DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
     ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragQueryFileW, IDataObjectAsyncCapability, HDROP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, PostMessageW, CHANGEFILTERSTRUCT, MSGFLT_ALLOW, WM_COPYDATA,
     WM_DROPFILES,
 };
-use windows_core::{implement, Result as WinResult};
+use windows_core::{implement, Interface, Result as WinResult};
 
 /// Undocumented UIPI message required for `CF_HDROP` / OLE drag-and-drop from lower-integrity Explorer.
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 
+/// Packed byte size of a single Win32 `FILEDESCRIPTORW` struct.
+const FILEDESCRIPTORW_BYTES: usize = 592;
+/// Byte offset of `dwFileAttributes` in `FILEDESCRIPTORW`.
+const FILEDESCRIPTORW_ATTRS_OFFSET: usize = 40;
+/// Byte offset of `cFileName: [u16; 260]` in `FILEDESCRIPTORW`.
+const FILEDESCRIPTORW_NAME_OFFSET: usize = 72;
+const FILEDESCRIPTORW_NAME_LEN: usize = 260;
+const FD_ATTRIBUTES: u32 = 0x0000_0004;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const MAX_VIRTUAL_DROP_ITEMS: usize = 2048;
+const MAX_VIRTUAL_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB safety cap
+
+static STAGING_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Payload emitted from the OLE `IDropTarget` callbacks on the STA UI thread.
 #[derive(Clone, Debug)]
 pub(super) enum DropSignal {
-    Hover { screen_x: i32, screen_y: i32 },
+    Hover {
+        screen_x: i32,
+        screen_y: i32,
+        file_count: usize,
+    },
     Leave,
     Dropped {
         paths: Vec<String>,
@@ -58,6 +93,14 @@ pub(super) struct DroppedFilesEvent {
 pub(super) struct DropHoverState {
     pub nx: f32,
     pub ny: f32,
+    pub file_count: usize,
+}
+
+/// Parsed descriptor entry from `FILEGROUPDESCRIPTORW`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VirtualDropDescriptor {
+    relative_path: String,
+    is_directory: bool,
 }
 
 /// RAII guard for STA OLE initialization (`OleInitialize` / `OleUninitialize`).
@@ -134,6 +177,30 @@ fn file_descriptor_w_format() -> u16 {
     })
 }
 
+fn file_contents_format() -> u16 {
+    static FORMAT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *FORMAT.get_or_init(|| {
+        let wide: Vec<u16> = "FileContents\0".encode_utf16().collect();
+        let id = unsafe { RegisterClipboardFormatW(windows_core::PCWSTR(wide.as_ptr())) };
+        id as u16
+    })
+}
+
+fn has_virtual_file_descriptor(data_obj: &IDataObject) -> bool {
+    let fgd_cf = file_descriptor_w_format();
+    if fgd_cf == 0 {
+        return false;
+    }
+    let fgd_fmt = FORMATETC {
+        cfFormat: fgd_cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32,
+    };
+    unsafe { data_obj.QueryGetData(&fgd_fmt) }.is_ok()
+}
+
 fn has_hdrop_or_virtual_files(data_obj: &IDataObject, allow_virtual: bool) -> bool {
     let hdrop_fmt = FORMATETC {
         cfFormat: CF_HDROP.0,
@@ -145,22 +212,38 @@ fn has_hdrop_or_virtual_files(data_obj: &IDataObject, allow_virtual: bool) -> bo
     if unsafe { data_obj.QueryGetData(&hdrop_fmt) }.is_ok() {
         return true;
     }
-    if allow_virtual {
-        let fgd_cf = file_descriptor_w_format();
-        if fgd_cf != 0 {
-            let fgd_fmt = FORMATETC {
-                cfFormat: fgd_cf,
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32,
-            };
-            if unsafe { data_obj.QueryGetData(&fgd_fmt) }.is_ok() {
-                return true;
+    allow_virtual && has_virtual_file_descriptor(data_obj)
+}
+
+fn extract_hover_file_count(data_obj: &IDataObject, allow_virtual: bool) -> usize {
+    let hdrop_fmt = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    if let Ok(mut medium) = unsafe { data_obj.GetData(&hdrop_fmt) } {
+        let mut count = 0usize;
+        unsafe {
+            if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+                let hdrop = HDROP(medium.u.hGlobal.0);
+                if !hdrop.0.is_null() {
+                    count = DragQueryFileW(hdrop, u32::MAX, None) as usize;
+                }
             }
+            ReleaseStgMedium(&mut medium);
+        }
+        if count > 0 {
+            return count;
         }
     }
-    false
+    if allow_virtual {
+        if let Some(entries) = read_file_group_descriptors(data_obj) {
+            return entries.len();
+        }
+    }
+    0
 }
 
 fn extract_hdrop_paths(data_obj: &IDataObject) -> Vec<String> {
@@ -203,11 +286,357 @@ fn extract_hdrop_paths(data_obj: &IDataObject) -> Vec<String> {
     paths
 }
 
+/// Sanitizes a relative file path from `FILEDESCRIPTORW::cFileName` so staging cannot escape
+/// the temporary staging directory via `..`, drive prefixes, or leading path separators.
+fn sanitize_virtual_drop_relative_path(raw: &str) -> Option<PathBuf> {
+    let normalized = raw.trim().replace('/', "\\");
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(part) => {
+                let text = part.to_string_lossy();
+                let filtered: String = text
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control() {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                let trimmed = filtered.trim().trim_end_matches(['.', ' ']);
+                if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+                    return None;
+                }
+                clean.push(trimmed);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+/// Parses a raw `FILEGROUPDESCRIPTORW` byte buffer into validated virtual file descriptors.
+fn parse_file_group_descriptor_w(bytes: &[u8]) -> Vec<VirtualDropDescriptor> {
+    if bytes.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let max_items = ((bytes.len() - 4) / FILEDESCRIPTORW_BYTES).min(MAX_VIRTUAL_DROP_ITEMS);
+    let total = count.min(max_items);
+    let mut out = Vec::with_capacity(total);
+    for idx in 0..total {
+        let base = 4 + idx * FILEDESCRIPTORW_BYTES;
+        let record = &bytes[base..base + FILEDESCRIPTORW_BYTES];
+        let flags = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+        let attrs = u32::from_le_bytes([
+            record[FILEDESCRIPTORW_ATTRS_OFFSET],
+            record[FILEDESCRIPTORW_ATTRS_OFFSET + 1],
+            record[FILEDESCRIPTORW_ATTRS_OFFSET + 2],
+            record[FILEDESCRIPTORW_ATTRS_OFFSET + 3],
+        ]);
+        let is_directory = (flags & FD_ATTRIBUTES) != 0 && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let name_bytes = &record
+            [FILEDESCRIPTORW_NAME_OFFSET..FILEDESCRIPTORW_NAME_OFFSET + FILEDESCRIPTORW_NAME_LEN * 2];
+        let mut units = Vec::with_capacity(FILEDESCRIPTORW_NAME_LEN);
+        for pair in name_bytes.chunks_exact(2) {
+            let u = u16::from_le_bytes([pair[0], pair[1]]);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        let raw_name = String::from_utf16_lossy(&units);
+        if !raw_name.trim().is_empty() {
+            out.push(VirtualDropDescriptor {
+                relative_path: raw_name,
+                is_directory,
+            });
+        }
+    }
+    out
+}
+
+fn read_istream_to_vec(stream: &IStream, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let mut read = 0u32;
+        let hr = unsafe {
+            stream.Read(
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                Some(&mut read),
+            )
+        };
+        if hr.is_err() || read == 0 {
+            break;
+        }
+        let take = (read as usize).min(max_bytes.saturating_sub(out.len()));
+        out.extend_from_slice(&buf[..take]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    out
+}
+
+fn read_file_group_descriptors(data_obj: &IDataObject) -> Option<Vec<VirtualDropDescriptor>> {
+    let fgd_cf = file_descriptor_w_format();
+    if fgd_cf == 0 {
+        return None;
+    }
+    let fmt = FORMATETC {
+        cfFormat: fgd_cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32,
+    };
+    let mut medium = unsafe { data_obj.GetData(&fmt) }.ok()?;
+    let bytes = unsafe {
+        let result = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let handle = medium.u.hGlobal;
+            let size = GlobalSize(handle);
+            let ptr = GlobalLock(handle) as *const u8;
+            if !ptr.is_null() && size >= 4 {
+                let slice = std::slice::from_raw_parts(ptr, size.min(4 * 1024 * 1024));
+                let copy = slice.to_vec();
+                let _ = GlobalUnlock(handle);
+                Some(copy)
+            } else {
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(handle);
+                }
+                None
+            }
+        } else if medium.tymed == TYMED_ISTREAM.0 as u32 {
+            medium
+                .u
+                .pstm
+                .as_ref()
+                .map(|stream| read_istream_to_vec(stream, 4 * 1024 * 1024))
+        } else {
+            None
+        };
+        ReleaseStgMedium(&mut medium);
+        result
+    }?;
+    let parsed = parse_file_group_descriptor_w(&bytes);
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+fn copy_istream_to_file(stream: &IStream, dest: &Path) -> std::io::Result<()> {
+    let mut file = File::create(dest)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let mut read = 0u32;
+        let hr = unsafe {
+            stream.Read(
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                Some(&mut read),
+            )
+        };
+        if hr.is_err() || read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_VIRTUAL_FILE_BYTES {
+            return Err(std::io::Error::other("virtual file exceeds 2 GiB limit"));
+        }
+        file.write_all(&buf[..read as usize])?;
+    }
+    file.flush()
+}
+
+/// Deduplicates staged paths so if both a folder and its children were extracted into
+/// `staging_root`, only the top-level entry under `staging_root` is forwarded to the sender.
+fn collect_top_level_staged_paths(staging_root: &Path, staged_rel_paths: &[PathBuf]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for rel in staged_rel_paths {
+        if let Some(first) = rel.components().next() {
+            let top = staging_root.join(first.as_os_str());
+            if seen.insert(top.clone()) {
+                if let Some(text) = top.to_str() {
+                    out.push(text.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_virtual_files_to_staging(data_obj: &IDataObject) -> Vec<String> {
+    let Some(descriptors) = read_file_group_descriptors(data_obj) else {
+        return Vec::new();
+    };
+    let contents_cf = file_contents_format();
+    if contents_cf == 0 {
+        return Vec::new();
+    }
+    let seq = STAGING_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_root = std::env::temp_dir().join(format!(
+        "piulink-drop-stage-{}-{seq}",
+        std::process::id()
+    ));
+    if fs::create_dir_all(&staging_root).is_err() {
+        return Vec::new();
+    }
+
+    let mut staged_rel = Vec::new();
+    for (index, desc) in descriptors.iter().enumerate() {
+        let Some(rel_path) = sanitize_virtual_drop_relative_path(&desc.relative_path) else {
+            continue;
+        };
+        let dest = staging_root.join(&rel_path);
+        if desc.is_directory {
+            if fs::create_dir_all(&dest).is_ok() {
+                staged_rel.push(rel_path);
+            }
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        let fmt = FORMATETC {
+            cfFormat: contents_cf,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: index as i32,
+            tymed: (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0) as u32,
+        };
+        let Ok(mut medium) = (unsafe { data_obj.GetData(&fmt) }) else {
+            continue;
+        };
+        let wrote = unsafe {
+            let ok = if medium.tymed == TYMED_ISTREAM.0 as u32 {
+                medium
+                    .u
+                    .pstm
+                    .as_ref()
+                    .is_some_and(|stream| copy_istream_to_file(stream, &dest).is_ok())
+            } else if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+                let handle = medium.u.hGlobal;
+                let size = GlobalSize(handle);
+                let ptr = GlobalLock(handle) as *const u8;
+                let res = if !ptr.is_null() {
+                    let slice = std::slice::from_raw_parts(ptr, size);
+                    let r = fs::write(&dest, slice).is_ok();
+                    let _ = GlobalUnlock(handle);
+                    r
+                } else {
+                    false
+                };
+                res
+            } else {
+                false
+            };
+            ReleaseStgMedium(&mut medium);
+            ok
+        };
+        if wrote {
+            staged_rel.push(rel_path);
+        }
+    }
+
+    let paths = collect_top_level_staged_paths(&staging_root, &staged_rel);
+    if paths.is_empty() {
+        let _ = fs::remove_dir_all(&staging_root);
+    }
+    paths
+}
+
+fn spawn_async_virtual_extraction(
+    data_obj: &IDataObject,
+    hwnd: HWND,
+    notify_msg: u32,
+    tx: mpsc::Sender<DropSignal>,
+    screen_x: i32,
+    screen_y: i32,
+) -> bool {
+    let Ok(async_cap) = data_obj.cast::<IDataObjectAsyncCapability>() else {
+        return false;
+    };
+    let is_async = unsafe { async_cap.GetAsyncMode() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    if !is_async {
+        return false;
+    }
+    if unsafe { async_cap.StartOperation(None) }.is_err() {
+        return false;
+    }
+    let Ok(marshaled_stream) =
+        (unsafe { CoMarshalInterThreadInterfaceInStream(&IDataObject::IID, data_obj) })
+    else {
+        let _ = unsafe { async_cap.EndOperation(E_FAIL, None, DROPEFFECT_NONE.0) };
+        return false;
+    };
+    let raw_stream = marshaled_stream.into_raw() as usize;
+    let raw_hwnd = hwnd.0 as usize;
+
+    let spawned = std::thread::Builder::new()
+        .name("piulink-async-drop".into())
+        .spawn(move || {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let stream = unsafe { IStream::from_raw(raw_stream as *mut std::ffi::c_void) };
+            let unmarshaled: WinResult<IDataObject> = unsafe { CoUnmarshalInterface(&stream) };
+            drop(stream);
+            if let Ok(obj) = unmarshaled {
+                let paths = extract_virtual_files_to_staging(&obj);
+                let (hr, effect) = if !paths.is_empty() {
+                    let _ = tx.send(DropSignal::Dropped {
+                        paths,
+                        screen_x,
+                        screen_y,
+                    });
+                    (S_OK, DROPEFFECT_COPY.0)
+                } else {
+                    let _ = tx.send(DropSignal::Leave);
+                    (E_FAIL, DROPEFFECT_NONE.0)
+                };
+                if let Ok(cap) = obj.cast::<IDataObjectAsyncCapability>() {
+                    let _ = unsafe { cap.EndOperation(hr, None, effect) };
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
+                        notify_msg,
+                        Default::default(),
+                        Default::default(),
+                    );
+                }
+            }
+            if com_ok {
+                unsafe { CoUninitialize() };
+            }
+        });
+
+    if spawned.is_err() {
+        // Reclaim and release the marshaled stream if thread spawn failed.
+        let _reclaimed = unsafe { IStream::from_raw(raw_stream as *mut std::ffi::c_void) };
+        let _ = unsafe { async_cap.EndOperation(E_FAIL, None, DROPEFFECT_NONE.0) };
+        return false;
+    }
+    true
+}
+
 #[implement(IDropTarget)]
 struct StreamWindowDropTarget {
     hwnd: HWND,
     notify_msg: u32,
     allow_virtual: bool,
+    hover_file_count: Cell<usize>,
     tx: mpsc::Sender<DropSignal>,
 }
 
@@ -232,13 +661,26 @@ impl IDropTarget_Impl for StreamWindowDropTarget_Impl {
             }
         }
         if supported {
+            let file_count = pdataobj
+                .as_ref()
+                .map(|obj| extract_hover_file_count(obj, self.allow_virtual))
+                .unwrap_or(0);
+            self.hover_file_count.set(file_count);
             let _ = self.tx.send(DropSignal::Hover {
                 screen_x: pt.x,
                 screen_y: pt.y,
+                file_count,
             });
             unsafe {
-                let _ = PostMessageW(Some(self.hwnd), self.notify_msg, Default::default(), Default::default());
+                let _ = PostMessageW(
+                    Some(self.hwnd),
+                    self.notify_msg,
+                    Default::default(),
+                    Default::default(),
+                );
             }
+        } else {
+            self.hover_file_count.set(0);
         }
         Ok(())
     }
@@ -257,17 +699,29 @@ impl IDropTarget_Impl for StreamWindowDropTarget_Impl {
         let _ = self.tx.send(DropSignal::Hover {
             screen_x: pt.x,
             screen_y: pt.y,
+            file_count: self.hover_file_count.get(),
         });
         unsafe {
-            let _ = PostMessageW(Some(self.hwnd), self.notify_msg, Default::default(), Default::default());
+            let _ = PostMessageW(
+                Some(self.hwnd),
+                self.notify_msg,
+                Default::default(),
+                Default::default(),
+            );
         }
         Ok(())
     }
 
     fn DragLeave(&self) -> WinResult<()> {
+        self.hover_file_count.set(0);
         let _ = self.tx.send(DropSignal::Leave);
         unsafe {
-            let _ = PostMessageW(Some(self.hwnd), self.notify_msg, Default::default(), Default::default());
+            let _ = PostMessageW(
+                Some(self.hwnd),
+                self.notify_msg,
+                Default::default(),
+                Default::default(),
+            );
         }
         Ok(())
     }
@@ -279,25 +733,82 @@ impl IDropTarget_Impl for StreamWindowDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> WinResult<()> {
-        let paths = pdataobj
-            .as_ref()
-            .map(extract_hdrop_paths)
-            .unwrap_or_default();
-        if !paths.is_empty() {
-            if !pdweffect.is_null() {
+        self.hover_file_count.set(0);
+        if let Some(obj) = pdataobj.as_ref() {
+            let paths = extract_hdrop_paths(obj);
+            if !paths.is_empty() {
+                if !pdweffect.is_null() {
+                    unsafe {
+                        *pdweffect = DROPEFFECT_COPY;
+                    }
+                }
+                let _ = self.tx.send(DropSignal::Dropped {
+                    paths,
+                    screen_x: pt.x,
+                    screen_y: pt.y,
+                });
                 unsafe {
-                    *pdweffect = DROPEFFECT_COPY;
+                    let _ = PostMessageW(
+                        Some(self.hwnd),
+                        self.notify_msg,
+                        Default::default(),
+                        Default::default(),
+                    );
+                }
+                return Ok(());
+            }
+
+            if self.allow_virtual && has_virtual_file_descriptor(obj) {
+                // Clear hover HUD immediately while extraction runs in background or sync.
+                let _ = self.tx.send(DropSignal::Leave);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(self.hwnd),
+                        self.notify_msg,
+                        Default::default(),
+                        Default::default(),
+                    );
+                }
+                if spawn_async_virtual_extraction(
+                    obj,
+                    self.hwnd,
+                    self.notify_msg,
+                    self.tx.clone(),
+                    pt.x,
+                    pt.y,
+                ) {
+                    if !pdweffect.is_null() {
+                        unsafe {
+                            *pdweffect = DROPEFFECT_COPY;
+                        }
+                    }
+                    return Ok(());
+                }
+
+                // Fallback when source does not implement IDataObjectAsyncCapability.
+                let staged = extract_virtual_files_to_staging(obj);
+                if !staged.is_empty() {
+                    if !pdweffect.is_null() {
+                        unsafe {
+                            *pdweffect = DROPEFFECT_COPY;
+                        }
+                    }
+                    let _ = self.tx.send(DropSignal::Dropped {
+                        paths: staged,
+                        screen_x: pt.x,
+                        screen_y: pt.y,
+                    });
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(self.hwnd),
+                            self.notify_msg,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    }
+                    return Ok(());
                 }
             }
-            let _ = self.tx.send(DropSignal::Dropped {
-                paths,
-                screen_x: pt.x,
-                screen_y: pt.y,
-            });
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd), self.notify_msg, Default::default(), Default::default());
-            }
-            return Ok(());
         }
         if !pdweffect.is_null() {
             unsafe {
@@ -306,7 +817,12 @@ impl IDropTarget_Impl for StreamWindowDropTarget_Impl {
         }
         let _ = self.tx.send(DropSignal::Leave);
         unsafe {
-            let _ = PostMessageW(Some(self.hwnd), self.notify_msg, Default::default(), Default::default());
+            let _ = PostMessageW(
+                Some(self.hwnd),
+                self.notify_msg,
+                Default::default(),
+                Default::default(),
+            );
         }
         Ok(())
     }
@@ -324,6 +840,7 @@ pub(super) fn register_drop_target(
         hwnd: HWND(hwnd),
         notify_msg,
         allow_virtual,
+        hover_file_count: Cell::new(0),
         tx,
     }
     .into();
@@ -377,5 +894,73 @@ mod tests {
         let (nx, ny) = normalize_drop_point((600, 270), video_rect);
         assert!((nx - 0.25).abs() < 1e-4);
         assert!((ny - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sanitize_virtual_drop_relative_path_blocks_traversal_and_preserves_subpaths() {
+        assert_eq!(
+            sanitize_virtual_drop_relative_path("archive/docs/report.pdf"),
+            Some(PathBuf::from("archive").join("docs").join("report.pdf"))
+        );
+        assert_eq!(
+            sanitize_virtual_drop_relative_path("..\\evil.exe"),
+            None
+        );
+        assert_eq!(
+            sanitize_virtual_drop_relative_path("C:\\Windows\\System32\\cmd.exe"),
+            None
+        );
+        assert_eq!(
+            sanitize_virtual_drop_relative_path("/etc/passwd"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_file_group_descriptor_w_parses_files_and_directories() {
+        let mut buf = vec![0u8; 4 + 2 * FILEDESCRIPTORW_BYTES];
+        buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+
+        // Entry 0: directory "bundle"
+        let base0 = 4;
+        buf[base0..base0 + 4].copy_from_slice(&FD_ATTRIBUTES.to_le_bytes());
+        buf[base0 + FILEDESCRIPTORW_ATTRS_OFFSET..base0 + FILEDESCRIPTORW_ATTRS_OFFSET + 4]
+            .copy_from_slice(&FILE_ATTRIBUTE_DIRECTORY.to_le_bytes());
+        for (i, u) in "bundle".encode_utf16().enumerate() {
+            let off = base0 + FILEDESCRIPTORW_NAME_OFFSET + i * 2;
+            buf[off..off + 2].copy_from_slice(&u.to_le_bytes());
+        }
+
+        // Entry 1: file "bundle\\readme.txt"
+        let base1 = 4 + FILEDESCRIPTORW_BYTES;
+        for (i, u) in "bundle\\readme.txt".encode_utf16().enumerate() {
+            let off = base1 + FILEDESCRIPTORW_NAME_OFFSET + i * 2;
+            buf[off..off + 2].copy_from_slice(&u.to_le_bytes());
+        }
+
+        let parsed = parse_file_group_descriptor_w(&buf);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].relative_path, "bundle");
+        assert!(parsed[0].is_directory);
+        assert_eq!(parsed[1].relative_path, "bundle\\readme.txt");
+        assert!(!parsed[1].is_directory);
+    }
+
+    #[test]
+    fn collect_top_level_staged_paths_deduplicates_nested_entries() {
+        let root = Path::new("C:\\Temp\\stage-1");
+        let staged = vec![
+            PathBuf::from("bundle"),
+            PathBuf::from("bundle").join("readme.txt"),
+            PathBuf::from("solo.png"),
+        ];
+        let top = collect_top_level_staged_paths(root, &staged);
+        assert_eq!(
+            top,
+            vec![
+                "C:\\Temp\\stage-1\\bundle".to_owned(),
+                "C:\\Temp\\stage-1\\solo.png".to_owned(),
+            ]
+        );
     }
 }
