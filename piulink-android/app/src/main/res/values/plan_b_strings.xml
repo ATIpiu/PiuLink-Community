@@ -97,6 +97,7 @@
     <string name="settings_quick_display_scope_hint">Sets global defaults. In-stream Display settings remember per-PC overrides.</string>
     <string name="stream_section_virtual_controls">Virtual Gamepad &amp; Keys</string>
     <string name="stream_virtual_controls_show">Show virtual gamepad / keys</string>
+    <string name="stream_virtual_preset_scheme">Preset scheme</string>
     <string name="stream_virtual_mode_gamepad">Virtual Gamepad</string>
     <string name="stream_virtual_mode_keys">Virtual keys</string>
     <string name="stream_toast_gamepad_on">Virtual gamepad · On</string>

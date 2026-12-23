@@ -20,6 +20,8 @@ import android.widget.Toast;
 import com.limelight.R;
 import com.limelight.utils.TouchDialog;
 
+import org.json.JSONException;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -117,6 +119,25 @@ public final class VirtualKeyOverlayController {
         releaseAllInputs();
         items.clear();
         items.addAll(VirtualKeyLayoutStore.layoutForPreset(presetIndex));
+        selectedId = null;
+        VirtualKeyLayoutStore.saveLayout(activity, items);
+        rebuildViews();
+        syncVisibility();
+    }
+
+    public String captureLayoutSnapshot() {
+        return VirtualKeyLayoutStore.serialize(items);
+    }
+
+    public void applyLayoutSnapshot(String rawData) throws JSONException {
+        List<VirtualKeyItem> parsed = VirtualKeyLayoutStore.parseLayoutSnapshot(rawData);
+        if (!enabled) {
+            enabled = true;
+            VirtualKeyLayoutStore.setEnabled(activity, true);
+        }
+        releaseAllInputs();
+        items.clear();
+        items.addAll(parsed);
         selectedId = null;
         VirtualKeyLayoutStore.saveLayout(activity, items);
         rebuildViews();

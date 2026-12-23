@@ -73,6 +73,7 @@
     <string name="settings_quick_display_scope_hint">此處為全域預設解析度與幀率；串流內「螢幕設定」可依電腦單獨記憶覆寫。</string>
     <string name="stream_section_virtual_controls">虛擬手把與按鍵</string>
     <string name="stream_virtual_controls_show">顯示虛擬手把 / 按鍵</string>
+    <string name="stream_virtual_preset_scheme">預設方案</string>
     <string name="stream_virtual_mode_gamepad">虛擬手把</string>
     <string name="stream_virtual_mode_keys">虛擬按鍵</string>
     <string name="stream_toast_gamepad_on">虛擬手把 · 已開啟</string>

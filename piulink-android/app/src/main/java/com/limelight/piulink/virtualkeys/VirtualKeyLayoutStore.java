@@ -10,7 +10,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -247,10 +249,18 @@ public final class VirtualKeyLayoutStore {
 
     public static VirtualKeySlot[] defaultCustomWheelSlots() {
         VirtualKeySlot[] slots = VirtualKeyItem.emptyWheelSlots();
-        slots[VirtualKeyDirection.DIRECTION_UP] = new VirtualKeySlot(0x57, (byte) 0, "W");
-        slots[VirtualKeyDirection.DIRECTION_RIGHT] = new VirtualKeySlot(0x44, (byte) 0, "D");
-        slots[VirtualKeyDirection.DIRECTION_DOWN] = new VirtualKeySlot(0x53, (byte) 0, "S");
-        slots[VirtualKeyDirection.DIRECTION_LEFT] = new VirtualKeySlot(0x41, (byte) 0, "A");
+        byte ctrl = (byte) 0x02;
+        byte meta = (byte) 0x08;
+        // Clockwise from the top: group copy/paste/cut and undo/redo together so the
+        // most frequently used editing shortcuts stay adjacent.
+        slots[VirtualKeyDirection.DIRECTION_UP] = new VirtualKeySlot(0x43, ctrl, "C+C");
+        slots[VirtualKeyDirection.DIRECTION_UP_RIGHT] = new VirtualKeySlot(0x56, ctrl, "C+V");
+        slots[VirtualKeyDirection.DIRECTION_RIGHT] = new VirtualKeySlot(0x58, ctrl, "C+X");
+        slots[VirtualKeyDirection.DIRECTION_DOWN_RIGHT] = new VirtualKeySlot(0x5A, ctrl, "C+Z");
+        slots[VirtualKeyDirection.DIRECTION_DOWN] = new VirtualKeySlot(0x59, ctrl, "C+Y");
+        slots[VirtualKeyDirection.DIRECTION_DOWN_LEFT] = new VirtualKeySlot(0x53, ctrl, "C+S");
+        slots[VirtualKeyDirection.DIRECTION_LEFT] = new VirtualKeySlot(0x41, ctrl, "C+A");
+        slots[VirtualKeyDirection.DIRECTION_UP_LEFT] = new VirtualKeySlot(0x56, meta, "W+V");
         return slots;
     }
 
@@ -290,6 +300,43 @@ public final class VirtualKeyLayoutStore {
         } catch (JSONException e) {
             return defaultGamingLayout();
         }
+    }
+
+    /**
+     * Strict parser for saved presets/imports. Unlike {@link #deserialize(String)}
+     * it never silently replaces invalid input with the default layout.
+     */
+    public static List<VirtualKeyItem> parseLayoutSnapshot(String raw) throws JSONException {
+        if (raw == null || raw.trim().isEmpty()) {
+            throw new JSONException("虚拟按键预设内容为空");
+        }
+        JSONArray array;
+        try {
+            array = new JSONArray(raw);
+        } catch (JSONException e) {
+            throw new JSONException("虚拟按键预设内容无效");
+        }
+        if (array.length() == 0) {
+            throw new JSONException("虚拟按键预设内容为空");
+        }
+        if (array.length() > 200) {
+            throw new JSONException("虚拟按键预设项目过多");
+        }
+        Set<String> ids = new HashSet<>();
+        List<VirtualKeyItem> result = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject object = array.optJSONObject(i);
+            if (object == null) throw new JSONException("虚拟按键预设内容无效");
+            VirtualKeyItem item = VirtualKeyItem.fromJson(object);
+            if (item == null) throw new JSONException("虚拟按键预设内容无效");
+            if (!ids.add(item.id)) throw new JSONException("虚拟按键预设包含重复项目");
+            result.add(item);
+        }
+        return result;
+    }
+
+    public static String normalizeLayoutSnapshot(String raw) throws JSONException {
+        return serialize(parseLayoutSnapshot(raw));
     }
 
     public static List<PresetCategory> catalogCategories() {
