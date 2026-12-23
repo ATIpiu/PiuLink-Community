@@ -32,6 +32,10 @@ import java.util.List;
 public final class VirtualKeyOverlayController {
     private static final int[] OPACITY_STEPS = {100, 85, 70, 55, 40, 25};
 
+    public interface LayoutEditFinishedListener {
+        void onLayoutEditFinished();
+    }
+
     private final Activity activity;
     private final FrameLayout container;
     private final View zOrderAnchor;
@@ -44,6 +48,7 @@ public final class VirtualKeyOverlayController {
     private boolean editMode;
     private int opacity;
     private String selectedId;
+    private LayoutEditFinishedListener layoutEditFinishedListener;
 
     private LinearLayout editToolbarWrapper;
     private AlertDialog activeWheelDialog;
@@ -94,6 +99,10 @@ public final class VirtualKeyOverlayController {
 
     public boolean isEditMode() {
         return editMode;
+    }
+
+    public void setLayoutEditFinishedListener(LayoutEditFinishedListener listener) {
+        this.layoutEditFinishedListener = listener;
     }
 
     public void setEnabled(boolean enabled) {
@@ -168,6 +177,9 @@ public final class VirtualKeyOverlayController {
         if (!editMode) {
             selectedId = null;
             VirtualKeyLayoutStore.saveLayout(activity, items);
+            if (layoutEditFinishedListener != null) {
+                layoutEditFinishedListener.onLayoutEditFinished();
+            }
         } else if (selectedId == null && !items.isEmpty()) {
             selectedId = items.get(0).id;
         }

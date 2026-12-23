@@ -458,6 +458,19 @@ public class VirtualControllerConfigurationLoader {
                 || preset == VirtualControllerLayoutPresets.PRESET_CUSTOM) {
             return;
         }
+        applyLayoutPresetInMemory(controller, preset);
+    }
+
+    /**
+     * Applies a built-in transform to the controller without touching preferences.
+     * Used by preset previews and for capturing built-in layouts.
+     */
+    public static void applyLayoutPresetInMemory(final VirtualController controller,
+                                                 final int presetIndex) {
+        int preset = VirtualControllerLayoutPresets.normalize(presetIndex);
+        if (preset == VirtualControllerLayoutPresets.PRESET_STANDARD) {
+            return;
+        }
         List<VirtualControllerElement> elements = controller.getElements();
         List<VirtualControllerLayoutPresets.Box> boxes = new ArrayList<>();
         for (VirtualControllerElement element : elements) {

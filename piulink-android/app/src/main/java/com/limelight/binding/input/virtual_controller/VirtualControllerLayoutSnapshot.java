@@ -3,6 +3,13 @@ package com.limelight.binding.input.virtual_controller;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
+import android.view.DisplayCutout;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.FrameLayout;
+
+import com.limelight.R;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -26,6 +33,116 @@ public final class VirtualControllerLayoutSnapshot {
     private static final int MAX_ELEMENT_ID = 16;
 
     private VirtualControllerLayoutSnapshot() {}
+
+    /**
+     * Captures a built-in layout without changing the user's active layout preferences.
+     */
+    public static String createBuiltInSnapshot(Context context, int presetIndex) throws JSONException {
+        VirtualController controller = createDummyController(context);
+        VirtualControllerConfigurationLoader.createDefaultLayout(controller, context);
+        VirtualControllerConfigurationLoader.applyLayoutPresetInMemory(controller, presetIndex);
+        return capture(controller);
+    }
+
+    /**
+     * Captures whatever layout is currently stored (built-in or custom) without writing prefs.
+     */
+    public static String captureSavedLayout(Context context) throws JSONException {
+        VirtualController controller = createDummyController(context);
+        VirtualControllerConfigurationLoader.createDefaultLayout(controller, context);
+        VirtualControllerConfigurationLoader.loadFromPreferences(controller, context);
+        return capture(controller);
+    }
+
+    private static VirtualController createDummyController(Context context) {
+        FrameLayout container = new FrameLayout(context);
+        final int width = resolveContainerWidth(context);
+        final int height = resolveContainerHeight(context);
+        final int safeLeft = resolveSafeInsetLeft(context);
+        final int safeRight = resolveSafeInsetRight(context);
+        final int bottomClearance = resolveBottomClearance(context);
+        // A detached FrameLayout has no window insets or laid-out size. Mirror the
+        // live stream container so seeded snapshots match layouts applied by the
+        // controller itself (including the bottom shortcut bar clearance).
+        return new VirtualController(null, container, context) {
+            @Override
+            public int getContainerWidth() {
+                return width > 0 ? width : super.getContainerWidth();
+            }
+
+            @Override
+            public int getContainerHeight() {
+                return height > 0 ? height : super.getContainerHeight();
+            }
+
+            @Override
+            public int getSafeInsetLeft() {
+                return safeLeft;
+            }
+
+            @Override
+            public int getSafeInsetRight() {
+                return safeRight;
+            }
+
+            @Override
+            public int getEffectiveBottomClearance() {
+                return bottomClearance;
+            }
+        };
+    }
+
+    private static View streamStage(Context context) {
+        if (context instanceof Activity) {
+            return ((Activity) context).findViewById(R.id.streamVideoStage);
+        }
+        return null;
+    }
+
+    private static int resolveContainerWidth(Context context) {
+        View stage = streamStage(context);
+        if (stage != null && stage.getWidth() > 0) return stage.getWidth();
+        return context.getResources().getDisplayMetrics().widthPixels;
+    }
+
+    private static int resolveContainerHeight(Context context) {
+        View stage = streamStage(context);
+        if (stage != null && stage.getHeight() > 0) return stage.getHeight();
+        return context.getResources().getDisplayMetrics().heightPixels;
+    }
+
+    private static int resolveSafeInsetLeft(Context context) {
+        DisplayCutout cutout = displayCutout(context);
+        return cutout == null ? 0 : cutout.getSafeInsetLeft();
+    }
+
+    private static int resolveSafeInsetRight(Context context) {
+        DisplayCutout cutout = displayCutout(context);
+        return cutout == null ? 0 : cutout.getSafeInsetRight();
+    }
+
+    private static DisplayCutout displayCutout(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null;
+        View stage = streamStage(context);
+        if (stage == null) return null;
+        WindowInsets insets = stage.getRootWindowInsets();
+        return insets == null ? null : insets.getDisplayCutout();
+    }
+
+    private static int resolveBottomClearance(Context context) {
+        int clearance = 0;
+        if (context instanceof Activity) {
+            View bar = ((Activity) context).findViewById(R.id.bottomShortcutBar);
+            if (bar != null && bar.getVisibility() == View.VISIBLE) {
+                clearance = bar.getHeight() > 0
+                        ? bar.getHeight()
+                        : Math.round(56f * context.getResources().getDisplayMetrics().density);
+            }
+        }
+        DisplayCutout cutout = displayCutout(context);
+        if (cutout != null) clearance = Math.max(clearance, cutout.getSafeInsetBottom());
+        return clearance;
+    }
 
     public static String capture(VirtualController controller) throws JSONException {
         List<VirtualControllerElement> elements = new ArrayList<>(controller.getElements());

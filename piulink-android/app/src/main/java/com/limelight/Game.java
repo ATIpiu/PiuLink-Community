@@ -44,6 +44,7 @@ import com.limelight.piulink.StreamViewport;
 import com.limelight.piulink.StreamLayout;
 import com.limelight.piulink.P2pReconnectPolicy;
 import com.limelight.piulink.VirtualControlPresetStore;
+import com.limelight.piulink.VirtualControlsPresetManager;
 import com.limelight.piulink.virtualkeys.VirtualKeyLayoutStore;
 import com.limelight.computers.DirectInviteTunnel;
 import com.limelight.piulink.ShortcutRailConfiguration;
@@ -400,6 +401,7 @@ PerformanceOverlayView performanceOverlayView;
     private VirtualControlPresetStore.Kind pendingPresetExportKind;
     private String pendingPresetExportName;
     private String pendingPresetExportJson;
+    private VirtualControlsPresetManager virtualControlsPresetManager;
     private TextView gameLookMenuButton;
     com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
     boolean gameLookMode;
@@ -1114,6 +1116,8 @@ PerformanceOverlayView performanceOverlayView;
             virtualController = new VirtualController(controllerHandler,
                     (FrameLayout)streamView.getParent(),
                     this);
+            virtualController.setLayoutSavedListener(() ->
+                    persistActiveVirtualPresetData(VirtualControlPresetStore.Kind.GAMEPAD));
             virtualController.setRightStickMouseLook(prefConfig.oscRightStickMouseLook);
             virtualController.setMouseLookListener((dx, dy) -> {
                 if (conn != null) {
@@ -4486,6 +4490,8 @@ PerformanceOverlayView performanceOverlayView;
                 virtualController = new VirtualController(controllerHandler,
                         (FrameLayout) streamView.getParent(),
                         this);
+                virtualController.setLayoutSavedListener(() ->
+                        persistActiveVirtualPresetData(VirtualControlPresetStore.Kind.GAMEPAD));
                 virtualController.setRightStickMouseLook(prefConfig.oscRightStickMouseLook);
                 virtualController.setMouseLookListener((dx, dy) -> {
                     if (conn != null) {
@@ -5381,6 +5387,7 @@ PerformanceOverlayView performanceOverlayView;
                         setStreamMenuOpen(false, false);
                         if (virtualController != null) {
                             virtualController.resetLayout();
+                            persistActiveVirtualPresetData(VirtualControlPresetStore.Kind.GAMEPAD);
                         } else {
                             com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader.resetProfile(this);
                             showStreamToast("已重置虚拟手柄位置");
@@ -5605,6 +5612,8 @@ PerformanceOverlayView performanceOverlayView;
                         }
                     }
                 });
+        virtualKeyOverlay.setLayoutEditFinishedListener(() ->
+                persistActiveVirtualPresetData(VirtualControlPresetStore.Kind.KEYS));
     }
 
     private void setupStreamQuickTiles(LinearLayout grid) {
@@ -6942,12 +6951,12 @@ private String hudModeKey(int mode) {
     }
 
     private void showVirtualGamepadLayoutDialog() {
-        showVirtualPresetMenu(VirtualControlPresetStore.Kind.GAMEPAD);
+        showVirtualPresetManager(VirtualControlPresetStore.Kind.GAMEPAD);
     }
 
     private void showVirtualKeysLayoutDialog() {
         if (virtualKeyOverlay == null) return;
-        showVirtualPresetMenu(VirtualControlPresetStore.Kind.KEYS);
+        showVirtualPresetManager(VirtualControlPresetStore.Kind.KEYS);
     }
 
     private String currentVirtualPresetData(VirtualControlPresetStore.Kind kind) {
@@ -6966,59 +6975,89 @@ private String hudModeKey(int mode) {
         String fallback = kind == VirtualControlPresetStore.Kind.GAMEPAD
                 ? VirtualControllerConfigurationLoader.getLayoutPresetName(this)
                 : VirtualKeyLayoutStore.getLayoutPresetName(this);
-        return VirtualControlPresetStore.getDisplayName(this, kind, fallback,
-                currentVirtualPresetData(kind));
+        return VirtualControlPresetStore.getActivePresetName(this, kind, fallback);
     }
 
-    private void showVirtualPresetMenu(VirtualControlPresetStore.Kind kind) {
+    private void showVirtualPresetManager(VirtualControlPresetStore.Kind kind) {
         if (kind == VirtualControlPresetStore.Kind.KEYS && virtualKeyOverlay == null) return;
-        final String[] builtinNames = kind == VirtualControlPresetStore.Kind.GAMEPAD
-                ? VirtualControllerLayoutPresets.names()
-                : VirtualKeyLayoutStore.getLayoutPresetNames();
-        final List<VirtualControlPresetStore.Preset> userPresets =
-                VirtualControlPresetStore.getUserPresets(this, kind);
-        final String currentName = currentVirtualPresetDisplayName(kind);
-        final String activeId = VirtualControlPresetStore.getActivePresetId(this, kind);
-        final List<CharSequence> items = new ArrayList<>();
-        items.add("新增预设…");
-        items.add("删除预设…");
-        items.add("导入预设…");
-        items.add("导出预设…");
-        for (String builtinName : builtinNames) {
-            boolean current = activeId.isEmpty() && builtinName.equals(currentName);
-            items.add(builtinName + (current ? "（当前）" : ""));
+        if (virtualControlsPresetManager != null) {
+            virtualControlsPresetManager.dismiss();
         }
-        for (VirtualControlPresetStore.Preset preset : userPresets) {
-            boolean current = preset.id.equals(activeId) && preset.name.equals(currentName);
-            items.add(preset.name + (current ? "（当前）" : ""));
-        }
-        new TouchDialog(this)
-                .setTitle(R.string.stream_virtual_preset_scheme)
-                .setItems(items.toArray(new CharSequence[0]), (dialog, which) -> {
-                    dialog.dismiss();
-                    if (which == 0) {
-                        showAddVirtualPresetDialog(kind);
-                    } else if (which == 1) {
-                        showDeleteVirtualPresetDialog(kind);
-                    } else if (which == 2) {
-                        startVirtualPresetImport(kind);
-                    } else if (which == 3) {
-                        startVirtualPresetExport(kind);
-                    } else {
-                        int index = which - 4;
-                        if (index < builtinNames.length) {
-                            applyBuiltInVirtualPreset(kind, index);
+        VirtualControlPresetStore.ensureSeeded(this, kind);
+        virtualControlsPresetManager = new VirtualControlsPresetManager(this, kind,
+                new VirtualControlsPresetManager.Host() {
+                    @Override
+                    public boolean onPresetSelected(VirtualControlPresetStore.Kind selectedKind,
+                                                    VirtualControlPresetStore.Preset preset) {
+                        return applyUserVirtualPreset(selectedKind, preset);
+                    }
+
+                    @Override
+                    public String captureCurrentLayoutData(VirtualControlPresetStore.Kind selectedKind) {
+                        return currentVirtualPresetData(selectedKind);
+                    }
+
+                    @Override
+                    public void onEditLayoutRequested(VirtualControlPresetStore.Kind selectedKind,
+                                                      VirtualControlPresetStore.Preset preset) {
+                        if (streamMenuOpen) setStreamMenuOpen(false, false);
+                        if (selectedKind == VirtualControlPresetStore.Kind.GAMEPAD) {
+                            setVirtualGamepadEnabled(true, false);
+                            if (virtualController != null) virtualController.startEditingLayout();
                         } else {
-                            VirtualControlPresetStore.Preset preset =
-                                    userPresets.get(index - builtinNames.length);
-                            if (applyUserVirtualPreset(kind, preset)) {
-                                showStreamToast("已应用预设「" + preset.name + "」");
-                            }
+                            setVirtualKeysEnabled(true, false);
+                            setVirtualKeysEditMode(true);
                         }
                     }
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
+
+                    @Override
+                    public void onImportRequested(VirtualControlPresetStore.Kind selectedKind) {
+                        startVirtualPresetImport(selectedKind);
+                    }
+
+                    @Override
+                    public void onExportRequested(VirtualControlPresetStore.Kind selectedKind,
+                                                  VirtualControlPresetStore.Preset preset) {
+                        startVirtualPresetExport(selectedKind);
+                    }
+
+                    @Override
+                    public void onPresetChanged(VirtualControlPresetStore.Kind selectedKind) {
+                        updateStreamMenuSettingStates();
+                    }
+
+                    @Override
+                    public void onDismissed() {
+                        virtualControlsPresetManager = null;
+                        updateStreamMenuSettingStates();
+                    }
+                });
+        try {
+            virtualControlsPresetManager.show();
+        } catch (RuntimeException e) {
+            virtualControlsPresetManager = null;
+            showStreamToast("预设初始化失败");
+        }
+    }
+
+    private void persistActiveVirtualPresetData(VirtualControlPresetStore.Kind kind) {
+        String activeId = VirtualControlPresetStore.getActivePresetId(this, kind);
+        String data = currentVirtualPresetData(kind);
+        if (activeId == null || activeId.isEmpty() || data == null) return;
+        try {
+            VirtualControlPresetStore.updatePresetData(this, kind, activeId, data);
+            updateStreamMenuSettingStates();
+        } catch (JSONException e) {
+            showStreamToast("保存预设失败：预设内容无效");
+        }
+    }
+
+    private void showVirtualPresetMessage(String message) {
+        if (virtualControlsPresetManager != null && virtualControlsPresetManager.isShowing()) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        } else {
+            showStreamToast(message);
+        }
     }
 
     private void applyBuiltInVirtualPreset(VirtualControlPresetStore.Kind kind, int index) {
@@ -7072,74 +7111,6 @@ private String hudModeKey(int mode) {
             showStreamToast("应用预设失败：" + ((message == null || message.isEmpty()) ? "预设内容无效" : message));
             return false;
         }
-    }
-
-    private void showAddVirtualPresetDialog(VirtualControlPresetStore.Kind kind) {
-        final String snapshot = currentVirtualPresetData(kind);
-        if (snapshot == null) {
-            showStreamToast(kind == VirtualControlPresetStore.Kind.GAMEPAD
-                    ? "虚拟手柄尚未初始化" : "虚拟按键尚未初始化");
-            return;
-        }
-        final EditText input = new EditText(this);
-        input.setSingleLine(true);
-        input.setHint("预设名称");
-        input.setFilters(new InputFilter[]{
-                new InputFilter.LengthFilter(VirtualControlPresetStore.MAX_NAME_LENGTH)});
-        final AlertDialog dialog = new TouchDialog(this)
-                .setTitle("新增预设")
-                .setView(input)
-                .setPositiveButton("保存", null)
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String error = VirtualControlPresetStore.validateName(this, kind, input.getText().toString());
-            if (error != null) {
-                input.setError(error);
-                return;
-            }
-            try {
-                VirtualControlPresetStore.Preset preset = VirtualControlPresetStore.addPreset(
-                        this, kind, input.getText().toString(), snapshot);
-                if (applyUserVirtualPreset(kind, preset)) {
-                    showStreamToast("已新增预设「" + preset.name + "」");
-                    dialog.dismiss();
-                }
-            } catch (JSONException e) {
-                String message = e.getMessage();
-                input.setError((message == null || message.isEmpty()) ? "保存预设失败" : message);
-            }
-        });
-    }
-
-    private void showDeleteVirtualPresetDialog(VirtualControlPresetStore.Kind kind) {
-        final List<VirtualControlPresetStore.Preset> presets =
-                VirtualControlPresetStore.getUserPresets(this, kind);
-        if (presets.isEmpty()) {
-            showStreamToast("没有可删除的自定义预设");
-            return;
-        }
-        CharSequence[] labels = new CharSequence[presets.size()];
-        for (int i = 0; i < presets.size(); i++) labels[i] = presets.get(i).name;
-        new TouchDialog(this)
-                .setTitle("删除预设")
-                .setItems(labels, (dialog, which) -> {
-                    dialog.dismiss();
-                    final VirtualControlPresetStore.Preset preset = presets.get(which);
-                    new TouchDialog(this)
-                            .setTitle("删除预设")
-                            .setMessage("确定删除预设「" + preset.name + "」吗？")
-                            .setPositiveButton("删除", (confirm, id) -> {
-                                if (VirtualControlPresetStore.deletePreset(this, kind, preset.id)) {
-                                    updateStreamMenuSettingStates();
-                                    showStreamToast("已删除预设「" + preset.name + "」");
-                                }
-                            })
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .show();
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
     }
 
     private void startVirtualPresetImport(VirtualControlPresetStore.Kind kind) {
@@ -7208,11 +7179,14 @@ private String hudModeKey(int mode) {
                     VirtualControlPresetStore.importPresets(this, kind, text);
             VirtualControlPresetStore.Preset last = added.get(added.size() - 1);
             if (applyUserVirtualPreset(kind, last)) {
-                showStreamToast("已导入 " + added.size() + " 个预设");
+                showVirtualPresetMessage("已导入 " + added.size() + " 个预设");
+                if (virtualControlsPresetManager != null) {
+                    virtualControlsPresetManager.refreshAfterImport();
+                }
             }
         } catch (JSONException | IOException | SecurityException e) {
             String message = e.getMessage();
-            showStreamToast("导入失败：" + ((message == null || message.isEmpty()) ? "文件无效" : message));
+            showVirtualPresetMessage("导入失败：" + ((message == null || message.isEmpty()) ? "文件无效" : message));
         }
     }
 
@@ -7230,10 +7204,10 @@ private String hudModeKey(int mode) {
             if (out == null) throw new IOException("无法写入文件");
             out.write(json.getBytes(StandardCharsets.UTF_8));
             out.flush();
-            showStreamToast("已导出预设「" + name + "」");
+            showVirtualPresetMessage("已导出预设「" + name + "」");
         } catch (IOException | SecurityException e) {
             String message = e.getMessage();
-            showStreamToast("导出失败：" + ((message == null || message.isEmpty()) ? "无法写入文件" : message));
+            showVirtualPresetMessage("导出失败：" + ((message == null || message.isEmpty()) ? "无法写入文件" : message));
         }
     }
 
@@ -7936,6 +7910,10 @@ private String hudModeKey(int mode) {
 
     @Override
     public void onBackPressed() {
+        if (virtualControlsPresetManager != null && virtualControlsPresetManager.isShowing()) {
+            virtualControlsPresetManager.dismiss();
+            return;
+        }
         if (virtualKeyOverlay != null && virtualKeyOverlay.isEditMode()) {
             virtualKeyOverlay.setEditMode(false);
             updateStreamMenuSettingStates();

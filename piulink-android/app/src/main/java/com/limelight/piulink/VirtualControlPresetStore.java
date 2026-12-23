@@ -3,7 +3,9 @@ package com.limelight.piulink;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader;
 import com.limelight.binding.input.virtual_controller.VirtualControllerLayoutPresets;
+import com.limelight.binding.input.virtual_controller.VirtualControllerLayoutSnapshot;
 import com.limelight.piulink.virtualkeys.VirtualKeyLayoutStore;
 
 import org.json.JSONArray;
@@ -20,10 +22,11 @@ import java.util.TreeMap;
 import java.util.UUID;
 
 /**
- * Named, user-created presets for the virtual gamepad and virtual keys.
+ * Persistent preset list for both virtual control modes.
  *
- * Built-in presets remain owned by their existing stores. This class only holds
- * user presets plus the id of the user preset that is currently active (if any).
+ * Built-in layouts are seeded as ordinary editable/deletable records the first
+ * time this version runs. Existing named presets and the currently stored
+ * layout are migrated without losing the user's selection.
  */
 public final class VirtualControlPresetStore {
     public enum Kind {
@@ -75,11 +78,14 @@ public final class VirtualControlPresetStore {
 
     private static final String PREFS_NAME = "piulink_virtual_control_presets_v1";
     private static final String KEY_PRESETS_PREFIX = "presets_";
+    private static final String KEY_RECORDS_PREFIX = "records_";
     private static final String KEY_ACTIVE_PREFIX = "active_";
+    private static final String KEY_SEEDED_PREFIX = "seeded_";
     private static final String CUSTOM_LAYOUT_NAME = "自定义布局";
     private static final int MIN_GAMEPAD_ELEMENT_ID = 1;
     private static final int MAX_GAMEPAD_ELEMENT_ID = 16;
     private static final String[] CONFIG_KEYS = {"LEFT", "TOP", "WIDTH", "HEIGHT"};
+    private static final Object SEED_LOCK = new Object();
 
     private VirtualControlPresetStore() {}
 
@@ -87,7 +93,15 @@ public final class VirtualControlPresetStore {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
-    private static String presetsKey(Kind kind) {
+    private static String recordsKey(Kind kind) {
+        return KEY_RECORDS_PREFIX + kind.id;
+    }
+
+    private static String seededKey(Kind kind) {
+        return KEY_SEEDED_PREFIX + kind.id;
+    }
+
+    private static String legacyPresetsKey(Kind kind) {
         return KEY_PRESETS_PREFIX + kind.id;
     }
 
@@ -95,9 +109,129 @@ public final class VirtualControlPresetStore {
         return KEY_ACTIVE_PREFIX + kind.id;
     }
 
-    public static List<Preset> getUserPresets(Context context, Kind kind) {
+    private static String builtinId(Kind kind, int index) {
+        return "builtin_" + kind.id + "_" + index;
+    }
+
+    /**
+     * Seeds built-ins and migrates the legacy user-only store once per mode.
+     */
+    public static void ensureSeeded(Context context, Kind kind) {
+        SharedPreferences preferences = prefs(context);
+        if (preferences.getBoolean(seededKey(kind), false)) return;
+        synchronized (SEED_LOCK) {
+            if (preferences.getBoolean(seededKey(kind), false)) return;
+            try {
+                List<Preset> records = buildBuiltInPresets(context, kind);
+                Set<String> usedNames = new HashSet<>();
+                for (Preset preset : records) usedNames.add(fold(preset.name));
+                migrateLegacyUserPresets(preferences, kind, records, usedNames);
+
+                String currentData = captureCurrentData(context, kind);
+                String oldActive = preferences.getString(activeKey(kind), "");
+                String activeId = "";
+                Preset oldActivePreset = findById(records, oldActive);
+                if (oldActivePreset != null && currentData != null
+                        && oldActivePreset.data.equals(currentData)) {
+                    activeId = oldActivePreset.id;
+                }
+                if (activeId.isEmpty() && currentData != null) {
+                    for (Preset preset : records) {
+                        if (preset.data.equals(currentData)) {
+                            activeId = preset.id;
+                            break;
+                        }
+                    }
+                }
+                int legacyPreset = kind == Kind.GAMEPAD
+                        ? VirtualControllerConfigurationLoader.getLayoutPreset(context)
+                        : VirtualKeyLayoutStore.getLayoutPreset(context);
+                int builtinCount = kind == Kind.GAMEPAD
+                        ? VirtualControllerLayoutPresets.count()
+                        : VirtualKeyLayoutStore.getLayoutPresetCount();
+                if (activeId.isEmpty() && legacyPreset >= 0 && legacyPreset < builtinCount) {
+                    String id = builtinId(kind, legacyPreset);
+                    if (findById(records, id) != null) activeId = id;
+                }
+                if (activeId.isEmpty() && currentData != null) {
+                    String name = uniqueName(CUSTOM_LAYOUT_NAME, usedNames);
+                    usedNames.add(fold(name));
+                    Preset custom = new Preset(newPresetId(), name, currentData);
+                    records.add(custom);
+                    activeId = custom.id;
+                }
+                if (activeId.isEmpty() && !records.isEmpty()) activeId = records.get(0).id;
+
+                saveRecordsAndActive(context, kind, records, activeId);
+                preferences.edit().putBoolean(seededKey(kind), true).apply();
+            } catch (JSONException e) {
+                throw new IllegalStateException("无法初始化虚拟控件预设", e);
+            }
+        }
+    }
+
+    private static List<Preset> buildBuiltInPresets(Context context, Kind kind) throws JSONException {
         List<Preset> result = new ArrayList<>();
-        String raw = prefs(context).getString(presetsKey(kind), "[]");
+        if (kind == Kind.GAMEPAD) {
+            String[] names = VirtualControllerLayoutPresets.names();
+            for (int i = 0; i < names.length; i++) {
+                String data = normalizeGamepadData(
+                        VirtualControllerLayoutSnapshot.createBuiltInSnapshot(context, i));
+                result.add(new Preset(builtinId(kind, i), names[i], data));
+            }
+        } else {
+            String[] names = VirtualKeyLayoutStore.getLayoutPresetNames();
+            for (int i = 0; i < names.length; i++) {
+                String raw = VirtualKeyLayoutStore.serialize(
+                        VirtualKeyLayoutStore.layoutForPreset(i));
+                result.add(new Preset(builtinId(kind, i), names[i],
+                        VirtualKeyLayoutStore.normalizeLayoutSnapshot(raw)));
+            }
+        }
+        return result;
+    }
+
+    private static void migrateLegacyUserPresets(SharedPreferences preferences, Kind kind,
+                                                 List<Preset> records, Set<String> usedNames) {
+        String raw = preferences.getString(legacyPresetsKey(kind), "[]");
+        try {
+            JSONArray array = new JSONArray(raw);
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject object = array.optJSONObject(i);
+                if (object == null) continue;
+                String id = object.optString("id", "");
+                String name = cleanName(object.optString("name", ""));
+                String data = object.optString("data", "");
+                if (id.isEmpty() || name.isEmpty() || data.isEmpty()) continue;
+                try {
+                    String normalized = normalizePresetData(kind, data);
+                    if (findById(records, id) != null) id = newPresetId();
+                    String unique = uniqueName(name, usedNames);
+                    usedNames.add(fold(unique));
+                    records.add(new Preset(id, unique, normalized));
+                } catch (JSONException ignored) {
+                }
+            }
+        } catch (JSONException ignored) {
+        }
+    }
+
+    private static String captureCurrentData(Context context, Kind kind) {
+        try {
+            if (kind == Kind.GAMEPAD) {
+                return normalizeGamepadData(
+                        VirtualControllerLayoutSnapshot.captureSavedLayout(context));
+            }
+            return normalizePresetData(kind, VirtualKeyLayoutStore.serialize(
+                    VirtualKeyLayoutStore.loadLayout(context)));
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
+    private static List<Preset> loadRecords(Context context, Kind kind) {
+        List<Preset> result = new ArrayList<>();
+        String raw = prefs(context).getString(recordsKey(kind), "[]");
         try {
             JSONArray array = new JSONArray(raw);
             for (int i = 0; i < array.length(); i++) {
@@ -115,8 +249,23 @@ public final class VirtualControlPresetStore {
         return result;
     }
 
+    public static List<Preset> getPresets(Context context, Kind kind) {
+        ensureSeeded(context, kind);
+        return loadRecords(context, kind);
+    }
+
     public static String getActivePresetId(Context context, Kind kind) {
         return prefs(context).getString(activeKey(kind), "");
+    }
+
+    public static Preset getActivePreset(Context context, Kind kind) {
+        ensureSeeded(context, kind);
+        return findById(loadRecords(context, kind), getActivePresetId(context, kind));
+    }
+
+    public static String getActivePresetName(Context context, Kind kind, String fallbackName) {
+        Preset preset = getActivePreset(context, kind);
+        return preset == null ? fallbackName : preset.name;
     }
 
     public static void setActivePresetId(Context context, Kind kind, String id) {
@@ -128,41 +277,31 @@ public final class VirtualControlPresetStore {
     }
 
     /**
-     * Returns the user preset name only while the current snapshot still equals
-     * that preset. Once the user moves/resizes a control we fall back to the
-     * existing built-in/custom name instead of showing a stale preset name.
+     * Kept for compatibility; the active record now always owns the live layout.
      */
-    public static String getDisplayName(Context context, Kind kind, String fallbackName, String currentData) {
-        if (currentData == null) return fallbackName;
-        String activeId = getActivePresetId(context, kind);
-        if (activeId.isEmpty()) return fallbackName;
-        for (Preset preset : getUserPresets(context, kind)) {
-            if (!preset.id.equals(activeId)) continue;
-            try {
-                String normalized = normalizePresetData(kind, currentData);
-                if (preset.data.equals(normalized)) return preset.name;
-            } catch (JSONException ignored) {
-                return fallbackName;
-            }
-        }
-        return fallbackName;
+    public static String getDisplayName(Context context, Kind kind, String fallbackName,
+                                        String currentData) {
+        return getActivePresetName(context, kind, fallbackName);
     }
 
     public static String validateName(Context context, Kind kind, String rawName) {
+        return validateName(context, kind, rawName, null);
+    }
+
+    public static String validateName(Context context, Kind kind, String rawName,
+                                      String excludeId) {
         String name = cleanName(rawName);
         if (name.isEmpty()) return "请输入预设名称";
-        if (name.length() > MAX_NAME_LENGTH) return "预设名称不能超过 " + MAX_NAME_LENGTH + " 个字符";
+        if (name.length() > MAX_NAME_LENGTH) {
+            return "预设名称不能超过 " + MAX_NAME_LENGTH + " 个字符";
+        }
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             if (c == '\n' || c == '\r' || c == '\t') return "预设名称不能包含换行或制表符";
         }
         String folded = fold(name);
-        for (String reserved : reservedNames(kind)) {
-            if (fold(reserved).equals(folded)) {
-                return "该名称是内置预设名称，请换一个名称";
-            }
-        }
-        for (Preset existing : getUserPresets(context, kind)) {
+        for (Preset existing : getPresets(context, kind)) {
+            if (excludeId != null && existing.id.equals(excludeId)) continue;
             if (fold(existing.name).equals(folded)) return "已存在同名预设，请换一个名称";
         }
         return null;
@@ -174,25 +313,77 @@ public final class VirtualControlPresetStore {
         String error = validateName(context, kind, name);
         if (error != null) throw new JSONException(error);
         String data = normalizePresetData(kind, rawData);
-        List<Preset> presets = getUserPresets(context, kind);
+        List<Preset> presets = loadRecords(context, kind);
         Preset preset = new Preset(newPresetId(), name, data);
         presets.add(preset);
-        savePresetsAndActive(context, kind, presets, preset.id);
+        saveRecordsAndActive(context, kind, presets, preset.id);
         return preset;
+    }
+
+    public static boolean renamePreset(Context context, Kind kind, String id, String rawName)
+            throws JSONException {
+        ensureSeeded(context, kind);
+        String name = cleanName(rawName);
+        String error = validateName(context, kind, name, id);
+        if (error != null) throw new JSONException(error);
+        List<Preset> presets = loadRecords(context, kind);
+        boolean changed = false;
+        for (int i = 0; i < presets.size(); i++) {
+            Preset preset = presets.get(i);
+            if (preset.id.equals(id)) {
+                presets.set(i, new Preset(preset.id, name, preset.data));
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) return false;
+        saveRecordsAndActive(context, kind, presets, getActivePresetId(context, kind));
+        return true;
+    }
+
+    public static boolean updatePresetData(Context context, Kind kind, String id, String rawData)
+            throws JSONException {
+        if (id == null || id.isEmpty()) return false;
+        ensureSeeded(context, kind);
+        String data = normalizePresetData(kind, rawData);
+        List<Preset> presets = loadRecords(context, kind);
+        boolean changed = false;
+        for (int i = 0; i < presets.size(); i++) {
+            Preset preset = presets.get(i);
+            if (preset.id.equals(id)) {
+                if (!preset.data.equals(data)) {
+                    presets.set(i, new Preset(preset.id, preset.name, data));
+                }
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) return false;
+        saveRecordsAndActive(context, kind, presets, getActivePresetId(context, kind));
+        return true;
     }
 
     public static boolean deletePreset(Context context, Kind kind, String id) {
         if (id == null || id.isEmpty()) return false;
-        List<Preset> presets = getUserPresets(context, kind);
-        boolean found = false;
-        for (int i = presets.size() - 1; i >= 0; i--) {
+        ensureSeeded(context, kind);
+        List<Preset> presets = loadRecords(context, kind);
+        if (presets.size() <= 1) return false;
+        int index = -1;
+        for (int i = 0; i < presets.size(); i++) {
             if (presets.get(i).id.equals(id)) {
-                presets.remove(i);
-                found = true;
+                index = i;
+                break;
             }
         }
-        if (!found) return false;
-        savePresetsAndActive(context, kind, presets, null);
+        if (index < 0) return false;
+        String activeId = getActivePresetId(context, kind);
+        presets.remove(index);
+        if (activeId == null || activeId.isEmpty() || activeId.equals(id)
+                || findById(presets, activeId) == null) {
+            int nextIndex = Math.min(index, presets.size() - 1);
+            activeId = presets.get(nextIndex).id;
+        }
+        saveRecordsAndActive(context, kind, presets, activeId);
         return true;
     }
 
@@ -217,10 +408,10 @@ public final class VirtualControlPresetStore {
      */
     public static List<Preset> importPresets(Context context, Kind kind, String rawJson)
             throws JSONException {
+        ensureSeeded(context, kind);
         List<ImportPreset> incoming = parseImportJson(kind, rawJson);
-        List<Preset> presets = getUserPresets(context, kind);
+        List<Preset> presets = loadRecords(context, kind);
         Set<String> usedNames = new HashSet<>();
-        for (String reserved : reservedNames(kind)) usedNames.add(fold(reserved));
         for (Preset existing : presets) usedNames.add(fold(existing.name));
         List<Preset> added = new ArrayList<>();
         for (ImportPreset importPreset : incoming) {
@@ -231,7 +422,7 @@ public final class VirtualControlPresetStore {
             added.add(preset);
         }
         if (added.isEmpty()) throw new JSONException("预设文件中没有可导入的预设");
-        savePresetsAndActive(context, kind, presets, added.get(added.size() - 1).id);
+        saveRecordsAndActive(context, kind, presets, added.get(added.size() - 1).id);
         return added;
     }
 
@@ -341,7 +532,8 @@ public final class VirtualControlPresetStore {
         return "piulink-" + kind.id + "-" + slug + ".json";
     }
 
-    private static void savePresetsAndActive(Context context, Kind kind, List<Preset> presets, String activeId) {
+    private static void saveRecordsAndActive(Context context, Kind kind, List<Preset> presets,
+                                             String activeId) {
         JSONArray array = new JSONArray();
         for (Preset preset : presets) {
             try {
@@ -350,8 +542,8 @@ public final class VirtualControlPresetStore {
             }
         }
         SharedPreferences.Editor editor = prefs(context).edit()
-                .putString(presetsKey(kind), array.toString());
-        if (activeId == null) {
+                .putString(recordsKey(kind), array.toString());
+        if (activeId == null || activeId.isEmpty()) {
             editor.remove(activeKey(kind));
         } else {
             editor.putString(activeKey(kind), activeId);
@@ -359,19 +551,16 @@ public final class VirtualControlPresetStore {
         editor.apply();
     }
 
-    private static String newPresetId() {
-        return "vp_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+    private static Preset findById(List<Preset> presets, String id) {
+        if (id == null || id.isEmpty()) return null;
+        for (Preset preset : presets) {
+            if (preset.id.equals(id)) return preset;
+        }
+        return null;
     }
 
-    private static Set<String> reservedNames(Kind kind) {
-        LinkedHashSet<String> names = new LinkedHashSet<>();
-        if (kind == Kind.GAMEPAD) {
-            for (String name : VirtualControllerLayoutPresets.names()) names.add(name);
-        } else {
-            for (String name : VirtualKeyLayoutStore.getLayoutPresetNames()) names.add(name);
-        }
-        names.add(CUSTOM_LAYOUT_NAME);
-        return names;
+    private static String newPresetId() {
+        return "vp_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     }
 
     private static String uniqueName(String desired, Set<String> usedNames) {
