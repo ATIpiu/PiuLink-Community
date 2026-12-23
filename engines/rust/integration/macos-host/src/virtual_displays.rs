@@ -200,12 +200,19 @@ impl VirtualDisplays {
             .read_line(Instant::now() + CREATE_TIMEOUT)
             .map_err(|_| "virtual_display_failed")?;
         let text = std::str::from_utf8(&response).map_err(|_| "virtual_display_failed")?;
-        if !text.starts_with("RESIZED ") {
+        let Some(rest) = text.trim().strip_prefix("RESIZED ") else {
+            return Err("display_mode_unavailable");
+        };
+        let mut parts = rest.split_whitespace();
+        let actual_w: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("virtual_display_failed")?;
+        let actual_h: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("virtual_display_failed")?;
+        let actual_fps: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("virtual_display_failed")?;
+        if actual_w != width || actual_h != height || actual_fps != fps {
             return Err("display_mode_unavailable");
         }
-        entry.display.width = width;
-        entry.display.height = height;
-        entry.display.fps = fps;
+        entry.display.width = actual_w;
+        entry.display.height = actual_h;
+        entry.display.fps = actual_fps;
         Ok(())
     }
 

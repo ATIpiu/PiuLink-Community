@@ -200,7 +200,7 @@ function openModal(kind) {''', 1)
     const curBitrateMode = ['smooth', 'balanced', 'quality'].includes(s.autoBitrateMode) ? s.autoBitrateMode : 'balanced';
     const curCodec = ['auto', 'forceav1', 'forceh265', 'neverh265'].includes(s.videoFormat) ? s.videoFormat : 'auto';
     const touchMode = s.trackpad === false ? 'direct' : 'trackpad';
-    const curSpeed = ['0.5', '0.75', '1.0', '1.25', '1.5', '2.0'].includes(String(s.touchpadSpeed)) ? String(s.touchpadSpeed) : '1.0';
+    const curSpeed = ['0.5', '0.75', '1.0', '1.25', '1.5', '2.0', '3.0', '4.0'].includes(String(s.touchpadSpeed)) ? String(s.touchpadSpeed) : '1.0';
     const curHostMic = ['host', 'wasapi', 'usbip'].includes(s.hostMicBackend) ? s.hostMicBackend : 'host';
     const curBgTimeout = ['5', '10', '15', '30', '0'].includes(String(s.backgroundTimeout)) ? String(s.backgroundTimeout) : '15';
     const shortcutLabel = s.bottomShortcutMode === 'off' ? '已关闭' : (s.bottomShortcutMode === 'top_dock' ? '顶部吸附' : '底部抬升避让');
@@ -336,7 +336,7 @@ function openModal(kind) {''', 1)
         </div>
         <div class="p-flat-card">
           <div class="p-flat-card-label">触控板指针速度</div>
-          ${pillRow([['0.5','0.5×'],['0.75','0.75×'],['1.0','1.0×'],['1.25','1.25×'],['1.5','1.5×'],['2.0','2.0×']], curSpeed, 'setIosTouchpadSpeed')}
+          ${pillRow([['0.5','0.5×'],['0.75','0.75×'],['1.0','1.0×'],['1.25','1.25×'],['1.5','1.5×'],['2.0','2.0×'],['3.0','3.0×'],['4.0','4.0×']], curSpeed, 'setIosTouchpadSpeed')}
         </div>
         <div class="p-flat-card">
           <div class="p-bento-grid-2" style="margin-bottom:8px;">
@@ -438,7 +438,7 @@ function openModal(kind) {''', 1)
               <option value="10" ${curBgTimeout==='10'?'selected':''}>10 分钟</option>
               <option value="15" ${curBgTimeout==='15'?'selected':''}>15 分钟</option>
               <option value="30" ${curBgTimeout==='30'?'selected':''}>30 分钟</option>
-              <option value="0" ${curBgTimeout==='0'?'selected':''}>始终保持</option>
+              <option value="0" ${curBgTimeout==='0'?'selected':''}>关闭应用自设超时（仍受系统限制）</option>
             </select>
           </div>
           <div class="p-setting-row">
@@ -945,8 +945,8 @@ const IOS_HELP_DOCS = {
   },
   bgKeep: {
     title: '后台保活时长',
-    body: '切到后台后保持串流连接不断开的最长时间，超时后自动安全释放连接以节省电量与流量。',
-    tip: '经常切应用回消息建议保持 10–15 分钟或始终保持。'
+    body: '切到后台后保持串流连接不断开的最长时间，超时后自动安全释放连接以节省电量与流量。选择“关闭应用自设超时（仍受系统限制）”时，应用不再主动定时断开，但仍受 iOS 系统后台限制。',
+    tip: '经常切应用回消息建议保持 10–15 分钟，或开启自动画中画并选择“关闭应用自设超时（仍受系统限制）”。'
   }
 };
 

@@ -2876,10 +2876,10 @@ struct SettingsPageV2 {
               },
               {
                 title: '开源项目',
-                subtitle: 'github.com/AlkaidLab/moonlight-harmony',
+                subtitle: 'github.com/ATIpiu/PiuLink-Community',
                 type: 'action',
                 action: () => {
-                  this.openUrl('https://github.com/AlkaidLab/moonlight-harmony');
+                  this.openUrl('https://github.com/ATIpiu/PiuLink-Community');
                 }
               },
               {
@@ -2895,7 +2895,7 @@ struct SettingsPageV2 {
                 subtitle: '在 GitHub Issues 提交问题或建议',
                 type: 'action',
                 action: () => {
-                  this.openUrl('https://github.com/AlkaidLab/moonlight-harmony/issues/new');
+                  this.openUrl('https://github.com/ATIpiu/PiuLink-Community/issues/new');
                 }
               },
               {

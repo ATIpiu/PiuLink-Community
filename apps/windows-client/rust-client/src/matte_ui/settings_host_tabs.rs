@@ -699,7 +699,6 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                                 disabled: busy || !host.installed,
                                 onclick: move |_| {
                                     spawn_refresh_host_all(state);
-                                    announce(state, "已刷新本机网络与 Tailscale 状态");
                                 },
                                 "刷新网络状态"
                             }

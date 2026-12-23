@@ -494,9 +494,16 @@ impl AppleAppController {
 
                     // Pre-validate fps and colorRange before mutating state.
                     let validated_fps = if let Some(v) = read_str("fps") {
-                        let parsed = v.trim().parse::<u32>().ok().filter(|n| (15..=480).contains(n));
+                        let parsed = v
+                            .trim()
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|n| (15..=Self::MAX_STREAM_FPS).contains(n));
                         let Some(fps_num) = parsed else {
-                            let msg = format!("无效帧率 '{v}'，请输入 15–480 之间的整数。");
+                            let msg = format!(
+                                "无效帧率 '{v}'，请输入 15–{} 之间的整数。",
+                                Self::MAX_STREAM_FPS
+                            );
                             self.state.form_error = Some(msg.clone());
                             return Some(DispatchResult::err(action, msg));
                         };
@@ -761,6 +768,68 @@ impl AppleAppController {
                     let _ = shortcuts;
                 }
                 DispatchResult::ok(action, "已同步自定义快捷组合键。")
+            }
+            "dismiss-announcement" => {
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if id.is_empty() || id.len() > 64 {
+                    return Some(DispatchResult::err(action, "无效的公告 ID。"));
+                }
+                if !self.state.dismissed_announcements.iter().any(|x| x == id) {
+                    if self.state.dismissed_announcements.len() >= 200 {
+                        self.state.dismissed_announcements.remove(0);
+                    }
+                    self.state.dismissed_announcements.push(id.to_owned());
+                }
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    if let Err(err) = crate::mac_runtime::save_notices_state(
+                        &self.state.dismissed_announcements,
+                        &self.state.skipped_update_version,
+                    ) {
+                        return Some(DispatchResult::err(action, err));
+                    }
+                }
+                DispatchResult::ok(action, "已关闭公告。")
+            }
+            "skip-update-version" => {
+                let ver = payload
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if ver.is_empty() || ver.len() > 64 {
+                    return Some(DispatchResult::err(action, "无效的版本号。"));
+                }
+                self.state.skipped_update_version = ver.to_owned();
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    if let Err(err) = crate::mac_runtime::save_notices_state(
+                        &self.state.dismissed_announcements,
+                        &self.state.skipped_update_version,
+                    ) {
+                        return Some(DispatchResult::err(action, err));
+                    }
+                }
+                DispatchResult::ok(action, format!("已跳过版本 v{ver} 的更新提示。"))
+            }
+            "host-onboarding-copy-template" => {
+                let copied = payload
+                    .get("copied")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if copied {
+                    let msg = "已复制标准提问模板，可直接粘贴到反馈群或 GitHub Issue".to_owned();
+                    self.state.toast = Some(msg.clone());
+                    DispatchResult::ok(action, msg)
+                } else {
+                    let msg = "复制失败，请手动复制模板或检查剪贴板权限。".to_owned();
+                    self.state.toast = Some(msg.clone());
+                    DispatchResult::err(action, msg)
+                }
             }
             "resetRendezvousServers" | "reset-rendezvous-servers" => {
                 self.apply_rendezvous_servers_action(action, default_rendezvous_servers(), true)
@@ -1299,5 +1368,72 @@ mod drop_tests {
             .expect("handled");
         assert!(res.ok);
         assert!(res.message.contains("2"));
+    }
+
+    #[test]
+    fn dismiss_announcement_and_skip_update_version_update_state() {
+        let mut controller = AppleAppController::new(false);
+        let r1 = controller.dispatch_mac_action(
+            "dismiss-announcement",
+            &serde_json::json!({ "id": "ann-2026-01" }),
+        );
+        assert!(r1.ok);
+        assert_eq!(controller.state.dismissed_announcements, vec!["ann-2026-01"]);
+
+        // Duplicate dismiss should not duplicate entry
+        let r2 = controller.dispatch_mac_action(
+            "dismiss-announcement",
+            &serde_json::json!({ "id": "ann-2026-01" }),
+        );
+        assert!(r2.ok);
+        assert_eq!(controller.state.dismissed_announcements.len(), 1);
+
+        let r3 = controller.dispatch_mac_action(
+            "skip-update-version",
+            &serde_json::json!({ "version": "0.3.0" }),
+        );
+        assert!(r3.ok);
+        assert_eq!(controller.state.skipped_update_version, "0.3.0");
+    }
+
+    #[test]
+    fn onboarding_copy_template_reports_failure_honestly() {
+        let mut controller = AppleAppController::new(false);
+        let fail = controller.dispatch_mac_action(
+            "host-onboarding-copy-template",
+            &serde_json::json!({ "copied": false }),
+        );
+        assert!(!fail.ok);
+        assert!(fail.message.contains("失败"));
+
+        let ok = controller.dispatch_mac_action(
+            "host-onboarding-copy-template",
+            &serde_json::json!({ "copied": true }),
+        );
+        assert!(ok.ok);
+        assert!(ok.message.contains("已复制"));
+    }
+
+    #[test]
+    fn stream_fps_cap_is_consistent_at_360_across_settings_and_live_mode() {
+        let mut controller = AppleAppController::new(false);
+        let ok_360 = controller.dispatch_mac_action(
+            "save-settings",
+            &serde_json::json!({ "draft": { "fps": "360" } }),
+        );
+        assert!(ok_360.ok);
+        assert_eq!(controller.state.stream.fps, "360");
+
+        let bad_361 = controller.dispatch_mac_action(
+            "save-settings",
+            &serde_json::json!({ "draft": { "fps": "361" } }),
+        );
+        assert!(!bad_361.ok);
+
+        assert_eq!(
+            AppleAppController::parse_live_mode("1920x1080@360"),
+            Some((1920, 1080, Some(360)))
+        );
+        assert_eq!(AppleAppController::parse_live_mode("1920x1080@361"), None);
     }
 }

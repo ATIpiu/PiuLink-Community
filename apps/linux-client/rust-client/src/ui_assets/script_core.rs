@@ -660,7 +660,11 @@ pub(super) fn render_script_core(
         chip.className = 'pl-badge ' + (s.running ? 'ok' : '');
         chip.innerHTML = `${{escapeHtml(s.title)}} (PID ${{Number(s.pid) || 0}}) <button class="pl-x" data-stop="${{escapeHtml(s.sessionId)}}">×</button>`;
         chip.querySelector('button').addEventListener('click', async () => {{
-          await api('stream/stop', {{ sessionId: s.sessionId }}).catch(() => {{}});
+          try {{
+            await api('stream/stop', {{ sessionId: s.sessionId }});
+          }} catch (e) {{
+            toast(e.message || 'Failed to stop stream', true);
+          }}
           await refreshSessions();
         }});
         wrap.appendChild(chip);
@@ -732,7 +736,13 @@ pub(super) fn render_script_core(
 
     async function refreshLocalHost() {{
       if (!TOKEN) return;
-      const st = await api('local-host/status').catch(e => ({{ error: e.message }}));
+      let st;
+      try {{
+        st = await api('local-host/status');
+      }} catch (e) {{
+        toast(e.message || 'Failed to load local host status', true);
+        return;
+      }}
       const badges = document.getElementById('lh-status-badges');
       const mode = (st.rawStatus && st.rawStatus.sessionMode) || 'unknown';
       badges.innerHTML = `
@@ -740,7 +750,7 @@ pub(super) fn render_script_core(
         <span class="pl-badge ${{st.serviceActive ? 'ok' : ''}}">systemd: ${{st.serviceActive ? 'Active' : 'Stopped'}}</span>
         <span class="pl-badge ${{st.companionReachable ? 'ok' : ''}}">Companion 48011: ${{st.companionReachable ? 'Online' : 'Offline'}}</span>
         <span class="pl-badge ok">Mode: ${{escapeHtml(mode)}}</span>
-        <span class="pl-badge ${{st.accessPasswordConfigured ? 'ok' : ''}}">Password: ${{st.accessPasswordConfigured ? 'Set' : 'Open'}}</span>
+        <span class="pl-badge ${{st.accessPasswordConfigured ? 'ok' : ''}}" data-lh-pw-badge="1">Password: ${{st.accessPasswordConfigured ? 'Set' : 'Open'}}</span>
       `;
       document.querySelectorAll('[data-lh-mode]').forEach(b => {{
         b.classList.toggle('p-primary', b.getAttribute('data-lh-mode') === mode);

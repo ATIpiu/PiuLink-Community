@@ -387,6 +387,8 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                     if copy_text(&link) {
                                         state.write().invite_copied = true;
                                         announce(state, "已复制本机邀请链接");
+                                    } else {
+                                        announce(state, "复制失败，请重试");
                                     }
                                 } else {
                                     let exe = exe_copy.clone();
@@ -396,14 +398,19 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                         std::thread::spawn(move || {
                                             let stop = AtomicBool::new(false);
                                             let result = settings::enable_local_invite(&exe, &stop);
-                                            if let Ok(ref summary) = result {
-                                                if let Some(ref l) = summary.link {
-                                                    let _ = copy_text(l);
-                                                }
-                                            }
+                                            let copied = result
+                                                .as_ref()
+                                                .ok()
+                                                .and_then(|summary| summary.link.as_deref())
+                                                .map(|l| copy_text(l))
+                                                .unwrap_or(false);
                                             let _ = tx.send(UiEvent::LocalInviteUpdated {
                                                 result,
-                                                notice: "已开启并复制邀请链接",
+                                                notice: if copied {
+                                                    "已开启并复制邀请链接"
+                                                } else {
+                                                    "已开启邀请，但复制剪贴板失败，请手动复制"
+                                                },
                                             });
                                         });
                                     });
@@ -568,6 +575,7 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
     let s = state.read();
     let exe_path = s.exe_path.clone();
     let host = s.local_host.clone();
+    let local_host_busy = s.local_host_busy;
     let auth_devices = s.auth_devices.clone();
     let auth_loading = s.auth_devices_loading;
     let auth_err = s.auth_devices_error.clone();
@@ -620,33 +628,41 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                     label { class: "p-bento-toggle-item",
                         title: "串流时优先切至虚拟屏并临时屏蔽物理显示器输出",
                         span { "超级屏隔离" }
-                        input {
-                            class: "p-switch",
-                            r#type: "checkbox",
-                            "data-act": "bento-vdd-isolation",
-                            "aria-label": "超级屏隔离",
-                            checked: host.exclusive_display,
-                            onchange: move |e| {
-                                let on = e.checked();
-                                state.write().local_host.exclusive_display = on;
-                                spawn_host_pref(state, "exclusiveDisplay", on, "已更新超级屏隔离策略");
-                            },
+                        for _k in [format!("bento-vdd-{}-{}", public_rev, host.exclusive_display)] {
+                            input {
+                                key: "{_k}",
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                "data-act": "bento-vdd-isolation",
+                                "aria-label": "超级屏隔离",
+                                disabled: local_host_busy,
+                                checked: host.exclusive_display,
+                                onchange: move |e| {
+                                    let on = e.checked();
+                                    state.write().local_host.exclusive_display = on;
+                                    spawn_host_pref(state, "exclusiveDisplay", on, "已更新超级屏隔离策略");
+                                },
+                            }
                         }
                     }
                     span { class: "p-bento-vdiv", "aria-hidden": "true" }
                     label { class: "p-bento-toggle-item",
                         span { "静态 10Hz 降载" }
-                        input {
-                            class: "p-switch",
-                            r#type: "checkbox",
-                            "data-act": "bento-static-10hz",
-                            "aria-label": "静态 10Hz 降载",
-                            checked: host.static_low_hz,
-                            onchange: move |e| {
-                                let on = e.checked();
-                                state.write().local_host.static_low_hz = on;
-                                spawn_host_pref(state, "staticLowHz", on, "已更新静态 10Hz 降载策略");
-                            },
+                        for _k in [format!("bento-10hz-{}-{}", public_rev, host.static_low_hz)] {
+                            input {
+                                key: "{_k}",
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                "data-act": "bento-static-10hz",
+                                "aria-label": "静态 10Hz 降载",
+                                disabled: local_host_busy,
+                                checked: host.static_low_hz,
+                                onchange: move |e| {
+                                    let on = e.checked();
+                                    state.write().local_host.static_low_hz = on;
+                                    spawn_host_pref(state, "staticLowHz", on, "已更新静态 10Hz 降载策略");
+                                },
+                            }
                         }
                     }
                 }
@@ -934,17 +950,21 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                         }
                         label { class: "p-bento-inline-switch",
                             span { "允许锁屏自动解锁" }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                "data-act": "bento-lock-wake",
-                                "aria-label": "允许锁屏自动解锁",
-                                checked: host.auto_unlock_enabled,
-                                onchange: move |e| {
-                                    let on = e.checked();
-                                    state.write().local_host.auto_unlock_enabled = on;
-                                    spawn_host_pref(state, "autoUnlockEnabled", on, "已更新锁屏自动解锁设置");
-                                },
+                            for _k in [format!("bento-unlock-{}-{}", public_rev, host.auto_unlock_enabled)] {
+                                input {
+                                    key: "{_k}",
+                                    class: "p-switch",
+                                    r#type: "checkbox",
+                                    "data-act": "bento-lock-wake",
+                                    "aria-label": "允许锁屏自动解锁",
+                                    disabled: local_host_busy,
+                                    checked: host.auto_unlock_enabled,
+                                    onchange: move |e| {
+                                        let on = e.checked();
+                                        state.write().local_host.auto_unlock_enabled = on;
+                                        spawn_host_pref(state, "autoUnlockEnabled", on, "已更新锁屏自动解锁设置");
+                                    },
+                                }
                             }
                         }
                     }
@@ -1030,6 +1050,7 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                             r#type: "checkbox",
                                             "data-act": "bento-p2p",
                                             "aria-label": "P2P 直连穿透",
+                                            disabled: local_host_busy,
                                             checked: host.public_enabled,
                                             onchange: move |e| {
                                                 let desired = e.checked();
@@ -1038,7 +1059,11 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                                 if desired {
                                                     run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
                                                         let pwd = effective_host_action_password(&state.read());
-                                                        state.write().local_host.public_enabled = true;
+                                                        {
+                                                            let mut st = state.write();
+                                                            st.local_host.public_enabled = true;
+                                                            st.local_host_busy = true;
+                                                        }
                                                         std::thread::spawn(move || {
                                                             let stop = AtomicBool::new(false);
                                                             let result = settings::set_local_public(
@@ -1057,7 +1082,11 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                                     });
                                                 } else {
                                                     let pwd = effective_host_action_password(&state.read());
-                                                    state.write().local_host.public_enabled = false;
+                                                    {
+                                                        let mut st = state.write();
+                                                        st.local_host.public_enabled = false;
+                                                        st.local_host_busy = true;
+                                                    }
                                                     std::thread::spawn(move || {
                                                         let stop = AtomicBool::new(false);
                                                         let result = settings::set_local_public(
@@ -1082,17 +1111,21 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                         }
                         label { class: "p-bento-inline-switch",
                             span { "开机自启" }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                "data-act": "bento-autostart",
-                                "aria-label": "开机自启",
-                                checked: host.auto_start,
-                                onchange: move |e| {
-                                    let on = e.checked();
-                                    state.write().local_host.auto_start = on;
-                                    spawn_host_pref(state, "autoStart", on, "已更新开机自启设置");
-                                },
+                            for _k in [format!("bento-autostart-{}-{}", public_rev, host.auto_start)] {
+                                input {
+                                    key: "{_k}",
+                                    class: "p-switch",
+                                    r#type: "checkbox",
+                                    "data-act": "bento-autostart",
+                                    "aria-label": "开机自启",
+                                    disabled: local_host_busy,
+                                    checked: host.auto_start,
+                                    onchange: move |e| {
+                                        let on = e.checked();
+                                        state.write().local_host.auto_start = on;
+                                        spawn_host_pref(state, "autoStart", on, "已更新开机自启设置");
+                                    },
+                                }
                             }
                         }
                         div { class: "p-bento-ver-group",
@@ -1127,7 +1160,7 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                 onclick: move |_| {
                                     {
                                         let mut st = state.write();
-                                        st.sync_draft_from_selected();
+                                        st.sync_draft_if_clean_or_device_changed();
                                         st.set_settings_scope(SettingsScope::Client);
                                         st.set_settings_tab(SettingsTab::Appearance);
                                         st.navigate_to_modal(ModalKind::Settings);

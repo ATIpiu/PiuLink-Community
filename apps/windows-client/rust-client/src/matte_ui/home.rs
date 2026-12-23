@@ -409,13 +409,16 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                                     r#type: "button",
                                                                     class: "p-text-button",
                                                                     onclick: move |_| {
-                                                                        if let Ok(entries) = routes::connection_history(Some(pid)) {
-                                                                            let mut st = state.write();
-                                                                            st.history_entries = entries;
-                                                                            st.navigate_to_modal(ModalKind::HistoryRoutes {
-                                                                                profile_filter: Some(pid),
-                                                                                retry_reason: None,
-                                                                            });
+                                                                        match routes::connection_history(Some(pid)) {
+                                                                            Ok(entries) => {
+                                                                                let mut st = state.write();
+                                                                                st.history_entries = entries;
+                                                                                st.navigate_to_modal(ModalKind::HistoryRoutes {
+                                                                                    profile_filter: Some(pid),
+                                                                                    retry_reason: None,
+                                                                                });
+                                                                            }
+                                                                            Err(err) => announce(state, err),
                                                                         }
                                                                     },
                                                                     "历史线路"
@@ -744,13 +747,18 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             r#type: "button",
                             class: "p-btn p-ghost v6-sm",
                             onclick: move |_| {
-                                {
+                                let tx = {
                                     let mut st = state.write();
                                     st.set_settings_scope(SettingsScope::Client);
                                     st.set_settings_tab(SettingsTab::Diagnostics);
+                                    st.logs_loading = true;
                                     st.navigate_to_modal(ModalKind::Settings);
-                                }
+                                    st.tx.clone()
+                                };
                                 spawn_refresh_host_all(state);
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                });
                             },
                             "排查"
                         }
@@ -1117,6 +1125,7 @@ pub(super) fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let dev = s.selected_device().cloned();
     let (mx, my) = s.menu_pos;
+    let busy = s.busy;
     let menu_style = format!("left: {mx:.0}px; top: {my:.0}px; right: auto;");
     drop(s);
     let Some(dev) = dev else {
@@ -1145,6 +1154,7 @@ pub(super) fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 r#type: "button",
                 role: "menuitem",
                 class: "p-menu-item",
+                disabled: busy,
                 onclick: move |_| {
                     let mut st = state.write();
                     st.menu_open = false;
@@ -1199,6 +1209,7 @@ pub(super) fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 r#type: "button",
                 role: "menuitem",
                 class: "p-menu-item",
+                disabled: busy,
                 onclick: move |_| {
                     let mut st = state.write();
                     st.menu_open = false;
@@ -1280,6 +1291,7 @@ pub(super) fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 r#type: "button",
                 role: "menuitem",
                 class: "p-menu-item",
+                disabled: busy,
                 onclick: move |_| {
                     state.write().menu_open = false;
                     spawn_action(state, Action::Wake(t_wake.clone()), "正在发送网络唤醒…");

@@ -284,9 +284,9 @@ pub(super) fn render_shell_html(
                         <option value="3440x1440">3440×1440</option>
                         <option value="3840x2160">3840×2160</option>
                       </select>
-                      <input id="pref-width" class="pl-input" type="number" min="320" max="8192" step="2" value="1920" aria-label="Width" />
+                      <input id="pref-width" class="pl-input" type="number" min="320" max="7680" step="2" value="1920" aria-label="Width" />
                       <span class="pl-muted">×</span>
-                      <input id="pref-height" class="pl-input" type="number" min="240" max="8192" step="2" value="1080" aria-label="Height" />
+                      <input id="pref-height" class="pl-input" type="number" min="320" max="7680" step="2" value="1080" aria-label="Height" />
                     </div>
                   </div>
                   <div class="pl-srow">
@@ -295,7 +295,7 @@ pub(super) fn render_shell_html(
                       <small data-i18n="prefFpsHint">目标串流刷新率</small>
                     </div>
                     <div class="pl-srow-widget">
-                      <input id="pref-fps" class="pl-input" type="number" value="60" aria-label="FPS" />
+                      <input id="pref-fps" class="pl-input" type="number" min="15" max="240" value="60" aria-label="FPS" />
                     </div>
                   </div>
                   <div class="pl-srow">

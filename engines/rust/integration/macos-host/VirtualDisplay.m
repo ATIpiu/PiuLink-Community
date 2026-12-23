@@ -386,17 +386,25 @@ static void handle_resize_command(id<PreviewDisplay> display, CGDirectDisplayID 
         return;
     }
     // Wait briefly for WindowServer to activate the updated mode.
+    BOOL matched = NO;
+    size_t actual_w = 0, actual_h = 0;
     for (unsigned attempt = 0; attempt < 40; ++attempt) {
         if (CGDisplayIsActive(display_id) == 1) {
-            size_t pw = CGDisplayPixelsWide(display_id);
-            size_t ph = CGDisplayPixelsHigh(display_id);
-            if ((pw == width && ph == height) ||
-                (hidpi && pw == (size_t)width * 2 && ph == (size_t)height * 2)) {
+            actual_w = CGDisplayPixelsWide(display_id);
+            actual_h = CGDisplayPixelsHigh(display_id);
+            if ((actual_w == width && actual_h == height) ||
+                (hidpi && actual_w == (size_t)width * 2 && actual_h == (size_t)height * 2)) {
+                matched = YES;
                 break;
             }
         }
         const struct timespec delay = {.tv_sec = 0, .tv_nsec = 15000000};
         nanosleep(&delay, NULL);
+    }
+    if (!matched) {
+        printf("ERROR resize_timeout %zu %zu\n", actual_w, actual_h);
+        fflush(stdout);
+        return;
     }
     printf("RESIZED %u %u %u %u\n", width, height, fps, hidpi ? 1u : 0u);
     fflush(stdout);

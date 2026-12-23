@@ -120,7 +120,7 @@ pub(super) fn render_about_modal(mut state: Signal<MatteUiState>) -> Element {
             button {
                 r#type: "button",
                 class: "p-btn p-primary",
-                onclick: move |_| { state.write().modal = ModalKind::None; },
+                onclick: move |_| { state.write().navigate_back_home(); },
                 "关闭"
             }
         }
@@ -361,7 +361,7 @@ pub(super) fn parse_rendezvous_servers_input(raw: &str) -> Result<Vec<String>, S
 }
 
 pub(super) fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>) -> Element {
-    let (servers_input, feedback, err_text, exe_path, host_installed, tx) = {
+    let (servers_input, feedback, err_text, exe_path, host_installed, local_host_busy, tx) = {
         let s = state.read();
         (
             s.rendezvous_servers_input.clone(),
@@ -369,6 +369,7 @@ pub(super) fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>)
             s.rendezvous_servers_error.clone(),
             s.exe_path.clone(),
             s.local_host.installed,
+            s.local_host_busy,
             s.tx.clone(),
         )
     };
@@ -402,6 +403,7 @@ pub(super) fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>)
                     r#type: "button",
                     class: "p-btn p-secondary",
                     "data-act": "save-rendezvous-servers",
+                    disabled: local_host_busy,
                     onclick: move |_| {
                         let raw = state.read().rendezvous_servers_input.clone();
                         let parsed = match parse_rendezvous_servers_input(&raw) {
@@ -424,6 +426,7 @@ pub(super) fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>)
                                 }
                                 announce(state, msg);
                                 if host_installed {
+                                    state.write().local_host_busy = true;
                                     let exe = exe_save.clone();
                                     let tx = tx_save.clone();
                                     std::thread::spawn(move || {
@@ -451,6 +454,7 @@ pub(super) fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>)
                     r#type: "button",
                     class: "p-btn p-ghost",
                     "data-act": "reset-rendezvous-servers",
+                    disabled: local_host_busy,
                     onclick: move |_| {
                         let defaults = piulink_host_core::access_authority::default_rendezvous_servers();
                         match crate::devices::save_rendezvous_servers(&defaults) {
@@ -464,6 +468,7 @@ pub(super) fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>)
                                 }
                                 announce(state, msg);
                                 if host_installed {
+                                    state.write().local_host_busy = true;
                                     let exe = exe_reset.clone();
                                     let tx = tx_reset.clone();
                                     std::thread::spawn(move || {

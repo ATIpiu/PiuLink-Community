@@ -767,6 +767,10 @@ pub struct AppleAppState {
     pub transfer_path: String,
     #[serde(default)]
     pub transfer_entries: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub dismissed_announcements: Vec<String>,
+    #[serde(default)]
+    pub skipped_update_version: String,
 }
 
 impl AppleAppState {
@@ -837,6 +841,8 @@ impl AppleAppState {
             transfer_roots: Vec::new(),
             transfer_path: String::new(),
             transfer_entries: Vec::new(),
+            dismissed_announcements: Vec::new(),
+            skipped_update_version: String::new(),
         }
     }
 

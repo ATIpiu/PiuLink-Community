@@ -69,11 +69,31 @@ struct UpdatePage {
     if (!result || !release || this.busy) return;
     this.busy = true;
     try {
+      if (!fs.accessSync(result.path)) {
+        this.verified = undefined;
+        this.status = '临时 HAP 缓存已失效，请重新下载更新。';
+        return;
+      }
+      const srcStat = fs.statSync(result.path);
+      if (srcStat.size <= 0) {
+        this.verified = undefined;
+        this.status = '临时 HAP 文件为空或已损坏，请重新下载更新。';
+        return;
+      }
       const paths = await new picker.DocumentViewPicker(this.ctx()).save({ newFileNames: [release.name] });
       if (!paths.length) return;
-      const target = fs.openSync(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      try { await fs.copyFile(result.path, target.fd); }
-      finally { fs.closeSync(target); }
+      const src = fs.openSync(result.path, fs.OpenMode.READ_ONLY);
+      try {
+        const target = fs.openSync(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try {
+          await fs.copyFile(src.fd, target.fd);
+          try { fs.fsyncSync(target.fd); } catch (_syncErr) {}
+        } finally {
+          fs.closeSync(target);
+        }
+      } finally {
+        fs.closeSync(src);
+      }
       this.status = 'HAP 已保存。请使用原签名工具覆盖安装以保留配对。';
     } catch (e) { this.status = '保存未完成：' + ((e as Error).message || '未知错误') + '，可再次选择保存位置。'; }
     finally { this.busy = false; }

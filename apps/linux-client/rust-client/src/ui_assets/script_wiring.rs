@@ -68,33 +68,48 @@ pub(super) fn render_script_wiring() -> String {
       document.getElementById('host-detail-panel').style.display = 'none';
     }});
     document.getElementById('btn-refresh-sessions').addEventListener('click', refreshSessions);
-    document.getElementById('ctrl-privacy-screen').addEventListener('change', (e) => {{
+    const ctrlSel = document.getElementById('ctrl-session-select');
+    if (ctrlSel) {{
+      ctrlSel.addEventListener('change', () => {{
+        const muteBtn = document.getElementById('btn-ctrl-mute');
+        const voBtn = document.getElementById('btn-ctrl-view-only');
+        if (muteBtn) muteBtn.classList.remove('p-primary');
+        if (voBtn) voBtn.classList.remove('p-primary');
+      }});
+    }}
+    document.getElementById('ctrl-privacy-screen').addEventListener('change', async (e) => {{
       const enabled = !!e.target.checked;
-      const prefPs = document.getElementById('pref-privacy-screen');
-      if (prefPs) prefPs.checked = enabled;
-      sendStreamControl(
+      const ok = await sendStreamControl(
         {{ command: 'setPrivacyScreen', enabled }},
         enabled
           ? (CURRENT_LANG.startsWith('zh') ? '已开启隐私屏' : 'Privacy screen enabled')
           : (CURRENT_LANG.startsWith('zh') ? '已关闭隐私屏' : 'Privacy screen disabled')
       );
+      if (!ok) {{
+        e.target.checked = !enabled;
+        return;
+      }}
+      const prefPs = document.getElementById('pref-privacy-screen');
+      if (prefPs) prefPs.checked = enabled;
     }});
-    document.getElementById('ctrl-lock-disconnect').addEventListener('change', (e) => {{
+    document.getElementById('ctrl-lock-disconnect').addEventListener('change', async (e) => {{
       const enabled = !!e.target.checked;
-      const prefLd = document.getElementById('pref-lock-on-disconnect');
-      if (prefLd) prefLd.checked = enabled;
-      sendStreamControl(
+      const ok = await sendStreamControl(
         {{ command: 'setLockOnDisconnect', enabled }},
         enabled
           ? (CURRENT_LANG.startsWith('zh') ? '已启用断开后锁定主机' : 'Lock host on disconnect enabled')
           : (CURRENT_LANG.startsWith('zh') ? '已关闭断开后锁定主机' : 'Lock host on disconnect disabled')
       );
+      if (!ok) {{
+        e.target.checked = !enabled;
+        return;
+      }}
+      const prefLd = document.getElementById('pref-lock-on-disconnect');
+      if (prefLd) prefLd.checked = enabled;
     }});
-    document.getElementById('btn-ctrl-bitrate').addEventListener('click', () => {{
+    document.getElementById('btn-ctrl-bitrate').addEventListener('click', async () => {{
       const kbps = Number(document.getElementById('ctrl-bitrate-select').value) || 20000;
-      const prefBr = document.getElementById('pref-bitrate');
-      if (prefBr) prefBr.value = String(kbps);
-      sendStreamControl(
+      await sendStreamControl(
         {{ command: 'setBitrateKbps', value: kbps }},
         (CURRENT_LANG.startsWith('zh') ? '已调整码率至 ' : 'Bitrate set to ') + kbps + ' kbps'
       );
@@ -236,6 +251,16 @@ pub(super) fn render_script_wiring() -> String {
         await runAuthorizeHost(PENDING_AUTH_UUID, document.getElementById('auth-password-input').value);
       }} catch (e) {{ toast(e.message, true); }}
     }});
+    function syncLocalHostPasswordBadge(isSet) {{
+      const badges = document.getElementById('lh-status-badges');
+      if (!badges) return;
+      const pwBadge = badges.querySelector('[data-lh-pw-badge]')
+        || Array.from(badges.querySelectorAll('.pl-badge')).find(el => el.textContent.includes('Password:'));
+      if (pwBadge) {{
+        pwBadge.textContent = isSet ? 'Password: Set' : 'Password: Open';
+        pwBadge.classList.toggle('ok', !!isSet);
+      }}
+    }}
     document.getElementById('btn-lh-pw-set').addEventListener('click', async () => {{
       const pw = document.getElementById('lh-access-pw-input').value || '';
       const chars = Array.from(pw);
@@ -251,13 +276,19 @@ pub(super) fn render_script_wiring() -> String {
       try {{
         await api('local-host/access-password', {{ action: 'set', password: pw }});
         document.getElementById('lh-access-pw-input').value = '';
+        syncLocalHostPasswordBadge(true);
         toast(alreadySet ? '本机访问密码已更新，已断开当前远端连接' : '本机访问密码已设置');
         await refreshLocalHost();
       }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-lh-pw-clear').addEventListener('click', async () => {{
+      const alreadySet = document.getElementById('lh-status-badges').textContent.includes('Password: Set');
+      if (alreadySet && !window.__PIULINK_AUTOMATION__ && !window.confirm('确定清除本机访问密码并切换为无密码状态吗？')) {{
+        return;
+      }}
       try {{
         await api('local-host/access-password', {{ action: 'clear' }});
+        syncLocalHostPasswordBadge(false);
         toast('Access password cleared');
         await refreshLocalHost();
       }} catch (e) {{ toast(e.message, true); }}
@@ -389,16 +420,26 @@ pub(super) fn render_script_wiring() -> String {
       const isMatchClient = resPresetEl && resPresetEl.value === 'match_client';
       const w = Number(document.getElementById('pref-width').value);
       const h = Number(document.getElementById('pref-height').value);
+      const fps = Number(document.getElementById('pref-fps').value);
+      const bitrateKbps = Number(document.getElementById('pref-bitrate').value);
       if (!isMatchClient && (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 7680 || h < 320 || h > 7680 || w % 2 !== 0 || h % 2 !== 0)) {{
         toast(isZh ? '分辨率须为偶数宽高（320–7680）' : 'Resolution must be even integers (320–7680)', true);
+        return;
+      }}
+      if (!Number.isInteger(fps) || fps < 15 || fps > 240) {{
+        toast(isZh ? '帧率须为 15–240 的整数' : 'FPS must be an integer between 15 and 240', true);
+        return;
+      }}
+      if (!Number.isInteger(bitrateKbps) || bitrateKbps < 500 || bitrateKbps > 150000) {{
+        toast(isZh ? '码率须为 500–150000 kbps 的整数' : 'Bitrate must be an integer between 500 and 150000 kbps', true);
         return;
       }}
       const resolutionMode = resPresetEl && resPresetEl.value === 'match_client' ? 'match_client' : 'fixed';
       try {{
         const payload = {{
           resolutionMode: isMatchClient ? 'match_client' : 'fixed',
-          fps: Number(document.getElementById('pref-fps').value),
-          bitrateKbps: Number(document.getElementById('pref-bitrate').value),
+          fps,
+          bitrateKbps,
           codec: document.getElementById('pref-codec').value,
           audioConfig: document.getElementById('pref-audio').value,
           framePacing: document.getElementById('pref-pacing').value,

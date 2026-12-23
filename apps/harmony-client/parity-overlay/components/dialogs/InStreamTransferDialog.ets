@@ -11,8 +11,17 @@ import {
   TransferFileEntry,
   TransferRootEntry
 } from '../../service/HostCompanionService';
+import { PreferencesUtil } from '../../utils/PreferencesUtil';
+import { SettingsKeys } from '../../service/SettingsService';
 import { StringUtil } from '../../utils/StringUtil';
 import { ToastQueue } from '../../utils/ToastQueue';
+
+function isSensitiveClipboardText(text: string): boolean {
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)) return true;
+  if (/^(ghp_|gho_|github_pat_|sk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})/.test(text)) return true;
+  if (/^eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/.test(text)) return true;
+  return false;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 0) return '0 B';
@@ -186,6 +195,11 @@ export struct InStreamTransferDialog {
   private async sendText(): Promise<void> {
     const content = this.textToSend.trim();
     if (!content || this.isSendingText || !this.host) return;
+    const privacyFilter = await PreferencesUtil.get<boolean>(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
+    if (privacyFilter && isSensitiveClipboardText(content)) {
+      ToastQueue.show({ message: '已拦截疑似敏感密钥/令牌内容（可在设置中关闭剪贴板隐私过滤）', duration: 2400 });
+      return;
+    }
     this.isSendingText = true;
     try {
       const res = await HostCompanionService.syncClipboard(

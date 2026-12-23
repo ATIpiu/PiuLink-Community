@@ -301,6 +301,7 @@ pub(super) fn App() -> Element {
                                             let mut st = state.write();
                                             st.menu_open = false;
                                             st.settings_menu_open = false;
+                                            clear_host_passwords(&mut st);
                                             st.navigate_to_modal(ModalKind::Transfer);
                                         }
                                         if was_settings {

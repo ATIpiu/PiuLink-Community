@@ -762,7 +762,7 @@ public final class SessionDisplayControls {
             cover.setClickable(true);
             cover.setFocusable(true);
             cover.setFocusableInTouchMode(false);
-            cover.setOnClickListener(v -> desktopCoverAction.run());
+            cover.setOnClickListener(v -> runTarget(desktopCoverAction));
             secondaryCard.addView(cover, new LinearLayout.LayoutParams(-1, -2));
         }
     }
@@ -1536,20 +1536,21 @@ public final class SessionDisplayControls {
 
     private void setNavigationEnabled(boolean enabled) {
         for (int i = 0; i < targets.getChildCount(); i++) targets.getChildAt(i).setEnabled(enabled);
-        for (int i = 0; i < secondaryCard.getChildCount(); i++) {
-            View child = secondaryCard.getChildAt(i);
-            if (child instanceof CheckBox) {
+        setInteractiveChildrenEnabled(secondaryCard, enabled);
+        refreshButton.setEnabled(enabled);
+    }
+
+    private static void setInteractiveChildrenEnabled(ViewGroup parent, boolean enabled) {
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            View child = parent.getChildAt(i);
+            if (child instanceof ViewGroup) {
+                setInteractiveChildrenEnabled((ViewGroup) child, enabled);
+            }
+            if (child.isClickable() || child instanceof android.widget.CompoundButton) {
                 child.setEnabled(enabled);
-            } else if (child instanceof ViewGroup) {
-                ViewGroup group = (ViewGroup) child;
-                for (int j = 0; j < group.getChildCount(); j++) {
-                    if (group.getChildAt(j) instanceof CheckBox) {
-                        group.getChildAt(j).setEnabled(enabled);
-                    }
-                }
+                child.setAlpha(enabled ? 1.0f : 0.55f);
             }
         }
-        refreshButton.setEnabled(enabled);
     }
 
     private void heading(LinearLayout parent, String text) {

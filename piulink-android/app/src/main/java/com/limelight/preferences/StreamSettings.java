@@ -1156,7 +1156,9 @@ public class StreamSettings extends ThemedActivity {
                     }
 
                     // Write the new bitrate value
-                    resetBitrateToDefault(prefs, valueStr, null);
+                    if (prefs.getBoolean(PreferenceConfiguration.AUTO_BITRATE_PREF_STRING, true)) {
+                        resetBitrateToDefault(prefs, valueStr, null);
+                    }
                     if (!valueStr.equals(((ListPreference) preference).getValue()))
                         PreferenceConfiguration.noteDisplaySettingsChanged(getActivity());
 
@@ -1178,7 +1180,9 @@ public class StreamSettings extends ThemedActivity {
                     }
 
                     // Write the new bitrate value
-                    resetBitrateToDefault(prefs, null, valueStr);
+                    if (prefs.getBoolean(PreferenceConfiguration.AUTO_BITRATE_PREF_STRING, true)) {
+                        resetBitrateToDefault(prefs, null, valueStr);
+                    }
                     if (!valueStr.equals(((ListPreference) preference).getValue())) {
                         PreferenceConfiguration.noteDisplaySettingsChanged(getActivity());
                     }

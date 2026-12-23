@@ -522,31 +522,48 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                 }
                 div { class: "sec-card",
                     div { class: "v6-card-rows",
-                        label { class: "p-setting-row",
-                            span { "高动态范围画面（HDR）" }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: stgs.enable_hdr,
-                                onchange: move |e| {
-                                    state.write().draft_settings.enable_hdr = e.checked();
-                                    persist_draft_settings(state);
-                                },
-                            }
-                        }
-                        label { class: "p-setting-row",
-                            span {
-                                "4:4:4 色度采样"
-                                small { "Windows 支持原生 D3D11VA HEVC RExt 硬件解码，无需付费 HEVC 扩展" }
-                            }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: stgs.extras.enable_yuv444,
-                                onchange: move |e| {
-                                    state.write().draft_settings.extras.enable_yuv444 = e.checked();
-                                    persist_draft_settings(state);
-                                },
+                        {
+                            let h264_selected = stgs.video_codec.eq_ignore_ascii_case("h.264")
+                                || stgs.video_codec.eq_ignore_ascii_case("h264");
+                            rsx! {
+                                label { class: "p-setting-row",
+                                    span {
+                                        "高动态范围画面（HDR）"
+                                        if h264_selected {
+                                            small { "当前视频编码为 H.264，不支持 HDR；请将视频编码切换为「自动」、HEVC 或 AV1。" }
+                                        }
+                                    }
+                                    input {
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        disabled: h264_selected,
+                                        checked: stgs.enable_hdr && !h264_selected,
+                                        onchange: move |e| {
+                                            state.write().draft_settings.enable_hdr = e.checked();
+                                            persist_draft_settings(state);
+                                        },
+                                    }
+                                }
+                                label { class: "p-setting-row",
+                                    span {
+                                        "4:4:4 色度采样"
+                                        if h264_selected {
+                                            small { "当前视频编码为 H.264，不支持 YUV 4:4:4；请将视频编码切换为「自动」、HEVC 或 AV1。" }
+                                        } else {
+                                            small { "Windows 支持原生 D3D11VA HEVC RExt 硬件解码，无需付费 HEVC 扩展" }
+                                        }
+                                    }
+                                    input {
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        disabled: h264_selected,
+                                        checked: stgs.extras.enable_yuv444 && !h264_selected,
+                                        onchange: move |e| {
+                                            state.write().draft_settings.extras.enable_yuv444 = e.checked();
+                                            persist_draft_settings(state);
+                                        },
+                                    }
+                                }
                             }
                         }
                         label { class: "p-setting-row",
@@ -1095,14 +1112,22 @@ pub(super) fn render_client_ports_and_rendezvous(mut state: Signal<MatteUiState>
                             checked: custom_port_enabled,
                             onchange: move |e| {
                                 let on = e.checked();
-                                let mut st = state.write();
-                                st.custom_port_enabled = on;
-                                st.custom_port_error.clear();
+                                let prev_input = {
+                                    let mut st = state.write();
+                                    let prev = st.custom_port_input.clone();
+                                    st.custom_port_enabled = on;
+                                    st.custom_port_error.clear();
+                                    if !on {
+                                        st.custom_port_input = crate::devices::DEFAULT_PORT.to_string();
+                                    }
+                                    prev
+                                };
                                 if !on {
-                                    st.custom_port_input = crate::devices::DEFAULT_PORT.to_string();
-                                    drop(st);
                                     if let Err(err) = crate::devices::set_custom_port(None) {
-                                        state.write().custom_port_error = err;
+                                        let mut st = state.write();
+                                        st.custom_port_enabled = true;
+                                        st.custom_port_input = prev_input;
+                                        st.custom_port_error = err;
                                     } else {
                                         announce(state, format!("已恢复默认连接端口 {}", crate::devices::DEFAULT_PORT));
                                     }

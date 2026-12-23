@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 /// Default trailing debounce interval for non-drag resize / DPI transitions.
 pub const DEFAULT_RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// Default cooldown before an unconfirmed dispatched auto-fit request expires
+/// and the same target becomes eligible for retry.
+pub const DEFAULT_DISPATCH_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+
 /// Minimum adaptive target width in physical pixels.
 pub const MIN_ADAPTIVE_WIDTH: u32 = 640;
 /// Minimum adaptive target height in physical pixels.
@@ -135,9 +139,14 @@ impl AutoFitTarget {
 #[derive(Debug)]
 pub struct AdaptiveResizeDebouncer {
     debounce: Duration,
+    retry_cooldown: Duration,
     in_interactive_drag: bool,
     pending: Option<(AutoFitTarget, Instant)>,
     in_flight: Option<AutoFitTarget>,
+    /// Most recently dispatched (but unconfirmed) target and its dispatch timestamp.
+    /// Suppresses duplicate emissions for the same target only during `retry_cooldown`,
+    /// rather than permanently recording it in `last_applied`.
+    unconfirmed_dispatch: Option<(AutoFitTarget, Instant)>,
     last_applied: Option<AutoFitTarget>,
 }
 
@@ -151,11 +160,42 @@ impl AdaptiveResizeDebouncer {
     pub fn new(debounce: Duration) -> Self {
         Self {
             debounce,
+            retry_cooldown: DEFAULT_DISPATCH_RETRY_COOLDOWN,
             in_interactive_drag: false,
             pending: None,
             in_flight: None,
+            unconfirmed_dispatch: None,
             last_applied: None,
         }
+    }
+
+    /// Overrides the bounded cooldown before an unconfirmed dispatch expires
+    /// and the same target becomes eligible for retry.
+    pub fn with_retry_cooldown(mut self, retry_cooldown: Duration) -> Self {
+        self.retry_cooldown = retry_cooldown;
+        self
+    }
+
+    pub fn in_flight(&self) -> Option<AutoFitTarget> {
+        self.in_flight
+    }
+
+    pub fn last_applied(&self) -> Option<AutoFitTarget> {
+        self.last_applied
+    }
+
+    fn is_suppressed(&self, target: AutoFitTarget, now: Instant) -> bool {
+        if self.last_applied == Some(target) {
+            return true;
+        }
+        if let Some((dispatched, dispatched_at)) = self.unconfirmed_dispatch {
+            if dispatched == target
+                && now.saturating_duration_since(dispatched_at) < self.retry_cooldown
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn is_in_interactive_drag(&self) -> bool {
@@ -179,7 +219,7 @@ impl AdaptiveResizeDebouncer {
 
     /// Records a new viewport target subject to trailing debounce.
     pub fn observe(&mut self, target: AutoFitTarget, now: Instant) {
-        if self.last_applied == Some(target) && self.in_flight.is_none() {
+        if self.in_flight.is_none() && self.is_suppressed(target, now) {
             self.pending = None;
             return;
         }
@@ -193,7 +233,7 @@ impl AdaptiveResizeDebouncer {
         target: AutoFitTarget,
         now: Instant,
     ) -> Option<AutoFitTarget> {
-        if self.last_applied == Some(target) && self.in_flight.is_none() {
+        if self.in_flight.is_none() && self.is_suppressed(target, now) {
             self.pending = None;
             return None;
         }
@@ -212,7 +252,7 @@ impl AdaptiveResizeDebouncer {
             return None;
         }
         self.pending = None;
-        if self.last_applied == Some(target) {
+        if self.is_suppressed(target, now) {
             return None;
         }
         self.in_flight = Some(target);
@@ -227,17 +267,29 @@ impl AdaptiveResizeDebouncer {
         now: Instant,
     ) -> Option<AutoFitTarget> {
         let finished = self.in_flight.take();
+        self.unconfirmed_dispatch = None;
         if let Some(effective) = applied.or(finished) {
             self.last_applied = Some(effective);
         }
         self.poll_ready(now)
     }
 
-    /// Clears the in-flight marker without recording an applied target (e.g., if
-    /// the IPC pipe does not send an explicit ack).
-    pub fn mark_dispatched(&mut self, target: AutoFitTarget) {
+    /// Records that `target` was handed off to an asynchronous IPC channel
+    /// without an explicit host ack.
+    ///
+    /// Clears `in_flight` so newer targets are not blocked, but does **not** set
+    /// `last_applied`: the same target is suppressed only for `retry_cooldown`,
+    /// after which it becomes eligible for retry if still unconfirmed.
+    pub fn mark_dispatched(&mut self, target: AutoFitTarget, now: Instant) {
         self.in_flight = None;
-        self.last_applied = Some(target);
+        self.unconfirmed_dispatch = Some((target, now));
+    }
+
+    /// Clears `in_flight` and any unconfirmed dispatch suppression after a failed
+    /// dispatch or rejected resize so the same target is immediately eligible for retry.
+    pub fn mark_failed(&mut self) {
+        self.in_flight = None;
+        self.unconfirmed_dispatch = None;
     }
 }
 
@@ -335,6 +387,54 @@ mod tests {
         assert_eq!(
             debouncer.observe_immediate(b, t0 + Duration::from_millis(400)),
             None
+        );
+    }
+
+    #[test]
+    fn debouncer_allows_same_size_retry_after_failure_or_unconfirmed_cooldown() {
+        let t0 = Instant::now();
+        let mut debouncer = AdaptiveResizeDebouncer::new(Duration::from_millis(300))
+            .with_retry_cooldown(Duration::from_secs(2));
+        let target = AutoFitTarget::from_physical(1920, 1080, 125, false, CodecAlignment::TwoPx);
+        let other = AutoFitTarget::from_physical(2560, 1440, 125, true, CodecAlignment::TwoPx);
+
+        // 1. Explicit dispatch failure (`mark_failed`) leaves `last_applied` unset and
+        // allows immediate same-size retry.
+        assert_eq!(debouncer.observe_immediate(target, t0), Some(target));
+        assert_eq!(debouncer.in_flight(), Some(target));
+        assert_eq!(debouncer.last_applied(), None);
+        debouncer.mark_failed();
+        assert_eq!(debouncer.in_flight(), None);
+        assert_eq!(debouncer.last_applied(), None);
+        assert_eq!(
+            debouncer.observe_immediate(target, t0 + Duration::from_millis(10)),
+            Some(target)
+        );
+
+        // 2. Unconfirmed fire-and-forget dispatch (`mark_dispatched`) does NOT set
+        // `last_applied`; it suppresses duplicate same-size emissions only within the
+        // bounded cooldown window and allows retry once the cooldown expires.
+        let t1 = t0 + Duration::from_millis(10);
+        debouncer.mark_dispatched(target, t1);
+        assert_eq!(debouncer.in_flight(), None);
+        assert_eq!(debouncer.last_applied(), None);
+
+        // Suppressed before cooldown elapses.
+        assert_eq!(
+            debouncer.observe_immediate(target, t1 + Duration::from_millis(1999)),
+            None
+        );
+        // Same target becomes eligible for retry once cooldown elapses.
+        assert_eq!(
+            debouncer.observe_immediate(target, t1 + Duration::from_secs(2)),
+            Some(target)
+        );
+        debouncer.mark_dispatched(target, t1 + Duration::from_secs(2));
+
+        // A different target is never blocked by an unconfirmed dispatch of `target`.
+        assert_eq!(
+            debouncer.observe_immediate(other, t1 + Duration::from_millis(2100)),
+            Some(other)
         );
     }
 }

@@ -9,11 +9,11 @@ use piulink_macos_player::{
         authorize_device_access, fetch_app_list, negotiate_stream_session, quit_remote_app,
         sign_device_access_proof, ClientIdentity,
     },
-    ipc::{IpcBridge, IpcCommand, TelemetryMessage},
+    ipc::{AutoFitStreamRequest, IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_KEY, EV_MOUSE_ABS,
-        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_SCROLL, EV_TOOLBAR, TOOLBAR_DISCONNECT,
+        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_TOOLBAR, TOOLBAR_DISCONNECT,
         TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR, TOOLBAR_MOUSE_CAPTURE,
         TOOLBAR_SHORTCUT_ALT_TAB, TOOLBAR_SHORTCUT_CAD, TOOLBAR_SHORTCUT_TASKMGR,
         TOOLBAR_SHORTCUT_WIN_D, TOOLBAR_VIEW_ONLY,
@@ -266,6 +266,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             audio_packets: 0,
             rtt_ms: 0,
             session_id: cfg.session_id.clone(),
+            auto_fit_stream: None,
         });
     }
 
@@ -301,6 +302,8 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let mut host_cursor_hidden_sent = false;
     let mut last_cursor_shape = 0i32;
     let mut last_ipc_tick = Instant::now();
+    let mut pending_auto_fit: Option<(AutoFitStreamRequest, Instant)> = None;
+    let mut last_sent_auto_fit: Option<AutoFitStreamRequest> = None;
     let mut exit_code = ExitCode::SUCCESS;
 
     if cfg.content_adaptive {
@@ -483,6 +486,21 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             }
                         }
                     }
+                    EV_RESIZED => {
+                        let rw = (ev.a.max(0) as u32) & !1;
+                        let rh = (ev.b.max(0) as u32) & !1;
+                        let fullscreen = ev.c != 0;
+                        if rw >= 320 && rh >= 240 {
+                            pending_auto_fit = Some((
+                                AutoFitStreamRequest {
+                                    width: rw,
+                                    height: rh,
+                                    fullscreen,
+                                },
+                                Instant::now(),
+                            ));
+                        }
+                    }
                     EV_TOOLBAR => match ev.a {
                         TOOLBAR_FULLSCREEN => win.toggle_fullscreen(),
                         TOOLBAR_MOUSE_CAPTURE => {
@@ -636,9 +654,21 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
         if let Some(ref mut ipc_bridge) = ipc {
             let decoded = bridge.frames_decoded();
             let send_first = !first_frame_sent && decoded > 0;
-            if send_first || now.duration_since(last_ipc_tick) >= Duration::from_millis(500) {
+            let ready_auto_fit = pending_auto_fit
+                .as_ref()
+                .is_some_and(|(_, at)| now.duration_since(*at) >= Duration::from_millis(150))
+                .then(|| pending_auto_fit.take().map(|(req, _)| req))
+                .flatten()
+                .filter(|req| last_sent_auto_fit.as_ref() != Some(req));
+            if send_first
+                || ready_auto_fit.is_some()
+                || now.duration_since(last_ipc_tick) >= Duration::from_millis(500)
+            {
                 if send_first {
                     first_frame_sent = true;
+                }
+                if let Some(ref req) = ready_auto_fit {
+                    last_sent_auto_fit = Some(req.clone());
                 }
                 last_ipc_tick = now;
                 ipc_bridge.send_telemetry(&TelemetryMessage {
@@ -655,6 +685,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                     audio_packets: bridge.audio_packets_played(),
                     rtt_ms: current_rtt_ms(),
                     session_id: cfg.session_id.clone(),
+                    auto_fit_stream: ready_auto_fit,
                 });
             }
         }

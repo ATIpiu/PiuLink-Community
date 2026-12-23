@@ -597,13 +597,18 @@ pub(super) fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
                         r#type: "button",
                         class: "p-btn p-primary",
                         onclick: move |_| {
-                            if let Ok(store) = ssh_store() {
-                                if let Err(e) = store.remember_host(&prof, &pin) {
-                                    announce(state, e.to_string());
-                                    return;
+                            match ssh_store() {
+                                Ok(store) => {
+                                    if let Err(e) = store.remember_host(&prof, &pin) {
+                                        announce(state, e.to_string());
+                                        return;
+                                    }
+                                    let uid = dev_id.as_deref().and_then(|v| Uuid::parse_str(v).ok());
+                                    start_ssh_worker(state, prof.clone(), uid);
                                 }
-                                let uid = dev_id.as_deref().and_then(|v| Uuid::parse_str(v).ok());
-                                start_ssh_worker(state, prof.clone(), uid);
+                                Err(err) => {
+                                    announce(state, format!("无法打开 SSH 密钥库：{err}"));
+                                }
                             }
                         },
                         "信任并连接"
@@ -620,17 +625,25 @@ pub(super) fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
                     class: "p-terminal-form",
                     onsubmit: move |e| {
                         e.prevent_default();
-                        let cmd = {
-                            let mut st = state.write();
-                            let c = st.ssh_cmd.clone();
-                            st.ssh_cmd.clear();
-                            c
+                        let (cmd, channel) = {
+                            let s = state.read();
+                            (
+                                s.ssh_cmd.clone(),
+                                s.ssh_input_tx.clone().filter(|_| s.ssh_connected),
+                            )
                         };
-                        let channel = { let s = state.read(); s.ssh_input_tx.clone().filter(|_| s.ssh_connected) };
                         if let Some(ch) = channel {
                             let mut bytes = cmd.into_bytes();
                             bytes.push(b'\r');
-                            let _ = ch.0.send(bytes);
+                            if ch.0.send(bytes).is_ok() {
+                                state.write().ssh_cmd.clear();
+                            } else {
+                                let mut st = state.write();
+                                st.ssh_connected = false;
+                                st.ssh_input_tx = None;
+                                drop(st);
+                                announce(state, "SSH 连接已断开，命令未发送");
+                            }
                         } else {
                             announce(state, "请先连接 SSH 终端");
                         }
@@ -1244,8 +1257,11 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                 class: "p-btn p-ghost",
                 onclick: move |_| match files::inbox() {
                     Ok(folder) => {
-                        let _ = std::fs::create_dir_all(&folder);
-                        let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+                        if let Err(err) = std::fs::create_dir_all(&folder) {
+                            announce(state, format!("无法创建接收目录：{err}"));
+                        } else if let Err(err) = std::process::Command::new("explorer.exe").arg(&folder).spawn() {
+                            announce(state, format!("无法打开接收目录：{err}"));
+                        }
                     }
                     Err(e) => announce(state, e),
                 },
@@ -1330,8 +1346,11 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                         class: "p-btn v6-sm",
                         onclick: move |_| match files::inbox() {
                             Ok(folder) => {
-                                let _ = std::fs::create_dir_all(&folder);
-                                let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+                                if let Err(err) = std::fs::create_dir_all(&folder) {
+                                    announce(state, format!("无法创建收件目录：{err}"));
+                                } else if let Err(err) = std::process::Command::new("explorer.exe").arg(&folder).spawn() {
+                                    announce(state, format!("无法打开收件目录：{err}"));
+                                }
                             }
                             Err(e) => announce(state, e),
                         },
@@ -1358,6 +1377,13 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                                     onchange: move |e| {
                                         let next = e.value();
                                         let mut st = state.write();
+                                        if st.selected_id != next {
+                                            st.remote_files_target.clear();
+                                            st.remote_files_roots.clear();
+                                            st.remote_files_listing = None;
+                                            st.remote_files_loading = false;
+                                            st.remote_files_error.clear();
+                                        }
                                         st.selected_id = next;
                                         st.sync_draft_from_selected();
                                     },
@@ -1526,6 +1552,13 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                                             class: if is_sel { "v6-side-dev-row is-selected" } else { "v6-side-dev-row" },
                                             onclick: move |_| {
                                                 let mut st = state.write();
+                                                if st.selected_id != t {
+                                                    st.remote_files_target.clear();
+                                                    st.remote_files_roots.clear();
+                                                    st.remote_files_listing = None;
+                                                    st.remote_files_loading = false;
+                                                    st.remote_files_error.clear();
+                                                }
                                                 st.selected_id = t.clone();
                                                 st.sync_draft_from_selected();
                                             },

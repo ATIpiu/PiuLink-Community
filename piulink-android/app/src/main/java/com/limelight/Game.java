@@ -2774,7 +2774,7 @@ PerformanceOverlayView performanceOverlayView;
                 this, "▤ 底部栏", bottomShortcutsEnabled, v -> {
             boolean enabled = !kbChips[1].isActive();
             kbChips[1].setActive(enabled);
-            prefs.edit().putBoolean(StreamLayout.BAR, enabled).apply();
+            StreamLayout.syncBarEnabled(prefs, enabled);
             bottomShortcutsEnabled = enabled;
             if (enabled) {
                 bottomShortcutCollapsed = false;

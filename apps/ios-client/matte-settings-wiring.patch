@@ -137,7 +137,7 @@ index 2dd6db7..4a760e2 100644
  }
  
  - (NSInteger)pointerSpeedPercent {
-@@ -86,7 +89,14 @@ static NSString *const PLTouchpadPointerSpeed = @"PiuLinkTouchpadPointerSpeed";
+@@ -86,7 +89,15 @@ static NSString *const PLTouchpadPointerSpeed = @"PiuLinkTouchpadPointerSpeed";
          ![[RelativeTouchHandler supportedPointerSpeeds] containsObject:@(pointerSpeedPercent)]) return;
      _pointerSpeedPercent = pointerSpeedPercent;
      pointerRemainder = CGPointZero;
@@ -145,7 +145,8 @@ index 2dd6db7..4a760e2 100644
 +    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
 +    [defaults setInteger:pointerSpeedPercent forKey:PLTouchpadPointerSpeed];
 +    NSDictionary<NSNumber *, NSString *> *matteMap = @{
-+        @50: @"0.5", @75: @"0.75", @100: @"1.0", @125: @"1.25", @150: @"1.5", @200: @"2.0"
++        @50: @"0.5", @75: @"0.75", @100: @"1.0", @125: @"1.25", @150: @"1.5", @200: @"2.0",
++        @300: @"3.0", @400: @"4.0"
 +    };
 +    if (matteMap[@(pointerSpeedPercent)]) {
 +        [defaults setObject:matteMap[@(pointerSpeedPercent)] forKey:@"PiuLink.TouchpadSpeed"];
@@ -181,7 +182,7 @@ index 5983307..6535898 100644
  #endif
      
      float streamAspectRatio;
-@@ -478,6 +482,57 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+@@ -478,6 +482,90 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
  
  #endif
  
@@ -195,18 +196,23 @@ index 5983307..6535898 100644
 +        ((PLGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) != 0);
 +}
 +
-+- (uint32_t)plPointerIdForTouch:(UITouch *)touch create:(BOOL)create {
++- (uint32_t)plExistingPointerIdForTouch:(UITouch *)touch {
++    NSNumber *existing = [nativeTouchIds objectForKey:touch];
++    return existing ? existing.unsignedIntValue : 0;
++}
++
++- (uint32_t)plAllocatePointerId {
++    uint32_t pid = ++nextNativeTouchId;
++    if (pid == 0) pid = ++nextNativeTouchId;
++    return pid;
++}
++
++- (void)plRecordPointerId:(uint32_t)pid forTouch:(UITouch *)touch {
 +    if (!nativeTouchIds) {
 +        nativeTouchIds = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsWeakMemory
 +                                               valueOptions:NSPointerFunctionsStrongMemory];
 +    }
-+    NSNumber *existing = [nativeTouchIds objectForKey:touch];
-+    if (existing) return existing.unsignedIntValue;
-+    if (!create) return 0;
-+    uint32_t pid = ++nextNativeTouchId;
-+    if (pid == 0) pid = ++nextNativeTouchId;
 +    [nativeTouchIds setObject:@(pid) forKey:touch];
-+    return pid;
 +}
 +
 +- (BOOL)plSendNativeTouches:(NSSet<UITouch *> *)touches eventType:(uint8_t)eventType {
@@ -219,18 +225,46 @@ index 5983307..6535898 100644
 +            if (touch.type == UITouchTypePencil || touch.type == UITouchTypeIndirectPointer) continue;
 +        }
 +        BOOL isDown = (eventType == LI_TOUCH_EVENT_DOWN);
-+        uint32_t pid = [self plPointerIdForTouch:touch create:isDown];
-+        if (pid == 0) continue;
++        uint32_t existingPid = [self plExistingPointerIdForTouch:touch];
++        uint32_t pid = existingPid;
++        if (pid == 0) {
++            if (!isDown) continue;
++            pid = [self plAllocatePointerId];
++        }
 +        CGPoint loc = [self adjustCoordinatesForVideoArea:[touch locationInView:self]];
 +        float nx = (float)MAX(0.0, MIN(1.0, loc.x / videoSize.width));
 +        float ny = (float)MAX(0.0, MIN(1.0, loc.y / videoSize.height));
 +        float pressure = touch.maximumPossibleForce > 0 ? (float)(touch.force / touch.maximumPossibleForce) : 0.0f;
-+        float radius = (float)(touch.majorRadius * 2.0);
-+        PLSendTouchEvent(eventType, pid, nx, ny, pressure, radius, radius, LI_ROT_UNKNOWN);
-+        if (eventType == LI_TOUCH_EVENT_UP || eventType == LI_TOUCH_EVENT_CANCEL) {
-+            [nativeTouchIds removeObjectForKey:touch];
++        float contactMajor = 0.0f;
++        float contactMinor = 0.0f;
++        if (touch.majorRadius > 0.0 && videoSize.width > 0.0 && videoSize.height > 0.0) {
++            double diameter = touch.majorRadius * 2.0;
++            contactMajor = (float)MAX(0.0, MIN(1.0, diameter / videoSize.width));
++            contactMinor = (float)MAX(0.0, MIN(1.0, diameter / videoSize.height));
 +        }
-+        sentAny = YES;
++        int rc = PLSendTouchEvent(eventType, pid, nx, ny, pressure, contactMajor, contactMinor, LI_ROT_UNKNOWN);
++        if (isDown) {
++            if (rc == 0) {
++                if (existingPid == 0) {
++                    [self plRecordPointerId:pid forTouch:touch];
++                }
++                sentAny = YES;
++            } else {
++                Log(LOG_W, @"Native touch DOWN send failed (pid=%u, rc=%d); falling back to legacy handler", pid, rc);
++            }
++        } else if (eventType == LI_TOUCH_EVENT_UP || eventType == LI_TOUCH_EVENT_CANCEL) {
++            if (rc != 0) {
++                Log(LOG_W, @"Native touch %s send failed (pid=%u, rc=%d)",
++                    eventType == LI_TOUCH_EVENT_UP ? "UP" : "CANCEL", pid, rc);
++            }
++            [nativeTouchIds removeObjectForKey:touch];
++            sentAny = YES;
++        } else {
++            if (rc != 0) {
++                Log(LOG_W, @"Native touch event=%u send failed (pid=%u, rc=%d)", eventType, pid, rc);
++            }
++            sentAny = YES;
++        }
 +    }
 +    return sentAny;
 +}
@@ -239,7 +273,7 @@ index 5983307..6535898 100644
  - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
      if ([self handleMouseButtonEvent:BUTTON_ACTION_PRESS
                            forTouches:touches
-@@ -504,6 +559,20 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+@@ -504,6 +592,20 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
  #endif
      
      if (![onScreenControls handleTouchDownEvent:touches]) {
@@ -260,7 +294,7 @@ index 5983307..6535898 100644
          // We still inform the touch handler even if we're going trigger the
          // keyboard activation gesture. This is important to ensure the touch
          // handler has a consistent view of touch events to correctly suppress
-@@ -511,9 +580,11 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+@@ -511,9 +613,11 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
          // is triggered.
          [touchHandler touchesBegan:touches withEvent:event];
          
@@ -272,7 +306,7 @@ index 5983307..6535898 100644
      }
  }
  
-@@ -769,6 +840,17 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+@@ -769,6 +873,17 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
      hasUserInteracted = YES;
      
      if (![onScreenControls handleTouchMovedEvent:touches]) {
@@ -290,19 +324,22 @@ index 5983307..6535898 100644
          [touchHandler touchesMoved:touches withEvent:event];
      }
  }
-@@ -828,6 +910,11 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+@@ -828,6 +943,14 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
  - (void)releaseAllStreamInput {
  #if !TARGET_OS_TV
      PLReleaseHardwareKeys();
 +    if (nativeTouchIds.count > 0) {
-+        PLSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0, 0, 0, 0, 0, LI_ROT_UNKNOWN);
++        int rc = PLSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0, 0, 0, 0, 0, LI_ROT_UNKNOWN);
++        if (rc != 0) {
++            Log(LOG_W, @"Native touch CANCEL_ALL send failed (rc=%d)", rc);
++        }
 +        [nativeTouchIds removeAllObjects];
 +    }
 +    singleTapCandidate = NO;
  #endif
      if (lastMouseButtonMask != 0) {
          if (lastMouseButtonMask & 1) PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-@@ -866,11 +953,26 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
+@@ -866,11 +989,26 @@ static NSString *const PLStreamKeyboardSentinel = @"\u2060";
  #endif
      
      if (![onScreenControls handleTouchUpEvent:touches]) {
@@ -379,12 +416,13 @@ index 93188cd..6f8c260 100644
  #import "Connection.h"
  #import "../PLStreamEngine.h"
  #include <stdatomic.h>
-@@ -576,6 +579,28 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
+@@ -576,6 +579,39 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
      } else if ([colorRangePref isEqualToString:@"limited"]) {
          _streamConfig.colorRange = COLOR_RANGE_LIMITED;
      }
 +    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.SaveMeteredData"]) {
 +        __block BOOL isMetered = NO;
++        __block BOOL hasSample = NO;
 +        nw_path_monitor_t monitor = nw_path_monitor_create();
 +        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 +        dispatch_queue_t q = dispatch_queue_create("labs.atipiu.piulink.metered-probe", DISPATCH_QUEUE_SERIAL);
@@ -392,15 +430,25 @@ index 93188cd..6f8c260 100644
 +        nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
 +            if (signaled) return;
 +            signaled = YES;
++            hasSample = YES;
 +            isMetered = nw_path_is_expensive(path) || nw_path_is_constrained(path) ||
 +                nw_path_uses_interface_type(path, nw_interface_type_cellular);
 +            dispatch_semaphore_signal(sem);
 +        });
 +        nw_path_monitor_set_queue(monitor, q);
 +        nw_path_monitor_start(monitor);
-+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)));
++        long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)));
 +        nw_path_monitor_cancel(monitor);
-+        if (isMetered && _streamConfig.bitrate > 8000) {
++        __block BOOL meteredSnapshot = NO;
++        __block BOOL sampledSnapshot = NO;
++        dispatch_sync(q, ^{
++            signaled = YES;
++            meteredSnapshot = isMetered;
++            sampledSnapshot = hasSample;
++        });
++        if (waitResult != 0 && !sampledSnapshot) {
++            Log(LOG_W, @"SaveMeteredData network probe timed out after 150 ms; leaving bitrate unchanged at %d kbps", _streamConfig.bitrate);
++        } else if (meteredSnapshot && _streamConfig.bitrate > 8000) {
 +            Log(LOG_I, @"SaveMeteredData active on cellular/expensive network: capping bitrate from %d to 8000 kbps", _streamConfig.bitrate);
 +            _streamConfig.bitrate = 8000;
 +        }
@@ -577,7 +625,7 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 index 79f59a3..f2988e9 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
-@@ -112,6 +112,10 @@
+@@ -112,6 +112,11 @@
      UIButton *_streamMenuHandle;
      PLRightDockView *_rightDockView;
      PLBottomShortcutBarView *_bottomShortcutBar;
@@ -585,10 +633,11 @@ index 79f59a3..f2988e9 100644
 +    NSLayoutConstraint *_bottomShortcutBarTopConstraint;
 +    UIBackgroundTaskIdentifier _plBackgroundTask;
 +    NSTimer *_plAutoKeyboardDebounceTimer;
++    NSUInteger _plAutoKeyboardTapGeneration;
      NSTimer *_streamHandleDimTimer;
      NSLayoutConstraint *_leftHandleCenterYConstraint;
      NSLayoutConstraint *_rightDockCenterYConstraint;
-@@ -365,9 +369,15 @@
+@@ -365,9 +370,15 @@
      [self.view addSubview:_spinner];
      [self.view addSubview:_tipLabel];
  #else
@@ -605,12 +654,11 @@ index 79f59a3..f2988e9 100644
  #endif
  }
  
-@@ -535,6 +545,9 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+@@ -535,6 +546,8 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
      [_streamMenuHandle setImage:[UIImage systemImageNamed:@"chevron.right"] forState:UIControlStateNormal];
      [_streamMenuHandle addTarget:self action:@selector(openStreamMenu) forControlEvents:UIControlEventTouchUpInside];
      _streamMenuHandle.hidden = YES;
-+    [_plAutoKeyboardDebounceTimer invalidate];
-+    _plAutoKeyboardDebounceTimer = nil;
++    [self plInvalidateAutoTextKeyboardCheck];
 +    [self plEndBackgroundTaskIfNeeded];
      [_streamHandleDimTimer invalidate];
      _streamHandleDimTimer = nil;
@@ -634,7 +682,7 @@ index 79f59a3..f2988e9 100644
          [_bottomShortcutBar.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24],
          [_streamMenuScrim.leftAnchor constraintEqualToAnchor:self.view.leftAnchor],
          [_streamMenuScrim.rightAnchor constraintEqualToAnchor:self.view.rightAnchor],
-@@ -1710,10 +1726,97 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -1710,10 +1726,112 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      }
  }
  
@@ -681,17 +729,30 @@ index 79f59a3..f2988e9 100644
 +    }
 +}
 +
-+- (void)plScheduleAutoTextKeyboardCheck {
++- (BOOL)plIsAutoTextKeyboardEnabled {
 +    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-+    BOOL autoKb = [defaults objectForKey:@"PiuLink.AutoTextKeyboard"] == nil ||
++    return [defaults objectForKey:@"PiuLink.AutoTextKeyboard"] == nil ||
 +        [defaults boolForKey:@"PiuLink.AutoTextKeyboard"];
-+    if (!autoKb || !_streamMenuReady || _streamMenuOpen || _stopped || [_streamView isStreamKeyboardActive]) return;
++}
++
++- (void)plInvalidateAutoTextKeyboardCheck {
++    ++_plAutoKeyboardTapGeneration;
 +    [_plAutoKeyboardDebounceTimer invalidate];
++    _plAutoKeyboardDebounceTimer = nil;
++}
++
++- (void)plScheduleAutoTextKeyboardCheck {
++    NSUInteger generation = ++_plAutoKeyboardTapGeneration;
++    [_plAutoKeyboardDebounceTimer invalidate];
++    _plAutoKeyboardDebounceTimer = nil;
++    if (![self plIsAutoTextKeyboardEnabled] || !_streamMenuReady || _streamMenuOpen || _stopped ||
++        [_streamView isStreamKeyboardActive]) return;
 +    __weak typeof(self) weakSelf = self;
 +    _plAutoKeyboardDebounceTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:NO block:^(NSTimer *timer) {
 +        StreamFrameViewController *owner = weakSelf;
-+        if (!owner || owner->_stopped || !owner->_streamMenuReady || owner->_streamMenuOpen ||
-+            [owner->_streamView isStreamKeyboardActive]) return;
++        if (!owner || owner->_plAutoKeyboardTapGeneration != generation ||
++            ![owner plIsAutoTextKeyboardEnabled] || owner->_stopped || !owner->_streamMenuReady ||
++            owner->_streamMenuOpen || [owner->_streamView isStreamKeyboardActive]) return;
 +        PLLiveMacDisplays *liveDisplays = owner->_streamMan.liveMacDisplays;
 +        PLSessionMicrophone *mic = owner->_streamMan.sessionMicrophone;
 +        if (liveDisplays) {
@@ -700,16 +761,18 @@ index 79f59a3..f2988e9 100644
 +                if (!focused) return;
 +                dispatch_async(dispatch_get_main_queue(), ^{
 +                    StreamFrameViewController *s = weakSelf;
-+                    if (!s || s->_stopped || !s->_streamMenuReady || s->_streamMenuOpen ||
-+                        [s->_streamView isStreamKeyboardActive]) return;
++                    if (!s || s->_plAutoKeyboardTapGeneration != generation ||
++                        ![s plIsAutoTextKeyboardEnabled] || s->_stopped || !s->_streamMenuReady ||
++                        s->_streamMenuOpen || [s->_streamView isStreamKeyboardActive]) return;
 +                    [s->_streamView toggleStreamKeyboard];
 +                });
 +            });
 +        } else if (mic) {
 +            [mic queryViewportCaret:^(BOOL hasCaret, CGPoint normalizedCaret) {
 +                StreamFrameViewController *s = weakSelf;
-+                if (!hasCaret || !s || s->_stopped || !s->_streamMenuReady || s->_streamMenuOpen ||
-+                    [s->_streamView isStreamKeyboardActive]) return;
++                if (!hasCaret || !s || s->_plAutoKeyboardTapGeneration != generation ||
++                    ![s plIsAutoTextKeyboardEnabled] || s->_stopped || !s->_streamMenuReady ||
++                    s->_streamMenuOpen || [s->_streamView isStreamKeyboardActive]) return;
 +                [s->_streamView toggleStreamKeyboard];
 +            }];
 +        }
@@ -734,7 +797,7 @@ index 79f59a3..f2988e9 100644
  }
  
  - (BOOL)isRightDockVisible {
-@@ -1792,7 +1895,12 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -1792,7 +1910,12 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
  }
  
  - (void)changeStreamBottomBar:(UISwitch *)sender {
@@ -748,17 +811,16 @@ index 79f59a3..f2988e9 100644
      _bottomShortcutBar.hidden = !_streamMenuReady || _streamMenuOpen || !sender.isOn;
  }
  
-@@ -1963,6 +2071,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -1963,6 +2086,8 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      [self.view bringSubviewToFront:_streamMenuScrim];
      [self.view bringSubviewToFront:_streamMenuPanel];
      _streamMenuHandle.hidden = YES;
-+    [_plAutoKeyboardDebounceTimer invalidate];
-+    _plAutoKeyboardDebounceTimer = nil;
++    [self plInvalidateAutoTextKeyboardCheck];
 +    [self plEndBackgroundTaskIfNeeded];
      [_streamHandleDimTimer invalidate];
      _streamHandleDimTimer = nil;
      _rightDockView.hidden = YES;
-@@ -2033,13 +2144,19 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2033,13 +2158,19 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
  }
  
  - (void)changeStreamMenuStats:(UISwitch *)control {
@@ -778,7 +840,7 @@ index 79f59a3..f2988e9 100644
          [_statsUpdateTimer invalidate];
          _statsUpdateTimer = nil;
          [self updateOverlayText:nil];
-@@ -2048,6 +2165,7 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2048,6 +2179,7 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
  
  - (void)changeStreamMenuWarnings:(UISwitch *)control {
      _streamMenuWarnings = control.on;
@@ -786,17 +848,16 @@ index 79f59a3..f2988e9 100644
      if (!_streamMenuWarnings && !_statsUpdateTimer) [self updateOverlayText:nil];
  }
  
-@@ -2185,6 +2303,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2185,6 +2317,8 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      _pictureInPictureStarting = YES;
      _streamView.userInteractionEnabled = NO;
      _streamMenuHandle.hidden = YES;
-+    [_plAutoKeyboardDebounceTimer invalidate];
-+    _plAutoKeyboardDebounceTimer = nil;
++    [self plInvalidateAutoTextKeyboardCheck];
 +    [self plEndBackgroundTaskIfNeeded];
      [_streamHandleDimTimer invalidate];
      _streamHandleDimTimer = nil;
      _rightDockView.hidden = YES;
-@@ -2398,6 +2519,11 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2398,6 +2532,11 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
  
  - (void)updateStatsOverlay {
      NSString* overlayText = [self->_streamMan getStatsOverlayText];
@@ -808,17 +869,16 @@ index 79f59a3..f2988e9 100644
      
      dispatch_async(dispatch_get_main_queue(), ^{
          [self updateOverlayText:overlayText];
-@@ -2459,6 +2585,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2459,6 +2598,8 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      [_streamMan.sessionMicrophone stop];
      _streamMenuReady = NO;
      _streamMenuHandle.hidden = YES;
-+    [_plAutoKeyboardDebounceTimer invalidate];
-+    _plAutoKeyboardDebounceTimer = nil;
++    [self plInvalidateAutoTextKeyboardCheck];
 +    [self plEndBackgroundTaskIfNeeded];
      [_streamHandleDimTimer invalidate];
      _streamHandleDimTimer = nil;
      _rightDockView.hidden = YES;
-@@ -2489,13 +2618,17 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2489,13 +2630,17 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      }
      
  #if !TARGET_OS_TV
@@ -838,12 +898,12 @@ index 79f59a3..f2988e9 100644
 +                                                        userInfo:nil
 +                                                         repeats:NO];
 +    } else {
-+        Log(LOG_I, @"Background timeout disabled (always keep alive)");
++        Log(LOG_I, @"Background app timeout disabled (still subject to iOS system limits)");
 +    }
  #endif
  }
  
-@@ -2528,6 +2661,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2528,6 +2673,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
          [_inactivityTimer invalidate];
          _inactivityTimer = nil;
      }
@@ -853,7 +913,7 @@ index 79f59a3..f2988e9 100644
  }
  
  // This fires when the home button is pressed
-@@ -2535,7 +2671,22 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2535,7 +2683,22 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
  #if !TARGET_OS_TV
      UIScene *scene = self.viewIfLoaded.window.windowScene;
      if (notification.object != scene) return;
@@ -877,7 +937,7 @@ index 79f59a3..f2988e9 100644
      if (_pictureInPicture.canStartPictureInPictureAutomaticallyFromInline &&
          _pictureInPicture.isPictureInPicturePossible) {
          // Scene notifications and AVKit's automatic transition can arrive in either order.
-@@ -2549,6 +2700,29 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2549,6 +2712,29 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
          });
          return;
      }
@@ -907,7 +967,7 @@ index 79f59a3..f2988e9 100644
  #endif
      Log(LOG_I, @"Terminating stream immediately for backgrounding");
  
-@@ -2594,7 +2768,12 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2594,7 +2780,12 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
          
          [strongSelf->_controllerSupport connectionEstablished];
          
@@ -921,7 +981,7 @@ index 79f59a3..f2988e9 100644
              [strongSelf->_statsUpdateTimer invalidate];
              strongSelf->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
                                                                         target:strongSelf
-@@ -2818,7 +2997,7 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2818,7 +3009,7 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      dispatch_async(dispatch_get_main_queue(), ^{
          if (self->_statsUpdateTimer != nil) return;
  #if !TARGET_OS_TV
@@ -930,7 +990,7 @@ index 79f59a3..f2988e9 100644
  #endif
          switch (status) {
              case CONN_STATUS_OKAY:
-@@ -2978,6 +3157,10 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -2978,6 +3169,10 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:@"PiuLink.StreamOrientation"];
      if (mode == 1) return UIInterfaceOrientationMaskLandscape;
      if (mode == 2) return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;

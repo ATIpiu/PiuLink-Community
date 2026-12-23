@@ -69,7 +69,11 @@ fn make_payload_for_mac_action(action: &str, dev_id: &str, route_id: &str) -> Va
         "live-cmd" | "live-command" => json!({ "cmd": "toggle-hud" }),
         "send-shortcut" => json!({ "modifiers": ["ctrl"], "keycode": "KeyC" }),
         "transfer-download" => json!({ "path": "/tmp/demo.txt", "name": "demo.txt" }),
+        "transfer" | "transfer-folder" | "host-send-files" | "send-file" => {
+            json!({ "path": "/tmp/demo.txt" })
+        }
         "host-save-port" => json!({ "port": 49020 }),
+        "host-onboarding-copy-template" => json!({ "copied": true }),
         "host-save-pwd" => json!({ "password": "StrongPassword123!" }),
         "host-approval-trust" => json!({ "password": "StrongPassword123!", "passwordVerified": true }),
         "host-paired-trust" => json!({ "id": "auth-dev-1", "password": "StrongPassword123!" }),

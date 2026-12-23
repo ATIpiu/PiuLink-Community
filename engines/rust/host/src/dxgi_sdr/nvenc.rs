@@ -116,7 +116,9 @@ const TIER_8K_MAX_ENCODE_HEIGHT: u32 = 4320;
 /// Pre-allocates `4096x2304` by default (or the `7680x4320` 8K tier when
 /// requested / needed and supported by the GPU), clamped to reported
 /// `NV_ENC_CAPS::WIDTH_MAX` / `HEIGHT_MAX` while never dropping below the
-/// active stream dimensions.
+/// active stream dimensions. When the capability query fails (`<= 0`), falls
+/// back conservatively to the active `(width, height)` rather than assuming
+/// 4K/8K pre-allocation support.
 pub(crate) fn resolve_max_encode_dimensions(
     width: u32,
     height: u32,
@@ -139,12 +141,12 @@ pub(crate) fn resolve_max_encode_dimensions(
     let cap_w = if cap_max_width > 0 {
         (cap_max_width as u32) & !1
     } else {
-        target_w
+        width
     };
     let cap_h = if cap_max_height > 0 {
         (cap_max_height as u32) & !1
     } else {
-        target_h
+        height
     };
     let max_w = target_w.min(cap_w).max(width);
     let max_h = target_h.min(cap_h).max(height);
@@ -477,7 +479,16 @@ impl Encoder {
                 init.set_splitEncodeMode(split);
             }
             init.encodeConfig = &mut encoder.config;
-            let result = (api.nvEncInitializeEncoder.unwrap())(session, init);
+            let mut result = (api.nvEncInitializeEncoder.unwrap())(session, init);
+            if result != NVENCSTATUS::SUCCESS && (max_w > s.width || max_h > s.height) {
+                eprintln!(
+                    "NVENC: initialize with pre-allocated max {}x{} failed ({result:?}); retrying with active {}x{}",
+                    max_w, max_h, s.width, s.height
+                );
+                init.maxEncodeWidth = s.width;
+                init.maxEncodeHeight = s.height;
+                result = (api.nvEncInitializeEncoder.unwrap())(session, init);
+            }
             // Never retain a self-reference when the Rust value moves.
             init.encodeConfig = null_mut();
             check(result, "initialize encoder")?;
@@ -960,9 +971,20 @@ mod tuning_tests {
             resolve_max_encode_dimensions(1920, 1080, 4096, 2160, true),
             (4096, 2160)
         );
+        // Unknown GPU caps (<= 0) fall back conservatively to active stream size,
+        // even when 8K tier is requested.
         assert_eq!(
             resolve_max_encode_dimensions(2560, 1600, 0, 0, false),
-            (4096, 2304)
+            (2560, 1600)
+        );
+        assert_eq!(
+            resolve_max_encode_dimensions(2560, 1600, 0, -1, true),
+            (2560, 1600)
+        );
+        // Mixed known/unknown caps clamp known axis without exceeding cap and keep active on unknown axis.
+        assert_eq!(
+            resolve_max_encode_dimensions(1920, 1080, 2560, 0, false),
+            (2560, 1080)
         );
     }
 }

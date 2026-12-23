@@ -877,8 +877,8 @@ public final class MatteHomeController {
             PreferenceConfiguration cfg = PreferenceConfiguration.readPreferences(activity);
             JSONObject obj = new JSONObject();
             try {
-                String res = prefs.getString("list_resolution", "1280x720");
-                String fps = prefs.getString("list_fps", "30");
+                String res = prefs.getString("list_resolution", "1920x1080");
+                String fps = prefs.getString("list_fps", "60");
                 int bitrate = prefs.getInt("seekbar_bitrate_kbps", 0);
                 if (bitrate <= 0) bitrate = cfg.bitrate;
                 obj.put("resolution", res);
@@ -959,7 +959,12 @@ public final class MatteHomeController {
                     break;
                 }
                 case "video_format":
+                    if (!"auto".equals(val) && !"forceav1".equals(val)
+                            && !"forceh265".equals(val) && !"neverh265".equals(val)) {
+                        return;
+                    }
                     editor.putString(key, val);
+                    PreferenceConfiguration.noteDisplaySettingsChanged(activity);
                     break;
                 case "seekbar_bitrate_kbps":
                     try {
@@ -987,9 +992,23 @@ public final class MatteHomeController {
                     editor.putBoolean(key, Boolean.parseBoolean(val));
                     PreferenceConfiguration.noteDisplaySettingsChanged(activity);
                     break;
+                case "checkbox_touchscreen_trackpad": {
+                    boolean enabled = Boolean.parseBoolean(val);
+                    editor.putBoolean(key, enabled);
+                    if (enabled) {
+                        editor.putBoolean("checkbox_absolute_mouse_mode", false);
+                    }
+                    break;
+                }
+                case "checkbox_absolute_mouse_mode": {
+                    boolean enabled = Boolean.parseBoolean(val);
+                    editor.putBoolean(key, enabled);
+                    if (enabled) {
+                        editor.putBoolean("checkbox_touchscreen_trackpad", false);
+                    }
+                    break;
+                }
                 case "checkbox_auto_bitrate":
-                case "checkbox_touchscreen_trackpad":
-                case "checkbox_absolute_mouse_mode":
                 case "checkbox_local_cursor":
                 case "checkbox_host_audio":
                 case "checkbox_enable_hdr":
@@ -999,9 +1018,19 @@ public final class MatteHomeController {
                     HudPreferences.setEnabled(prefs, Boolean.parseBoolean(val));
                     break;
                 case PREF_TRANSPARENT:
-                case PREF_REDUCED_MOTION:
-                    editor.putBoolean(key, Boolean.parseBoolean(val));
+                case PREF_REDUCED_MOTION: {
+                    boolean enabled = Boolean.parseBoolean(val);
+                    editor.putBoolean(key, enabled);
+                    final String jsClassSync = PREF_TRANSPARENT.equals(key)
+                            ? "var a=document.getElementById('piulink-app');if(a)a.classList.toggle('p-solid'," + (!enabled) + ");"
+                            : "var a=document.getElementById('piulink-app');if(a){a.classList.toggle('p-reduced'," + enabled + ");a.classList.toggle('pl-reduced-motion'," + enabled + ");}";
+                    runOnUi(() -> {
+                        if (pageLoaded) {
+                            evalJs(jsClassSync);
+                        }
+                    });
                     break;
+                }
                 case MonitorSelection.PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN:
                     MonitorSelection.setGlobalDefaultVirtualScreen(activity, Boolean.parseBoolean(val));
                     break;

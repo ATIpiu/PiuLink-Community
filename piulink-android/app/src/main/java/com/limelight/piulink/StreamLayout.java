@@ -70,7 +70,21 @@ public enum StreamLayout {
     }
 
     public static boolean barEnabled(SharedPreferences prefs) {
-        return prefs.getBoolean(BAR, !"off".equals(prefs.getString("bottom_shortcut_mode", "auto")));
+        if (prefs.contains(BAR)) {
+            return prefs.getBoolean(BAR, true);
+        }
+        return !"off".equals(prefs.getString("bottom_shortcut_mode", "auto"))
+                && prefs.getBoolean("checkbox_shortcut_rail", true);
+    }
+
+    public static void syncBarEnabled(SharedPreferences prefs, boolean enabled) {
+        String currentMode = prefs.getString("bottom_shortcut_mode", "auto");
+        String nextMode = enabled ? ("always".equals(currentMode) ? "always" : "auto") : "off";
+        prefs.edit()
+                .putBoolean(BAR, enabled)
+                .putBoolean("checkbox_shortcut_rail", enabled)
+                .putString("bottom_shortcut_mode", nextMode)
+                .apply();
     }
 
     public static boolean rightDockEnabled(SharedPreferences prefs) {

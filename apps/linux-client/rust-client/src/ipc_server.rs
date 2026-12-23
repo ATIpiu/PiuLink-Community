@@ -491,16 +491,29 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     Ok(())
 }
 
+fn parse_valid_port(value: Option<&Value>, field: &str) -> Result<Option<u16>> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(p) = v.as_u64() else {
+        anyhow::bail!("{field} must be an integer between 1 and 65535");
+    };
+    if p == 0 || p > u16::MAX as u64 {
+        anyhow::bail!("{field} must be between 1 and 65535");
+    }
+    Ok(Some(p as u16))
+}
+
 fn resolve_transfer_target(
     state: &ServerState,
     body: &Value,
     query: &str,
 ) -> Result<(String, String, u16)> {
-    let companion_port = body
-        .get("companionPort")
-        .and_then(Value::as_u64)
-        .map(|p| p as u16)
-        .unwrap_or(DEFAULT_COMPANION_PORT);
+    let companion_port =
+        parse_valid_port(body.get("companionPort"), "companionPort")?.unwrap_or(DEFAULT_COMPANION_PORT);
 
     if let Some(direct_host) = body
         .get("host")
@@ -702,7 +715,7 @@ fn dispatch_api(
                         .and_then(|reg| reg.get_by_address(address).map(|r| r.uuid.clone()))
                 })
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
-            let port = body["port"].as_u64().map(|p| p as u16);
+            let port = parse_valid_port(body.get("port"), "port")?;
             let mac = body["mac"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -726,9 +739,14 @@ fn dispatch_api(
                     match p2p_tunnel::resolve_presence_concurrent(&parsed, &configured_servers) {
                         Ok((winner, presence)) => {
                             let best_ip = presence.addresses.first().cloned().unwrap_or_default();
+                            if best_ip.trim().is_empty() {
+                                anyhow::bail!("邀请链接未解析到可用主机地址，请确认被控端在线或改用局域网地址");
+                            }
                             (best_ip, None, Some(winner), presence.addresses)
                         }
-                        Err(_) => (String::new(), None, None, Vec::new()),
+                        Err(err) => {
+                            anyhow::bail!("邀请链接解析失败，未能获取主机地址: {err}");
+                        }
                     }
                 };
             let rec = save_host_record(&state.paths, &parsed.host_id, &name, &addr, port, None)?;
@@ -851,10 +869,8 @@ fn dispatch_api(
         }
         "hosts/authorize" => {
             let uuid = body["uuid"].as_str().unwrap_or("");
-            let port = body["port"]
-                .as_u64()
-                .map(|p| p as u16)
-                .unwrap_or(DEFAULT_COMPANION_PORT);
+            let port =
+                parse_valid_port(body.get("port"), "port")?.unwrap_or(DEFAULT_COMPANION_PORT);
             let password = body.get("password").and_then(Value::as_str);
             let invitation = body.get("invitation").and_then(Value::as_str);
             let request_approval = body
@@ -1196,11 +1212,12 @@ fn dispatch_api(
         }
         "ssh/save" => {
             let mut store = ssh::SshStore::load(&state.paths.ssh_file())?;
+            let ssh_port = parse_valid_port(body.get("port"), "port")?.unwrap_or(22);
             let prof = store.upsert(
                 body.get("id").and_then(Value::as_str).map(str::to_string),
                 body["name"].as_str().unwrap_or("").to_string(),
                 body["host"].as_str().unwrap_or("").to_string(),
-                body["port"].as_u64().unwrap_or(22) as u16,
+                ssh_port,
                 body["username"].as_str().unwrap_or("").to_string(),
                 body.get("identityFile")
                     .and_then(Value::as_str)
@@ -1311,7 +1328,9 @@ fn dispatch_api(
                 &PathBuf::from(&downloaded.local_path),
                 downloaded.size_bytes,
             );
-            let _ = store.save(&state.paths.files_file());
+            if let Err(err) = store.save(&state.paths.files_file()) {
+                crate::append_client_log(&format!("[WARN] files/download store save failed: {err}"));
+            }
             Ok(json!({
                 "ok": true,
                 "download": downloaded,
@@ -1331,7 +1350,9 @@ fn dispatch_api(
             let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
             let item = store.enqueue_send(&host_uuid, &local_path)?;
             store.mark_in_progress(&item.id);
-            let _ = store.save(&state.paths.files_file());
+            if let Err(err) = store.save(&state.paths.files_file()) {
+                crate::append_client_log(&format!("[WARN] files/upload store save failed: {err}"));
+            }
 
             match companion::upload_transfer_file(
                 &host,
@@ -1342,7 +1363,9 @@ fn dispatch_api(
             ) {
                 Ok(uploaded) => {
                     store.mark_completed(&item.id, uploaded.size_bytes);
-                    let _ = store.save(&state.paths.files_file());
+                    if let Err(err) = store.save(&state.paths.files_file()) {
+                        crate::append_client_log(&format!("[WARN] files/upload completion save failed: {err}"));
+                    }
                     let updated = store
                         .items
                         .iter()
@@ -1357,7 +1380,9 @@ fn dispatch_api(
                 }
                 Err(err) => {
                     store.mark_failed(&item.id, err.to_string());
-                    let _ = store.save(&state.paths.files_file());
+                    if let Err(save_err) = store.save(&state.paths.files_file()) {
+                        crate::append_client_log(&format!("[WARN] files/upload failure save failed: {save_err}"));
+                    }
                     Err(err)
                 }
             }
@@ -1395,7 +1420,9 @@ fn dispatch_api(
             for local_path in paths {
                 let item = store.enqueue_send(&host_uuid, &local_path)?;
                 store.mark_in_progress(&item.id);
-                let _ = store.save(&state.paths.files_file());
+                if let Err(err) = store.save(&state.paths.files_file()) {
+                    crate::append_client_log(&format!("[WARN] files/drop-upload store save failed: {err}"));
+                }
                 match companion::upload_dropped_transfer_file(
                     &host,
                     companion_port,
@@ -1407,12 +1434,16 @@ fn dispatch_api(
                 ) {
                     Ok(uploaded) => {
                         store.mark_completed(&item.id, uploaded.size_bytes);
-                        let _ = store.save(&state.paths.files_file());
+                        if let Err(err) = store.save(&state.paths.files_file()) {
+                            crate::append_client_log(&format!("[WARN] files/drop-upload completion save failed: {err}"));
+                        }
                         uploads.push(uploaded);
                     }
                     Err(err) => {
                         store.mark_failed(&item.id, err.to_string());
-                        let _ = store.save(&state.paths.files_file());
+                        if let Err(save_err) = store.save(&state.paths.files_file()) {
+                            crate::append_client_log(&format!("[WARN] files/drop-upload failure save failed: {save_err}"));
+                        }
                         return Err(err);
                     }
                 }

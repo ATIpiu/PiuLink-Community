@@ -46,7 +46,7 @@ impl AppleAppController {
                 }
                 DispatchResult::ok(action, "已打开本机被控端新手引导。")
             }
-            "host-onboarding-step" | "host-onboarding-copy-template" => {
+            "host-onboarding-step" => {
                 DispatchResult::ok(action, "已更新新手引导状态。")
             }
             "host-onboarding-complete" => {

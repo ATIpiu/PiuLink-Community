@@ -1,6 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoFitStreamRequest {
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryMessage {
@@ -14,6 +22,8 @@ pub struct TelemetryMessage {
     pub rtt_ms: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_fit_stream: Option<AutoFitStreamRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -147,3 +157,37 @@ mod unix_ipc {
 }
 
 pub use unix_ipc::IpcBridge;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_serializes_auto_fit_stream_only_when_present() {
+        let base = TelemetryMessage {
+            protocol_version: 1,
+            phase: "streaming".into(),
+            first_frame: false,
+            fps: 60.0,
+            received_mbps: 12.5,
+            decoded_frames: 100,
+            audio_packets: 200,
+            rtt_ms: 8,
+            session_id: None,
+            auto_fit_stream: None,
+        };
+        let without = serde_json::to_string(&base).unwrap();
+        assert!(!without.contains("autoFitStream"));
+
+        let with_resize = TelemetryMessage {
+            auto_fit_stream: Some(AutoFitStreamRequest {
+                width: 2560,
+                height: 1600,
+                fullscreen: true,
+            }),
+            ..base
+        };
+        let json = serde_json::to_string(&with_resize).unwrap();
+        assert!(json.contains("\"autoFitStream\":{\"width\":2560,\"height\":1600,\"fullscreen\":true}"));
+    }
+}

@@ -190,7 +190,6 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                                             disabled: busy || !host.installed,
                                             onclick: move |_| {
                                                 spawn_refresh_host_all(state);
-                                                announce(state, "已刷新本机被控服务与 UIPI 提权状态");
                                             },
                                             "刷新服务与提权状态"
                                         }
@@ -644,14 +643,14 @@ pub(super) fn spawn_set_local_file_inbox(
 
 pub(super) fn spawn_refresh_host_all(mut state: Signal<MatteUiState>) {
     let (exe, tx) = {
-        let s = state.read();
-        (s.exe_path.clone(), s.tx.clone())
-    };
-    {
         let mut s = state.write();
+        if s.local_host_busy {
+            return;
+        }
         s.local_host_busy = true;
         s.auth_devices_loading = true;
-    }
+        (s.exe_path.clone(), s.tx.clone())
+    };
     std::thread::spawn(move || {
         let stop = AtomicBool::new(false);
         let result = settings::run_local_host_action(&exe, "refreshStatus", None, &stop);

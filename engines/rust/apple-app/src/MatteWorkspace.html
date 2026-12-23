@@ -2480,10 +2480,21 @@ document.addEventListener('click', event => {
   if(action==='host-onboarding-step') { hostOnboardingStep=Math.max(0,Math.min(4,Number(button.dataset.val||0))); modal(); return; }
   if(action==='host-onboarding-copy-template') {
     const text = hostOnboardingBugTemplate();
-    try { navigator.clipboard?.writeText(text); } catch(_) {}
-    hostOnboardingCopied = true;
-    modal();
-    toast('已复制标准提问模板，可直接粘贴到反馈群或 GitHub Issue');
+    if (window.webkit?.messageHandlers?.piulink) {
+      msg('host-onboarding-copy-template', { text });
+      return;
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      toast('当前环境不支持自动复制，请手动选择并复制模板');
+      return;
+    }
+    navigator.clipboard.writeText(text).then(() => {
+      hostOnboardingCopied = true;
+      modal();
+      toast('已复制标准提问模板，可直接粘贴到反馈群或 GitHub Issue');
+    }).catch(() => {
+      toast('复制失败，请手动复制模板或检查剪贴板权限');
+    });
     return;
   }
   if(action==='host-onboarding-open') { hostOnboardingStep=0; hostOnboardingCopied=false; msg(action); return; }
@@ -2743,8 +2754,8 @@ document.addEventListener('click', event => {
       toast('请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880x1800 或 2880x1800@120');
       return;
     }
-    if (!Number.isInteger(fpsNum) || fpsNum < 24 || fpsNum > 240) {
-      toast('刷新率须在 24–240 FPS 之间');
+    if (!Number.isInteger(fpsNum) || fpsNum < 24 || fpsNum > 360) {
+      toast('刷新率须在 24–360 FPS 之间');
       return;
     }
     const spec = rw + 'x' + rh + '@' + fpsNum;
@@ -2995,17 +3006,35 @@ document.addEventListener('keydown', event => {
   let appleUpdate = null;
 
   function loadDismissed() {
-    try { const raw = JSON.parse(localStorage.getItem(KEY_DISMISSED) || '[]'); return Array.isArray(raw) ? raw : []; }
-    catch (_) { return []; }
+    const out = new Set();
+    if (Array.isArray(state.dismissedAnnouncements)) {
+      for (const id of state.dismissedAnnouncements) {
+        if (typeof id === 'string' && id.trim()) out.add(id.trim());
+      }
+    }
+    try {
+      const raw = JSON.parse(localStorage.getItem(KEY_DISMISSED) || '[]');
+      if (Array.isArray(raw)) {
+        for (const id of raw) {
+          if (typeof id === 'string' && id.trim()) out.add(id.trim());
+        }
+      }
+    } catch (_) {}
+    return [...out];
   }
   function saveDismissed(list) {
+    state.dismissedAnnouncements = list.slice();
     try { localStorage.setItem(KEY_DISMISSED, JSON.stringify(list)); } catch (_) {}
   }
   function loadSkipped() {
+    const persisted = typeof state.skippedUpdateVersion === 'string' ? state.skippedUpdateVersion.trim() : '';
+    if (persisted) return persisted;
     try { return String(localStorage.getItem(KEY_SKIPPED) || '').trim(); } catch (_) { return ''; }
   }
   function saveSkipped(ver) {
-    try { localStorage.setItem(KEY_SKIPPED, String(ver || '').trim()); } catch (_) {}
+    const trimmed = String(ver || '').trim();
+    state.skippedUpdateVersion = trimmed;
+    try { localStorage.setItem(KEY_SKIPPED, trimmed); } catch (_) {}
   }
   function itemId(t, b) {
     let h = 2166136261;
@@ -3023,7 +3052,9 @@ document.addEventListener('keydown', event => {
   }
   window.appleNoticesHtml = function() {
     const parts = [];
-    if (appleUpdate && appleUpdate.version && !state.appStore) {
+    const dismissed = loadDismissed();
+    const skipped = loadSkipped();
+    if (appleUpdate && appleUpdate.version && !state.appStore && appleUpdate.version !== skipped) {
       parts.push(
         '<div class="p-update-banner" role="status">' +
           '<div class="p-notice-copy">' +
@@ -3037,7 +3068,7 @@ document.addEventListener('keydown', event => {
         '</div>'
       );
     }
-    for (const item of appleAnnouncements.slice(0, 3)) {
+    for (const item of appleAnnouncements.filter(a => !dismissed.includes(a.id)).slice(0, 3)) {
       parts.push(
         '<div class="p-announcement-card" role="note">' +
           '<div class="p-notice-copy">' +
@@ -3062,6 +3093,7 @@ document.addEventListener('keydown', event => {
       const id = dismissBtn.getAttribute('data-apple-dismiss-ann');
       const list = loadDismissed();
       if (id && !list.includes(id)) { list.push(id); saveDismissed(list); }
+      if (id) msg('dismiss-announcement', { id });
       appleAnnouncements = appleAnnouncements.filter(a => a.id !== id);
       repaintHome();
       return;
@@ -3070,6 +3102,7 @@ document.addEventListener('keydown', event => {
     if (skipBtn) {
       const ver = skipBtn.getAttribute('data-apple-skip-ver');
       saveSkipped(ver);
+      if (ver) msg('skip-update-version', { version: ver });
       appleUpdate = null;
       repaintHome();
       return;

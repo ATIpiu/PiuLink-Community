@@ -366,22 +366,25 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
                             r#type: "button",
                             class: "p-btn p-primary",
                             style: "margin-top: 8px;",
+                            disabled: busy,
                             onclick: move |_| {
-                                let mut st = state.write();
-                                if st.local_host_busy {
-                                    return;
-                                }
-                                st.local_host_busy = true;
-                                st.local_host_error.clear();
-                                st.invite_copied = false;
                                 let exe = exe_retry.clone();
-                                let tx = st.tx.clone();
-                                std::thread::spawn(move || {
-                                    let stop = AtomicBool::new(false);
-                                    let result = settings::enable_local_invite(&exe, &stop);
-                                    let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                        result,
-                                        notice: "已开启并生成邀请二维码",
+                                run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                    let mut st = state.write();
+                                    if st.local_host_busy {
+                                        return;
+                                    }
+                                    st.local_host_busy = true;
+                                    st.local_host_error.clear();
+                                    st.invite_copied = false;
+                                    let tx = st.tx.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let result = settings::enable_local_invite(&exe, &stop);
+                                        let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                            result,
+                                            notice: "已开启并生成邀请二维码",
+                                        });
                                     });
                                 });
                             },
@@ -401,6 +404,8 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
                                 if copy_text(&link) {
                                     state.write().invite_copied = true;
                                     announce(state, "已复制本机邀请链接");
+                                } else {
+                                    announce(state, "复制失败，请重试");
                                 }
                             },
                             Icon { kind: if copied { IconKind::CircleCheck } else { IconKind::Copy }, size: 15 }
@@ -728,10 +733,10 @@ pub(super) fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> El
                                 Ok(entries) => {
                                     let mut st = state.write();
                                     st.history_entries = entries;
-                                    st.modal = ModalKind::HistoryRoutes {
+                                    st.navigate_to_modal(ModalKind::HistoryRoutes {
                                         profile_filter: None,
                                         retry_reason: None,
-                                    };
+                                    });
                                 }
                                 Err(err) => {
                                     state.write().new_addr_error = err;
@@ -773,7 +778,7 @@ pub(super) fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> El
                         st.cancel_active_work();
                     }
                     st.new_invite_input.clear();
-                    st.modal = ModalKind::None;
+                    st.navigate_back_home();
                 },
                 if busy { "取消连接" } else { "取消" }
             }

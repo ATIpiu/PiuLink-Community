@@ -130,6 +130,10 @@ pub fn custom_port_json_path() -> PathBuf {
     app_support_dir().join("custom_port.json")
 }
 
+pub fn notices_json_path() -> PathBuf {
+    app_support_dir().join("notices.json")
+}
+
 /// Extracts the enclosing `.app` bundle path from an executable path, if any.
 pub(crate) fn enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
     exe_path
