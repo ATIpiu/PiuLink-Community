@@ -379,7 +379,7 @@ impl Session {
                         let published = self.control.publish_capture(
                             target_display.display,
                             [target_display.width, target_display.height],
-                            || Ok(true),
+                            || Ok::<bool, ()>(true),
                         );
                         if published.is_ok() {
                             self.capture_state.lock().unwrap().output = target_display;

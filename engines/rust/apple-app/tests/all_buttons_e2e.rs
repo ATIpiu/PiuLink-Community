@@ -205,6 +205,15 @@ fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
         ctrl.state.host_settings.password_hash_set = true;
         let payload = make_payload_for_cmd(cmd);
         let res = ctrl.dispatch_live_or_host_cmd(cmd, &payload);
+        if cfg!(not(target_os = "macos")) && cmd == "reset-tcc-permissions" {
+            assert!(
+                !res.ok && res.message.contains("TCC"),
+                "expected non-macOS reset-tcc-permissions rejection, got ok={} msg={}",
+                res.ok,
+                res.message
+            );
+            continue;
+        }
         assert!(
             res.ok,
             "macOS cmd `{cmd}` failed with payload {payload}: {}",
