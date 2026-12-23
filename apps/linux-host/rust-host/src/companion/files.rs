@@ -5,6 +5,7 @@
 //! - `POST /v1/transfer/list`
 //! - `POST /v1/transfer/download`
 
+use super::sessions::{ActiveSessionGuard, SessionKind};
 use super::transport::CompanionIo;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -279,7 +280,11 @@ pub(super) fn handle_list<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io::Re
     )
 }
 
-pub(super) fn handle_download<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io::Result<()> {
+pub(super) fn handle_download<S: CompanionIo>(
+    stream: &mut S,
+    body: &[u8],
+    owner: Option<&str>,
+) -> io::Result<()> {
     let Ok(req) = serde_json::from_slice::<PathRequest>(body) else {
         return write_json(
             stream,
@@ -348,9 +353,16 @@ pub(super) fn handle_download<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io
     );
     stream.write_all(header.as_bytes())?;
 
+    let _session_guard = ActiveSessionGuard::register(SessionKind::FileTransfer, owner);
     let mut remaining = file_len;
     let mut chunk = [0u8; 65536];
     while remaining > 0 {
+        if _session_guard.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "file transfer session revoked",
+            ));
+        }
         let to_read = remaining.min(chunk.len() as u64) as usize;
         match file.read(&mut chunk[..to_read]) {
             Ok(0) => break,

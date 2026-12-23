@@ -34,6 +34,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -59,6 +60,46 @@ fn read_local_approval_token(paths: &XdgPaths) -> Result<String> {
         bail!("local approval token file {} is empty", path.display());
     }
     Ok(trimmed)
+}
+
+/// Notifies the running local Companion daemon to terminate active streaming,
+/// microphone, file transfer, display-lease, and terminal sessions for either a
+/// specific peer fingerprint (`Some(fp)`) or all peers (`None`).
+///
+/// Returns `true` only when the live daemon confirmed active sessions were
+/// disconnected; returns `false` when no daemon is reachable or disconnection failed.
+fn notify_running_host_disconnect(
+    paths: &XdgPaths,
+    companion_port: u16,
+    fingerprint: Option<&str>,
+) -> bool {
+    let Ok(token) = read_local_approval_token(paths) else {
+        return false;
+    };
+    let url = format!("http://127.0.0.1:{companion_port}/v1/sessions/disconnect");
+    let payload = match fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fp) => serde_json::json!({
+            "scope": "peer",
+            "fingerprint": fp.to_ascii_uppercase(),
+        }),
+        None => serde_json::json!({ "scope": "all" }),
+    };
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    let Ok(mut resp) = agent
+        .post(&url)
+        .header("X-PiuLink-Local-Token", &token)
+        .send_json(payload)
+    else {
+        return false;
+    };
+    resp.body_mut()
+        .read_json::<serde_json::Value>()
+        .ok()
+        .and_then(|v| v.get("disconnected").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
 }
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -339,13 +380,48 @@ fn spawn_stream_host(
         .with_context(|| format!("spawn {}", stream_host_bin.display()))
 }
 
+struct ManagedStreamHost {
+    bin: PathBuf,
+    paths: XdgPaths,
+    http_port: u16,
+    host_name: String,
+    session_mode: String,
+    child: Child,
+}
+
+impl ManagedStreamHost {
+    fn restart_for_revocation(&mut self) -> bool {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        match spawn_stream_host(
+            &self.bin,
+            &self.paths,
+            self.http_port,
+            &self.host_name,
+            &self.session_mode,
+        ) {
+            Ok(next_child) => {
+                self.child = next_child;
+                true
+            }
+            Err(err) => {
+                append_host_log(&format!(
+                    "failed to respawn piulink-stream-host after revocation disconnect: {err}"
+                ));
+                false
+            }
+        }
+    }
+}
+
 fn serve_loop(
     opts: &GlobalOpts,
     paths: &XdgPaths,
     store: &HostStateStore,
     companion_port: u16,
-    mut stream_host_child: Option<Child>,
+    stream_host: Option<ManagedStreamHost>,
 ) -> Result<()> {
+    let stream_host_cell: Arc<Mutex<Option<ManagedStreamHost>>> = Arc::new(Mutex::new(stream_host));
     install_shutdown_signal_handlers();
     let displays = detect_displays_or_fallback();
     let ip = if opts.bind_loopback {
@@ -392,21 +468,40 @@ fn serve_loop(
     ) {
         StartupRetryOutcome::Ready(server) => server,
         StartupRetryOutcome::Stopped => {
-            if let Some(mut child) = stream_host_child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Ok(mut guard) = stream_host_cell.lock() {
+                if let Some(mut sh) = guard.take() {
+                    let _ = sh.child.kill();
+                    let _ = sh.child.wait();
+                }
             }
             return Ok(());
         }
         StartupRetryOutcome::Exhausted(err) => {
-            if let Some(mut child) = stream_host_child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Ok(mut guard) = stream_host_cell.lock() {
+                if let Some(mut sh) = guard.take() {
+                    let _ = sh.child.kill();
+                    let _ = sh.child.wait();
+                }
             }
             return Err(err);
         }
     };
     server.set_display_refresher(detect_displays_or_fallback);
+    {
+        let sh_cell = Arc::clone(&stream_host_cell);
+        server.set_stream_disconnect_handler(move |peer_fp| {
+            let mut guard = sh_cell.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(sh) = guard.as_mut() else {
+                // Companion-only mode (`serve`) has no stream-host child to disconnect.
+                return true;
+            };
+            append_host_log(&format!(
+                "disconnecting active streaming session via stream-host restart (scope={})",
+                peer_fp.unwrap_or("all")
+            ));
+            sh.restart_for_revocation()
+        });
+    }
     let direct_exe = resolve_direct_binary(paths);
     let mut direct_runner = DirectInviteRunner::spawn(paths.clone(), direct_exe);
     let bound = server.local_addr();
@@ -414,12 +509,16 @@ fn serve_loop(
         "Companion listening on {bound} (fp={})",
         store.host_fingerprint()
     ));
+    let stream_host_pid = stream_host_cell
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|sh| sh.child.id()));
     if opts.json {
         print_value(&serde_json::json!({
             "status": "listening",
             "address": bound.to_string(),
             "fingerprint": store.host_fingerprint(),
-            "streamHostPid": stream_host_child.as_ref().map(|c| c.id()),
+            "streamHostPid": stream_host_pid,
         }))?;
     } else {
         println!(
@@ -466,12 +565,14 @@ fn serve_loop(
             ));
             break;
         }
-        if let Some(child) = stream_host_child.as_mut() {
-            if let Ok(Some(status)) = child.try_wait() {
-                exit_err = Some(anyhow::anyhow!(
-                    "piulink-stream-host exited unexpectedly with {status}"
-                ));
-                break;
+        if let Ok(mut guard) = stream_host_cell.lock() {
+            if let Some(sh) = guard.as_mut() {
+                if let Ok(Some(status)) = sh.child.try_wait() {
+                    exit_err = Some(anyhow::anyhow!(
+                        "piulink-stream-host exited unexpectedly with {status}"
+                    ));
+                    break;
+                }
             }
         }
         if last_reload_check.elapsed() >= Duration::from_secs(1) {
@@ -523,9 +624,11 @@ fn serve_loop(
     }
     direct_runner.stop();
     server.stop();
-    if let Some(mut child) = stream_host_child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Ok(mut guard) = stream_host_cell.lock() {
+        if let Some(mut sh) = guard.take() {
+            let _ = sh.child.kill();
+            let _ = sh.child.wait();
+        }
     }
     if let Some(err) = exit_err {
         return Err(err);
@@ -653,13 +756,21 @@ fn run() -> Result<()> {
             let http_port = store.data().configured_http_port();
             let host_name = format!("PiuLink Linux {}", current_hostname());
             let stream_child = if let Some(bin) = resolve_stream_host_binary() {
-                Some(spawn_stream_host(
+                let child = spawn_stream_host(
                     &bin,
                     &paths,
                     http_port,
                     &host_name,
                     &session_mode,
-                )?)
+                )?;
+                Some(ManagedStreamHost {
+                    bin,
+                    paths: paths.clone(),
+                    http_port,
+                    host_name,
+                    session_mode,
+                    child,
+                })
             } else {
                 eprintln!(
                     "warning: piulink-stream-host binary not found; starting Companion server only."
@@ -875,10 +986,31 @@ fn run() -> Result<()> {
             if !updated {
                 bail!("Paired device with fingerprint '{fp}' not found.");
             }
+            let disconnected = notify_running_host_disconnect(&paths, companion_port, Some(fp));
             if opts.json {
-                print_value(&serde_json::json!({ "fingerprint": fp, "trusted": false }))?;
+                print_value(&serde_json::json!({
+                    "fingerprint": fp,
+                    "trusted": false,
+                    "disconnected": disconnected,
+                }))?;
             } else {
-                println!("Device {fp} trust revoked.");
+                println!("Device {fp} trust revoked (disconnected={disconnected}).");
+            }
+        }
+        ["peers", "remove", fp] | ["clients", "remove", fp] => {
+            let removed = store.remove_device(fp)?;
+            if !removed {
+                bail!("Paired device with fingerprint '{fp}' not found.");
+            }
+            let disconnected = notify_running_host_disconnect(&paths, companion_port, Some(fp));
+            if opts.json {
+                print_value(&serde_json::json!({
+                    "fingerprint": fp,
+                    "removed": true,
+                    "disconnected": disconnected,
+                }))?;
+            } else {
+                println!("Device {fp} removed (disconnected={disconnected}).");
             }
         }
         ["approval", "pending"] => {
@@ -927,18 +1059,26 @@ fn run() -> Result<()> {
             }
             let hash = piulink_linux_host::host_state::hash_access_password(pw);
             store.set_access_password_hash(Some(hash))?;
+            let disconnected = notify_running_host_disconnect(&paths, companion_port, None);
             if opts.json {
-                print_value(&serde_json::json!({ "configured": true, "disconnected": true }))?;
+                print_value(&serde_json::json!({
+                    "configured": true,
+                    "disconnected": disconnected,
+                }))?;
             } else {
-                println!("Host access password updated.");
+                println!("Host access password updated (disconnected={disconnected}).");
             }
         }
         ["access-password", "clear"] => {
             store.set_access_password_hash(None)?;
+            let disconnected = notify_running_host_disconnect(&paths, companion_port, None);
             if opts.json {
-                print_value(&serde_json::json!({ "configured": false }))?;
+                print_value(&serde_json::json!({
+                    "configured": false,
+                    "disconnected": disconnected,
+                }))?;
             } else {
-                println!("Host access password cleared.");
+                println!("Host access password cleared (disconnected={disconnected}).");
             }
         }
         ["port"] => {

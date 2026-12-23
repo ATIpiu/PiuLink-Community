@@ -165,6 +165,25 @@ impl MicrophoneManager {
             .is_some_and(|current| current == lease_id)
     }
 
+    pub fn revoke_leases(&mut self, owner_filter: Option<&str>) -> Result<usize> {
+        let before = self.state.leases.len();
+        match owner_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target) => {
+                self.state
+                    .leases
+                    .retain(|owner, _| !owner.eq_ignore_ascii_case(target));
+            }
+            None => {
+                self.state.leases.clear();
+            }
+        }
+        let removed = before.saturating_sub(self.state.leases.len());
+        if removed > 0 {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
     pub fn save(&self) -> Result<()> {
         let mut snap = self.state.clone();
         snap.updated_at_epoch_secs = now_epoch_secs();

@@ -7,9 +7,9 @@ use super::transport::{
 };
 use super::{
     CompanionServerConfig, DisplayRefresherCell, LeaseCell, LockStateProbeCell,
-    UnlockControllerCell, MARKER_DEVICE_ACCESS, MARKER_DISPLAY_INVENTORY, MARKER_FINGERPRINT,
-    MARKER_TLS_CLIENT_HELLO, MAX_CONCURRENT_CONNECTIONS, MAX_CONNECTIONS_PER_PEER,
-    PREAMBLE_DEADLINE, REQUEST_DEADLINE,
+    StreamDisconnectCell, UnlockControllerCell, MARKER_DEVICE_ACCESS, MARKER_DISPLAY_INVENTORY,
+    MARKER_FINGERPRINT, MARKER_TLS_CLIENT_HELLO, MAX_CONCURRENT_CONNECTIONS,
+    MAX_CONNECTIONS_PER_PEER, PREAMBLE_DEADLINE, REQUEST_DEADLINE,
 };
 use crate::auto_unlock::AutoUnlockController;
 use crate::display::{build_companion_inventory, LinuxDisplay};
@@ -174,6 +174,7 @@ pub struct CompanionServer {
     approvals: PendingApprovalQueue,
     display_refresher: DisplayRefresherCell,
     lock_state_probe: LockStateProbeCell,
+    stream_disconnect: StreamDisconnectCell,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -357,6 +358,8 @@ impl CompanionServer {
         let refresher_ref = display_refresher.clone();
         let lock_state_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
         let lock_probe_ref = lock_state_probe.clone();
+        let stream_disconnect: StreamDisconnectCell = Arc::new(RwLock::new(None));
+        let stream_disconnect_ref = stream_disconnect.clone();
         let unlock_controller: UnlockControllerCell =
             Arc::new(Mutex::new(AutoUnlockController::default()));
 
@@ -396,6 +399,7 @@ impl CompanionServer {
                         let refresher = refresher_ref.clone();
                         let lock_probe = lock_probe_ref.clone();
                         let unlock_ctrl = unlock_controller.clone();
+                        let stream_disc = stream_disconnect_ref.clone();
                         if thread::Builder::new()
                             .name("companion-conn".to_string())
                             .spawn(move || {
@@ -412,6 +416,7 @@ impl CompanionServer {
                                     &refresher,
                                     &lock_probe,
                                     &unlock_ctrl,
+                                    &stream_disc,
                                 );
                             })
                             .is_err()
@@ -461,6 +466,7 @@ impl CompanionServer {
             approvals,
             display_refresher,
             lock_state_probe,
+            stream_disconnect,
             thread: Some(thread),
         })
     }
@@ -495,6 +501,15 @@ impl CompanionServer {
     pub fn set_lock_state_probe(&self, probe: impl Fn() -> bool + Send + Sync + 'static) {
         if let Ok(mut guard) = self.lock_state_probe.write() {
             *guard = Some(Arc::new(probe));
+        }
+    }
+
+    pub fn set_stream_disconnect_handler(
+        &self,
+        handler: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
+    ) {
+        if let Ok(mut guard) = self.stream_disconnect.write() {
+            *guard = Some(Arc::new(handler));
         }
     }
 
@@ -569,6 +584,7 @@ fn handle_connection(
     refresher: &DisplayRefresherCell,
     lock_probe: &LockStateProbeCell,
     unlock_ctrl: &UnlockControllerCell,
+    stream_disconnect: &StreamDisconnectCell,
 ) -> std::io::Result<()> {
     let now = Instant::now();
     let deadline = now + REQUEST_DEADLINE;
@@ -638,6 +654,7 @@ fn handle_connection(
                 refresher,
                 lock_probe,
                 unlock_ctrl,
+                stream_disconnect,
                 preamble_deadline,
                 deadline,
             )?;
@@ -655,6 +672,7 @@ fn handle_connection(
                 refresher,
                 lock_probe,
                 unlock_ctrl,
+                stream_disconnect,
                 preamble_deadline,
                 deadline,
             )?;
@@ -676,6 +694,7 @@ pub(super) fn handle_tls_connection(
     refresher: &DisplayRefresherCell,
     lock_probe: &LockStateProbeCell,
     unlock_ctrl: &UnlockControllerCell,
+    stream_disconnect: &StreamDisconnectCell,
     preamble_deadline: Instant,
     deadline: Instant,
 ) -> std::io::Result<()> {
@@ -752,6 +771,7 @@ pub(super) fn handle_tls_connection(
                 refresher,
                 lock_probe,
                 unlock_ctrl,
+                stream_disconnect,
                 preamble_deadline,
                 deadline,
             )?;

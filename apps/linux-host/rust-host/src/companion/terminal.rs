@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -33,12 +35,74 @@ pub(super) struct TerminalSessionInfo {
 
 struct SessionEntry {
     id: String,
+    owner: Option<String>,
     shell: String,
     created_at_ms: u64,
     child: Child,
     stdin: Option<ChildStdin>,
     output: Arc<Mutex<Vec<u8>>>,
     exit_code: Option<i32>,
+}
+
+impl SessionEntry {
+    fn terminate_and_reap(&mut self) {
+        self.stdin = None;
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                if self.exit_code.is_none() {
+                    unsafe {
+                        let _ = libc::killpg(pid, libc::SIGTERM);
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(120);
+                    loop {
+                        match self.child.try_wait() {
+                            Ok(Some(status)) => {
+                                self.exit_code = status.code().or(Some(-1));
+                                break;
+                            }
+                            Err(_) => {
+                                self.exit_code = Some(-1);
+                                break;
+                            }
+                            Ok(None) if Instant::now() >= deadline => break,
+                            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                        }
+                    }
+                }
+                // Ensure no orphaned child processes remain in the session's process group.
+                unsafe {
+                    let _ = libc::killpg(pid, libc::SIGKILL);
+                }
+            }
+            if self.exit_code.is_none() {
+                let _ = self.child.kill();
+            }
+            if let Ok(status) = self.child.wait() {
+                self.exit_code = status.code().or(Some(-1));
+            } else if self.exit_code.is_none() {
+                self.exit_code = Some(-1);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if self.exit_code.is_none() {
+                let _ = self.child.kill();
+            }
+            if let Ok(status) = self.child.wait() {
+                self.exit_code = status.code().or(Some(-1));
+            } else if self.exit_code.is_none() {
+                self.exit_code = Some(-1);
+            }
+        }
+    }
+}
+
+impl Drop for SessionEntry {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +157,102 @@ fn write_json<S: CompanionIo>(
     stream.flush()
 }
 
+/// Trims the front of the rolling terminal output buffer to at most `max_bytes`
+/// without splitting a multi-byte UTF-8 character or an ANSI CSI escape sequence.
+fn trim_output_buffer(buf: &mut Vec<u8>, max_bytes: usize) {
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let mut cut = buf.len() - max_bytes;
+
+    // 1. Advance past any UTF-8 continuation bytes (10xxxxxx) so we never start mid-codepoint.
+    while cut < buf.len() && (buf[cut] & 0xC0) == 0x80 {
+        cut += 1;
+    }
+
+    // 2. Check whether `cut` landed inside an ANSI escape / CSI sequence whose ESC (0x1B)
+    //    was just dropped before `cut`. Scan back up to 32 bytes for an unterminated ESC.
+    let lookback_start = cut.saturating_sub(32);
+    if let Some(rel_esc) = buf[lookback_start..cut].iter().rposition(|&b| b == 0x1B) {
+        let esc_pos = lookback_start + rel_esc;
+        let between = &buf[esc_pos + 1..cut];
+        let in_incomplete_csi = if between.is_empty() {
+            // ESC is immediately before `cut` (e.g. ESC | [31m)
+            buf.get(cut).is_some_and(|&b| b == b'[' || (0x40..=0x7E).contains(&b))
+        } else if between[0] == b'[' {
+            // CSI parameters/intermediates are 0x20..=0x3F; final byte is 0x40..=0x7E.
+            between[1..].iter().all(|&b| (0x20..=0x3F).contains(&b))
+        } else {
+            false
+        };
+        if in_incomplete_csi {
+            // Advance past the remainder of this escape sequence (bounded to 32 bytes).
+            let limit = (cut + 32).min(buf.len());
+            let mut pos = cut;
+            if between.is_empty() && buf.get(pos) == Some(&b'[') {
+                pos += 1;
+            }
+            while pos < limit && (0x20..=0x3F).contains(&buf[pos]) {
+                pos += 1;
+            }
+            if pos < limit && (0x40..=0x7E).contains(&buf[pos]) {
+                pos += 1;
+            }
+            cut = pos;
+            while cut < buf.len() && (buf[cut] & 0xC0) == 0x80 {
+                cut += 1;
+            }
+        }
+    }
+
+    if cut > 0 {
+        buf.drain(0..cut);
+    }
+}
+
+/// Returns a UTF-8 snapshot of `buf`. While a session is still live, any incomplete
+/// trailing UTF-8 byte sequence (1..=3 bytes split across a pipe read) is withheld
+/// until the remaining bytes arrive so clients never see spurious U+FFFD flicker.
+fn decode_output_snapshot(buf: &[u8], session_live: bool) -> String {
+    if !session_live {
+        return String::from_utf8_lossy(buf).into_owned();
+    }
+    match std::str::from_utf8(buf) {
+        Ok(valid) => valid.to_owned(),
+        Err(err) => {
+            if err.error_len().is_none() {
+                String::from_utf8_lossy(&buf[..err.valid_up_to()]).into_owned()
+            } else {
+                // Trim any incomplete trailing UTF-8 sequence at the tail while keeping earlier bytes.
+                let mut end = buf.len();
+                while end > 0 && (buf[end - 1] & 0xC0) == 0x80 {
+                    end -= 1;
+                }
+                if end > 0 {
+                    let lead = buf[end - 1];
+                    let expected_len = if lead & 0x80 == 0 {
+                        1
+                    } else if lead & 0xE0 == 0xC0 {
+                        2
+                    } else if lead & 0xF0 == 0xE0 {
+                        3
+                    } else if lead & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        1
+                    };
+                    if buf.len() - (end - 1) < expected_len {
+                        end -= 1;
+                    } else {
+                        end = buf.len();
+                    }
+                }
+                String::from_utf8_lossy(&buf[..end]).into_owned()
+            }
+        }
+    }
+}
+
 fn spawn_output_pump<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec<u8>>>) {
     std::thread::spawn(move || {
         let mut chunk = [0u8; 4096];
@@ -102,10 +262,7 @@ fn spawn_output_pump<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec
                 Ok(n) => {
                     if let Ok(mut guard) = buf.lock() {
                         guard.extend_from_slice(&chunk[..n]);
-                        if guard.len() > MAX_OUTPUT_BYTES {
-                            let drop_n = guard.len() - MAX_OUTPUT_BYTES;
-                            guard.drain(0..drop_n);
-                        }
+                        trim_output_buffer(&mut guard, MAX_OUTPUT_BYTES);
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -115,27 +272,50 @@ fn spawn_output_pump<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec
     });
 }
 
-fn prune_exited_sessions(mgr: &mut TerminalManager) {
-    mgr.sessions.retain(|_, entry| {
-        if entry.exit_code.is_some() {
-            return false;
-        }
-        if let Ok(Some(status)) = entry.child.try_wait() {
+fn poll_entry_exit(entry: &mut SessionEntry) -> bool {
+    if entry.exit_code.is_some() {
+        return true;
+    }
+    match entry.child.try_wait() {
+        Ok(Some(status)) => {
             entry.exit_code = status.code().or(Some(-1));
             entry.stdin = None;
-            return false;
+            #[cfg(unix)]
+            {
+                let pid = entry.child.id() as libc::pid_t;
+                if pid > 0 {
+                    unsafe {
+                        let _ = libc::killpg(pid, libc::SIGKILL);
+                    }
+                }
+            }
+            true
         }
-        true
-    });
+        Err(_) => {
+            // Child already reaped or wait handle invalid: treat as exited so slot is reclaimed.
+            entry.exit_code = Some(-1);
+            entry.stdin = None;
+            true
+        }
+        Ok(None) => false,
+    }
+}
+
+fn prune_exited_sessions(mgr: &mut TerminalManager) {
+    let exited_ids: Vec<String> = mgr
+        .sessions
+        .iter_mut()
+        .filter_map(|(id, entry)| poll_entry_exit(entry).then(|| id.clone()))
+        .collect();
+    for id in exited_ids {
+        if let Some(mut entry) = mgr.sessions.remove(&id) {
+            entry.terminate_and_reap();
+        }
+    }
 }
 
 fn refresh_entry(entry: &mut SessionEntry) -> TerminalSessionInfo {
-    if entry.exit_code.is_none() {
-        if let Ok(Some(status)) = entry.child.try_wait() {
-            entry.exit_code = status.code().or(Some(-1));
-            entry.stdin = None;
-        }
-    }
+    let _ = poll_entry_exit(entry);
     let output_bytes = entry.output.lock().map(|g| g.len()).unwrap_or(0);
     TerminalSessionInfo {
         id: entry.id.clone(),
@@ -149,6 +329,41 @@ fn refresh_entry(entry: &mut SessionEntry) -> TerminalSessionInfo {
         output_bytes,
         exit_code: entry.exit_code,
     }
+}
+
+/// Terminates and removes active terminal sessions owned by `owner_filter`
+/// (`None` disconnects all sessions across all peers). Returns the count of
+/// terminated sessions.
+pub(super) fn disconnect_sessions(owner_filter: Option<&str>) -> usize {
+    let filter = owner_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+    let removed: Vec<SessionEntry> = {
+        let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<String> = mgr
+            .sessions
+            .iter()
+            .filter_map(|(id, entry)| {
+                let matches = match filter.as_deref() {
+                    None => true,
+                    Some(target) => entry
+                        .owner
+                        .as_deref()
+                        .is_some_and(|o| o.eq_ignore_ascii_case(target)),
+                };
+                matches.then(|| id.clone())
+            })
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| mgr.sessions.remove(&id))
+            .collect()
+    };
+    let count = removed.len();
+    for mut entry in removed {
+        entry.terminate_and_reap();
+    }
+    count
 }
 
 const ALLOWED_SHELLS: &[&str] = &[
@@ -213,6 +428,7 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
     method: &str,
     path: &str,
     body: &[u8],
+    owner: Option<&str>,
 ) -> io::Result<()> {
     if method == "GET" && path == "/v1/terminal/sessions" {
         let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
@@ -293,6 +509,18 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -319,8 +547,13 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
         }
 
         let id = Uuid::new_v4().simple().to_string();
-        let entry = SessionEntry {
+        let normalized_owner = owner
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase());
+        let mut entry = SessionEntry {
             id: id.clone(),
+            owner: normalized_owner,
             shell,
             created_at_ms: now_ms(),
             child,
@@ -328,7 +561,6 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
             output,
             exit_code: None,
         };
-        let mut entry = entry;
         let info = refresh_entry(&mut entry);
         mgr.sessions.insert(id, entry);
         return write_json(
@@ -372,9 +604,7 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
                     &serde_json::json!({ "error": "session_not_found" }),
                 );
             };
-            entry.stdin = None;
-            let _ = entry.child.kill();
-            let _ = entry.child.wait();
+            entry.terminate_and_reap();
             return write_json(stream, 200, "OK", &serde_json::json!({ "ok": true }));
         }
 
@@ -389,10 +619,11 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
                 );
             };
             let info = refresh_entry(entry);
+            let is_live = info.exit_code.is_none();
             let data = entry
                 .output
                 .lock()
-                .map(|g| String::from_utf8_lossy(&g).into_owned())
+                .map(|g| decode_output_snapshot(&g, is_live))
                 .unwrap_or_default();
             return write_json(
                 stream,
@@ -433,6 +664,14 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
                     &serde_json::json!({ "error": "session_not_found" }),
                 );
             };
+            if poll_entry_exit(entry) {
+                return write_json(
+                    stream,
+                    409,
+                    "Conflict",
+                    &serde_json::json!({ "error": "session_exited" }),
+                );
+            }
             let Some(stdin) = entry.stdin.as_mut() else {
                 return write_json(
                     stream,
@@ -468,6 +707,26 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
 mod tests {
     use super::*;
 
+    fn spawn_exiting_child() -> Child {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/C", "exit", "0"]);
+            c
+        } else {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived shell");
+        let _ = child.wait();
+        child
+    }
+
     #[test]
     fn allows_known_shells_and_rejects_arbitrary_binaries() {
         assert!(is_allowed_shell("/bin/sh"));
@@ -485,26 +744,12 @@ mod tests {
     fn prune_exited_sessions_reaps_completed_children() {
         let mut mgr = TerminalManager::default();
         for i in 0..MAX_SESSIONS {
-            let mut cmd = if cfg!(windows) {
-                let mut c = Command::new("cmd.exe");
-                c.args(["/C", "exit", "0"]);
-                c
-            } else {
-                let mut c = Command::new("/bin/sh");
-                c.args(["-c", "exit 0"]);
-                c
-            };
-            let mut child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn short-lived shell");
-            let _ = child.wait();
+            let child = spawn_exiting_child();
             mgr.sessions.insert(
                 format!("session_{i:08}"),
                 SessionEntry {
                     id: format!("session_{i:08}"),
+                    owner: Some("PEER_A".to_string()),
                     shell: default_shell(),
                     created_at_ms: now_ms(),
                     child,
@@ -517,5 +762,67 @@ mod tests {
         assert_eq!(mgr.sessions.len(), MAX_SESSIONS);
         prune_exited_sessions(&mut mgr);
         assert!(mgr.sessions.is_empty(), "all exited sessions must be pruned");
+    }
+
+    #[test]
+    fn trim_output_buffer_never_splits_multibyte_utf8_or_ansi_csi() {
+        // Multi-byte UTF-8: each CJK char is 3 bytes.
+        let mut buf = "你好世界测试输出".as_bytes().to_vec(); // 24 bytes
+        trim_output_buffer(&mut buf, 10); // raw cut=14 lands mid-character
+        let text = String::from_utf8(buf).expect("trimmed buffer must be valid UTF-8");
+        assert_eq!(text, "测试输出".strip_prefix('测').unwrap_or("试输出"));
+        assert!(!text.contains('\u{FFFD}'));
+
+        // ANSI CSI escape sequence split right after ESC or mid-CSI.
+        let mut ansi = b"prefix\x1b[38;5;196mhello\x1b[0m".to_vec();
+        // Keep last 15 bytes -> raw cut lands inside `\x1b[38;5;196m`
+        trim_output_buffer(&mut ansi, 15);
+        let ansi_text = String::from_utf8(ansi).expect("valid UTF-8");
+        assert_eq!(ansi_text, "hello\x1b[0m");
+    }
+
+    #[test]
+    fn decode_output_snapshot_withholds_incomplete_trailing_utf8_while_live() {
+        let mut bytes = "你好".as_bytes().to_vec();
+        bytes.extend_from_slice(&"世".as_bytes()[..2]); // incomplete 3-byte char
+        assert_eq!(decode_output_snapshot(&bytes, true), "你好");
+        assert!(decode_output_snapshot(&bytes, false).contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn disconnect_sessions_terminates_matching_peer_only() {
+        let _ = disconnect_sessions(None);
+        {
+            let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+            mgr.sessions.insert(
+                "term_peer_a_1".to_string(),
+                SessionEntry {
+                    id: "term_peer_a_1".to_string(),
+                    owner: Some("AAAA".to_string()),
+                    shell: default_shell(),
+                    created_at_ms: now_ms(),
+                    child: spawn_exiting_child(),
+                    stdin: None,
+                    output: Arc::new(Mutex::new(Vec::new())),
+                    exit_code: Some(0),
+                },
+            );
+            mgr.sessions.insert(
+                "term_peer_b_1".to_string(),
+                SessionEntry {
+                    id: "term_peer_b_1".to_string(),
+                    owner: Some("BBBB".to_string()),
+                    shell: default_shell(),
+                    created_at_ms: now_ms(),
+                    child: spawn_exiting_child(),
+                    stdin: None,
+                    output: Arc::new(Mutex::new(Vec::new())),
+                    exit_code: Some(0),
+                },
+            );
+        }
+        assert_eq!(disconnect_sessions(Some("aaaa")), 1);
+        assert_eq!(disconnect_sessions(Some("aaaa")), 0);
+        assert_eq!(disconnect_sessions(None), 1);
     }
 }

@@ -138,3 +138,20 @@ pub(super) fn renew_display_lease(
         false
     }
 }
+
+/// Force-releases the active display lease if `owner_filter` is `None` (all peers)
+/// or matches the current lease owner's fingerprint (case-insensitive).
+pub(super) fn revoke_display_lease(leases: &LeaseCell, owner_filter: Option<&str>) -> bool {
+    let mut lease_guard = leases.lock().unwrap_or_else(|e| e.into_inner());
+    let should_clear = match (lease_guard.as_ref(), owner_filter) {
+        (Some(_), None) => true,
+        (Some(lease), Some(fp)) => lease.owner.eq_ignore_ascii_case(fp.trim()),
+        (None, _) => false,
+    };
+    if should_clear {
+        *lease_guard = None;
+        true
+    } else {
+        false
+    }
+}
