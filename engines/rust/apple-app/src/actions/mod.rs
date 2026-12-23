@@ -204,6 +204,7 @@ impl AppleAppController {
                     | "save-remark"
                     | "save-address"
                     | "save-settings"
+                    | "save-custom-port"
                     | "favorite"
                     | "toggle-favorite"
                     | "connect"

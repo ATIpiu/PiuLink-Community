@@ -769,11 +769,25 @@ impl AppleAppController {
                 let enabled = payload.get("enabled").and_then(Value::as_bool);
                 if enabled == Some(false) {
                     self.state.custom_port = None;
+                    #[cfg(target_os = "macos")]
+                    if self.mac_rt.is_some() {
+                        if let Err(err) = crate::mac_runtime::save_custom_port(None) {
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
                     return Some(DispatchResult::ok(action, "已恢复默认发现端口 48989。"));
                 }
                 let port_val = payload.get("port");
                 if enabled.is_none() && (port_val.is_none() || matches!(port_val, Some(Value::Null))) {
                     self.state.custom_port = None;
+                    #[cfg(target_os = "macos")]
+                    if self.mac_rt.is_some() {
+                        if let Err(err) = crate::mac_runtime::save_custom_port(None) {
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
                     return Some(DispatchResult::ok(action, "已恢复默认发现端口 48989。"));
                 }
                 let port_opt = port_val.and_then(|v| {
@@ -782,8 +796,16 @@ impl AppleAppController {
                 });
                 match port_opt {
                     Some(p) if p <= u16::MAX as u64 && Self::host_port_valid(p as u16) => {
-                        self.state.custom_port = Some(p as u16);
-                        DispatchResult::ok(action, format!("已保存自定义发现端口 {p}。"))
+                        let port = p as u16;
+                        #[cfg(target_os = "macos")]
+                        if self.mac_rt.is_some() {
+                            if let Err(err) = crate::mac_runtime::save_custom_port(Some(port)) {
+                                self.state.form_error = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        }
+                        self.state.custom_port = Some(port);
+                        DispatchResult::ok(action, format!("已保存自定义发现端口 {port}。"))
                     }
                     _ => {
                         self.state.form_error = Some("请输入 1029–65514 之间且不与服务冲突的端口。".into());
@@ -877,21 +899,25 @@ impl AppleAppController {
             }
             "transfer" | "transfer-folder" | "host-send-files" | "send-file" => {
                 self.state.menu = None;
-                let _path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+                let path = payload.get("path").and_then(Value::as_str).unwrap_or("").trim();
+                if path.is_empty() {
+                    let msg = "未选择要发送的文件或文件夹。";
+                    self.state.form_error = Some(msg.into());
+                    self.state.status = msg.into();
+                    return Some(DispatchResult::err(action, msg));
+                }
                 let _is_dir = action == "transfer-folder"
                     || payload.get("directory").and_then(Value::as_bool) == Some(true);
                 #[cfg(target_os = "macos")]
                 if let Some(rt) = self.mac_rt.as_mut() {
-                    if !_path.is_empty() {
-                        match rt.send_host_files(_path, _is_dir) {
-                            Ok(msg) => {
-                                self.state.status = msg.clone();
-                                return Some(DispatchResult::ok(action, msg));
-                            }
-                            Err(err) => {
-                                self.state.form_error = Some(err.clone());
-                                return Some(DispatchResult::err(action, err));
-                            }
+                    match rt.send_host_files(path, _is_dir) {
+                        Ok(msg) => {
+                            self.state.status = msg.clone();
+                            return Some(DispatchResult::ok(action, msg));
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
                         }
                     }
                 }

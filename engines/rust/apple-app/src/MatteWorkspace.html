@@ -697,7 +697,7 @@ function loadCustomShortcuts() {
 function saveCustomShortcuts(list) {
   try { localStorage.setItem(SHORTCUT_STORAGE_KEY, JSON.stringify(list)); } catch (_) {}
   try {
-    if (typeof post === 'function') post('saveCustomShortcuts', { shortcuts: list });
+    if (typeof msg === 'function') msg('saveCustomShortcuts', { shortcuts: list });
   } catch (_) {}
 }
 let customShortcuts = loadCustomShortcuts();
@@ -1489,7 +1489,7 @@ function settings() {
       secRow('自定义连接与扫描端口', 'PiuLink 默认端口为 ' + defaultPort + '。未开启自定义时，局域网扫描和裸 IP 连接均优先使用默认端口。',
         '<label class="p-setting-row"><span>启用自定义发现端口<small>开启后将优先使用下方端口扫描局域网及解析未写端口号的地址</small></span><input class="p-switch" type="checkbox" id="p-custom-port-enabled" ' + (customPortEnabled ? 'checked' : '') + '></label>' +
         '<div class="v6-row-block">' + (customPortEnabled
-          ? '<div class="p-setting-row" style="padding:0 !important"><span>目标端口（1024–65514）<small>需与被控端 Host 监听端口一致</small></span><div class="p-inline-actions"><input class="p-field" id="p-custom-port-value" style="width:110px" inputmode="numeric" maxlength="5" value="' + esc(customPortDraft) + '"><button type="button" class="p-btn p-primary p-compact-pill" data-action="save-custom-port">应用端口</button></div></div>'
+          ? '<div class="p-setting-row" style="padding:0 !important"><span>目标端口（1029–65514）<small>需与被控端 Host 监听端口一致</small></span><div class="p-inline-actions"><input class="p-field" id="p-custom-port-value" style="width:110px" inputmode="numeric" maxlength="5" value="' + esc(customPortDraft) + '"><button type="button" class="p-btn p-primary p-compact-pill" data-action="save-custom-port">应用端口</button></div></div>'
           : (state.customPort
             ? '<div class="p-inline-actions" style="margin:0">' + withAction('save-custom-port','恢复默认端口 ' + defaultPort,null,'p-btn p-secondary p-compact-pill') + '</div>'
             : '<p class="p-note" style="margin:0">当前已使用默认端口 ' + esc(defaultPort) + '。</p>')) + '</div>') +
