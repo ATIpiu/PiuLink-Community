@@ -6,6 +6,7 @@ mod strategies;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use conn::PunchedConn;
 pub use conn::{Path, RendezvousOutcome};
 pub use frame::{MAGIC_BYTE, PUNCH_FRAME_LEN, PUNCH_MAGIC};
 pub use rendezvous::{
@@ -13,7 +14,7 @@ pub use rendezvous::{
 };
 pub use strategies::stratified_random_ports;
 
-use conn::{IncomingPacket, PunchedConn, SocketPool};
+use conn::{IncomingPacket, SocketPool};
 use frame::{FrameKind, PunchCrypto, PunchFrame};
 use loop_runner::run_punch_loop;
 use rendezvous::{path_bonus, PunchTelemetry, WinResult, WonCandidate};
