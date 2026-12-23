@@ -14,6 +14,7 @@ use crate::video_control::RateRequest;
 pub(crate) use live_capture::{Change, LiveCapture};
 pub use mode::{encoder_path, Mode};
 pub(crate) use mode::{announce_failure_code, announce_failure_reason, AnnounceFailure};
+pub(crate) use cursor::{is_cursor_hidden_for_game, note_hidden_cursor_motion};
 pub(crate) use source::{secure_desktop_active, session_locked};
 pub use stream::stream;
 

@@ -42,6 +42,15 @@ fn config_initial_hud_mode_prefers_tri_state_and_falls_back_to_legacy_bool() {
 }
 
 #[test]
+fn stream_panel_mouse_mode_actions_target_set_mouse_mode_instead_of_cursor_toggle() {
+    use crate::stream_panel::{PanelItem, SET_MOUSE_MODE};
+    let desktop = PanelItem::MouseDesktop.to_action();
+    let locked = PanelItem::MouseLocked.to_action();
+    assert_eq!((desktop.kind, desktop.value), (SET_MOUSE_MODE, 1));
+    assert_eq!((locked.kind, locked.value), (SET_MOUSE_MODE, 0));
+}
+
+#[test]
 fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
     let config: Config = serde_json::from_value(serde_json::json!({
         "endpoint": "127.0.0.1",

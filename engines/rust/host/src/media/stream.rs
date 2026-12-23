@@ -708,8 +708,7 @@ pub fn stream(
             if connected
                 && first_sent
                 && mode.control_v13
-                && !cursor::visible()
-                && last_cursor_shape_check.elapsed() >= Duration::from_millis(33)
+                && last_cursor_shape_check.elapsed() >= Duration::from_millis(16)
             {
                 last_cursor_shape_check = Instant::now();
                 let shape = cursor::current_shape();
@@ -719,8 +718,6 @@ pub fn stream(
                         last_sent_cursor_shape = Some(shape);
                     }
                 }
-            } else if cursor::visible() {
-                last_sent_cursor_shape = None;
             }
             if capture_generation != display_generation {
                 if live.topology_hold_active() {

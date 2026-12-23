@@ -426,6 +426,7 @@ unsafe fn wndproc_inner(
         WM_SETFOCUS => {
             state.controls.focused.store(true, Ordering::Relaxed);
             state.update_system_keys(window);
+            state.sync_auto_relative_mouse(window);
             state.update_pointer_lock(window);
         }
         WM_KILLFOCUS => {
@@ -452,28 +453,11 @@ unsafe fn wndproc_inner(
             }
         }
         WM_SETCURSOR if lparam as u16 == HTCLIENT as u16 => {
+            state.sync_auto_relative_mouse(window);
             let shape = state
                 .controls
                 .remote_cursor_shape
                 .load(Ordering::Acquire);
-            if state.absolute.get()
-                && !state.view_only()
-                && state.compact.get().is_none()
-                && state.controls.focused.load(Ordering::Relaxed)
-            {
-                if shape == 14
-                    && !state.relative_mouse.active()
-                    && state.pointer_lock_requested()
-                    && !state.pointer_lock_suspended.get()
-                    && GetForegroundWindow() == window
-                {
-                    if let Some(video) = state.video_bounds(window) {
-                        state.relative_mouse.capture(window, video);
-                    }
-                } else if shape != 14 && state.relative_mouse.active() {
-                    state.relative_mouse.release();
-                }
-            }
             let mut point = POINT::default();
             if GetCursorPos(&mut point) != 0
                 && ScreenToClient(window, &mut point) != 0
@@ -558,7 +542,10 @@ unsafe fn wndproc_inner(
                         HotkeyAction::Close => {
                             PostMessageW(window, WM_CLOSE, 0, 0);
                         }
-                        HotkeyAction::Release => state.release(window),
+                        HotkeyAction::Release => {
+                            state.auto_capture_escaped.set(true);
+                            state.release(window);
+                        }
                         HotkeyAction::OpenMenu => state.open_menu(window),
                         HotkeyAction::ToggleFullscreen => {
                             state.toggle_fullscreen(window);
@@ -631,6 +618,7 @@ unsafe fn wndproc_inner(
                 InvalidateRect(window, null(), 0);
             }
             if !state.view_only() && state.video_point(window, point) {
+                state.sync_auto_relative_mouse(window);
                 state.move_mouse(window, point);
             } else {
                 state.mouse.set(None);
@@ -672,7 +660,9 @@ unsafe fn wndproc_inner(
                     return 0;
                 }
                 SetFocus(window);
-                if button == 1 && !state.absolute.get() && !state.relative_mouse.active() {
+                state.auto_capture_escaped.set(false);
+                state.sync_auto_relative_mouse(window);
+                if !state.absolute.get() && !state.relative_mouse.active() {
                     if state.compact.get().is_none()
                         && state
                             .video_bounds(window)
@@ -683,7 +673,10 @@ unsafe fn wndproc_inner(
                         state.mouse.set(Some(point));
                     }
                 }
-                if state.absolute.get() && state.buttons.borrow().is_empty() {
+                if state.absolute.get()
+                    && !state.relative_mouse.active()
+                    && state.buttons.borrow().is_empty()
+                {
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(window);
                 }
                 state.buttons.borrow_mut().insert(button);

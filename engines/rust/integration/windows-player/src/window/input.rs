@@ -4,16 +4,16 @@ use piulink_windows_player::Input;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM},
-    Graphics::Gdi::InvalidateRect,
+    Foundation::{HWND, LPARAM, POINT},
+    Graphics::Gdi::{InvalidateRect, ScreenToClient},
     UI::{
         Input::KeyboardAndMouse::{
             GetCapture, GetKeyState, ReleaseCapture, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
             VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::{
-            IsIconic, LoadCursorW, PostMessageW, SetCursor, ShowWindow, IDC_ARROW, SW_MINIMIZE,
-            WM_CLOSE,
+            GetCursorPos, GetForegroundWindow, IsIconic, LoadCursorW, PostMessageW, SetCursor,
+            ShowWindow, IDC_ARROW, SW_MINIMIZE, WM_CLOSE,
         },
     },
 };
@@ -110,12 +110,13 @@ impl State {
         });
     }
 
-    unsafe fn toggle_mouse_mode(&self, window: HWND) {
+    pub(super) unsafe fn set_mouse_mode(&self, window: HWND, absolute: bool) {
+        self.auto_capture_escaped.set(false);
         self.release(window);
-        let absolute = !self.absolute.get();
         self.absolute.set(absolute);
         if absolute {
             self.sync_remote_cursor();
+            self.sync_auto_relative_mouse(window);
             self.update_pointer_lock(window);
             return;
         }
@@ -124,6 +125,63 @@ impl State {
         if self.compact.get().is_none() && self.controls.focused.load(Ordering::Relaxed) {
             if let Some(video) = self.video_bounds(window) {
                 self.relative_mouse.capture(window, video);
+            }
+        }
+    }
+
+    unsafe fn toggle_mouse_mode(&self, window: HWND) {
+        self.set_mouse_mode(window, !self.absolute.get());
+    }
+
+    /// Automatically engages or releases raw `RelativeMouse` capture in desktop mouse mode
+    /// whenever the remote host reports `SHAPE_RELATIVE_LOCK` (`shape == 14`, e.g. 3D games
+    /// like Wuthering Waves / 鸣潮 that hide and lock the cursor). Works in both windowed
+    /// and fullscreen player modes while honoring `Ctrl+Alt+Shift+Z` manual escape.
+    pub(super) unsafe fn sync_auto_relative_mouse(&self, window: HWND) {
+        if !self.absolute.get() {
+            return;
+        }
+        let shape = self.controls.remote_cursor_shape.load(Ordering::Acquire);
+        if shape != 14 {
+            self.auto_capture_escaped.set(false);
+            if self.relative_mouse.active() {
+                self.relative_mouse.release();
+                self.update_pointer_lock(window);
+            }
+            return;
+        }
+        if !self.playing.get()
+            || self.stop.load(Ordering::Relaxed)
+            || self.view_only()
+            || self.compact.get().is_some()
+            || self.menu_open.get()
+            || self.pointer_lock_suspended.get()
+            || self.auto_capture_escaped.get()
+            || !self.controls.focused.load(Ordering::Relaxed)
+            || IsIconic(window) != 0
+            || GetForegroundWindow() != window
+        {
+            return;
+        }
+        if self.relative_mouse.active() {
+            return;
+        }
+        let mut pt = POINT::default();
+        let inside_active_video = GetCursorPos(&mut pt) != 0
+            && ScreenToClient(window, &mut pt) != 0
+            && self.video_point(window, (pt.x, pt.y))
+            && !self.show_toolbar.get()
+            && self.local_button(window, (pt.x, pt.y)) == crate::chrome::Button::None;
+        if !inside_active_video {
+            return;
+        }
+        if let Some(video) = self.video_bounds(window) {
+            self.absolute_clip.release();
+            if GetCapture() == window && self.buttons.borrow().is_empty() {
+                ReleaseCapture();
+            }
+            if self.relative_mouse.capture(window, video) {
+                self.mouse.set(None);
             }
         }
     }
@@ -191,6 +249,9 @@ impl State {
     }
 
     pub(super) unsafe fn update_pointer_lock(&self, window: HWND) {
+        if self.relative_mouse.active() {
+            return;
+        }
         let video = if self.absolute.get()
             && !self.view_only()
             && self.playing.get()
@@ -238,7 +299,11 @@ impl State {
     }
 
     pub(super) unsafe fn move_mouse(&self, window: HWND, (x, y): (i32, i32)) {
-        if self.absolute.get() && !self.relative_mouse.active() {
+        if self.relative_mouse.active() {
+            self.mouse.set(None);
+            return;
+        }
+        if self.absolute.get() {
             if let Some(ratio) = self.video_bounds(window) {
                 if x >= ratio.left && x < ratio.right && y >= ratio.top && y < ratio.bottom {
                     self.enqueue(Input::Position {

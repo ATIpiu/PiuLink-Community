@@ -142,6 +142,11 @@ pub struct SessionInput {
     absolute: Option<([i32; 2], [i32; 2])>,
     absolute_position_pending: bool,
     relative_pointer: bool,
+    /// Anchor (`host_pixel`, `client_extent`) used to convert absolute mouse packets (`magic = 5`)
+    /// into smooth relative `MOUSEEVENTF_MOVE` deltas whenever a foreground 3D game (such as
+    /// Wuthering Waves / 鸣潮) hides the cursor, preventing `MOUSEEVENTF_ABSOLUTE` from
+    /// snapping the game camera straight up and spinning wildly.
+    locked_abs_anchor: Option<([i32; 2], [i32; 2])>,
     pointers: Option<native_pointer::Pointers>,
     secure_touch_id: Option<u32>,
     needs_recovery: bool,
@@ -201,6 +206,23 @@ pub struct PointerTarget {
     pub video: [u32; 2],
 }
 
+fn convert_locked_absolute_pixel(
+    anchor: &mut Option<([i32; 2], [i32; 2])>,
+    host_px: [i32; 2],
+    extent: [i32; 2],
+) -> Option<[i32; 2]> {
+    let delta = match *anchor {
+        Some((prev_px, prev_extent)) if prev_extent == extent => {
+            let dx = host_px[0] - prev_px[0];
+            let dy = host_px[1] - prev_px[1];
+            (dx != 0 || dy != 0).then_some([dx, dy])
+        }
+        _ => None,
+    };
+    *anchor = Some((host_px, extent));
+    delta
+}
+
 impl PointerTarget {
     fn with_viewport<T>(&self, f: impl FnOnce(Option<Viewport>) -> T) -> T {
         self.with_screen_viewport(|v| f(v.map(|(viewport, _)| viewport)))
@@ -258,6 +280,18 @@ impl PointerTarget {
                 0,
             )),
             None => Err(InputRejected.into()),
+        })
+    }
+
+    fn host_pixel(&self, point: [i32; 2], extent: [i32; 2]) -> Option<[i32; 2]> {
+        if extent.iter().any(|&value| value <= 0) {
+            return None;
+        }
+        self.with_viewport(|viewport| {
+            let v = viewport?;
+            let nx = (point[0].clamp(0, extent[0]) as f32) / (extent[0] as f32);
+            let ny = (point[1].clamp(0, extent[1]) as f32) / (extent[1] as f32);
+            v.pointer_pixel([nx, ny])
         })
     }
 
@@ -1182,6 +1216,7 @@ impl SessionInput {
     }
     pub fn select_target(&mut self, target: PointerTarget) -> Result<()> {
         if self.target.as_ref() != Some(&target) {
+            self.locked_abs_anchor = None;
             if let Some(pointers) = &mut self.pointers {
                 pointers.cancel();
             }
@@ -1324,6 +1359,7 @@ impl SessionInput {
             if !self.absolute_position_pending {
                 self.absolute = None;
             }
+            self.locked_abs_anchor = None;
             self.policy.clear_wheel_remainders();
             if let Some(pointers) = &mut self.pointers {
                 pointers.cancel();
@@ -1431,7 +1467,9 @@ impl SessionInput {
                 }
             }
             7 => {
-                let event = mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0);
+                let dx = short(8);
+                let dy = short(10);
+                let event = mouse(MOUSEEVENTF_MOVE, dx, dy, 0);
                 if self.unicode_pacer.has_pending() {
                     self.unicode_pacer.enqueue_mouse_event(
                         event,
@@ -1442,6 +1480,13 @@ impl SessionInput {
                 } else {
                     send_with(event, inject_fn)?;
                 }
+                if (dx != 0 || dy != 0)
+                    && !self.desktop.is_secure()
+                    && crate::media::is_cursor_hidden_for_game()
+                {
+                    crate::media::note_hidden_cursor_motion();
+                }
+                self.locked_abs_anchor = None;
                 self.absolute = None;
                 self.absolute_position_pending = false;
                 self.relative_pointer = true;
@@ -1450,22 +1495,56 @@ impl SessionInput {
             5 => {
                 let point = [short(8), short(10)];
                 let extent = [short(14), short(16)];
-                self.absolute = Some((point, extent));
-                self.relative_pointer = false;
-                self.absolute_position_pending = true;
-                if let Some(target) = &self.target {
-                    if self.unicode_pacer.has_pending() {
-                        let event = target.absolute_event(point, extent)?;
-                        self.unicode_pacer.enqueue_mouse_event(
-                            event,
-                            true,
-                            prefer_broker,
-                            inject_fn,
-                        )?;
-                    } else {
-                        target.send_absolute_with(point, extent, inject_fn)?;
+                let locked_host_pixel = if !self.desktop.is_secure()
+                    && self.target.is_some()
+                    && crate::media::is_cursor_hidden_for_game()
+                {
+                    self.target
+                        .as_ref()
+                        .and_then(|target| target.host_pixel(point, extent))
+                } else {
+                    None
+                };
+                if let Some(px) = locked_host_pixel {
+                    if let Some([dx, dy]) =
+                        convert_locked_absolute_pixel(&mut self.locked_abs_anchor, px, extent)
+                    {
+                        let event = mouse(MOUSEEVENTF_MOVE, dx, dy, 0);
+                        if self.unicode_pacer.has_pending() {
+                            self.unicode_pacer.enqueue_mouse_event(
+                                event,
+                                false,
+                                prefer_broker,
+                                inject_fn,
+                            )?;
+                        } else {
+                            send_with(event, inject_fn)?;
+                        }
+                        crate::media::note_hidden_cursor_motion();
                     }
+                    self.absolute = None;
                     self.absolute_position_pending = false;
+                    self.relative_pointer = true;
+                    self.buttons.relative_motion();
+                } else {
+                    self.locked_abs_anchor = None;
+                    self.absolute = Some((point, extent));
+                    self.relative_pointer = false;
+                    self.absolute_position_pending = true;
+                    if let Some(target) = &self.target {
+                        if self.unicode_pacer.has_pending() {
+                            let event = target.absolute_event(point, extent)?;
+                            self.unicode_pacer.enqueue_mouse_event(
+                                event,
+                                true,
+                                prefer_broker,
+                                inject_fn,
+                            )?;
+                        } else {
+                            target.send_absolute_with(point, extent, inject_fn)?;
+                        }
+                        self.absolute_position_pending = false;
+                    }
                 }
             }
             8 | 9 => {
@@ -1631,6 +1710,34 @@ mod policy_desktop;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_absolute_pixels_suppress_initial_teleport_and_emit_relative_deltas() {
+        let mut anchor = None;
+        // First packet at upper-left (300, 120) must anchor without emitting a sky-slam jump.
+        assert_eq!(
+            convert_locked_absolute_pixel(&mut anchor, [300, 120], [1920, 1080]),
+            None
+        );
+        // Subsequent packets emit pure relative host-pixel deltas.
+        assert_eq!(
+            convert_locked_absolute_pixel(&mut anchor, [314, 115], [1920, 1080]),
+            Some([14, -5])
+        );
+        assert_eq!(
+            convert_locked_absolute_pixel(&mut anchor, [314, 115], [1920, 1080]),
+            None
+        );
+        // Viewport extent change re-anchors cleanly without jumping.
+        assert_eq!(
+            convert_locked_absolute_pixel(&mut anchor, [600, 400], [2560, 1440]),
+            None
+        );
+        assert_eq!(
+            convert_locked_absolute_pixel(&mut anchor, [590, 412], [2560, 1440]),
+            Some([-10, 12])
+        );
+    }
 
     #[test]
     fn absolute_press_waits_for_a_resolved_capture_target() {

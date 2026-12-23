@@ -135,7 +135,10 @@ struct PLWindowHandle {
     int32_t video_width;
     int32_t video_height;
     int32_t cursor_shape;
+    bool desktop_mouse_mode;
     bool mouse_captured;
+    bool auto_mouse_captured;
+    bool auto_capture_escaped;
     bool fullscreen;
     bool view_only;
     bool ungrab_chord_armed;
@@ -295,6 +298,7 @@ static void pl_layout_hud(PLPlayerView *view) {
     }
     if (!self.owner->mouse_captured) return;
     self.owner->mouse_captured = false;
+    self.owner->auto_mouse_captured = false;
     if (self.owner->view) {
         self.owner->view.mouseCaptured = NO;
     }
@@ -896,6 +900,9 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar);
                 self.owner->ungrab_chord_armed = false;
                 self.owner->ungrab_chord_tainted = false;
                 if (shouldUngrab) {
+                    if (self.owner->auto_mouse_captured) {
+                        self.owner->auto_capture_escaped = true;
+                    }
                     pl_release_mouse_capture(self.owner, true);
                 }
             }
@@ -1021,8 +1028,16 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
            NSPointInRect(loc, self.barController.guideView.frame);
 }
 
+static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
+
 - (void)mouseDown:(NSEvent *)event {
-    if (self.owner) self.owner->ungrab_chord_tainted = true;
+    if (self.owner) {
+        self.owner->ungrab_chord_tainted = true;
+        if (self.owner->auto_capture_escaped) {
+            self.owner->auto_capture_escaped = false;
+            pl_sync_auto_mouse_capture(self.owner);
+        }
+    }
     if ([self isEventInToolbar:event]) return;
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 1, 1, 0, 0 };
     pl_push_event(self.owner, ev);
@@ -1033,6 +1048,10 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
     pl_push_event(self.owner, ev);
 }
 - (void)rightMouseDown:(NSEvent *)event {
+    if (self.owner && self.owner->auto_capture_escaped) {
+        self.owner->auto_capture_escaped = false;
+        pl_sync_auto_mouse_capture(self.owner);
+    }
     if ([self isEventInToolbar:event]) return;
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 3, 1, 0, 0 };
     pl_push_event(self.owner, ev);
@@ -1089,7 +1108,10 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         h->video_width = h->width;
         h->video_height = h->height;
         h->cursor_shape = 0;
+        h->desktop_mouse_mode = desktop_mouse;
         h->mouse_captured = !desktop_mouse;
+        h->auto_mouse_captured = false;
+        h->auto_capture_escaped = false;
         h->fullscreen = fullscreen;
 
         NSRect frame = NSMakeRect(0, 0, h->width, h->height);
@@ -1270,10 +1292,36 @@ void pl_window_set_hud(PLWindowHandle *h, const char *text_utf8) {
     });
 }
 
+static void pl_sync_auto_mouse_capture(PLWindowHandle *h) {
+    if (!h || !h->view || !h->window || !h->desktop_mouse_mode) return;
+    if (h->cursor_shape == 14) {
+        if (!h->mouse_captured && !h->view_only && !h->auto_capture_escaped &&
+            [NSApp isActive] && [h->window isKeyWindow]) {
+            h->mouse_captured = true;
+            h->auto_mouse_captured = true;
+            h->ungrab_chord_armed = false;
+            h->ungrab_chord_tainted = false;
+            h->view.mouseCaptured = YES;
+            CGAssociateMouseAndMouseCursorPosition(false);
+            [NSCursor hide];
+            if (h->view.barController) {
+                [h->view.barController syncLabels];
+            }
+        }
+    } else {
+        h->auto_capture_escaped = false;
+        if (h->auto_mouse_captured && h->mouse_captured) {
+            h->auto_mouse_captured = false;
+            pl_release_mouse_capture(h, false);
+        }
+    }
+}
+
 void pl_window_set_cursor_shape(PLWindowHandle *h, int32_t shape) {
     if (!h || !h->view) return;
     if (h->cursor_shape == shape) return;
     h->cursor_shape = shape;
+    pl_sync_auto_mouse_capture(h);
     if (!h->mouse_captured) {
         [pl_cursor_for_shape(shape) set];
     }
@@ -1281,6 +1329,10 @@ void pl_window_set_cursor_shape(PLWindowHandle *h, int32_t shape) {
 
 bool pl_window_is_mouse_captured(PLWindowHandle *h) {
     return h ? h->mouse_captured : false;
+}
+
+bool pl_window_is_desktop_mouse_mode(PLWindowHandle *h) {
+    return h ? h->desktop_mouse_mode : true;
 }
 
 void pl_window_toggle_fullscreen(PLWindowHandle *h) {
@@ -1291,6 +1343,7 @@ void pl_window_toggle_fullscreen(PLWindowHandle *h) {
 static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar) {
     if (!h || !h->view || !h->mouse_captured) return;
     h->mouse_captured = false;
+    h->auto_mouse_captured = false;
     h->ungrab_chord_armed = false;
     h->ungrab_chord_tainted = false;
     h->view.mouseCaptured = NO;
@@ -1341,9 +1394,13 @@ void pl_window_set_status(PLWindowHandle *h, const char *text_utf8) {
 
 void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
     if (!h || !h->view) return;
+    h->auto_capture_escaped = false;
     if (h->mouse_captured) {
+        h->desktop_mouse_mode = true;
         pl_release_mouse_capture(h, true);
     } else {
+        h->desktop_mouse_mode = false;
+        h->auto_mouse_captured = false;
         h->mouse_captured = true;
         h->ungrab_chord_armed = false;
         h->ungrab_chord_tainted = false;

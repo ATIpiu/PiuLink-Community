@@ -458,7 +458,11 @@ pub struct X11Window {
     video_width: usize,
     video_height: usize,
     fullscreen: bool,
+    desktop_mouse_mode: bool,
     relative_mouse: bool,
+    auto_relative_grab: bool,
+    auto_capture_escaped: bool,
+    remote_cursor_locked: bool,
     pointer_grabbed: bool,
     suppress_next_warp: bool,
 }
@@ -585,7 +589,11 @@ impl X11Window {
             video_width: w,
             video_height: h,
             fullscreen: false,
+            desktop_mouse_mode,
             relative_mouse: !desktop_mouse_mode,
+            auto_relative_grab: false,
+            auto_capture_escaped: false,
+            remote_cursor_locked: false,
             pointer_grabbed: false,
             suppress_next_warp: false,
         };
@@ -659,11 +667,45 @@ impl X11Window {
     }
 
     pub fn toggle_mouse_capture(&mut self) {
+        if self.auto_relative_grab && self.pointer_grabbed {
+            // Manual ungrab chord (`Ctrl+Alt+Shift+Z`) while auto-captured by a 3D game:
+            // release pointer until the user clicks back inside the stream window.
+            self.auto_relative_grab = false;
+            self.auto_capture_escaped = true;
+            self.relative_mouse = false;
+            self.ungrab_pointer();
+            return;
+        }
+        self.auto_capture_escaped = false;
+        self.auto_relative_grab = false;
         self.relative_mouse = !self.relative_mouse;
+        self.desktop_mouse_mode = !self.relative_mouse;
         if self.relative_mouse {
             self.grab_pointer();
         } else {
             self.ungrab_pointer();
+        }
+    }
+
+    pub fn set_remote_cursor_shape(&mut self, shape: i32, view_only: bool) {
+        let locked = shape == 14;
+        self.remote_cursor_locked = locked;
+        if !self.desktop_mouse_mode {
+            return;
+        }
+        if locked {
+            if !view_only && !self.auto_capture_escaped && !self.pointer_grabbed {
+                self.relative_mouse = true;
+                self.auto_relative_grab = true;
+                self.grab_pointer();
+            }
+        } else {
+            self.auto_capture_escaped = false;
+            if self.auto_relative_grab {
+                self.auto_relative_grab = false;
+                self.relative_mouse = false;
+                self.ungrab_pointer();
+            }
         }
     }
 
@@ -797,6 +839,10 @@ impl X11Window {
                     }
                 }
                 FOCUS_OUT => {
+                    if self.auto_relative_grab {
+                        self.auto_relative_grab = false;
+                        self.relative_mouse = false;
+                    }
                     self.ungrab_pointer();
                     out.push(WindowEvent::FocusOut);
                 }
@@ -824,8 +870,17 @@ impl X11Window {
                 }
                 BUTTON_PRESS | BUTTON_RELEASE => {
                     let be = unsafe { &*(&raw as *const XEventRaw as *const XButtonEvent) };
-                    if ev_type == BUTTON_PRESS && self.relative_mouse && !self.pointer_grabbed {
-                        self.grab_pointer();
+                    if ev_type == BUTTON_PRESS {
+                        if self.desktop_mouse_mode && self.remote_cursor_locked {
+                            self.auto_capture_escaped = false;
+                            if !self.pointer_grabbed {
+                                self.relative_mouse = true;
+                                self.auto_relative_grab = true;
+                                self.grab_pointer();
+                            }
+                        } else if self.relative_mouse && !self.pointer_grabbed {
+                            self.grab_pointer();
+                        }
                     }
                     if let Some(mapped) = map_x11_button(be.button) {
                         match mapped {

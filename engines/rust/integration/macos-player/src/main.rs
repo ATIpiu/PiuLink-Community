@@ -308,7 +308,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
         win.set_toolbar_status(&format_toolbar_status(
             cfg.width, cfg.height, cfg.fps, view_only,
         ));
-        if !win.is_mouse_captured() {
+        if win.is_desktop_mouse_mode() {
             let _ = session::send_piulink_control(2, 1);
             host_cursor_hidden_sent = true;
         }
@@ -429,7 +429,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                     PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
                                     PlayerHotkey::ToggleMouseCapture => {
                                         win.toggle_mouse_capture();
-                                        let hide = !win.is_mouse_captured();
+                                        let hide = win.is_desktop_mouse_mode();
                                         let _ = session::send_piulink_control(2, if hide { 1 } else { 0 });
                                         host_cursor_hidden_sent = hide;
                                         if hide {
@@ -483,7 +483,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                         TOOLBAR_FULLSCREEN => win.toggle_fullscreen(),
                         TOOLBAR_MOUSE_CAPTURE => {
                             win.toggle_mouse_capture();
-                            let hide = !win.is_mouse_captured();
+                            let hide = win.is_desktop_mouse_mode();
                             let _ = session::send_piulink_control(2, if hide { 1 } else { 0 });
                             host_cursor_hidden_sent = hide;
                         }
@@ -559,7 +559,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                 break;
             }
 
-            let should_hide_host_cursor = !win.is_mouse_captured();
+            let should_hide_host_cursor = win.is_desktop_mouse_mode();
             if should_hide_host_cursor != host_cursor_hidden_sent {
                 let _ = session::send_piulink_control(
                     2,
@@ -568,12 +568,10 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                 host_cursor_hidden_sent = should_hide_host_cursor;
             }
 
-            if host_cursor_hidden_sent {
-                let shape = session::get_piulink_ack(5);
-                if shape >= 0 && shape != last_cursor_shape {
-                    last_cursor_shape = shape;
-                    win.set_cursor_shape(shape);
-                }
+            let shape = session::get_piulink_ack(5);
+            if shape >= 0 && shape != last_cursor_shape {
+                last_cursor_shape = shape;
+                win.set_cursor_shape(shape);
             }
 
             // Poll connected macOS GameControllers

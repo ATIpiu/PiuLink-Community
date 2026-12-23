@@ -225,6 +225,15 @@ impl State {
             }
             5 => {
                 self.toggle_cursor();
+                let hidden = self.controls.cursor_hidden.load(Ordering::Relaxed);
+                stream_bar::push_hot_apply_toast(if hidden {
+                    "本地鼠标指针 · 已隐藏"
+                } else {
+                    "本地鼠标指针 · 已显示"
+                });
+            }
+            crate::stream_panel::SET_MOUSE_MODE => {
+                self.set_mouse_mode(window, action.value != 0);
                 stream_bar::push_hot_apply_toast(if self.absolute.get() {
                     "已切换桌面直达鼠标"
                 } else {
@@ -335,7 +344,18 @@ impl State {
             }
             _ => {}
         }
-        self.update_pointer_lock(window);
+        if !self.absolute.get()
+            && !self.view_only()
+            && self.compact.get().is_none()
+            && self.controls.focused.load(Ordering::Relaxed)
+        {
+            if let Some(video) = self.video_bounds(window) {
+                self.relative_mouse.capture(window, video);
+            }
+        } else {
+            self.sync_auto_relative_mouse(window);
+            self.update_pointer_lock(window);
+        }
         InvalidateRect(window, null(), 0);
     }
 

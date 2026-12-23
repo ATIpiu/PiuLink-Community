@@ -127,6 +127,7 @@ mod ffi {
         pub fn pl_window_set_hud(win: *mut c_void, text_utf8: *const c_char);
         pub fn pl_window_set_cursor_shape(win: *mut c_void, shape: i32);
         pub fn pl_window_is_mouse_captured(win: *mut c_void) -> bool;
+        pub fn pl_window_is_desktop_mouse_mode(win: *mut c_void) -> bool;
         pub fn pl_window_toggle_fullscreen(win: *mut c_void);
         pub fn pl_window_toggle_mouse_capture(win: *mut c_void);
         pub fn pl_window_set_view_only(win: *mut c_void, view_only: bool);
@@ -275,6 +276,17 @@ impl NativeWindow {
         #[cfg(not(target_os = "macos"))]
         {
             false
+        }
+    }
+
+    pub fn is_desktop_mouse_mode(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::pl_window_is_desktop_mouse_mode(self.raw as *mut std::ffi::c_void)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
         }
     }
 

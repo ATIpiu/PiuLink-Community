@@ -62,7 +62,7 @@ pub fn detect_hotkey(keysym: u32, modifiers: u8) -> Option<PlayerHotkey> {
         0x0071 | 0x0051 => Some(PlayerHotkey::Quit),               // q / Q
         0x0073 | 0x0053 => Some(PlayerHotkey::ToggleStats),        // s / S
         0x0066 | 0x0046 => Some(PlayerHotkey::ToggleFullscreen),   // f / F
-        0x007A | 0x005A => Some(PlayerHotkey::ToggleMouseCapture), // z / Z
+        0x007A | 0x005A | 0x006D | 0x004D => Some(PlayerHotkey::ToggleMouseCapture), // z / Z / m / M
         _ => None,
     }
 }

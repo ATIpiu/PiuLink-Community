@@ -37,6 +37,7 @@ use windows_sys::Win32::{
 
 pub const SET_HUD_MODE: i32 = 19;
 pub const OPEN_LEGACY_QUALITY_MENU: i32 = 20;
+pub const SET_MOUSE_MODE: i32 = 21;
 
 const BG_PANEL: u32 = rgb(20, 29, 36);
 const BG_CARD: u32 = rgb(28, 41, 50);
@@ -119,7 +120,14 @@ impl PanelItem {
                 kind: SET_HUD_MODE,
                 value: 2,
             },
-            Self::MouseDesktop | Self::MouseLocked => MenuAction { kind: 5, value: 0 },
+            Self::MouseDesktop => MenuAction {
+                kind: SET_MOUSE_MODE,
+                value: 1,
+            },
+            Self::MouseLocked => MenuAction {
+                kind: SET_MOUSE_MODE,
+                value: 0,
+            },
             Self::Shortcut(idx) => MenuAction {
                 kind: stream_bar::SEND_SHORTCUT_PRESET,
                 value: idx as i32,

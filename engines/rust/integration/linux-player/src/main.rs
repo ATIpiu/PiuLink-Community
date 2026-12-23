@@ -301,6 +301,10 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut hovered_action: Option<FloatingBarAction> = None;
     let mut local_press_consumed = false;
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
+    let mut last_cursor_shape = 0i32;
+    if cfg.desktop_mouse_mode {
+        let _ = session::send_piulink_control(4, 1);
+    }
 
     loop {
         // Check remote/engine termination
@@ -606,6 +610,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             }
             if quit {
                 break;
+            }
+            let shape = session::get_piulink_ack(5);
+            if shape >= 0 && shape != last_cursor_shape {
+                last_cursor_shape = shape;
+                win.set_remote_cursor_shape(shape, view_only);
             }
         }
 
