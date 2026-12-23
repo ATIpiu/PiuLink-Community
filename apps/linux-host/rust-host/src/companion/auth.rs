@@ -94,7 +94,9 @@ pub(super) fn authorize_http_route_with_transport(
                 Err((403, "Forbidden", "paired_tls_required"))
             }
         }
-        ("GET", "/v1/approvals/pending") | ("POST", "/v1/approvals/decide") => {
+        ("GET", "/v1/approvals/pending")
+        | ("POST", "/v1/approvals/decide")
+        | ("POST", "/v1/sessions/disconnect") => {
             if is_tls || !canonical_peer_ip(peer.ip()).is_loopback() {
                 return Err((403, "Forbidden", "loopback_only"));
             }

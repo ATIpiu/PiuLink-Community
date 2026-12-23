@@ -813,15 +813,25 @@ impl HostStateStore {
 
     pub fn set_access_password_hash(&mut self, hash: Option<String>) -> Result<()> {
         self.data.access_password_sha256 = hash;
+        for dev in &mut self.data.devices {
+            dev.transfer_token = None;
+        }
+        let mut revoked_sunshine_fps: Vec<String> = Vec::new();
         if self.data.access_password_sha256.is_none() {
             self.data.allow_public_direct = false;
             self.data.invite.enabled = false;
             self.data.invite.last_link = None;
             for dev in &mut self.data.devices {
                 dev.trusted = false;
+                revoked_sunshine_fps.push(dev.fingerprint.clone());
             }
         }
-        self.save()
+        self.save()?;
+        let ss_path = self.paths.sunshine_dir.join("state.json");
+        for fp in revoked_sunshine_fps {
+            let _ = remove_sunshine_paired_cert(&ss_path, &fp);
+        }
+        Ok(())
     }
 
     pub fn set_custom_port(&mut self, port: Option<u16>) -> Result<()> {
@@ -870,7 +880,16 @@ impl HostStateStore {
             .find(|d| d.fingerprint.eq_ignore_ascii_case(&needle))
         {
             existing.trusted = trusted;
+            if !trusted {
+                existing.transfer_token = None;
+            }
             self.save()?;
+            if !trusted {
+                let _ = remove_sunshine_paired_cert(
+                    &self.paths.sunshine_dir.join("state.json"),
+                    &needle,
+                );
+            }
             Ok(true)
         } else {
             Ok(false)

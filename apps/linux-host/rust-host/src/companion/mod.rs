@@ -24,6 +24,7 @@ mod files;
 mod lease;
 mod routes;
 mod server;
+mod sessions;
 mod terminal;
 mod transport;
 
@@ -90,3 +91,5 @@ type DisplayRefresherCell = Arc<RwLock<Option<DisplayRefresher>>>;
 type LockStateProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 type LockStateProbeCell = Arc<RwLock<Option<LockStateProbe>>>;
 type UnlockControllerCell = Arc<Mutex<AutoUnlockController>>;
+type StreamDisconnectHandler = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+type StreamDisconnectCell = Arc<RwLock<Option<StreamDisconnectHandler>>>;

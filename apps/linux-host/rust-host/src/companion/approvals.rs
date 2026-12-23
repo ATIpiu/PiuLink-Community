@@ -107,6 +107,48 @@ impl PendingApprovalQueue {
         count
     }
 
+    pub fn deny_for_fingerprint(&self, client_fingerprint: &str) -> usize {
+        let mut denied = Vec::new();
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i]
+                    .summary
+                    .client_fingerprint
+                    .eq_ignore_ascii_case(client_fingerprint)
+                {
+                    denied.push(guard.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let count = denied.len();
+        for entry in denied {
+            let (lock, cv) = &*entry.decision;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(ApprovalDecision::Deny);
+            cv.notify_all();
+        }
+        count
+    }
+
+    pub fn deny_all(&self) -> usize {
+        let entries: Vec<PendingApprovalEntry> = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let count = entries.len();
+        for entry in entries {
+            let (lock, cv) = &*entry.decision;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(ApprovalDecision::Deny);
+            cv.notify_all();
+        }
+        count
+    }
+
     pub fn remove(&self, id: &str) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|e| e.summary.id != id);

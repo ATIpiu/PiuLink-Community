@@ -201,6 +201,16 @@ pub fn run_ffmpeg_compat(args: &[String]) -> Result<()> {
     }
 }
 
+fn should_allow_synthetic_fallback(is_testsrc: bool, env_flag: Option<&str>) -> bool {
+    is_testsrc
+        || env_flag.is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
 fn run_video_stream(
     width: u32,
     height: u32,
@@ -211,7 +221,7 @@ fn run_video_stream(
     encoder: &str,
 ) -> Result<()> {
     // Prefer GStreamer when available for full-speed x264 / VA-API H.264 compression.
-    if let Ok(status) = try_run_gstreamer_video(
+    let gst_err = match try_run_gstreamer_video(
         width,
         height,
         fps,
@@ -220,12 +230,24 @@ fn run_video_stream(
         draw_mouse,
         encoder,
     ) {
-        if status.success() {
-            return Ok(());
-        }
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => anyhow::anyhow!(
+            "GStreamer video capture pipeline (encoder={encoder}) exited with {status}"
+        ),
+        Err(err) => anyhow::anyhow!(
+            "GStreamer video capture pipeline (encoder={encoder}) failed to start: {err}"
+        ),
+    };
+
+    let env_flag = std::env::var("PIULINK_ALLOW_TEST_PATTERN_FALLBACK").ok();
+    if !should_allow_synthetic_fallback(is_testsrc, env_flag.as_deref()) {
+        return Err(gst_err.context(
+            "Real desktop capture failed; refusing to mask capture failure with a synthetic test pattern (pass -f lavfi or set PIULINK_ALLOW_TEST_PATTERN_FALLBACK=1 to explicitly allow synthetic frames)",
+        ));
     }
 
-    // Pure-Rust fallback: H.264 Baseline I_PCM Annex-B animated test pattern.
+    // Pure-Rust fallback: H.264 Baseline I_PCM Annex-B animated test pattern
+    // (only reachable when explicitly requested via lavfi/testsrc or PIULINK_ALLOW_TEST_PATTERN_FALLBACK=1).
     let mut stdout = io::stdout().lock();
     let frame_period = Duration::from_secs_f64(1.0 / f64::from(fps.min(15).max(1)));
     let mut frame_idx = 0u32;
@@ -1178,5 +1200,15 @@ mod tests {
         let (streams8, coupled8, map8) = surround_channel_mapping(8);
         assert_eq!((streams8, coupled8), (5, 3));
         assert_eq!(&map8[..8], &[0, 6, 1, 2, 3, 4, 5, 7]);
+    }
+
+    #[test]
+    fn real_capture_failure_does_not_silently_fallback_to_synthetic_test_pattern() {
+        assert!(!should_allow_synthetic_fallback(false, None));
+        assert!(!should_allow_synthetic_fallback(false, Some("0")));
+        assert!(!should_allow_synthetic_fallback(false, Some("false")));
+        assert!(should_allow_synthetic_fallback(false, Some("1")));
+        assert!(should_allow_synthetic_fallback(false, Some("true")));
+        assert!(should_allow_synthetic_fallback(true, None));
     }
 }
