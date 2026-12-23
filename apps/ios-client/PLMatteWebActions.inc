@@ -42,7 +42,7 @@
     BOOL directInviteNetwork = [defaults objectForKey:@"PiuLink.DirectInviteNetwork"] == nil ||
         [defaults boolForKey:@"PiuLink.DirectInviteNetwork"];
     NSString *touchpadSpeed = [defaults stringForKey:@"PiuLink.TouchpadSpeed"];
-    if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0"] containsObject:touchpadSpeed]) touchpadSpeed = @"1.0";
+    if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0", @"3.0", @"4.0"] containsObject:touchpadSpeed]) touchpadSpeed = @"1.0";
     NSString *bottomShortcutMode = [defaults stringForKey:@"PiuLink.BottomShortcutMode"];
     if (![@[@"bottom_lifted", @"top_dock", @"off"] containsObject:bottomShortcutMode]) {
         bottomShortcutMode = streamBottomBar ? @"bottom_lifted" : @"off";
@@ -51,6 +51,7 @@
     if (![@[@"host", @"xbox", @"ps"] containsObject:hostGamepadMode]) hostGamepadMode = @"host";
     NSString *hostMicBackend = [defaults stringForKey:@"PiuLink.HostMicBackend"];
     if (![@[@"host", @"wasapi", @"usbip"] containsObject:hostMicBackend]) hostMicBackend = @"host";
+    // "0" disables the app-managed timeout (still subject to iOS background limits).
     NSString *backgroundTimeout = [defaults stringForKey:@"PiuLink.BackgroundTimeout"];
     if (![@[@"5", @"10", @"15", @"30", @"0"] containsObject:backgroundTimeout]) backgroundTimeout = @"15";
     NSInteger bitrateModeVal = PLBitrateMode(defaults);
@@ -158,7 +159,7 @@
         return;
     }
     if ([key isEqualToString:@"list_touchpad_pointer_speed"]) {
-        if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0"] containsObject:stringValue]) return;
+        if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0", @"3.0", @"4.0"] containsObject:stringValue]) return;
         [defaults setObject:stringValue forKey:@"PiuLink.TouchpadSpeed"];
         NSInteger percent = (NSInteger)llround([stringValue doubleValue] * 100.0);
         if (percent > 0) [defaults setInteger:percent forKey:@"PiuLinkTouchpadPointerSpeed"];
@@ -178,6 +179,7 @@
         return;
     }
     if ([key isEqualToString:@"list_background_timeout"]) {
+        // "0" disables the app-managed timeout (still subject to iOS background limits).
         if (![@[@"5", @"10", @"15", @"30", @"0"] containsObject:stringValue]) return;
         [defaults setObject:stringValue forKey:@"PiuLink.BackgroundTimeout"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
