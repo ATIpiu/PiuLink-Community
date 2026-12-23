@@ -185,7 +185,7 @@ fn build_start_params(cfg: &PlayerConfig) -> StartParams {
         ri_key_id: cfg.ri_key_id,
         video_capabilities: 0x01,
         color_space: 1,
-        color_range: 0,
+        color_range: i32::from(!cfg.hdr && cfg.color_range.trim().eq_ignore_ascii_case("full")),
     }
 }
 
@@ -302,6 +302,10 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let mut last_cursor_shape = 0i32;
     let mut last_ipc_tick = Instant::now();
     let mut exit_code = ExitCode::SUCCESS;
+
+    if cfg.content_adaptive {
+        let _ = session::send_piulink_control(3, 1);
+    }
 
     // In desktop mouse mode, hide the remote host cursor so only the pixel-aligned Mac cursor is drawn.
     if let Some(ref win) = window {
@@ -835,5 +839,23 @@ mod tests {
 
         cfg.streaming_remotely = 1;
         assert_eq!(resolve_packet_size(&cfg), 1024);
+    }
+
+    #[test]
+    fn build_start_params_honors_color_range_and_hdr() {
+        let mut cfg = PlayerConfig::default();
+        cfg.endpoint = "192.168.1.50:47989".into();
+
+        cfg.color_range = "limited".into();
+        cfg.hdr = false;
+        assert_eq!(build_start_params(&cfg).color_range, 0);
+
+        cfg.color_range = "full".into();
+        cfg.hdr = false;
+        assert_eq!(build_start_params(&cfg).color_range, 1);
+
+        cfg.color_range = "full".into();
+        cfg.hdr = true;
+        assert_eq!(build_start_params(&cfg).color_range, 0);
     }
 }

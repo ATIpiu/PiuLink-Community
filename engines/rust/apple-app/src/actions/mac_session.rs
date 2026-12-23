@@ -491,16 +491,60 @@ impl AppleAppController {
                             })
                         })
                     };
+
+                    // Pre-validate fps and colorRange before mutating state.
+                    let validated_fps = if let Some(v) = read_str("fps") {
+                        let parsed = v.trim().parse::<u32>().ok().filter(|n| (15..=480).contains(n));
+                        let Some(fps_num) = parsed else {
+                            let msg = format!("无效帧率 '{v}'，请输入 15–480 之间的整数。");
+                            self.state.form_error = Some(msg.clone());
+                            return Some(DispatchResult::err(action, msg));
+                        };
+                        Some(fps_num.to_string())
+                    } else {
+                        None
+                    };
+                    let validated_color_range = if let Some(v) = read_str("colorRange") {
+                        let normalized = v.trim().to_ascii_lowercase();
+                        if !matches!(normalized.as_str(), "auto" | "limited" | "full") {
+                            let msg = format!("无效色彩范围 '{v}'，仅支持 auto / limited / full。");
+                            self.state.form_error = Some(msg.clone());
+                            return Some(DispatchResult::err(action, msg));
+                        }
+                        Some(normalized)
+                    } else {
+                        None
+                    };
+
+                    // Resolve target scope: "__global__" (or omitted) writes global stream defaults;
+                    // a matching device ID writes that device's isolated stream_override.
+                    let scope = payload
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let scoped_device_idx = match scope {
+                        Some("__global__") | None => None,
+                        Some(dev_id) => self.state.devices.iter().position(|d| d.id == dev_id),
+                    };
                     if let Some(p) = read_str("enginePath") {
                         self.state.engine_path = p.clone();
                         self.state.stream.engine_path = p;
                     }
+                    let mut working = if let Some(idx) = scoped_device_idx {
+                        self.state.devices[idx]
+                            .stream_override
+                            .clone()
+                            .unwrap_or_else(|| self.state.stream.clone())
+                    } else {
+                        self.state.stream.clone()
+                    };
                     if let Some(v) = read_str("resolution") {
                         let trimmed = v.trim();
                         if trimmed.eq_ignore_ascii_case("match_client")
                             || trimmed.eq_ignore_ascii_case("match_host")
                         {
-                            self.state.stream.resolution = trimmed.to_ascii_lowercase();
+                            working.resolution = trimmed.to_ascii_lowercase();
                         } else if let Some((w_s, h_s)) = trimmed.split_once('x') {
                             if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
                                 if (320..=8192).contains(&w)
@@ -508,137 +552,144 @@ impl AppleAppController {
                                     && w % 2 == 0
                                     && h % 2 == 0
                                 {
-                                    self.state.stream.resolution = format!("{w}x{h}");
+                                    working.resolution = format!("{w}x{h}");
                                 }
                             }
                         }
                     }
-                    if let Some(v) = read_str("fps") {
-                        self.state.stream.fps = v;
+                    if let Some(v) = validated_fps {
+                        working.fps = v;
                     }
                     if let Some(v) = read_u32("bitrate") {
-                        self.state.stream.bitrate = v.clamp(500, 150_000);
+                        working.bitrate = v.clamp(500, 150_000);
                     }
                     if let Some(v) = read_str("bitrateMode") {
-                        self.state.stream.bitrate_mode = v;
+                        working.bitrate_mode = v;
                     }
                     if let Some(v) = read_str("hostGamepad") {
-                        self.state.stream.host_gamepad = v;
+                        working.host_gamepad = v;
                     }
                     if let Some(v) = read_str("hostMicrophone") {
-                        self.state.stream.host_microphone = v;
+                        working.host_microphone = v;
                     }
                     if let Some(v) = read_str("codec") {
-                        self.state.stream.codec = v;
+                        working.codec = v;
                     }
                     if let Some(v) = read_str("displayMode") {
-                        self.state.stream.display_mode = v;
+                        working.display_mode = v;
                     }
                     if let Some(v) = read_str("audioMode") {
-                        self.state.stream.audio_mode = v;
+                        working.audio_mode = v;
                     }
                     if let Some(v) = read_bool("hdr") {
-                        self.state.stream.hdr = v;
+                        working.hdr = v;
                     }
                     if let Some(v) = read_bool("yuv444") {
-                        self.state.stream.yuv444 = v;
+                        working.yuv444 = v;
                     }
-                    if let Some(v) = read_str("colorRange") {
-                        self.state.stream.color_range = v;
+                    if let Some(v) = validated_color_range {
+                        working.color_range = v;
                     }
                     if let Some(v) = read_u32("displayScalePercent") {
                         if matches!(
                             v,
                             0 | 100 | 125 | 150 | 175 | 200 | 225 | 250 | 300 | 350 | 400 | 450 | 500
                         ) {
-                            self.state.stream.display_scale_percent = v;
+                            working.display_scale_percent = v;
                         }
                     }
                     if let Some(v) = read_bool("contentAdaptive") {
-                        self.state.stream.content_adaptive = v;
+                        working.content_adaptive = v;
                     }
                     if let Some(v) = read_bool("holdQualityOnLoss") {
-                        self.state.stream.hold_quality_on_loss = v;
+                        working.hold_quality_on_loss = v;
                     }
                     if let Some(v) = read_bool("gatherWindows") {
-                        self.state.stream.gather_windows = v;
+                        working.gather_windows = v;
                     }
                     if let Some(v) = read_bool("desktopMouse") {
-                        self.state.stream.desktop_mouse = v;
+                        working.desktop_mouse = v;
                     }
                     if let Some(v) = read_bool("vsync") {
-                        self.state.stream.vsync = v;
+                        working.vsync = v;
                     }
                     if let Some(v) = read_bool("framePacing") {
-                        self.state.stream.frame_pacing = v;
+                        working.frame_pacing = v;
                     }
                     if let Some(v) = read_bool("audioOnHost") {
-                        self.state.stream.audio_on_host = v;
+                        working.audio_on_host = v;
                     }
                     if let Some(v) = read_bool("muteOnBlur") {
-                        self.state.stream.mute_on_blur = v;
+                        working.mute_on_blur = v;
                     }
                     if let Some(v) = read_bool("multipleGamepads") {
-                        self.state.stream.multiple_gamepads = v;
+                        working.multiple_gamepads = v;
                     }
                     if let Some(v) = read_str("captureSystemKeys") {
-                        self.state.stream.capture_system_keys = v;
+                        working.capture_system_keys = v;
                     }
                     if let Some(v) = read_bool("autoMicrophoneOnDemand") {
-                        self.state.stream.auto_microphone_on_demand = v;
+                        working.auto_microphone_on_demand = v;
                     }
                     if let Some(v) = read_bool("backgroundGamepad") {
-                        self.state.stream.background_gamepad = v;
+                        working.background_gamepad = v;
                     }
                     if let Some(v) = read_bool("swapGamepadFaceButtons") {
-                        self.state.stream.swap_gamepad_face_buttons = v;
+                        working.swap_gamepad_face_buttons = v;
                     }
                     if let Some(v) = read_u32("gamepadDeadzonePercent") {
-                        self.state.stream.gamepad_deadzone_percent = v.min(50);
+                        working.gamepad_deadzone_percent = v.min(50);
                     }
                     if let Some(v) = read_bool("macClipboard") {
-                        self.state.stream.mac_clipboard = v;
+                        working.mac_clipboard = v;
                     }
                     if let Some(v) = read_bool("shareClipboard") {
-                        self.state.stream.share_clipboard = v;
+                        working.share_clipboard = v;
                     }
                     if let Some(v) = read_bool("clipboardPrivacyFilter") {
-                        self.state.stream.clipboard_privacy_filter = v;
+                        working.clipboard_privacy_filter = v;
                     }
                     if let Some(v) = read_bool("virtualFileDrag") {
-                        self.state.stream.virtual_file_drag = v;
+                        working.virtual_file_drag = v;
                     }
                     if let Some(v) = read_bool("privacyScreen") {
-                        self.state.stream.privacy_screen = v;
+                        working.privacy_screen = v;
                     }
                     if let Some(v) = read_bool("showPerfOverlay").or_else(|| read_bool("showPerformanceOverlay")) {
-                        self.state.stream.show_perf_overlay = v;
+                        working.show_perf_overlay = v;
                     }
                     if let Some(v) = read_bool("showVirtualGamepad") {
-                        self.state.stream.show_virtual_gamepad = v;
+                        working.show_virtual_gamepad = v;
                     }
                     if let Some(v) = read_str("audioSink") {
-                        self.state.stream.audio_sink = v;
+                        working.audio_sink = v;
                     }
                     if let Some(v) = read_bool("portraitSuperScreen") {
-                        self.state.stream.portrait_super_screen = v;
+                        working.portrait_super_screen = v;
                     }
                     if let Some(v) = read_bool("smartDisplay") {
-                        self.state.stream.smart_display = v;
+                        working.smart_display = v;
                     }
                     if let Some(arr) = draft.get("customRendezvousServers").and_then(Value::as_array) {
-                        self.state.stream.custom_rendezvous_servers = arr
+                        working.custom_rendezvous_servers = arr
                             .iter()
                             .filter_map(Value::as_str)
                             .map(ToOwned::to_owned)
                             .collect();
                     }
                     if let Some(v) = read_bool("sharedRust") {
-                        self.state.stream.shared_rust = v;
+                        working.shared_rust = v;
                     }
                     if let Some(v) = read_str("displayId") {
-                        self.state.stream.display_id = v.clone();
-                        self.state.selected_display_id = (!v.is_empty()).then_some(v);
+                        working.display_id = v.clone();
+                        if scoped_device_idx.is_none() {
+                            self.state.selected_display_id = (!v.is_empty()).then_some(v);
+                        }
+                    }
+                    if let Some(idx) = scoped_device_idx {
+                        self.state.devices[idx].stream_override = Some(working);
+                    } else {
+                        self.state.stream = working;
                     }
                 }
                 self.state.status = "设置已保存。".into();

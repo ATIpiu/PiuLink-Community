@@ -470,27 +470,39 @@ fn dispatch_api(
                 ui.capture_system_keys = v;
             }
             crate::save_ui_prefs(&state.paths, &ui)?;
+            let mut ipc_notes: Vec<String> = Vec::new();
             if let Some(enabled) = body.get("privacyScreen").and_then(Value::as_bool) {
-                let _ = state.players.send_stream_ipc_command(
+                if let Err(err) = state.players.send_stream_ipc_command(
                     None,
                     &json!({
                         "protocolVersion": 1,
                         "command": "setPrivacyScreen",
                         "enabled": enabled,
                     }),
-                );
+                ) {
+                    ipc_notes.push(format!("privacyScreen: {err}"));
+                }
             }
             if let Some(enabled) = body.get("lockOnDisconnect").and_then(Value::as_bool) {
-                let _ = state.players.send_stream_ipc_command(
+                if let Err(err) = state.players.send_stream_ipc_command(
                     None,
                     &json!({
                         "protocolVersion": 1,
                         "command": "setLockOnDisconnect",
                         "enabled": enabled,
                     }),
-                );
+                ) {
+                    ipc_notes.push(format!("lockOnDisconnect: {err}"));
+                }
             }
-            Ok(serde_json::to_value(ui)?)
+            let mut out = serde_json::to_value(ui)?;
+            if !ipc_notes.is_empty() {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("ipcDeferred".into(), json!(true));
+                    obj.insert("ipcNote".into(), json!(ipc_notes.join("; ")));
+                }
+            }
+            Ok(out)
         }
         "onboarding/status" => {
             let pending = if state.smoke_mode || state.verify_all_buttons {

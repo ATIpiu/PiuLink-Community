@@ -262,6 +262,7 @@ impl AppleAppController {
             routes: Vec::new(),
             history: Vec::new(),
             apps: vec!["Desktop".into()],
+            stream_override: None,
         };
         self.state.devices.push(device);
         id

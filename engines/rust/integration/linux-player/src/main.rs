@@ -150,7 +150,7 @@ fn build_start_params(cfg: &PlayerConfig) -> StartParams {
         ri_key_id: cfg.ri_key_id,
         video_capabilities: 0x01, // direct submit
         color_space: 1,           // Rec.709
-        color_range: 0,           // Limited
+        color_range: i32::from(!cfg.hdr && cfg.color_range.trim().eq_ignore_ascii_case("full")),
     }
 }
 
