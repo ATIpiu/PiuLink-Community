@@ -1,6 +1,6 @@
 use super::paths::{
     custom_port_json_path, custom_shortcuts_json_path, host_onboarding_json_path, host_profile_dir,
-    hosts_json_path, rendezvous_servers_json_path,
+    hosts_json_path, notices_json_path, rendezvous_servers_json_path,
 };
 use crate::state::{AppleAppState, DeviceEntry, RouteEntry, StreamSettingsState};
 use serde_json::{json, Map, Value};
@@ -159,6 +159,45 @@ pub fn save_custom_port(port: Option<u16>) -> Result<(), String> {
             Err(e) => Err(format!("清除自定义发现端口失败：{e}")),
         },
     }
+}
+
+pub fn load_notices_state() -> (Vec<String>, String) {
+    let path = notices_json_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (Vec::new(), String::new());
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return (Vec::new(), String::new());
+    };
+    let dismissed = val
+        .get("dismissedAnnouncements")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let skipped = val
+        .get("skippedUpdateVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    (dismissed, skipped)
+}
+
+pub fn save_notices_state(dismissed: &[String], skipped_version: &str) -> Result<(), String> {
+    let path = notices_json_path();
+    let serialized = serde_json::to_string_pretty(&json!({
+        "dismissedAnnouncements": dismissed,
+        "skippedUpdateVersion": skipped_version.trim(),
+    }))
+    .map_err(|e| format!("序列化通知偏好失败：{e}"))?;
+    atomic_write_private(&path, (serialized + "\n").as_bytes())
 }
 
 fn dom_keycode_to_vk(code: &str) -> u16 {

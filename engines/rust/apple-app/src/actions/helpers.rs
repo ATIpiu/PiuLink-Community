@@ -317,6 +317,8 @@ impl AppleAppController {
         Ok(())
     }
 
+    pub(super) const MAX_STREAM_FPS: u32 = 360;
+
     pub(super) fn parse_live_mode(spec: &str) -> Option<(u32, u32, Option<u32>)> {
         let mut parts = spec.trim().split(['x', 'X', '@']);
         let w: u32 = parts.next()?.trim().parse().ok()?;
@@ -327,7 +329,7 @@ impl AppleAppController {
         let fps = match parts.next() {
             Some(raw) => {
                 let f: u32 = raw.trim().parse().ok()?;
-                if f == 0 || f > 240 {
+                if f == 0 || f > Self::MAX_STREAM_FPS {
                     return None;
                 }
                 Some(f)

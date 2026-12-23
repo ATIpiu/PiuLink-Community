@@ -222,7 +222,7 @@ static void pl_layout_hud(PLPlayerView *view) {
     if (self.owner->view.barController) {
         [self.owner->view.barController layoutInBounds:bounds];
     }
-    PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, 0, 0 };
+    PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, self.owner->fullscreen ? 1 : 0, 0 };
     pl_push_event(self.owner, ev);
 }
 
@@ -238,7 +238,7 @@ static void pl_layout_hud(PLPlayerView *view) {
         if (phys_w > 0 && phys_h > 0) {
             self.owner->width = phys_w;
             self.owner->height = phys_h;
-            PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, 0, 0 };
+            PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, 1, 0 };
             pl_push_event(self.owner, ev);
         }
         if (self.owner->view.barController) {
