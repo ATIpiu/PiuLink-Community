@@ -17,6 +17,7 @@ const KEY_RELEASE: c_int = 3;
 const BUTTON_PRESS: c_int = 4;
 const BUTTON_RELEASE: c_int = 5;
 const MOTION_NOTIFY: c_int = 6;
+const FOCUS_IN: c_int = 9;
 const FOCUS_OUT: c_int = 10;
 const CONFIGURE_NOTIFY: c_int = 22;
 const SELECTION_NOTIFY: c_int = 31;
@@ -214,6 +215,15 @@ type FnXGrabPointer = unsafe extern "C" fn(
     c_ulong,
 ) -> c_int;
 type FnXUngrabPointer = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type FnXGrabKeyboard = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_int,
+    c_int,
+    c_ulong,
+) -> c_int;
+type FnXUngrabKeyboard = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type FnXWarpPointer = unsafe extern "C" fn(
     *mut c_void,
     c_ulong,
@@ -305,6 +315,8 @@ struct X11Api {
     x_send_event: FnXSendEvent,
     x_grab_pointer: FnXGrabPointer,
     x_ungrab_pointer: FnXUngrabPointer,
+    x_grab_keyboard: FnXGrabKeyboard,
+    x_ungrab_keyboard: FnXUngrabKeyboard,
     x_warp_pointer: FnXWarpPointer,
     x_change_property: FnXChangeProperty,
     x_convert_selection: FnXConvertSelection,
@@ -343,6 +355,8 @@ impl X11Api {
                 x_send_event: lib.symbol("XSendEvent")?,
                 x_grab_pointer: lib.symbol("XGrabPointer")?,
                 x_ungrab_pointer: lib.symbol("XUngrabPointer")?,
+                x_grab_keyboard: lib.symbol("XGrabKeyboard")?,
+                x_ungrab_keyboard: lib.symbol("XUngrabKeyboard")?,
                 x_warp_pointer: lib.symbol("XWarpPointer")?,
                 x_change_property: lib.symbol("XChangeProperty")?,
                 x_convert_selection: lib.symbol("XConvertSelection")?,
@@ -464,6 +478,9 @@ pub struct X11Window {
     auto_capture_escaped: bool,
     remote_cursor_locked: bool,
     pointer_grabbed: bool,
+    capture_system_keys: bool,
+    keyboard_grabbed: bool,
+    has_focus: bool,
     suppress_next_warp: bool,
 }
 
@@ -474,6 +491,7 @@ impl X11Window {
         height: usize,
         fullscreen: bool,
         desktop_mouse_mode: bool,
+        capture_system_keys: bool,
     ) -> Result<Self, String> {
         let api = X11Api::load()?;
         let display = unsafe { (api.x_open_display)(null()) };
@@ -595,6 +613,9 @@ impl X11Window {
             auto_capture_escaped: false,
             remote_cursor_locked: false,
             pointer_grabbed: false,
+            capture_system_keys,
+            keyboard_grabbed: false,
+            has_focus: true,
             suppress_next_warp: false,
         };
         if fullscreen {
@@ -664,6 +685,7 @@ impl X11Window {
             );
             (self.api.x_flush)(self.display);
         }
+        self.sync_keyboard_grab();
     }
 
     pub fn toggle_mouse_capture(&mut self) {
@@ -742,6 +764,44 @@ impl X11Window {
             (self.api.x_flush)(self.display);
         }
         self.pointer_grabbed = false;
+    }
+
+    fn grab_keyboard(&mut self) {
+        if self.keyboard_grabbed {
+            return;
+        }
+        let rc = unsafe {
+            (self.api.x_grab_keyboard)(
+                self.display,
+                self.window,
+                1,
+                GRAB_MODE_ASYNC,
+                GRAB_MODE_ASYNC,
+                CURRENT_TIME,
+            )
+        };
+        if rc == 0 {
+            self.keyboard_grabbed = true;
+        }
+    }
+
+    fn ungrab_keyboard(&mut self) {
+        if !self.keyboard_grabbed {
+            return;
+        }
+        unsafe {
+            (self.api.x_ungrab_keyboard)(self.display, CURRENT_TIME);
+            (self.api.x_flush)(self.display);
+        }
+        self.keyboard_grabbed = false;
+    }
+
+    fn sync_keyboard_grab(&mut self) {
+        if should_grab_system_keys(self.capture_system_keys, self.fullscreen, self.has_focus) {
+            self.grab_keyboard();
+        } else {
+            self.ungrab_keyboard();
+        }
     }
 
     fn warp_to_center(&mut self) {
@@ -838,7 +898,13 @@ impl X11Window {
                         });
                     }
                 }
+                FOCUS_IN => {
+                    self.has_focus = true;
+                    self.sync_keyboard_grab();
+                }
                 FOCUS_OUT => {
+                    self.has_focus = false;
+                    self.ungrab_keyboard();
                     if self.auto_relative_grab {
                         self.auto_relative_grab = false;
                         self.relative_mouse = false;
@@ -1170,6 +1236,7 @@ fn intern(api: &X11Api, display: *mut c_void, name: &str) -> c_ulong {
 
 impl Drop for X11Window {
     fn drop(&mut self) {
+        self.ungrab_keyboard();
         self.ungrab_pointer();
         unsafe {
             if !self.gc.is_null() {
@@ -1185,9 +1252,21 @@ impl Drop for X11Window {
     }
 }
 
+pub fn should_grab_system_keys(capture_system_keys: bool, fullscreen: bool, has_focus: bool) -> bool {
+    capture_system_keys && fullscreen && has_focus
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_grab_system_keys_requires_all_conditions() {
+        assert!(should_grab_system_keys(true, true, true));
+        assert!(!should_grab_system_keys(false, true, true));
+        assert!(!should_grab_system_keys(true, false, true));
+        assert!(!should_grab_system_keys(true, true, false));
+    }
 
     #[test]
     fn parse_xdnd_uri_list_decodes_file_urls_and_skips_comments() {

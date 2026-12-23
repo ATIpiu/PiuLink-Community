@@ -290,6 +290,8 @@ pub(super) struct State {
     pub ssh_username: String,
     pub ssh_port: u16,
     pub active_stream_count: u32,
+    pub active_stream_fingerprints: Vec<String>,
+    pub vigembus_installed: Option<bool>,
     pub companion_listening: bool,
     pub file_transfer_listening: bool,
     pub file_inbox: String,
@@ -410,6 +412,10 @@ struct WireState {
     stream_engine_issue: Option<String>,
     #[serde(default, rename = "activeStreamCount")]
     active_stream_count: u32,
+    #[serde(default, rename = "activeStreamFingerprints")]
+    active_stream_fingerprints: Vec<String>,
+    #[serde(default, rename = "vigembusInstalled")]
+    vigembus_installed: Option<bool>,
     #[serde(default, rename = "companionListening")]
     companion_listening: bool,
     #[serde(default, rename = "fileTransferListening")]
@@ -535,6 +541,8 @@ fn decode(response: &[u8]) -> Result<State, String> {
         ssh_username: state.ssh_username,
         ssh_port: state.ssh_port,
         active_stream_count: state.active_stream_count,
+        active_stream_fingerprints: state.active_stream_fingerprints,
+        vigembus_installed: state.vigembus_installed,
         companion_listening: state.companion_listening,
         file_transfer_listening: state.file_transfer_listening,
         file_inbox: state.file_inbox,

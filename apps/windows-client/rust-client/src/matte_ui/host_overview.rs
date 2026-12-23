@@ -738,6 +738,24 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                         p { class: "p-form-error", style: "margin: 0 0 8px;", "{auth_err}" }
                     }
                     div { class: "p-bento-device-list", style: "max-height: 220px; overflow-y: auto;",
+                        if host.active_stream_count > 0 && host.active_stream_fingerprints.is_empty() {
+                            div { class: "p-bento-device-row", style: "justify-content: space-between; align-items: center;",
+                                div { class: "p-bento-device-info",
+                                    span { class: "p-dot online" }
+                                    span { class: "p-bento-device-state", "当前有 {host.active_stream_count} 路活动串流（未上报设备指纹）" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-bento-mini-btn",
+                                    "data-act": "bento-disconnect-global-stream",
+                                    disabled: auth_loading,
+                                    onclick: move |_| {
+                                        spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
+                                    },
+                                    "断开"
+                                }
+                            }
+                        }
                         if auth_loading && auth_devices.is_empty() {
                             p { class: "p-note", style: "margin: 0;", "正在读取已配对设备…" }
                         } else if auth_devices.is_empty() {
@@ -752,7 +770,11 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                     let fp_trust = dev.fingerprint.clone();
                                     let fp_act = dev.fingerprint.clone();
                                     let trusted = dev.trusted;
-                                    let is_online = dev.trusted && host.active_stream_count > 0;
+                                    let is_online = dev.trusted
+                                        && host
+                                            .active_stream_fingerprints
+                                            .iter()
+                                            .any(|fp| fp.eq_ignore_ascii_case(&dev.fingerprint));
                                     let status_label = if is_online {
                                         "在线"
                                     } else if dev.trusted {
@@ -970,22 +992,26 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                     }
                     div { class: "p-bento-control-row",
                         span { "虚拟手柄" }
-                        button {
-                            r#type: "button",
-                            class: "p-vigem-pill",
-                            "data-act": "bento-vigem-status",
-                            onclick: move |_| {
-                                spawn_refresh_host_all(state);
-                                announce(state, "正在刷新被控端与驱动状态…");
-                            },
-                            span { class: if host.ready { "p-dot online" } else { "p-dot" } }
-                            span {
-                                if !host.installed {
-                                    "未检测到服务"
-                                } else if host.ready {
-                                    "待探测 ViGEm（点击刷新）"
-                                } else {
-                                    "服务未就绪"
+                        {
+                            let (vigem_dot_cls, vigem_label) = match host.vigembus_installed {
+                                Some(true) => ("p-dot online", "ViGEm 已安装"),
+                                Some(false) => ("p-dot warning", "ViGEm 未安装"),
+                                None if !host.installed => ("p-dot", "未检测到服务"),
+                                None if !host.ready => ("p-dot", "服务未就绪"),
+                                None => ("p-dot", "ViGEm 状态未知（点击刷新）"),
+                            };
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "p-vigem-pill",
+                                    "data-act": "bento-vigem-status",
+                                    title: "点击重新探测 ViGEmBus 驱动状态",
+                                    onclick: move |_| {
+                                        spawn_refresh_host_all(state);
+                                        announce(state, "正在刷新被控端与驱动状态…");
+                                    },
+                                    span { class: "{vigem_dot_cls}" }
+                                    span { "{vigem_label}" }
                                 }
                             }
                         }

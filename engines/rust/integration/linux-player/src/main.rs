@@ -199,6 +199,30 @@ fn send_key_chord(vk: u16, modifiers: u8) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FramePacingMode {
+    LowestLatency,
+    Balanced,
+    SmoothestVideo,
+}
+
+fn parse_frame_pacing_mode(raw: &str) -> FramePacingMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lowest_latency" | "lowest-latency" | "lowestlatency" => FramePacingMode::LowestLatency,
+        "smoothest_video" | "smoothest-video" | "smoothestvideo" => FramePacingMode::SmoothestVideo,
+        _ => FramePacingMode::Balanced,
+    }
+}
+
+fn idle_sleep_us(mode: FramePacingMode, fps: u16) -> u64 {
+    let frame_us = 1_000_000u64 / u64::from(fps.max(1));
+    match mode {
+        FramePacingMode::LowestLatency => (frame_us / 8).clamp(250, 1_000),
+        FramePacingMode::Balanced => (frame_us / 4).clamp(500, 2_000),
+        FramePacingMode::SmoothestVideo => (frame_us / 2).clamp(1_000, 4_000),
+    }
+}
+
 fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut ipc = cfg
         .ipc_socket
@@ -223,6 +247,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             cfg.height as usize,
             cfg.is_fullscreen(),
             cfg.desktop_mouse_mode,
+            cfg.capture_system_keys,
         ) {
             Ok(win) => Some(win),
             Err(err) => {
@@ -302,6 +327,9 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut local_press_consumed = false;
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
     let mut last_cursor_shape = 0i32;
+    let pacing_mode = parse_frame_pacing_mode(&cfg.frame_pacing);
+    let target_frame_interval = Duration::from_secs_f64(1.0 / f64::from(cfg.fps.max(1)));
+    let mut last_present = Instant::now() - target_frame_interval;
     if cfg.desktop_mouse_mode {
         let _ = session::send_piulink_control(4, 1);
     }
@@ -624,15 +652,34 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             }
         }
 
-        // Present latest decoded video frame
+        // Present latest decoded video frame according to frame_pacing policy
         let mut presented = false;
         if let (Some(ref mut win), Some(ref rx)) = (&mut window, &frame_rx) {
             let mut latest: Option<DecodedFrame> = None;
-            while let Ok(f) = rx.try_recv() {
-                latest = Some(f);
+            match pacing_mode {
+                FramePacingMode::LowestLatency | FramePacingMode::Balanced => {
+                    while let Ok(f) = rx.try_recv() {
+                        latest = Some(f);
+                    }
+                }
+                FramePacingMode::SmoothestVideo => {
+                    let elapsed = last_present.elapsed();
+                    if elapsed >= target_frame_interval {
+                        if let Ok(f) = rx.try_recv() {
+                            latest = Some(f);
+                            // If we're seriously behind (>1.5x interval), drain to avoid unbounded lag.
+                            if elapsed >= target_frame_interval.mul_f32(1.5) {
+                                while let Ok(newer) = rx.try_recv() {
+                                    latest = Some(newer);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if let Some(mut frame) = latest {
                 presented = true;
+                last_present = Instant::now();
                 win.set_video_size(frame.width, frame.height);
                 let (win_w, win_h) = win.size();
                 if frame.width == win_w && frame.height == win_h {
@@ -799,8 +846,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         }
 
         if !presented {
-            let idle_us = (1_000_000u64 / u64::from(cfg.fps.max(1)) / 4).clamp(500, 2_000);
-            thread::sleep(Duration::from_micros(idle_us));
+            let sleep_us = idle_sleep_us(pacing_mode, cfg.fps);
+            thread::sleep(Duration::from_micros(sleep_us));
         }
     }
 
@@ -855,6 +902,18 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_pacing_modes_and_idle_sleep() {
+        assert_eq!(parse_frame_pacing_mode("lowest_latency"), FramePacingMode::LowestLatency);
+        assert_eq!(parse_frame_pacing_mode("smoothest_video"), FramePacingMode::SmoothestVideo);
+        assert_eq!(parse_frame_pacing_mode("balanced"), FramePacingMode::Balanced);
+        assert_eq!(parse_frame_pacing_mode("unknown"), FramePacingMode::Balanced);
+        assert!(
+            idle_sleep_us(FramePacingMode::LowestLatency, 60)
+                < idle_sleep_us(FramePacingMode::SmoothestVideo, 60)
+        );
+    }
 
     #[test]
     fn resolve_packet_size_uses_1024_for_loopback_overlay_and_remote() {

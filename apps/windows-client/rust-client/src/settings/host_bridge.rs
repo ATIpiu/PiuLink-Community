@@ -48,6 +48,8 @@ pub(crate) struct LocalHostSummary {
     pub ssh_username: String,
     pub ssh_port: u16,
     pub active_stream_count: u32,
+    pub active_stream_fingerprints: Vec<String>,
+    pub vigembus_installed: Option<bool>,
     pub companion_listening: bool,
     pub file_transfer_listening: bool,
     pub file_inbox: String,
@@ -107,6 +109,17 @@ impl LocalHostSummary {
             ssh_username: state.ssh_username,
             ssh_port: if state.ssh_port == 0 { 22 } else { state.ssh_port },
             active_stream_count: state.active_stream_count,
+            active_stream_fingerprints: state.active_stream_fingerprints,
+            vigembus_installed: state.vigembus_installed.or_else(|| {
+                #[cfg(windows)]
+                {
+                    Some(piulink_host_core::virtual_devices::vigembus_installed())
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            }),
             companion_listening: state.companion_listening,
             file_transfer_listening: state.file_transfer_listening,
             file_inbox: state.file_inbox,

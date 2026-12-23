@@ -41,4 +41,13 @@ public class AnnouncementsTest {
         assertTrue(Announcements.readItems(legacyCnOnlyFeed, Locale.ENGLISH).isEmpty());
         assertEquals(1, Announcements.readItems(legacyCnOnlyFeed, Locale.SIMPLIFIED_CHINESE).size());
     }
+
+    @Test public void itemKeyUsesCanonicalSha256Base64Digest() {
+        Announcements.Item a = new Announcements.Item("Hello", "World");
+        Announcements.Item b = new Announcements.Item("Hello", "World");
+        Announcements.Item c = new Announcements.Item("Hell", "oWorld");
+        assertEquals(a.key, b.key);
+        assertEquals(44, a.key.length());
+        assertTrue(!a.key.equals(c.key));
+    }
 }

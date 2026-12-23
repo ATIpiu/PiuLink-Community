@@ -82,6 +82,12 @@ impl Drop for IpcServerHandle {
     }
 }
 
+#[derive(Default)]
+struct FileQueueWorker {
+    running: AtomicBool,
+    store_lock: Mutex<()>,
+}
+
 struct ServerState {
     paths: ClientPaths,
     token: String,
@@ -89,8 +95,117 @@ struct ServerState {
     verify_all_buttons: bool,
     players: PlayerManager,
     active_p2p_tunnels: Mutex<HashMap<String, p2p_tunnel::P2pTunnelHandle>>,
+    file_queue: Arc<FileQueueWorker>,
     smoke_ack: Arc<Mutex<Option<SmokeAck>>>,
     on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+fn trigger_file_queue_drainer(paths: ClientPaths, worker: Arc<FileQueueWorker>) {
+    if worker
+        .running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    thread::spawn(move || {
+        loop {
+            let next_item = {
+                let _guard = worker.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store =
+                    files::FileTransferStore::load(&paths.files_file()).unwrap_or_default();
+                let found = store
+                    .items
+                    .iter()
+                    .find(|i| {
+                        i.direction == files::TransferDirection::Send
+                            && i.state == files::TransferState::Queued
+                    })
+                    .cloned();
+                if let Some(ref item) = found {
+                    store.mark_in_progress(&item.id);
+                    let _ = store.save(&paths.files_file());
+                }
+                found
+            };
+
+            let Some(item) = next_item else {
+                worker.running.store(false, Ordering::Release);
+                // Guard against an item enqueued just before we released `running`.
+                let has_more = {
+                    let _guard = worker.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    files::FileTransferStore::load(&paths.files_file())
+                        .ok()
+                        .is_some_and(|s| {
+                            s.items.iter().any(|i| {
+                                i.direction == files::TransferDirection::Send
+                                    && i.state == files::TransferState::Queued
+                            })
+                        })
+                };
+                if has_more
+                    && worker
+                        .running
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            };
+
+            let upload_res: Result<u64> = (|| {
+                let reg = load_registry(&paths)?;
+                let (host, companion_port) = if let Some(rec) = reg.get_by_uuid(&item.host_uuid) {
+                    let h = rec
+                        .preferred_address()
+                        .ok_or_else(|| anyhow::anyhow!("host '{}' has no address", rec.name))?;
+                    (
+                        h.to_string(),
+                        rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT),
+                    )
+                } else {
+                    (item.host_uuid.clone(), DEFAULT_COMPANION_PORT)
+                };
+                if local_host::is_self_host_address(&host) {
+                    anyhow::bail!("不能连接本机作为远程主机。");
+                }
+                let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
+                let uploaded = companion::upload_transfer_file(
+                    &host,
+                    companion_port,
+                    &identity,
+                    &PathBuf::from(&item.local_path),
+                    Duration::from_secs(60),
+                )?;
+                Ok(uploaded.size_bytes)
+            })();
+
+            {
+                let _guard = worker.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store =
+                    files::FileTransferStore::load(&paths.files_file()).unwrap_or_default();
+                let was_cancelled = store
+                    .items
+                    .iter()
+                    .find(|i| i.id == item.id)
+                    .is_some_and(|i| i.state == files::TransferState::Cancelled);
+                if !was_cancelled {
+                    match upload_res {
+                        Ok(bytes) => store.mark_completed(&item.id, bytes),
+                        Err(err) => {
+                            crate::append_client_log(&format!(
+                                "file-queue upload failed for {}: {err}",
+                                item.local_path
+                            ));
+                            store.mark_failed(&item.id, err.to_string());
+                        }
+                    }
+                    let _ = store.save(&paths.files_file());
+                }
+            }
+        }
+    });
 }
 
 impl ServerState {
@@ -212,16 +327,29 @@ pub fn start_ipc_server_with_options(
         }
     }));
 
+    let file_queue = Arc::new(FileQueueWorker::default());
     let state = Arc::new(ServerState {
-        paths,
+        paths: paths.clone(),
         token: token.clone(),
         smoke_mode,
         verify_all_buttons,
         players,
         active_p2p_tunnels: Mutex::new(HashMap::new()),
+        file_queue: file_queue.clone(),
         smoke_ack: smoke_ack.clone(),
         on_smoke_ack: on_smoke_ack.clone(),
     });
+    if files::FileTransferStore::load(&paths.files_file())
+        .ok()
+        .is_some_and(|s| {
+            s.items.iter().any(|i| {
+                i.direction == files::TransferDirection::Send
+                    && i.state == files::TransferState::Queued
+            })
+        })
+    {
+        trigger_file_queue_drainer(paths, file_queue);
+    }
     let shutdown_clone = shutdown.clone();
     let url = format!("http://127.0.0.1:{port}/?token={token}");
 
@@ -833,6 +961,9 @@ fn dispatch_api(
             let global_prefs = load_prefs(&state.paths)?;
             let prefs = rec.effective_stream_prefs(&global_prefs);
             let ui_prefs = crate::load_ui_prefs(&state.paths);
+            let smart_super_screen = rec
+                .smart_super_screen
+                .unwrap_or(ui_prefs.smart_super_screen);
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let pinned_fp = rec
                 .server_cert_pem
@@ -849,6 +980,7 @@ fn dispatch_api(
                             &identity,
                             &dev_key,
                             prefs.preferred_display_id.as_deref(),
+                            smart_super_screen,
                             None,
                             Duration::from_secs(10),
                         )
@@ -875,9 +1007,7 @@ fn dispatch_api(
                 prepared_id.as_deref(),
                 Duration::from_secs(8),
             )?;
-            cfg.smart_super_screen = rec
-                .smart_super_screen
-                .unwrap_or(ui_prefs.smart_super_screen);
+            cfg.smart_super_screen = smart_super_screen;
             cfg.privacy_screen = rec.privacy_screen.unwrap_or(ui_prefs.privacy_screen);
             cfg.lock_on_disconnect = rec
                 .lock_on_disconnect
@@ -1295,9 +1425,18 @@ fn dispatch_api(
         "files/enqueue" => {
             let host_uuid = body["hostUuid"].as_str().unwrap_or("");
             let local_path = PathBuf::from(body["localPath"].as_str().unwrap_or(""));
-            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
-            let item = store.enqueue_send(host_uuid, &local_path)?;
-            store.save(&state.paths.files_file())?;
+            let item = {
+                let _guard = state
+                    .file_queue
+                    .store_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+                let item = store.enqueue_send(host_uuid, &local_path)?;
+                store.save(&state.paths.files_file())?;
+                item
+            };
+            trigger_file_queue_drainer(state.paths.clone(), state.file_queue.clone());
             Ok(serde_json::to_value(item)?)
         }
         "files/cancel" => {
@@ -1666,6 +1805,7 @@ mod tests {
             verify_all_buttons: false,
             players: PlayerManager::new(),
             active_p2p_tunnels: Mutex::new(HashMap::new()),
+            file_queue: Arc::new(FileQueueWorker::default()),
             smoke_ack: Arc::new(Mutex::new(None)),
             on_smoke_ack: Arc::new(Mutex::new(None)),
         };

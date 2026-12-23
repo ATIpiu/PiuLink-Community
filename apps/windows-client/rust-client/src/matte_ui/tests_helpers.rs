@@ -110,6 +110,8 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
             ssh_username: "atipiu".to_string(),
             ssh_port: 22,
             active_stream_count: 1,
+            active_stream_fingerprints: Vec::new(),
+            vigembus_installed: None,
             companion_listening: true,
             file_transfer_listening: true,
             file_inbox: r"C:\Users\Public\Downloads".to_string(),
