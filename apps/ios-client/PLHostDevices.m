@@ -578,11 +578,28 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
             while (targetVC.presentedViewController && !targetVC.presentedViewController.isBeingDismissed) {
                 targetVC = targetVC.presentedViewController;
             }
+            NSString *preferredBackend = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HostMicBackend"];
+            if (([preferredBackend isEqualToString:@"wasapi"] || [preferredBackend isEqualToString:@"usbip"]) &&
+                [backends containsObject:preferredBackend]) {
+                [AVAudioSession.sharedInstance requestRecordPermission:^(BOOL granted) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (capture != self->_current) return;
+                        if (!granted) { [self finish:capture message:@"麦克风权限已关闭，可在系统设置中开启"]; return; }
+                        self.detail = @"等待主机确认音频，点按取消"; if (refresh) refresh();
+                        [self run:capture backend:preferredBackend];
+                    });
+                }];
+                return;
+            }
             NSDictionary *titles = @{@"auto":@"主机默认", @"wasapi":@"Windows 虚拟音频", @"usbip":@"USB/IP 麦克风"};
             UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"将本机麦克风共享给主机"
                 message:@"停止共享或退出串流时将关闭录音。" preferredStyle:UIAlertControllerStyleAlert];
             for (NSString *mode in backends) {
-                [sheet addAction:[UIAlertAction actionWithTitle:titles[mode] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                BOOL isPreferred = ([preferredBackend isEqualToString:@"host"] || !preferredBackend.length)
+                    ? [mode isEqualToString:@"auto"]
+                    : [mode isEqualToString:preferredBackend];
+                NSString *label = isPreferred ? [titles[mode] stringByAppendingString:@" ✓"] : titles[mode];
+                [sheet addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                     if (capture != self->_current) return;
                     [AVAudioSession.sharedInstance requestRecordPermission:^(BOOL granted) {
                         dispatch_async(dispatch_get_main_queue(), ^{

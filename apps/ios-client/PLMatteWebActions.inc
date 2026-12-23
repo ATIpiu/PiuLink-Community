@@ -1,9 +1,7 @@
 // Included inside MainFrameViewController so the shared home can call the same
 // pairing, discovery, app-selection, stream, and file-transfer paths as UIKit.
 - (void)plApplyInterfaceStyle {
-    NSString *theme = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.MatteTheme"];
-    UIUserInterfaceStyle style = [theme isEqualToString:@"dark"] ? UIUserInterfaceStyleDark :
-        [theme isEqualToString:@"system"] ? UIUserInterfaceStyleUnspecified : UIUserInterfaceStyleLight;
+    UIUserInterfaceStyle style = PLPreferredInterfaceStyle();
     self.overrideUserInterfaceStyle = style;
     self.navigationController.overrideUserInterfaceStyle = style;
     _plMatteWeb.overrideUserInterfaceStyle = style;
@@ -162,6 +160,8 @@
     if ([key isEqualToString:@"list_touchpad_pointer_speed"]) {
         if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0"] containsObject:stringValue]) return;
         [defaults setObject:stringValue forKey:@"PiuLink.TouchpadSpeed"];
+        NSInteger percent = (NSInteger)llround([stringValue doubleValue] * 100.0);
+        if (percent > 0) [defaults setInteger:percent forKey:@"PiuLinkTouchpadPointerSpeed"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }

@@ -60,6 +60,8 @@ int PLSendMultiControllerEvent(short slot, short mask, int buttons, unsigned cha
     short lx, short ly, short rx, short ry);
 
 uint32_t PLGetHostFeatureFlags(void);
+int PLSendTouchEvent(uint8_t event, uint32_t pointer, float x, float y,
+    float pressure, float major, float minor, uint16_t rotation);
 int PLSendPenEvent(uint8_t event, uint8_t tool, uint8_t buttons, float x, float y,
     float pressure, float major, float minor, uint16_t rotation, uint8_t tilt);
 int PLSendControllerArrivalEvent(uint8_t slot, uint16_t activeMask, uint8_t controllerType,
@@ -82,6 +84,7 @@ int PLSendControllerTouchEvent(uint8_t slot, uint8_t event, uint32_t pointer, fl
 #define PLSendHighResHScrollEvent LiSendHighResHScrollEvent
 #define PLSendMultiControllerEvent LiSendMultiControllerEvent
 #define PLGetHostFeatureFlags LiGetHostFeatureFlags
+#define PLSendTouchEvent LiSendTouchEvent
 #define PLSendPenEvent LiSendPenEvent
 #define PLSendControllerArrivalEvent LiSendControllerArrivalEvent
 #define PLSendControllerBatteryEvent LiSendControllerBatteryEvent

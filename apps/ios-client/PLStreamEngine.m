@@ -299,7 +299,19 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
 
     atomic_store(&usingRust, true);
     // The caller has already verified the direct LAN route for this engine.
-    int tuning = (int)PLBitrateMode(NSUserDefaults.standardUserDefaults) - 1;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSInteger bitrateMode = PLBitrateMode(defaults);
+    BOOL holdLossQuality = [defaults objectForKey:@"PiuLink.HoldLossQuality"] == nil ||
+        [defaults boolForKey:@"PiuLink.HoldLossQuality"];
+    // pl_client_engine_start_with_bitrate tuning: -1 fixed, 0 balanced, 1 quality, 2 stability
+    int tuning = -1;
+    if (bitrateMode == 1) {
+        tuning = holdLossQuality ? 0 : 2;
+    } else if (bitrateMode == 2) {
+        tuning = holdLossQuality ? 1 : 0;
+    } else if (bitrateMode == 3) {
+        tuning = 1;
+    }
     int status = pl_client_engine_register_callbacks(&callbacks)
         ? pl_client_engine_start_with_bitrate(&params, tuning) : -1;
     if (status) {
@@ -460,6 +472,12 @@ int PLSendMultiControllerEvent(short slot, short mask, int buttons, unsigned cha
 
 uint32_t PLGetHostFeatureFlags(void) {
     return PLRustSessionActive() ? pl_client_engine_host_feature_flags() : LiGetHostFeatureFlags();
+}
+
+int PLSendTouchEvent(uint8_t event, uint32_t pointer, float x, float y,
+    float pressure, float major, float minor, uint16_t rotation) {
+    if (!PLRustSessionActive()) return LiSendTouchEvent(event, pointer, x, y, pressure, major, minor, rotation);
+    return pl_client_engine_send_touch(event, pointer, x, y, pressure, major, minor, rotation);
 }
 
 int PLSendPenEvent(uint8_t event, uint8_t tool, uint8_t buttons, float x, float y,
