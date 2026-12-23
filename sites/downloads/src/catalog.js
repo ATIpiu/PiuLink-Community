@@ -1,7 +1,7 @@
 export const repository = "https://github.com/ATIpiu/PiuLink-Community";
 export const edition = {
-  date: "2026-12-23",
-  displayDate: "2026.12.23",
+  date: "2026-12-24",
+  displayDate: "2026.12.24",
   channel: "全端纯 Rust 串流主线",
 };
 
@@ -73,8 +73,8 @@ export const platforms = [
       {
         id: "mac-arm64", title: "Apple Silicon 整合版", role: "client",
         description: "100% 纯 Rust 架构（主被控一体），内置 VideoToolbox 原生硬解播放器与直连工具（8.00 MiB）。",
-        version: "0.7.1", arch: "ARM64", format: "ZIP", bytes: 8388087,
-        url: published("v0.7.1", "PiuLink-v0.7.1-macos-arm64-unsigned.zip"),
+        version: "0.7.2", arch: "ARM64", format: "ZIP", bytes: 8464246,
+        url: published("v0.7.2", "PiuLink-v0.7.2-macos-arm64-unsigned.zip"),
       },
       {
         id: "mac-x64", title: "Intel 整合版", role: "client",
@@ -95,7 +95,7 @@ export const platforms = [
       },
     ],
     note: "应用未签名、未公证。已在 Apple Silicon 构建机验证 100% 纯 Rust 原生播放器与编解码探测通过。",
-    source: repository + "/tree/v0.7.1/apps/macos-client",
+    source: repository + "/tree/v0.7.2/apps/macos-client",
   },
   {
     id: "ios",
