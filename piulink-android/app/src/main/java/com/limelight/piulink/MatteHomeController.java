@@ -404,20 +404,6 @@ public final class MatteHomeController {
         });
     }
 
-    private static String announcementHash(String title, String body) {
-        try {
-            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest((title + "\n" + body).getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder(24);
-            for (int i = 0; i < 12 && i < bytes.length; i++) {
-                sb.append(String.format(java.util.Locale.ROOT, "%02x", bytes[i] & 0xff));
-            }
-            return sb.toString();
-        } catch (Exception ignored) {
-            return Integer.toHexString((title + "\n" + body).hashCode());
-        }
-    }
-
     private String filterAnnouncementsJson(String rawBody) {
         try {
             List<Announcements.Item> items = Announcements.readItems(
@@ -428,7 +414,9 @@ public final class MatteHomeController {
             java.util.Set<String> dismissed = prefs.getStringSet(PREF_DISMISSED_ANNOUNCEMENTS, java.util.Collections.emptySet());
             JSONArray out = new JSONArray();
             for (Announcements.Item item : items) {
-                String id = announcementHash(item.title, item.body);
+                // Share the exact digest format computed by Announcements.Item so dismissals
+                // stay in sync between native Announcements view and Matte Home WebView.
+                String id = item.key;
                 if (dismissed != null && dismissed.contains(id)) {
                     continue;
                 }

@@ -609,6 +609,9 @@ public class StreamSettings extends ThemedActivity {
         }
 
         private void resetBitrateToDefault(SharedPreferences prefs, String res, String fps) {
+            if (!prefs.getBoolean(PreferenceConfiguration.AUTO_BITRATE_PREF_STRING, true)) {
+                return;
+            }
             if (res == null) {
                 res = prefs.getString(PreferenceConfiguration.RESOLUTION_PREF_STRING, PreferenceConfiguration.DEFAULT_RESOLUTION);
             }
