@@ -350,7 +350,7 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                             onchange: move |e| {
                                 state.write().host_engine_cfg.nvenc_twopass = from_select_value(e.value());
                             },
-                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.nvenc_twopass.is_empty(), "自动（默认 quarter_res）" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.nvenc_twopass.is_empty(), "自动（默认禁用）" }
                             option { value: "disabled", selected: engine_cfg.nvenc_twopass == "disabled", "禁用" }
                             option { value: "quarter_res", selected: engine_cfg.nvenc_twopass == "quarter_res", "四分之一分辨率 (推荐)" }
                             option { value: "full_res", selected: engine_cfg.nvenc_twopass == "full_res", "全分辨率" }

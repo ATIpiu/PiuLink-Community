@@ -35,6 +35,12 @@ pub(super) struct Config {
     pub(super) enable_vsync: Option<bool>,
     pub(super) desktop_mouse_mode: bool,
     pub(super) app_version: Option<String>,
+    #[serde(default)]
+    pub(super) gfe_version: Option<String>,
+    #[serde(default)]
+    pub(super) display_id: Option<String>,
+    #[serde(default)]
+    pub(super) remote_os: Option<String>,
     pub(super) hdr: bool,
     #[serde(default)]
     pub(super) enable_yuv444: bool,

@@ -18,6 +18,7 @@ pub use controls::{
     pl_client_stream_controls_request_disconnect, pl_client_stream_controls_reset,
     pl_client_stream_controls_set, pl_client_stream_controls_set_mic, BitrateState, ControlState,
 };
+pub(crate) use display::{display_items_snapshot, DisplayItem};
 #[allow(unused_imports)]
 pub use display::{
     pl_client_stream_display_finish, pl_client_stream_display_item_count,
@@ -26,7 +27,7 @@ pub use display::{
     pl_client_stream_display_status, pl_client_stream_display_take,
 };
 #[cfg(target_os = "windows")]
-pub(crate) use menu::{native_menu, MicrophoneMenu};
+pub(crate) use menu::MicrophoneMenu;
 #[allow(unused_imports)]
 pub use menu::{
     pl_client_stream_menu_action_from_id, pl_client_stream_menu_show, MenuAction, MenuState,
@@ -37,10 +38,11 @@ pub use render::{
     pl_client_stream_bar_width, pl_client_stream_drawer_draw,
 };
 pub(crate) use theme::{
-    load_custom_shortcuts, CustomShortcut, BUILTIN_SHORTCUTS, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT,
-    OPEN_FILE_TRANSFER, SEND_CTRL_ALT_DEL, SEND_CUSTOM_SHORTCUT, SEND_SHORTCUT_PRESET,
-    TOGGLE_COMPACT, TOGGLE_HOST_SCREEN_OFF, TOGGLE_LOCK_ON_DISCONNECT, TOGGLE_SYSTEM_KEYS,
-    TOGGLE_VIEW_ONLY,
+    load_custom_shortcuts, CustomShortcut, BITRATE, BITRATES, BUILTIN_SHORTCUTS, DISPLAY_APPLIED,
+    DISPLAY_FAILED, DISPLAY_MODE, DISPLAY_PENDING, FRAME_RATES, MACOS_BUILTIN_SHORTCUTS, MOD_ALT,
+    MOD_CTRL, MOD_META, MOD_SHIFT, OPEN_FILE_TRANSFER, REFRESH_DISPLAY_MENU, SEND_CTRL_ALT_DEL,
+    SEND_CUSTOM_SHORTCUT, SEND_SHORTCUT_PRESET, SIZE_EDGES, TOGGLE_COMPACT, TOGGLE_HOST_SCREEN_OFF,
+    TOGGLE_LOCK_ON_DISCONNECT, TOGGLE_SYSTEM_KEYS, TOGGLE_VIEW_ONLY,
 };
 #[allow(unused_imports)]
 pub use theme::{

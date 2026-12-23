@@ -138,16 +138,16 @@ typedef struct {
     unsigned height;
 } Geometry;
 
-enum { kModeCapacity = 16 };
+enum { kModeCapacity = 24 };
 
 static BOOL parse_geometry(const char *width, const char *height, const char *fps,
                            Geometry *geometry, unsigned *refresh) {
-    if (!parse_decimal(width, 3840, &geometry->width) || geometry->width % 2 != 0) return NO;
-    if (!parse_decimal(height, 3840, &geometry->height) || geometry->height % 2 != 0) return NO;
-    BOOL landscape = geometry->width >= 320 && geometry->width <= 3840
-        && geometry->height >= 240 && geometry->height <= 2160;
-    BOOL portrait = geometry->width >= 240 && geometry->width <= 2160
-        && geometry->height >= 320 && geometry->height <= 3840;
+    if (!parse_decimal(width, 7680, &geometry->width) || geometry->width % 2 != 0) return NO;
+    if (!parse_decimal(height, 7680, &geometry->height) || geometry->height % 2 != 0) return NO;
+    BOOL landscape = geometry->width >= 320 && geometry->width <= 7680
+        && geometry->height >= 240 && geometry->height <= 4320;
+    BOOL portrait = geometry->width >= 240 && geometry->width <= 4320
+        && geometry->height >= 320 && geometry->height <= 7680;
     return (landscape || portrait)
         && parse_decimal(fps, 240, refresh) && *refresh >= 24;
 }
@@ -161,7 +161,7 @@ static size_t display_modes(Geometry initial, BOOL multi, Geometry modes[kModeCa
     if (!multi) return 1;
     static const Geometry choices[] = {
         {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160},
-        {1440, 900}, {1920, 1200}, {2560, 1600},
+        {5120, 2880}, {6016, 3384}, {1440, 900}, {1920, 1200}, {2560, 1600},
     };
     size_t count = 1;
     for (size_t i = 0; i < sizeof(choices) / sizeof(*choices) && count < kModeCapacity; ++i) {
@@ -213,10 +213,12 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
     // Pre-allocate a dynamic pixel envelope based on requested modes and HiDPI
     // headroom (up to 2x for 2K/4K HiDPI resizes such as 5120x2880 / 7680x4320)
     // so in-place applySettings: resizes never hit a hard 3840px ceiling.
-    unsigned logical_max_w = maximum.width < 3840 ? 3840 : maximum.width;
-    unsigned logical_max_h = maximum.height < 3840 ? 3840 : maximum.height;
-    unsigned max_pixels_w = (hidpi || multi) ? (logical_max_w * 2u) : (maximum.width * 2u < 7680u ? 7680u : maximum.width * 2u);
-    unsigned max_pixels_h = (hidpi || multi) ? (logical_max_h * 2u) : (maximum.height * 2u < 7680u ? 7680u : maximum.height * 2u);
+    unsigned max_pixels_w = hidpi ? (maximum.width * 2u) : maximum.width;
+    unsigned max_pixels_h = hidpi ? (maximum.height * 2u) : maximum.height;
+    if (max_pixels_w < 7680u) max_pixels_w = 7680u;
+    if (max_pixels_h < 4320u) max_pixels_h = 4320u;
+    if (max_pixels_w > 7680u) max_pixels_w = 7680u;
+    if (max_pixels_h > 4320u) max_pixels_h = 4320u;
     [descriptor setMaxPixelsWide:max_pixels_w];
     [descriptor setMaxPixelsHigh:max_pixels_h];
     [descriptor setSizeInMillimeters:CGSizeMake(geometries[0].width * 25.4 / 110.0,
@@ -265,10 +267,17 @@ static int fail(const char *message) {
 }
 
 static BOOL matches_mode(CGDisplayModeRef mode, Geometry geometry, unsigned fps) {
-    return mode != NULL && CGDisplayModeIsUsableForDesktopGUI(mode)
-        && CGDisplayModeGetWidth(mode) == geometry.width && CGDisplayModeGetHeight(mode) == geometry.height
-        && CGDisplayModeGetPixelWidth(mode) == geometry.width && CGDisplayModeGetPixelHeight(mode) == geometry.height
-        && fabs(CGDisplayModeGetRefreshRate(mode) - fps) <= 0.01;
+    if (mode == NULL || !CGDisplayModeIsUsableForDesktopGUI(mode)) return NO;
+    size_t w = CGDisplayModeGetWidth(mode);
+    size_t h = CGDisplayModeGetHeight(mode);
+    size_t pw = CGDisplayModeGetPixelWidth(mode);
+    size_t ph = CGDisplayModeGetPixelHeight(mode);
+    double refresh = CGDisplayModeGetRefreshRate(mode);
+    BOOL size_ok = (w == geometry.width && h == geometry.height)
+        && ((pw == geometry.width && ph == geometry.height)
+            || (pw == (size_t)geometry.width * 2 && ph == (size_t)geometry.height * 2));
+    BOOL refresh_ok = refresh <= 0.01 || fabs(refresh - (double)fps) <= 1.0;
+    return size_ok && refresh_ok;
 }
 
 static BOOL mode_id_matches(CFArrayRef modes, int32_t id, Geometry geometry, unsigned fps) {
@@ -356,7 +365,7 @@ bool piulink_virtual_display_update_mode(
     uint32_t hidpi
 ) {
     if (display_handle == NULL) return false;
-    if (width < 240 || width > 3840 || height < 240 || height > 3840 || (width % 2) != 0 || (height % 2) != 0) {
+    if (width < 240 || width > 7680 || height < 240 || height > 7680 || (width % 2) != 0 || (height % 2) != 0) {
         return false;
     }
     if (!isfinite(refresh_rate) || refresh_rate < 15.0 || refresh_rate > 240.0) {
@@ -430,8 +439,8 @@ static void handle_resize_command(id<PreviewDisplay> display, CGDirectDisplayID 
         hidpi = 0;
     }
     if (width % 2 != 0 || height % 2 != 0 ||
-        !((width >= 320 && width <= 3840 && height >= 240 && height <= 2160) ||
-          (width >= 240 && width <= 2160 && height >= 320 && height <= 3840)) ||
+        !((width >= 320 && width <= 7680 && height >= 240 && height <= 4320) ||
+          (width >= 240 && width <= 4320 && height >= 320 && height <= 7680)) ||
         fps < 24 || fps > 240) {
         printf("ERROR invalid_display_mode\n");
         fflush(stdout);

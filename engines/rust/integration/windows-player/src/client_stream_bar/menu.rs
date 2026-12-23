@@ -52,7 +52,7 @@ pub(super) fn menu_action(id: usize) -> MenuAction {
         1..=5 => (id as i32, 0),
         8 => (DISCONNECT, 0),
         9 => (TOGGLE_MICROPHONE, 0),
-        10..=13 => (DISPLAY_MODE, -SIZE_EDGES[id - 10]),
+        10..=15 => (DISPLAY_MODE, -SIZE_EDGES[id - 10]),
         20..=27 => (DISPLAY_MODE, FRAME_RATES[id - 20]),
         30 => (BITRATE, 0),
         31..=40 => (BITRATE, BITRATES[id - 31]),

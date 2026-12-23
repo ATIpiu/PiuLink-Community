@@ -543,6 +543,7 @@ pub(super) struct State {
 
 pub(super) struct Controls {
     pub(super) live_display: bool,
+    pub(super) is_macos_host: bool,
     pub(super) bitrate_ceiling: i32,
     pub(super) requested_bitrate: AtomicI32,
     pub(super) applied_bitrate: AtomicI32,
@@ -658,9 +659,26 @@ pub(super) fn new_state(
         .bitrate_ceiling_kbps
         .unwrap_or(config.bitrate_kbps)
         .min(150_000);
+    let is_macos_host = config
+        .remote_os
+        .as_deref()
+        .is_some_and(|os| os.eq_ignore_ascii_case("macos"))
+        || config
+            .display_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("macos:"))
+        || config
+            .gfe_version
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("mac"))
+        || config
+            .app_version
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("mac"));
     let controls = Arc::new(Controls {
         live_display: std::env::var_os("PIULINK_SESSION_DISPLAY_CONTROL")
             .is_some_and(|value| value == "1"),
+        is_macos_host,
         bitrate_ceiling: ceiling as i32,
         requested_bitrate: AtomicI32::new(0),
         applied_bitrate: AtomicI32::new(0),

@@ -356,8 +356,18 @@ pub(crate) fn read_event_driven(
         return pop(buffer, used, frame);
     }
     if continuous {
-        frame.fill(0.);
-        report(REPORT_ZERO_FILL);
+        if *used > 0 {
+            let n = (*used).min(frame.len());
+            frame[..n].copy_from_slice(&buffer[..n]);
+            frame[n..].fill(0.);
+            fade_out_tail(&mut frame[..n], channels as usize);
+            buffer.copy_within(n..*used, 0);
+            *used -= n;
+            report(REPORT_STALE_PARTIAL_FADE);
+        } else {
+            frame.fill(0.);
+            report(REPORT_ZERO_FILL);
+        }
         return OK;
     }
     report(REPORT_TIMEOUT_SKIP);

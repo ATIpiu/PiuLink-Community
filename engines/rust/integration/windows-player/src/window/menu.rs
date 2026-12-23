@@ -175,23 +175,17 @@ impl State {
             mic_available: microphone.is_some(),
             mic_enabled: microphone.as_ref().is_some_and(|m| m.enabled),
             has_quality_submenu: state.live_display || state.ceiling_kbps > 0,
+            is_macos_host: controls.is_macos_host,
+            live_display: state.live_display,
+            ceiling_kbps: state.ceiling_kbps,
+            requested_kbps: state.requested_kbps,
+            auto_active: state.auto_active,
+            display_status: stream_bar::pl_client_stream_display_status(),
+            display_items: stream_bar::display_items_snapshot(),
             status_summary,
             custom_shortcuts: custom_shortcuts.clone(),
         };
-        let mut action = crate::stream_panel::show_stream_panel(window, anchor, panel_snap);
-        if action.kind == crate::stream_panel::OPEN_LEGACY_QUALITY_MENU {
-            action = stream_bar::native_menu(
-                window,
-                &state,
-                anchor,
-                microphone,
-                compact,
-                view_only,
-                host_screen_off,
-                lock_on_disconnect,
-                capture_system_keys,
-            );
-        }
+        let action = crate::stream_panel::show_stream_panel(window, anchor, panel_snap);
         self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);
         if self.pending_close.replace(false) {
@@ -323,7 +317,12 @@ impl State {
             }
             stream_bar::SEND_SHORTCUT_PRESET => {
                 if !self.view_only() {
-                    if let Some(preset) = stream_bar::BUILTIN_SHORTCUTS.get(action.value as usize) {
+                    let presets = if controls.is_macos_host {
+                        &stream_bar::MACOS_BUILTIN_SHORTCUTS
+                    } else {
+                        &stream_bar::BUILTIN_SHORTCUTS
+                    };
+                    if let Some(preset) = presets.get(action.value as usize) {
                         self.send_key_chord(preset.vk, preset.modifiers, preset.zh);
                     }
                 }
