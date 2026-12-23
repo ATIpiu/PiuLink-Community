@@ -156,7 +156,10 @@ fn save_profile_hud_mode_to_path(
             return;
         }
     }
-    let _lock = JsonFileLock::acquire(path);
+    let Some(_lock) = JsonFileLock::acquire(path) else {
+        eprintln!("WARN: skipped saving profile HUD mode (lock timeout): {}", path.display());
+        return;
+    };
     let mut value = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -188,7 +191,10 @@ fn save_default_hud_mode_to_path(path: &std::path::Path, mode: piulink_client_ap
             return;
         }
     }
-    let _lock = JsonFileLock::acquire(path);
+    let Some(_lock) = JsonFileLock::acquire(path) else {
+        eprintln!("WARN: skipped saving default HUD mode (lock timeout): {}", path.display());
+        return;
+    };
     let mut value = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -276,7 +282,10 @@ fn save_display_mode_preference_to_path(path: &std::path::Path, mode: &str) {
             return;
         }
     }
-    let _lock = JsonFileLock::acquire(path);
+    let Some(_lock) = JsonFileLock::acquire(path) else {
+        eprintln!("WARN: skipped saving display mode preference (lock timeout): {}", path.display());
+        return;
+    };
     let mut value = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())

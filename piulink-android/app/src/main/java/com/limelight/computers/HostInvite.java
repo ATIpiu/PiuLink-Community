@@ -1,6 +1,7 @@
 package com.limelight.computers;
 
 import android.content.Context;
+import android.net.Network;
 import android.preference.PreferenceManager;
 import android.system.Os;
 import android.system.OsConstants;
@@ -82,6 +83,25 @@ public final class HostInvite {
         ServiceUnavailable(int status) { super("Invitation service returned HTTP " + status); }
     }
 
+    static final class HostIdentityMismatch extends IOException {
+        HostIdentityMismatch() { super("Wrong Host identity"); }
+    }
+
+    static boolean isIdentityMismatch(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof HostIdentityMismatch) return true;
+        }
+        return false;
+    }
+
+    /**
+     * v1/resolve is strictly an optional direct-route accelerator. Every failure except
+     * thread interruption or an explicit hostId mismatch must soft-fallback to v2 P2P signaling.
+     */
+    static boolean shouldFallbackFromResolve(IOException failure) {
+        return !Thread.currentThread().isInterrupted() && !isIdentityMismatch(failure);
+    }
+
     static boolean isTlsFailure(Throwable failure) {
         if (failure == null) return false;
         boolean sawTls = false;
@@ -107,6 +127,7 @@ public final class HostInvite {
     }
 
     static IOException selectPreferredFailure(List<IOException> failures) {
+        IOException mismatch = null;
         IOException offline = null;
         IOException transientFailure = null;
         IOException nonTlsFailure = null;
@@ -114,7 +135,9 @@ public final class HostInvite {
         for (IOException io : failures) {
             if (io == null) continue;
             if (firstFailure == null) firstFailure = io;
-            if (offline == null && io instanceof FileNotFoundException) {
+            if (mismatch == null && isIdentityMismatch(io)) {
+                mismatch = io;
+            } else if (offline == null && io instanceof FileNotFoundException) {
                 offline = io;
             } else if (transientFailure == null && isTransient(io)) {
                 transientFailure = io;
@@ -122,6 +145,7 @@ public final class HostInvite {
                 nonTlsFailure = io;
             }
         }
+        if (mismatch != null) return mismatch;
         if (offline != null) return offline;
         if (transientFailure != null) return transientFailure;
         if (nonTlsFailure != null) return nonTlsFailure;
@@ -338,7 +362,7 @@ public final class HostInvite {
             }
             if (emptyResult != null) {
                 for (IOException failure : failures) {
-                    if (failure instanceof FileNotFoundException) {
+                    if (isIdentityMismatch(failure)) {
                         throw failure;
                     }
                 }
@@ -358,7 +382,14 @@ public final class HostInvite {
     }
 
     List<AddressTuple> resolveFromServer(String serverBase, int defaultPort) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection)new URL(serverBase + "v1/resolve").openConnection();
+        return resolveFromServer(serverBase, defaultPort, null);
+    }
+
+    List<AddressTuple> resolveFromServer(String serverBase, int defaultPort, Network boundNetwork) throws IOException {
+        URL url = new URL(serverBase + "v1/resolve");
+        HttpURLConnection connection = (HttpURLConnection)(boundNetwork != null
+                ? boundNetwork.openConnection(url)
+                : url.openConnection());
         try {
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
@@ -383,7 +414,7 @@ public final class HostInvite {
                 }
             }
             JSONObject data = new JSONObject(body.toString(StandardCharsets.UTF_8.name()));
-            if (!uuid.equalsIgnoreCase(data.getString("hostId"))) throw new IOException("Wrong Host identity");
+            if (!uuid.equalsIgnoreCase(data.getString("hostId"))) throw new HostIdentityMismatch();
             JSONArray ips = data.getJSONArray("addresses");
             if (ips.length() > 13) throw new IOException("Invalid addresses");
             List<AddressTuple> result = new ArrayList<>();

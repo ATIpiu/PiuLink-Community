@@ -157,12 +157,11 @@ namespace platf {
       if (!iso && model->has_interrupt(urb.endpoint, urb.direction == 1)) {
         if (urb.direction == 1) {
           const auto seq = urb.sequence, ep = urb.endpoint, limit = urb.transfer_buffer_length;
-          replies.schedule_iso_lazy(paced_reply_queue::lane::interrupt_in, seq, 1, 4ms, [this, seq, ep, limit] {
+          return replies.schedule_iso_lazy(paced_reply_queue::lane::interrupt_in, seq, 1, 4ms, [this, seq, ep, limit] {
             auto value = model->interrupt(ep, true, {});
             if (value.data.size() > limit) value.data.resize(limit);
             return ret_submit(seq, value.stall ? kEpipe : 0, value.data);
           });
-          return true;
         }
         auto value = model->interrupt(urb.endpoint, false, std::span(wire).subspan(kHeaderBytes, urb.transfer_buffer_length));
         auto ack = ret_submit(urb.sequence, value.stall ? kEpipe : 0, {});
@@ -253,7 +252,7 @@ namespace platf {
       }
       const auto sequence = urb.sequence;
       const auto start_frame = urb.start_frame;
-      replies.schedule_iso_lazy(paced_reply_queue::lane::iso_in, sequence, urb.number_of_packets, period,
+      return replies.schedule_iso_lazy(paced_reply_queue::lane::iso_in, sequence, urb.number_of_packets, period,
         [this, endpoint, sequence, start_frame, max_length = std::move(max_length), offset = std::move(offset)] {
           virtual_usb::iso_in_reply data;
           if (!model->iso_in({ endpoint, max_length }, data) || data.actual_length.size() != max_length.size()) {
@@ -265,7 +264,6 @@ namespace platf {
           }
           return ret_submit(sequence, 0, data.payload, start_frame, packets);
         });
-      return true;
     }
   };
 
@@ -291,6 +289,9 @@ namespace platf {
 
   usbip_device_transport::impl::attempt_result
   usbip_device_transport::impl::bring_up(std::chrono::milliseconds budget) {
+    if (!replies.valid()) {
+      return { false, usbip_transport_error::bridge_failed, "paced reply queue initialization failed" };
+    }
     host = std::make_unique<remote_usb::usbip_host_controller>(controller_config);
     if (!host->backend_supported()) return { false, usbip_transport_error::unsupported, "USB/IP controller unavailable" };
     remote_usb::device_info info;

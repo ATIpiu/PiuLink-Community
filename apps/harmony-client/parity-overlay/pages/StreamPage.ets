@@ -2036,6 +2036,11 @@ struct StreamPage {
       onResetGamepadPosition: () => {
         this.resetGamepadLayout();
       },
+      onApplyGamepadPreset: (presetId: string) => {
+        const label = presetId === 'builtin_gamepad_1' ? '紧凑布局'
+          : (presetId === 'builtin_gamepad_2' ? '左手模式' : '标准布局');
+        ToastQueue.show({ message: `已应用手柄预设 · ${label}`, duration: 1600 });
+      },
       onOpenInStreamTransfer: () => {
         setTimeout(() => this.openInStreamTransferDialog(), 240);
       }
@@ -2503,10 +2508,12 @@ struct StreamPage {
       return;
     }
     const computerName = ComputerManager.getInstance().getComputer(this.computerId)?.name || target.host;
+    const tunnelFilePort = ComputerManager.getInstance().getP2pFileTransferPort(this.computerId);
     this.inStreamTransferController = new CustomDialogController({
       builder: InStreamTransferDialog({
         host: target.host,
         companionPort: target.companionPort,
+        tunnelFilePort: tunnelFilePort,
         computerName: computerName,
         serverCert: target.serverCert,
         onDismiss: () => {

@@ -10,19 +10,22 @@ index d249d76..49c4417 100644
  #import "CryptoManager.h"
  #import "HttpManager.h"
  #import "Utils.h"
-@@ -20,6 +21,64 @@
+@@ -20,6 +21,70 @@
  #include <sys/socket.h>
  #include <netdb.h>
  
 +@implementation PiuLinkInvite
 ++ (NSString*)storageKey:(NSString*)uuid { return [@"PiuLink.Invite." stringByAppendingString:uuid.lowercaseString]; }
 ++ (NSString*)hostID:(NSString*)link {
-+    NSString* prefix = @"https://atipiu.org:8443/piulink/join#";
-+    if (![link hasPrefix:prefix] || link.length != prefix.length + 101) return nil;
-+    NSString* room = [link substringWithRange:NSMakeRange(prefix.length, 64)];
-+    if ([room rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet].location != NSNotFound ||
-+        [link characterAtIndex:prefix.length + 64] != '.') return nil;
-+    return [[NSUUID alloc] initWithUUIDString:[link substringFromIndex:prefix.length + 65]].UUIDString;
++    NSURLComponents* url = [NSURLComponents componentsWithString:link];
++    if (![url.scheme isEqual:@"https"] || !url.host.length || url.user || url.password || url.query ||
++        ![url.percentEncodedPath isEqual:@"/piulink/join"] || !url.percentEncodedFragment.length) return nil;
++    NSArray<NSString*>* parts = [url.percentEncodedFragment componentsSeparatedByString:@"."];
++    if (parts.count != 2 && parts.count != 5) return nil;
++    NSString* room = parts[0];
++    if (room.length != 64 ||
++        [room rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet].location != NSNotFound) return nil;
++    return [[NSUUID alloc] initWithUUIDString:parts[1]].UUIDString;
 +}
 +- (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task willPerformHTTPRedirection:(NSHTTPURLResponse*)response
 +          newRequest:(NSURLRequest*)request completionHandler:(void (^)(NSURLRequest*))completionHandler { completionHandler(nil); }
@@ -30,7 +33,10 @@ index d249d76..49c4417 100644
 +    NSString* uuid = [self hostID:link];
 +    if (!uuid) return @[];
 +    NSString* room = [[link componentsSeparatedByString:@"#"].lastObject substringToIndex:64];
-+    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://atipiu.org:8443/piulink/v1/resolve"]];
++    NSURLComponents* endpoint = [NSURLComponents componentsWithString:link];
++    endpoint.fragment = nil;
++    endpoint.path = @"/piulink/v1/resolve";
++    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:endpoint.URL];
 +    request.HTTPMethod = @"POST";
 +    request.timeoutInterval = 5;
 +    [request setValue:[@"Bearer " stringByAppendingString:room] forHTTPHeaderField:@"Authorization"];
@@ -75,7 +81,7 @@ index d249d76..49c4417 100644
  @implementation DiscoveryManager {
      NSMutableArray* _hostQueue;
      NSMutableSet* _pausedHosts;
-@@ -127,6 +186,36 @@
+@@ -127,6 +192,36 @@
  }
  
  - (void) discoverHost:(NSString *)hostAddress withCallback:(void (^)(TemporaryHost *, NSString*))callback {
@@ -112,7 +118,7 @@ index d249d76..49c4417 100644
      if (hostAddress.length == 0 ||
          [hostAddress rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound ||
          [hostAddress rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#@"]].location != NSNotFound) {
-@@ -141,7 +230,7 @@
+@@ -141,7 +236,7 @@
                                     "iOS"
      #endif
                               ];
@@ -121,7 +127,7 @@ index d249d76..49c4417 100644
      
      TemporaryHost* host = nil;
      if ([serverInfoResponse isStatusOk]) {
-@@ -202,7 +291,9 @@
+@@ -202,7 +297,9 @@
              }
          }
          
@@ -131,7 +137,7 @@ index d249d76..49c4417 100644
              callback(nil, @"Host information updated");
          } else {
              callback(host, nil);
-@@ -307,6 +398,7 @@
+@@ -307,6 +404,7 @@
  }
  
  - (void) removeHostFromDiscovery:(TemporaryHost *)host {

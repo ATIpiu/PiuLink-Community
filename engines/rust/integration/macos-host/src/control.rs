@@ -415,7 +415,7 @@ pub(crate) fn is_transient_udp_error(error: &io::Error) -> bool {
     false
 }
 
-struct PeerSocket(UdpSocket, HostAddress);
+struct PeerSocket(UdpSocket, #[allow(dead_code)] HostAddress);
 
 impl Socket for PeerSocket {
     type Address = SocketAddr;
@@ -439,10 +439,14 @@ impl Socket for PeerSocket {
     ) -> io::Result<Option<(SocketAddr, PacketReceived)>> {
         // Bound work before yielding to ENet and the session's stop flag even if
         // a sender continues writing datagrams from another address.
+        // Do not reject packets solely because their source IP differs from the
+        // RTSP TCP peer (multi-IP CGNAT pools frequently assign different egress
+        // IPs to TCP and UDP); ENet connect_data + AES-128-GCM control frame
+        // authentication below enforces session ownership.
         let mut datagram = [0; MTU_MAX + 1];
         for _ in 0..32 {
             match self.0.recv_from(&mut datagram) {
-                Ok((size, peer)) if size <= MTU_MAX && HostAddress::from(peer) == self.1 => {
+                Ok((size, peer)) if size <= MTU_MAX => {
                     buffer[..size].copy_from_slice(&datagram[..size]);
                     return Ok(Some((peer, PacketReceived::Complete(size))));
                 }
@@ -568,6 +572,7 @@ fn serve(
 ) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut selected = None;
+    let mut migrating = None;
     let mut received = Sequences::default();
     let mut next_server_sequence: Option<u32> = Some(0);
     let mut last_cursor_shape_poll = Instant::now();
@@ -580,8 +585,14 @@ fn serve(
     };
     while !signals.stopped.load(Ordering::Acquire) {
         let connected = signals.connected.load(Ordering::Acquire);
+        let now = Instant::now();
+        if let Some((candidate, expires)) = migrating {
+            if now >= expires {
+                host.peer_mut(candidate).disconnect_now(0);
+                migrating = None;
+            }
+        }
         if !connected {
-            let now = Instant::now();
             if now >= deadline {
                 return Err(io::Error::new(
                     ErrorKind::TimedOut,
@@ -616,9 +627,16 @@ fn serve(
         }
         match host.service()?.map(|event| event.no_ref()) {
             Some(EventNoRef::Connect { peer, data }) => {
-                if selected.is_none() && data == token {
+                if data != token {
+                    host.peer_mut(peer).disconnect_now(0);
+                } else if selected.is_none() {
                     host.peer_mut(peer).set_timeout(32, 15_000, 30_000);
                     selected = Some((peer, Instant::now() + AUTH_TIMEOUT));
+                } else if migrating.is_none() {
+                    // Allow a peer from a migrated source IP/port to authenticate
+                    // with connect_data + AES-GCM before replacing the active peer.
+                    host.peer_mut(peer).set_timeout(32, 15_000, 30_000);
+                    migrating = Some((peer, Instant::now() + AUTH_TIMEOUT));
                 } else {
                     host.peer_mut(peer).disconnect_now(0);
                 }
@@ -631,12 +649,27 @@ fn serve(
                 }
                 selected = None;
             }
-            Some(EventNoRef::Receive { peer, packet, .. })
-                if selected.is_some_and(|(selected, _)| selected == peer) =>
+            Some(EventNoRef::Disconnect { peer, .. })
+                if migrating.is_some_and(|(candidate, _)| candidate == peer) =>
             {
+                migrating = None;
+            }
+            Some(EventNoRef::Receive { peer, packet, .. })
+                if selected.is_some_and(|(selected, _)| selected == peer)
+                    || migrating.is_some_and(|(candidate, _)| candidate == peer) =>
+            {
+                let is_migration = migrating.is_some_and(|(candidate, _)| candidate == peer);
                 let mut record = packet.data().to_vec();
                 if let Some((sequence, kind, body)) = authenticate(key, &mut record, &mut received)
                 {
+                    if is_migration {
+                        if let Some((old_peer, _)) = selected.replace((peer, Instant::now())) {
+                            if old_peer != peer {
+                                host.peer_mut(old_peer).disconnect_now(0);
+                            }
+                        }
+                        migrating = None;
+                    }
                     if !connected && signals.hdr.load(Ordering::Relaxed) {
                         let seq = take_server_seq()?;
                         host.peer_mut(peer)
@@ -680,6 +713,9 @@ fn serve(
         }
     }
     if let Some((peer, _)) = selected {
+        host.peer_mut(peer).disconnect_now(0);
+    }
+    if let Some((peer, _)) = migrating {
         host.peer_mut(peer).disconnect_now(0);
     }
     Ok(())

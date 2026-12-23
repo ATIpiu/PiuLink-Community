@@ -1173,6 +1173,38 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 Ok(v) => encoded_video = Some(v),
                                 Err(err) => {
                                     hold_guard.release_now();
+                                    if detach_now {
+                                        if let Some(r) = ctx.recovery.as_ref() {
+                                            r.append_diag_line(&format!(
+                                                "EXIT_SUPER_LIVE_SWITCH_FAILED_AFTER_DETACH error={err}"
+                                            ));
+                                        }
+                                        // Virtual display was already detached from CCD by prepare_physical_return_ex;
+                                        // finalize physical desktop asynchronously without resetting preexisting unless cleared.
+                                        if !other_holds_virtual {
+                                            let bg_host_fp = ctx.host_fingerprint.clone();
+                                            let bg_pending = pending_before_exit.clone();
+                                            let bg_recovery = ctx.recovery.clone();
+                                            let bg_session_lock = ctx.session_displays_lock.clone();
+                                            let bg_preexisting = ctx.super_screen_virtual_preexisting.clone();
+                                            std::thread::spawn(move || {
+                                                let _bg_guard = bg_session_lock
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                let vdd_cleared = finalize_physical_return(
+                                                    Some(bg_host_fp.as_str()),
+                                                    teardown_virtual,
+                                                    bg_pending.as_ref(),
+                                                    bg_recovery.as_ref(),
+                                                );
+                                                if vdd_cleared {
+                                                    *bg_preexisting
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner()) = false;
+                                                }
+                                            });
+                                        }
+                                    }
                                     if err.to_string().contains("failed with HTTP")
                                         || crate::stream_admin::get_stream_state(host_fp).is_ok()
                                     {
@@ -1191,11 +1223,6 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         // 3. ONLY AFTER live_switch_capture succeeds, detach/disable virtual
                         //    display (unless preexisting or leased by another session) and restore saved primary/DPI scales.
                         ctx.release_session_display_lease(&cmd.session_id);
-                        if !other_holds_virtual {
-                            *ctx.super_screen_virtual_preexisting
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = false;
-                        }
                         *ctx.selected_display_id
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) =
@@ -1237,6 +1264,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             let bg_pending = pending_before_exit.clone();
                             let bg_recovery = ctx.recovery.clone();
                             let bg_session_lock = ctx.session_displays_lock.clone();
+                            let bg_preexisting = ctx.super_screen_virtual_preexisting.clone();
                             std::thread::spawn(move || {
                                 let _bg_guard = bg_session_lock
                                     .lock()
@@ -1260,24 +1288,16 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                             return;
                                         }
                                     }
-                                    if detach_now {
-                                        if let Some(entry) = bg_pending.as_ref() {
-                                            let (win_count, primary_ok, verified) =
-                                                crate::display_topology::restore_primary_scales_and_windows_verified(entry);
-                                            if let Some(r) = bg_recovery.as_ref() {
-                                                r.append_diag_line(&format!(
-                                                    "EXIT_SUPER_BG_DETACHED session={} verified={verified} primary_ok={primary_ok} restored_windows={win_count}",
-                                                    entry.session_id
-                                                ));
-                                            }
-                                        }
-                                    } else {
-                                        finalize_physical_return(
-                                            Some(bg_host_fp.as_str()),
-                                            teardown_virtual,
-                                            bg_pending.as_ref(),
-                                            bg_recovery.as_ref(),
-                                        );
+                                    let vdd_cleared = finalize_physical_return(
+                                        Some(bg_host_fp.as_str()),
+                                        teardown_virtual,
+                                        bg_pending.as_ref(),
+                                        bg_recovery.as_ref(),
+                                    );
+                                    if vdd_cleared {
+                                        *bg_preexisting
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = false;
                                     }
                                 }
                             });

@@ -5,8 +5,9 @@ use crate::{
     upnp::UpnpLease,
 };
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -28,13 +29,46 @@ pub enum RendezvousOutcome {
     FallbackToV2,
 }
 
-pub(super) struct PunchedConn {
+pub(crate) struct PunchedConn {
     pub(super) sock: Arc<dyn UdpSocketLike>,
     pub(super) local: SocketAddr,
-    pub(super) peer: SocketAddr,
+    pub(super) peer: Arc<RwLock<SocketAddr>>,
     pub(super) crypto: PunchCrypto,
     pub(super) created_at: Instant,
     pub(super) tx_lock: AsyncMutex<()>,
+    pub(super) buffered: AsyncMutex<VecDeque<(Vec<u8>, SocketAddr)>>,
+}
+
+impl PunchedConn {
+    pub(crate) fn peer_handle(&self) -> Arc<RwLock<SocketAddr>> {
+        self.peer.clone()
+    }
+
+    pub(crate) fn current_peer(&self) -> SocketAddr {
+        *self.peer.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn update_peer(&self, new_peer: SocketAddr) {
+        if new_peer.port() == 0 || new_peer.is_ipv4() != self.local.is_ipv4() {
+            return;
+        }
+        let mut guard = self.peer.write().unwrap_or_else(|e| e.into_inner());
+        if *guard != new_peer {
+            *guard = new_peer;
+        }
+    }
+}
+
+pub(super) fn is_likely_quic_or_raw(buf: &[u8]) -> bool {
+    if buf.len() < 20 {
+        return false;
+    }
+    if buf[0] <= 0x03 && buf[4..8] == STUN_MAGIC_COOKIE {
+        return false;
+    }
+    // QUIC fixed bit (0x40) is always set (grease_quic_bit is disabled) or Raw media frame magic.
+    (buf[0] & 0x40) != 0
+        || (buf.len() >= crate::raw::MIN_WIRE_LEN && buf[0] == crate::raw::MAGIC && buf[1] == 1)
 }
 
 #[async_trait::async_trait]
@@ -44,6 +78,19 @@ impl Conn for PunchedConn {
     }
 
     async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        let (n, _) = self.recv_from(buf).await?;
+        Ok(n)
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+        {
+            let mut q = self.buffered.lock().await;
+            if let Some((pkt, src)) = q.pop_front() {
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                return Ok((n, src));
+            }
+        }
         loop {
             let (n, src) = match self.sock.recv_from(buf).await {
                 Ok(pair) => pair,
@@ -56,7 +103,7 @@ impl Conn for PunchedConn {
                     crate::net_iface::UdpRecvErrorClass::Fatal => return Err(err.into()),
                 },
             };
-            if src != self.peer || n == 0 {
+            if n == 0 || src.is_ipv4() != self.local.is_ipv4() {
                 continue;
             }
             if n == PUNCH_FRAME_LEN && buf[0..4] == PUNCH_MAGIC {
@@ -64,6 +111,7 @@ impl Conn for PunchedConn {
                     if frame.kind == FrameKind::Confirm
                         && self.created_at.elapsed() < Duration::from_secs(3)
                     {
+                        self.update_peer(src);
                         let ack = PunchFrame {
                             kind: FrameKind::ConfirmAck,
                             stage: frame.stage,
@@ -80,18 +128,17 @@ impl Conn for PunchedConn {
             if n >= 20 && buf[0] <= 0x03 && buf[4..8] == STUN_MAGIC_COOKIE {
                 continue;
             }
-            return Ok(n);
+            // Allow packets from any peer address of the same IP family so upper layers
+            // (quinn QUIC with Connection ID + TLS 1.3 and raw::Receiver with AES-256-GCM)
+            // can authenticate them and seamlessly migrate across NAT rebinding.
+            return Ok((n, src));
         }
     }
 
-    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
-        let n = self.recv(buf).await?;
-        Ok((n, self.peer))
-    }
-
     async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        let peer = self.current_peer();
         let _g = self.tx_lock.lock().await;
-        Ok(self.sock.send_to(buf, self.peer).await?)
+        Ok(self.sock.send_to(buf, peer).await?)
     }
 
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
@@ -104,7 +151,7 @@ impl Conn for PunchedConn {
     }
 
     fn remote_addr(&self) -> Option<SocketAddr> {
-        Some(self.peer)
+        Some(self.current_peer())
     }
 
     async fn close(&self) -> webrtc_util::Result<()> {
@@ -121,6 +168,11 @@ pub(super) enum IncomingPacket {
         sock_idx: usize,
         src: SocketAddr,
         frame: PunchFrame,
+    },
+    Data {
+        sock_idx: usize,
+        src: SocketAddr,
+        payload: Vec<u8>,
     },
 }
 
@@ -167,6 +219,17 @@ impl SocketPool {
                                 {
                                     break;
                                 }
+                            }
+                        } else if is_likely_quic_or_raw(&buf[..n]) {
+                            if tx
+                                .send(IncomingPacket::Data {
+                                    sock_idx: idx,
+                                    src,
+                                    payload: buf[..n].to_vec(),
+                                })
+                                .is_err()
+                            {
+                                break;
                             }
                         }
                     }

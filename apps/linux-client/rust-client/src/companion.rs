@@ -1068,9 +1068,21 @@ fn upload_transfer_file_v2(
         tls.read_exact(&mut len_buf)
             .context("read PIULINK2 ack length")?;
         let ack_len = u16::from_be_bytes(len_buf) as usize;
-        if ack_len > 0 && ack_len <= 16 * 1024 {
-            let mut ack_body = vec![0u8; ack_len];
-            let _ = tls.read_exact(&mut ack_body);
+        if ack_len == 0 || ack_len > 16 * 1024 {
+            bail!("invalid PIULINK2 ack payload length: {}", ack_len);
+        }
+        let mut ack_body = vec![0u8; ack_len];
+        tls.read_exact(&mut ack_body)
+            .context("read PIULINK2 ack body")?;
+        let parsed: serde_json::Value = serde_json::from_slice(&ack_body)
+            .context("parse PIULINK2 ack JSON")?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let reason = parsed
+                .get("error")
+                .or_else(|| parsed.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("rejected");
+            bail!("host rejected PIULINK2 upload: {}", reason);
         }
     } else if ack[0] != 1 {
         bail!("host rejected PIULINK2 upload (ack={})", ack[0]);

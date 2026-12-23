@@ -4,11 +4,263 @@
 
 static NSString *const PLGamepadLayoutPortraitKey = @"PiuLink.GamepadLayout.Portrait.v1";
 static NSString *const PLGamepadLayoutLandscapeKey = @"PiuLink.GamepadLayout.Landscape.v1";
+static NSString *const PLPresetStoreRecordsPrefix = @"PiuLink.VirtualControlPresets.Records.v1.";
+static NSString *const PLPresetStoreActivePrefix = @"PiuLink.VirtualControlPresets.Active.v1.";
+static NSString *const PLPresetStoreSeededPrefix = @"PiuLink.VirtualControlPresets.Seeded.v1.";
+static NSString *const PLPresetFormat = @"piulink-virtual-control-preset";
+static const NSInteger PLPresetVersion = 1;
+static const NSUInteger PLPresetMaxNameLength = 24;
+static const NSUInteger PLPresetMaxImportCount = 50;
+static const CGFloat PLCompactPresetScale = 0.82;
 
 static const char PLGamepadBasePosKey = 0;
 static const char PLGamepadBaseBoundsKey = 0;
 
+@implementation PLVirtualControlPresetRecord
+
+- (NSDictionary *)toDictionary {
+    return @{
+        @"id": self.presetId ?: @"",
+        @"name": self.name ?: @"",
+        @"data": self.data ?: @"",
+    };
+}
+
++ (nullable instancetype)fromDictionary:(id)obj {
+    if (![obj isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *dict = obj;
+    NSString *name = [dict[@"name"] isKindOfClass:NSString.class] ? dict[@"name"] : nil;
+    NSString *data = [dict[@"data"] isKindOfClass:NSString.class] ? dict[@"data"] : nil;
+    if (name.length == 0 || data.length == 0) return nil;
+    PLVirtualControlPresetRecord *rec = [PLVirtualControlPresetRecord new];
+    NSString *pid = [dict[@"id"] isKindOfClass:NSString.class] ? dict[@"id"] : nil;
+    rec.presetId = pid.length > 0 ? pid : NSUUID.UUID.UUIDString;
+    rec.name = name;
+    rec.data = data;
+    return rec;
+}
+
+@end
+
+@implementation PLVirtualControlPresetStore
+
++ (NSString *)kindId:(PLVirtualControlKind)kind {
+    return kind == PLVirtualControlKindGamepad ? @"gamepad" : @"keys";
+}
+
++ (NSString *)sanitizeName:(NSString *)raw {
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length == 0) return @"自定义布局";
+    if (trimmed.length > PLPresetMaxNameLength) {
+        return [trimmed substringToIndex:PLPresetMaxNameLength];
+    }
+    return trimmed;
+}
+
++ (void)ensureSeededForKind:(PLVirtualControlKind)kind {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *kid = [self kindId:kind];
+    NSString *seededKey = [PLPresetStoreSeededPrefix stringByAppendingString:kid];
+    if ([defaults boolForKey:seededKey]) return;
+
+    NSMutableArray *records = [NSMutableArray array];
+    if (kind == PLVirtualControlKindGamepad) {
+        NSArray<NSNumber *> *presets = @[@(PLGamepadLayoutPresetStandard), @(PLGamepadLayoutPresetCompact), @(PLGamepadLayoutPresetLeftHanded)];
+        for (NSNumber *num in presets) {
+            PLGamepadLayoutPreset p = (PLGamepadLayoutPreset)num.integerValue;
+            PLGamepadLayoutConfig *cfg = [PLGamepadLayoutConfig configForPreset:p];
+            PLVirtualControlPresetRecord *rec = [PLVirtualControlPresetRecord new];
+            rec.presetId = [NSString stringWithFormat:@"builtin_gamepad_%ld", (long)p];
+            rec.name = [PLGamepadLayoutConfig nameForPreset:p];
+            rec.data = [cfg toJSONString];
+            [records addObject:[rec toDictionary]];
+        }
+        [defaults setObject:@"builtin_gamepad_0" forKey:[PLPresetStoreActivePrefix stringByAppendingString:kid]];
+    }
+    [defaults setObject:records forKey:[PLPresetStoreRecordsPrefix stringByAppendingString:kid]];
+    [defaults setBool:YES forKey:seededKey];
+}
+
++ (NSArray<PLVirtualControlPresetRecord *> *)presetsForKind:(PLVirtualControlKind)kind {
+    [self ensureSeededForKind:kind];
+    NSString *key = [PLPresetStoreRecordsPrefix stringByAppendingString:[self kindId:kind]];
+    NSArray *raw = [NSUserDefaults.standardUserDefaults arrayForKey:key];
+    NSMutableArray<PLVirtualControlPresetRecord *> *result = [NSMutableArray array];
+    if ([raw isKindOfClass:NSArray.class]) {
+        for (id obj in raw) {
+            PLVirtualControlPresetRecord *rec = [PLVirtualControlPresetRecord fromDictionary:obj];
+            if (rec) [result addObject:rec];
+        }
+    }
+    return result;
+}
+
++ (void)savePresets:(NSArray<PLVirtualControlPresetRecord *> *)presets forKind:(PLVirtualControlKind)kind {
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:presets.count];
+    for (PLVirtualControlPresetRecord *rec in presets) {
+        [arr addObject:[rec toDictionary]];
+    }
+    NSString *key = [PLPresetStoreRecordsPrefix stringByAppendingString:[self kindId:kind]];
+    [NSUserDefaults.standardUserDefaults setObject:arr forKey:key];
+}
+
++ (nullable NSString *)activePresetIdForKind:(PLVirtualControlKind)kind {
+    [self ensureSeededForKind:kind];
+    NSString *key = [PLPresetStoreActivePrefix stringByAppendingString:[self kindId:kind]];
+    return [NSUserDefaults.standardUserDefaults stringForKey:key];
+}
+
++ (void)setActivePresetId:(nullable NSString *)presetId forKind:(PLVirtualControlKind)kind {
+    NSString *key = [PLPresetStoreActivePrefix stringByAppendingString:[self kindId:kind]];
+    if (presetId.length > 0) {
+        [NSUserDefaults.standardUserDefaults setObject:presetId forKey:key];
+    } else {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
+    }
+}
+
++ (nullable PLVirtualControlPresetRecord *)activePresetForKind:(PLVirtualControlKind)kind {
+    NSString *activeId = [self activePresetIdForKind:kind];
+    if (activeId.length == 0) return nil;
+    for (PLVirtualControlPresetRecord *rec in [self presetsForKind:kind]) {
+        if ([rec.presetId isEqualToString:activeId]) return rec;
+    }
+    return nil;
+}
+
++ (PLVirtualControlPresetRecord *)addOrUpdatePresetWithName:(NSString *)name
+                                                       data:(NSString *)data
+                                                    forKind:(PLVirtualControlKind)kind {
+    NSString *cleanName = [self sanitizeName:name];
+    NSMutableArray<PLVirtualControlPresetRecord *> *list = [[self presetsForKind:kind] mutableCopy];
+    for (PLVirtualControlPresetRecord *rec in list) {
+        if ([rec.name isEqualToString:cleanName]) {
+            rec.data = data ?: @"";
+            [self savePresets:list forKind:kind];
+            return rec;
+        }
+    }
+    PLVirtualControlPresetRecord *created = [PLVirtualControlPresetRecord new];
+    created.presetId = NSUUID.UUID.UUIDString;
+    created.name = cleanName;
+    created.data = data ?: @"";
+    [list addObject:created];
+    [self savePresets:list forKind:kind];
+    return created;
+}
+
++ (BOOL)renamePresetWithId:(NSString *)presetId
+                    toName:(NSString *)newName
+                   forKind:(PLVirtualControlKind)kind {
+    if (presetId.length == 0) return NO;
+    NSString *cleanName = [self sanitizeName:newName];
+    NSMutableArray<PLVirtualControlPresetRecord *> *list = [[self presetsForKind:kind] mutableCopy];
+    for (PLVirtualControlPresetRecord *rec in list) {
+        if ([rec.presetId isEqualToString:presetId]) {
+            rec.name = cleanName;
+            [self savePresets:list forKind:kind];
+            return YES;
+        }
+    }
+    return NO;
+}
+
++ (BOOL)deletePresetWithId:(NSString *)presetId forKind:(PLVirtualControlKind)kind {
+    if (presetId.length == 0) return NO;
+    NSMutableArray<PLVirtualControlPresetRecord *> *list = [[self presetsForKind:kind] mutableCopy];
+    NSInteger idx = NSNotFound;
+    for (NSInteger i = 0; i < (NSInteger)list.count; i++) {
+        if ([list[i].presetId isEqualToString:presetId]) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == NSNotFound) return NO;
+    [list removeObjectAtIndex:idx];
+    [self savePresets:list forKind:kind];
+    if ([[self activePresetIdForKind:kind] isEqualToString:presetId]) {
+        [self setActivePresetId:list.firstObject.presetId forKind:kind];
+    }
+    return YES;
+}
+
++ (nullable NSString *)exportJSONStringForKind:(PLVirtualControlKind)kind
+                                      presetId:(nullable NSString *)presetId {
+    NSArray<PLVirtualControlPresetRecord *> *all = [self presetsForKind:kind];
+    NSMutableArray *payload = [NSMutableArray array];
+    for (PLVirtualControlPresetRecord *rec in all) {
+        if (presetId.length > 0 && ![rec.presetId isEqualToString:presetId]) continue;
+        [payload addObject:@{@"name": rec.name ?: @"", @"data": rec.data ?: @""}];
+    }
+    if (payload.count == 0) return nil;
+    NSDictionary *envelope = @{
+        @"format": PLPresetFormat,
+        @"version": @(PLPresetVersion),
+        @"kind": [self kindId:kind],
+        @"presets": payload,
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:envelope options:NSJSONWritingPrettyPrinted error:nil];
+    return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+}
+
++ (NSArray<PLVirtualControlPresetRecord *> *)importPresetsFromJSONString:(NSString *)jsonString
+                                                                 forKind:(PLVirtualControlKind)kind
+                                                                   error:(NSError * _Nullable * _Nullable)error {
+    NSData *raw = [jsonString dataUsingEncoding:NSUTF8StringEncoding];
+    if (!raw) {
+        if (error) *error = [NSError errorWithDomain:@"PiuLink.VirtualControlPreset" code:1 userInfo:@{NSLocalizedDescriptionKey: @"无效的 JSON 文本"}];
+        return @[];
+    }
+    id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:error];
+    if (![parsed isKindOfClass:NSDictionary.class]) {
+        if (error && !*error) *error = [NSError errorWithDomain:@"PiuLink.VirtualControlPreset" code:2 userInfo:@{NSLocalizedDescriptionKey: @"预设格式不正确"}];
+        return @[];
+    }
+    NSDictionary *env = parsed;
+    if (![env[@"format"] isEqualToString:PLPresetFormat]) {
+        if (error) *error = [NSError errorWithDomain:@"PiuLink.VirtualControlPreset" code:3 userInfo:@{NSLocalizedDescriptionKey: @"不是 PiuLink 虚拟控制预设文件"}];
+        return @[];
+    }
+    NSString *expectedKind = [self kindId:kind];
+    NSString *fileKind = [env[@"kind"] isKindOfClass:NSString.class] ? env[@"kind"] : @"";
+    if (![fileKind isEqualToString:expectedKind]) {
+        if (error) *error = [NSError errorWithDomain:@"PiuLink.VirtualControlPreset" code:4 userInfo:@{NSLocalizedDescriptionKey: @"预设类型不匹配"}];
+        return @[];
+    }
+    NSArray *items = [env[@"presets"] isKindOfClass:NSArray.class] ? env[@"presets"] : @[];
+    if (items.count == 0 || items.count > PLPresetMaxImportCount) {
+        if (error) *error = [NSError errorWithDomain:@"PiuLink.VirtualControlPreset" code:5 userInfo:@{NSLocalizedDescriptionKey: @"预设数量超出范围"}];
+        return @[];
+    }
+    NSMutableArray<PLVirtualControlPresetRecord *> *imported = [NSMutableArray array];
+    for (id item in items) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = [item[@"name"] isKindOfClass:NSString.class] ? item[@"name"] : nil;
+        NSString *data = [item[@"data"] isKindOfClass:NSString.class] ? item[@"data"] : nil;
+        if (name.length == 0 || data.length == 0) continue;
+        PLVirtualControlPresetRecord *rec = [self addOrUpdatePresetWithName:name data:data forKind:kind];
+        [imported addObject:rec];
+    }
+    return imported;
+}
+
+@end
+
 @implementation PLGamepadLayoutConfig
+
++ (NSArray<NSString *> *)presetNames {
+    return @[@"标准布局", @"紧凑布局", @"左手模式"];
+}
+
++ (NSString *)nameForPreset:(PLGamepadLayoutPreset)preset {
+    switch (preset) {
+        case PLGamepadLayoutPresetCompact:    return @"紧凑布局";
+        case PLGamepadLayoutPresetLeftHanded: return @"左手模式";
+        case PLGamepadLayoutPresetCustom:     return @"自定义布局";
+        case PLGamepadLayoutPresetStandard:
+        default:                              return @"标准布局";
+    }
+}
 
 + (instancetype)defaultConfig {
     PLGamepadLayoutConfig *cfg = [PLGamepadLayoutConfig new];
@@ -16,7 +268,41 @@ static const char PLGamepadBaseBoundsKey = 0;
     cfg.offsetY = 0.0;
     cfg.scale = 1.0;
     cfg.opacity = 0.72;
+    cfg.mirrorX = NO;
+    cfg.preset = PLGamepadLayoutPresetStandard;
     return cfg;
+}
+
++ (instancetype)configForPreset:(PLGamepadLayoutPreset)preset {
+    PLGamepadLayoutConfig *cfg = [self defaultConfig];
+    [cfg applyPreset:preset];
+    return cfg;
+}
+
+- (void)applyPreset:(PLGamepadLayoutPreset)preset {
+    self.preset = preset;
+    switch (preset) {
+        case PLGamepadLayoutPresetCompact:
+            self.scale = PLCompactPresetScale;
+            self.mirrorX = NO;
+            self.offsetX = 0.0;
+            self.offsetY = 0.0;
+            break;
+        case PLGamepadLayoutPresetLeftHanded:
+            self.scale = 1.0;
+            self.mirrorX = YES;
+            self.offsetX = 0.0;
+            self.offsetY = 0.0;
+            break;
+        case PLGamepadLayoutPresetStandard:
+        default:
+            self.scale = 1.0;
+            self.mirrorX = NO;
+            self.offsetX = 0.0;
+            self.offsetY = 0.0;
+            self.preset = PLGamepadLayoutPresetStandard;
+            break;
+    }
 }
 
 + (NSString *)keyForLandscape:(BOOL)landscape {
@@ -31,6 +317,8 @@ static const char PLGamepadBaseBoundsKey = 0;
         if (dict[@"offsetY"]) cfg.offsetY = MAX(-0.35, MIN(0.25, [dict[@"offsetY"] doubleValue]));
         if (dict[@"scale"])   cfg.scale   = MAX(0.65, MIN(1.45, [dict[@"scale"] doubleValue]));
         if (dict[@"opacity"]) cfg.opacity = MAX(0.20, MIN(1.0,  [dict[@"opacity"] doubleValue]));
+        if (dict[@"mirrorX"]) cfg.mirrorX = [dict[@"mirrorX"] boolValue];
+        if (dict[@"preset"])  cfg.preset  = (PLGamepadLayoutPreset)[dict[@"preset"] integerValue];
     }
     return cfg;
 }
@@ -41,11 +329,42 @@ static const char PLGamepadBaseBoundsKey = 0;
         @"offsetY": @(self.offsetY),
         @"scale": @(self.scale),
         @"opacity": @(self.opacity),
+        @"mirrorX": @(self.mirrorX),
+        @"preset": @(self.preset),
     } forKey:[PLGamepadLayoutConfig keyForLandscape:landscape]];
 }
 
 + (void)resetForLandscape:(BOOL)landscape {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:[self keyForLandscape:landscape]];
+}
+
+- (NSString *)toJSONString {
+    NSDictionary *dict = @{
+        @"offsetX": @(self.offsetX),
+        @"offsetY": @(self.offsetY),
+        @"scale": @(self.scale),
+        @"opacity": @(self.opacity),
+        @"mirrorX": @(self.mirrorX),
+        @"preset": @(self.preset),
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+    return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"{}";
+}
+
++ (nullable instancetype)fromJSONString:(NSString *)jsonString {
+    NSData *raw = [jsonString dataUsingEncoding:NSUTF8StringEncoding];
+    if (!raw) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+    if (![parsed isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *dict = parsed;
+    PLGamepadLayoutConfig *cfg = [self defaultConfig];
+    if (dict[@"offsetX"]) cfg.offsetX = MAX(-0.25, MIN(0.25, [dict[@"offsetX"] doubleValue]));
+    if (dict[@"offsetY"]) cfg.offsetY = MAX(-0.35, MIN(0.25, [dict[@"offsetY"] doubleValue]));
+    if (dict[@"scale"])   cfg.scale   = MAX(0.65, MIN(1.45, [dict[@"scale"] doubleValue]));
+    if (dict[@"opacity"]) cfg.opacity = MAX(0.20, MIN(1.0,  [dict[@"opacity"] doubleValue]));
+    if (dict[@"mirrorX"]) cfg.mirrorX = [dict[@"mirrorX"] boolValue];
+    if (dict[@"preset"])  cfg.preset  = (PLGamepadLayoutPreset)[dict[@"preset"] integerValue];
+    return cfg;
 }
 
 @end
@@ -54,6 +373,7 @@ static const char PLGamepadBaseBoundsKey = 0;
     UIView *_toolbar;
     UISlider *_scaleSlider;
     UISlider *_opacitySlider;
+    UISegmentedControl *_presetControl;
     UILabel *_hintLabel;
     PLGamepadLayoutConfig *_config;
     CGSize _lastAppliedSize;
@@ -116,7 +436,11 @@ static const char PLGamepadBaseBoundsKey = 0;
     sliderRow.alignment = UIStackViewAlignmentCenter;
     sliderRow.spacing = 6;
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[topRow, sliderRow]];
+    _presetControl = [[UISegmentedControl alloc] initWithItems:[PLGamepadLayoutConfig presetNames]];
+    _presetControl.selectedSegmentIndex = (_config.preset >= 0 && _config.preset < 3) ? _config.preset : UISegmentedControlNoSegment;
+    [_presetControl addTarget:self action:@selector(presetSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[topRow, _presetControl, sliderRow]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 8;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -168,15 +492,14 @@ static const char PLGamepadBaseBoundsKey = 0;
 
     UIEdgeInsets safe = self.safeAreaInsets;
     CGFloat tbW = MIN(w - 24, 380);
-    _toolbar.frame = CGRectMake((w - tbW) * 0.5, MAX(12, safe.top + 8), tbW, 82);
+    _toolbar.frame = CGRectMake((w - tbW) * 0.5, MAX(12, safe.top + 8), tbW, 118);
 
     BOOL landscape = [self isLandscape];
     if (landscape != _lastLandscape || !CGSizeEqualToSize(self.bounds.size, _lastAppliedSize)) {
         _lastLandscape = landscape;
         _lastAppliedSize = self.bounds.size;
         _config = [PLGamepadLayoutConfig loadForLandscape:landscape];
-        _scaleSlider.value = (float)_config.scale;
-        _opacitySlider.value = (float)_config.opacity;
+        [self syncControlsFromConfig];
         // Clear cached base frames on rotation/size change so OnScreenControls fresh positions are captured
         [self clearCachedBaseFrames];
         [self reapplyLayout];
@@ -241,7 +564,8 @@ static const char PLGamepadBaseBoundsKey = 0;
         CGFloat halfH = baseBounds.size.height * scale * 0.5;
         // Shift layers in bottom half upward to avoid bottom shortcut bar & home indicator
         CGFloat safeShiftY = (basePos.y > h * 0.45) ? -self.bottomReservedHeight : 0;
-        CGFloat targetX = basePos.x + dx;
+        CGFloat mirroredX = _config.mirrorX ? (w - basePos.x) : basePos.x;
+        CGFloat targetX = mirroredX + dx;
         CGFloat targetY = basePos.y + dy + safeShiftY;
 
         targetX = MAX(leftMargin + halfW, MIN(w - rightMargin - halfW, targetX));
@@ -318,12 +642,37 @@ static const char PLGamepadBaseBoundsKey = 0;
     [_config saveForLandscape:[self isLandscape]];
 }
 
+- (PLGamepadLayoutPreset)activePreset {
+    return _config.preset;
+}
+
+- (void)syncControlsFromConfig {
+    _scaleSlider.value = (float)_config.scale;
+    _opacitySlider.value = (float)_config.opacity;
+    _presetControl.selectedSegmentIndex = (_config.preset >= 0 && _config.preset < 3) ? _config.preset : UISegmentedControlNoSegment;
+}
+
+- (void)applyPreset:(PLGamepadLayoutPreset)preset {
+    [_config applyPreset:preset];
+    [_config saveForLandscape:[self isLandscape]];
+    [self syncControlsFromConfig];
+    [self reapplyLayout];
+    if (self.onPresetChanged) {
+        self.onPresetChanged(preset);
+    }
+}
+
+- (void)presetSegmentChanged:(UISegmentedControl *)seg {
+    if (seg.selectedSegmentIndex >= 0 && seg.selectedSegmentIndex < 3) {
+        [self applyPreset:(PLGamepadLayoutPreset)seg.selectedSegmentIndex];
+    }
+}
+
 - (void)resetCurrentOrientationLayout {
     BOOL landscape = [self isLandscape];
     [PLGamepadLayoutConfig resetForLandscape:landscape];
     _config = [PLGamepadLayoutConfig defaultConfig];
-    _scaleSlider.value = (float)_config.scale;
-    _opacitySlider.value = (float)_config.opacity;
+    [self syncControlsFromConfig];
     [self reapplyLayout];
 }
 

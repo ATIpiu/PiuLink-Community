@@ -428,10 +428,6 @@ impl Host {
                         "未设置主机连接密码，无法开启公网 P2P 直连。"
                     );
                     ensure!(
-                        self.port == DEFAULT_GAMESTREAM_PORT,
-                        "P2P invitations require the standard Host ports"
-                    );
-                    ensure!(
                         self.bind.ip().is_unspecified() || self.bind == network::loopback_v4(),
                         "P2P invitations require the Host to listen on 127.0.0.1"
                     );

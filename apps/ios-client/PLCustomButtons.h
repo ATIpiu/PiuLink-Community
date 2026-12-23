@@ -36,6 +36,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setEditing:(BOOL)editing animated:(BOOL)animated;
 - (void)releaseAllKeys;
 - (void)openAddButtonEditor;
+- (nullable NSString *)exportButtonsJSONString;
+- (BOOL)importButtonsJSONString:(NSString *)jsonString error:(NSError * _Nullable * _Nullable)error;
+- (void)saveCurrentAsPresetNamed:(NSString *)name;
+- (BOOL)applyPresetWithId:(NSString *)presetId;
 
 @end
 

@@ -77,7 +77,12 @@ fn answer(mut connection: TcpStream, fixture: &Mutex<Fixture>) {
                 let protocol = field(body, "Protocol").parse().unwrap();
                 let lease = field(body, "LeaseTime").parse().unwrap();
                 assert_eq!(lease, 3600);
-                let mapping = upnp_policy::mappings(BASE).into_iter().find(|mapping| mapping.port == port).unwrap();
+                let mapping = upnp_policy::mappings(BASE)
+                    .into_iter()
+                    .find(|mapping| {
+                        mapping.port == port && (mapping.protocol == "TCP") == (protocol == 6)
+                    })
+                    .unwrap();
                 assert_eq!(protocol, if mapping.protocol == "TCP" { 6 } else { 17 });
                 fixture.calls.push((port, protocol, lease));
                 if fixture.reject == Some(port) {
@@ -180,11 +185,11 @@ fn upnp_v6_loopback_discovers_and_renews_only_the_six_timed_tuples() {
                 .into_iter()
                 .map(Result::unwrap)
                 .collect::<Vec<_>>(),
-            [0, 4, 6, 0]
+            [0, 6, 8, 0]
         );
         let router = fixture.lock().unwrap();
-        assert_eq!(router.calls.len(), 12);
-        assert_eq!(router.pinholes.len(), 7);
+        assert_eq!(router.calls.len(), 16);
+        assert_eq!(router.pinholes.len(), 9);
         assert_eq!(router.pinholes[&(9001, 6)], (9, 0));
         for (tuple, (id, count)) in first {
             if tuple.0 != 9001 {

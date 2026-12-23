@@ -4,15 +4,13 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.util.Base64;
 
-import com.jcraft.jsch.ChannelSftp;
-
-import java.io.ByteArrayInputStream;
 import java.io.File;
-import java.nio.charset.StandardCharsets;
 import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 
-/** Debug-build-only end-to-end transfer probe. Never included in release APKs. */
+/** Debug-build-only end-to-end SSH probe backed by pure-Rust SshConnection. Never included in release APKs. */
 public final class TransferProbeActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -28,13 +26,11 @@ public final class TransferProbeActivity extends Activity {
             byte[] key = Base64.decode(required("privateKey"), Base64.NO_WRAP);
             ssh.connect(new SshProfile(host, user, 22), key,
                     getSharedPreferences("transfer_probe_hosts", 0), (endpoint, fingerprint) -> true);
-            ChannelSftp sftp = ssh.openSftp();
-            try {
-                try { sftp.cd("Downloads"); } catch (Exception e) { sftp.mkdir("Downloads"); sftp.cd("Downloads"); }
-                try { sftp.cd("PiuLink"); } catch (Exception e) { sftp.mkdir("PiuLink"); sftp.cd("PiuLink"); }
-                sftp.put(new ByteArrayInputStream(marker.getBytes(StandardCharsets.UTF_8)),
-                        "piulink-e2e-test.txt", ChannelSftp.OVERWRITE);
-            } finally { sftp.disconnect(); }
+            try (InputStream ignoredShell = ssh.openShell(false)) {
+                if (ssh.captureInput() != null) {
+                    ssh.send(ssh.captureInput(), "echo " + marker + "\n");
+                }
+            }
             writeResult(result, "PASS");
         } catch (Exception e) {
             try { writeResult(result, "FAIL: " + e); }

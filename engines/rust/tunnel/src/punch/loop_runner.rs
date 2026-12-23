@@ -8,8 +8,8 @@ use super::{
 use crate::{
     nat_probe::{NatKind, ProbeResult},
     signal_v3::{
-        CandidateKind, CandidatesPayload, HelloPayload, PeerSignalEvent, SignalCandidate,
-        SignalV3Client, StageSyncPayload, SyncMode,
+        CandidateKind, CandidatesPayload, HelloPayload, PeerSignalEvent, PunchWinPayload,
+        SignalCandidate, SignalV3Client, StageSyncPayload, SyncMode,
     },
     transport::UdpSocketFactory,
     upnp::UpnpLease,
@@ -99,6 +99,10 @@ pub(super) async fn run_punch_loop(
         std::collections::HashSet::new();
     let mut source_acked: Option<(usize, SocketAddr)> = None;
     let mut host_acked: Option<(usize, SocketAddr)> = None;
+    let mut host_confirmed_pairs: std::collections::HashSet<(usize, SocketAddr)> =
+        std::collections::HashSet::new();
+    let mut peer_punch_win: Option<SocketAddr> = None;
+    let mut remote_prior_consumed_ports: i32 = 0;
     let mut tx_seq: u64 = 1;
     let mut rx_packets: u64 = 0;
     let mut rx_ping: u64 = 0;
@@ -151,7 +155,7 @@ pub(super) async fn run_punch_loop(
                 if is_wan_v4 {
                     {
                         let _guard = ttl_lock.lock().await;
-                        let _ = sock.set_ttl_v4(6);
+                        let _ = sock.set_ttl_v4(3);
                         let frame = PunchFrame {
                             kind: FrameKind::Ping,
                             stage: 0,
@@ -163,7 +167,7 @@ pub(super) async fn run_punch_loop(
                         let _ = sock.send_to(&frame.encode(&crypto), target).await;
                         let _ = sock.set_ttl_v4(64);
                     }
-                    tokio::time::sleep(Duration::from_millis(6)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 let schedule_ms = if is_wan_v4 {
                     &[0u64, 100, 260, 520, 900, 1400, 2200, 3400, 4800][..]
@@ -330,6 +334,10 @@ pub(super) async fn run_punch_loop(
                         let fresh_enough = started.elapsed() < Duration::from_millis(1500);
 
                         if mode == SyncMode::PredictDelta {
+                            if remote_kind.is_easy_sym() {
+                                remote_prior_consumed_ports =
+                                    remote_prior_consumed_ports.saturating_add(8);
+                            }
                             if !local_kind.is_easy_sym()
                                 && remote_kind.is_easy_sym()
                                 && fresh_enough
@@ -414,6 +422,8 @@ tokio::task::yield_now().await;
                         {
                             // Zero-extra-RTT EasyTier multi-socket convergence DualPredict.
                             let n_sockets = dual_predict_socket_count(factory.as_ref());
+                            remote_prior_consumed_ports =
+                                remote_prior_consumed_ports.saturating_add(n_sockets as i32);
                             let src_anchor = probe.profile.v4_anchor.unwrap();
                             let host_anchor = r_hello.nat.v4_anchor.unwrap();
                             let src_target = compute_dual_predict_target(
@@ -424,8 +434,10 @@ tokio::task::yield_now().await;
                             let host_target = compute_dual_predict_target(
                                 host_anchor,
                                 r_hello.nat.v4_delta,
-                                n_sockets.min(24),
+                                n_sockets,
                             );
+                            remote_prior_consumed_ports =
+                                remote_prior_consumed_ports.saturating_add(n_sockets as i32);
                             let sync = StageSyncPayload {
                                 stage: 1,
                                 mode: SyncMode::DualPredict,
@@ -451,6 +463,8 @@ tokio::task::yield_now().await;
                             );
                         } else {
                             let n_sockets = dual_predict_socket_count(factory.as_ref());
+                            remote_prior_consumed_ports =
+                                remote_prior_consumed_ports.saturating_add(n_sockets as i32);
                             let base_anchor = refresh_for_kind(factory.as_ref(), probe)
                                 .await
                                 .or(local_srflx);
@@ -519,6 +533,7 @@ tokio::task::yield_now().await;
                             local_start_after,
                             spray_sockets,
                             probe_count,
+                            remote_prior_consumed_ports,
                             pool,
                             &mut spray_tasks,
                             started,
@@ -566,6 +581,7 @@ tokio::task::yield_now().await;
                             local_start_after,
                             gentle_sockets,
                             probe_count,
+                            remote_prior_consumed_ports,
                             pool,
                             &mut spray_tasks,
                             started,
@@ -579,6 +595,8 @@ tokio::task::yield_now().await;
                     abort_all(&mut spray_tasks).await;
                     if probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
                         let n_sockets = dual_predict_socket_count(factory.as_ref());
+                        remote_prior_consumed_ports =
+                            remote_prior_consumed_ports.saturating_add(n_sockets as i32);
                         let base_anchor = refresh_for_kind(factory.as_ref(), probe)
                             .await
                             .or_else(|| probe.v4_srflx.first().copied());
@@ -637,6 +655,7 @@ tokio::task::yield_now().await;
                             local_start_after,
                             spray_sockets,
                             probe_count,
+                            remote_prior_consumed_ports,
                             pool,
                             &mut spray_tasks,
                             started,
@@ -671,6 +690,7 @@ tokio::task::yield_now().await;
                         0,
                         spray_sockets,
                         probe_count,
+                        remote_prior_consumed_ports,
                         pool,
                         &mut spray_tasks,
                         started,
@@ -709,6 +729,9 @@ tokio::task::yield_now().await;
             }, if pending_upnp.is_some() => {
                 pending_upnp = None;
                 if let Some(lease) = upnp_res {
+                    // UPnP mapping succeeded; immediately stop any active blind spray so router
+                    // conntrack tables are not flooded while direct UPnP handshaking proceeds.
+                    abort_all(&mut spray_tasks).await;
                     let ext = lease.external;
                     *active_upnp_lease = Some(lease);
                     let next_id = local_cands.iter().map(|c| c.id).max().unwrap_or(0) + 1;
@@ -723,6 +746,12 @@ tokio::task::yield_now().await;
                     tokio::spawn(async move {
                         let _ = sig_c.send_candidates(&CandidatesPayload { candidates: vec![cand] }).await;
                     });
+                } else if role == Role::Source && stage == 0 && remote_hello.is_some() {
+                    // UPnP finished with no mapping; no need to wait out the full 250ms UPnP grace.
+                    let accel = tokio::time::Instant::now() + Duration::from_millis(40);
+                    if stage_timer > accel && stage_timer < deadline {
+                        stage_timer = accel;
+                    }
                 }
             }
 
@@ -810,7 +839,11 @@ tokio::task::yield_now().await;
                             let stage0_ms = if !has_fast_path
                                 && (local_kind.is_symmetric() || remote_kind.is_symmetric())
                             {
-                                40
+                                if pending_upnp.is_some() {
+                                    250
+                                } else {
+                                    40
+                                }
                             } else if plausible_lan
                                 && (local_kind.is_symmetric() || remote_kind.is_symmetric())
                             {
@@ -840,6 +873,16 @@ tokio::task::yield_now().await;
                                         stage,
                                         &remote_cand_kinds,
                                     ));
+                                    let sig_win = sig.clone();
+                                    tokio::spawn(async move {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(1500),
+                                            sig_win.send_punch_win(&PunchWinPayload {
+                                                cand_addr: win_peer,
+                                            }),
+                                        )
+                                        .await;
+                                    });
                                     abort_all(&mut stage0_tasks).await;
                                     abort_all(&mut spray_tasks).await;
                                     abort_all(&mut sig_tasks).await;
@@ -847,6 +890,7 @@ tokio::task::yield_now().await;
                                         sock_idx: win_idx,
                                         peer: win_peer,
                                         fingerprint: h.fingerprint,
+                                        initial_packet: None,
                                     });
                                 }
                             }
@@ -868,14 +912,21 @@ tokio::task::yield_now().await;
                             .cloned()
                             .collect();
                         let mut new_cands = Vec::new();
+                        let mut got_upnp_cand = false;
                         for c in cands.candidates {
                             if !crate::net_iface::usable(c.addr.ip()) {
                                 continue;
+                            }
+                            if c.kind == CandidateKind::UpnpV4 {
+                                got_upnp_cand = true;
                             }
                             if remote_cand_kinds.insert(c.addr, c.kind).is_none() {
                                 remote_cands.push(c.clone());
                                 new_cands.push(c);
                             }
+                        }
+                        if got_upnp_cand {
+                            abort_all(&mut spray_tasks).await;
                         }
                         for c in &new_cands {
                             if c.kind != CandidateKind::LanV4
@@ -1110,6 +1161,19 @@ tokio::task::yield_now().await;
                                         let bounded_sockets = sync.spray_sockets.min(max_sockets);
                                         last_spray_sockets = bounded_sockets;
                                         let bounded_probes = sync.probe_count.min(max_probes);
+                                        let host_prior_consumed = if stage1_done {
+                                            if probe.profile.v4_kind.is_easy_sym()
+                                                && r_hello.nat.v4_kind.is_easy_sym()
+                                            {
+                                                dual_predict_socket_count(factory.as_ref()) as i32
+                                            } else if r_hello.nat.v4_kind.is_easy_sym() {
+                                                8
+                                            } else {
+                                                0
+                                            }
+                                        } else {
+                                            0
+                                        };
                                         launch_birthday_side(
                                             role,
                                             factory.as_ref(),
@@ -1119,6 +1183,7 @@ tokio::task::yield_now().await;
                                             sync.start_after_ms,
                                             bounded_sockets,
                                             bounded_probes,
+                                            host_prior_consumed,
                                             pool,
                                             &mut spray_tasks,
                                             started,
@@ -1129,14 +1194,60 @@ tokio::task::yield_now().await;
                             }
                         }
                     }
-                    Some(PeerSignalEvent::PunchWin(_)) => {}
+                    Some(PeerSignalEvent::PunchWin(pw)) => {
+                        peer_punch_win = Some(pw.cand_addr);
+                        if role == Role::Host {
+                            if let Some((win_idx, win_peer)) = host_acked {
+                                telemetry.stage = stage;
+                                telemetry.win_path = Some(classify_win_path(
+                                    win_peer,
+                                    stage,
+                                    &remote_cand_kinds,
+                                ));
+                                abort_all(&mut stage0_tasks).await;
+                                abort_all(&mut spray_tasks).await;
+                                abort_all(&mut sig_tasks).await;
+                                return Ok(WinResult::Won {
+                                    sock_idx: win_idx,
+                                    peer: win_peer,
+                                    fingerprint: String::new(),
+                                    initial_packet: None,
+                                });
+                            }
+                        }
+                    }
                     None => signal_open = false,
                 }
             }
 
             pkt = pkt_rx.recv() => {
-                let Some(IncomingPacket::Punch { sock_idx, src, frame }) = pkt else {
-                    continue;
+                let (sock_idx, src, frame) = match pkt {
+                    Some(IncomingPacket::Punch { sock_idx, src, frame }) => (sock_idx, src, frame),
+                    Some(IncomingPacket::Data { sock_idx, src, payload }) => {
+                        if role == Role::Host
+                            && (host_acked.is_some()
+                                || peer_punch_win.is_some()
+                                || host_confirmed_pairs.contains(&(sock_idx, src)))
+                        {
+                            telemetry.stage = stage;
+                            telemetry.win_path = Some(classify_win_path(
+                                src,
+                                stage,
+                                &remote_cand_kinds,
+                            ));
+                            abort_all(&mut stage0_tasks).await;
+                            abort_all(&mut spray_tasks).await;
+                            abort_all(&mut sig_tasks).await;
+                            return Ok(WinResult::Won {
+                                sock_idx,
+                                peer: src,
+                                fingerprint: String::new(),
+                                initial_packet: Some((payload, src)),
+                            });
+                        }
+                        continue;
+                    }
+                    None => continue,
                 };
                 rx_packets = rx_packets.saturating_add(1);
                 match frame.kind {
@@ -1220,25 +1331,10 @@ tokio::task::yield_now().await;
                                 .min(5000);
                             let kind = remote_cand_kinds.get(&src).copied();
                             let score = path_bonus(kind, src) - rtt as i32;
-                            if let Some((c_sidx, c_peer, c_score, _, _)) = confirming {
-                                // Allow significantly better path (> +150 score) to preempt ongoing confirmation.
-                                if (sock_idx != c_sidx || src != c_peer) && score > c_score + 150 {
-                                    best_win = Some(WonCandidate {
-                                        sock_idx,
-                                        peer: src,
-                                        score,
-                                    });
-                                    confirmed_peers.insert((sock_idx, src));
-                                    confirming = Some((
-                                        sock_idx,
-                                        src,
-                                        score,
-                                        tokio::time::Instant::now(),
-                                        0,
-                                    ));
-                                    converge_at = None;
-                                }
-                            } else {
+                            // Once Source has emitted Confirm and entered confirming state, never
+                            // preempt it on a higher-scoring Pong (prevents split-brain with Host).
+                            // Reselection is only allowed if confirming times out without ConfirmAck.
+                            if confirming.is_none() {
                                 let replace = best_win
                                     .as_ref()
                                     .is_none_or(|cur| score > cur.score);
@@ -1267,10 +1363,16 @@ tokio::task::yield_now().await;
                                                 )
                                             });
                                         let both_v6 = local_has_v6_cand && remote_has_v6_cand;
+                                        let has_upnp = probe.profile.upnp_mapped
+                                            || pending_upnp.is_some()
+                                            || remote_hello
+                                                .as_ref()
+                                                .is_some_and(|h| h.nat.upnp_mapped);
                                         if (plausible_lan && score < 900)
                                             || (both_v6 && score < 120)
+                                            || (has_upnp && score < 200)
                                         {
-                                            35
+                                            45
                                         } else {
                                             0
                                         }
@@ -1304,6 +1406,27 @@ tokio::task::yield_now().await;
                                 let _ = sock.send_to(&encoded, src).await;
                             });
                             host_acked = Some((sock_idx, src));
+                            host_confirmed_pairs.insert((sock_idx, src));
+                            // Keep SocketPool alive and continue answering any new Confirm until
+                            // Source sends either a valid non-punch packet (QUIC Initial) or
+                            // signaling PunchWin. If PunchWin already arrived, finalize now.
+                            if peer_punch_win.is_some() {
+                                telemetry.stage = stage;
+                                telemetry.win_path = Some(classify_win_path(
+                                    src,
+                                    stage,
+                                    &remote_cand_kinds,
+                                ));
+                                abort_all(&mut stage0_tasks).await;
+                                abort_all(&mut spray_tasks).await;
+                                abort_all(&mut sig_tasks).await;
+                                return Ok(WinResult::Won {
+                                    sock_idx,
+                                    peer: src,
+                                    fingerprint: String::new(),
+                                    initial_packet: None,
+                                });
+                            }
                         }
                     }
                     FrameKind::ConfirmAck => {
@@ -1331,6 +1454,14 @@ tokio::task::yield_now().await;
                                     stage,
                                     &remote_cand_kinds,
                                 ));
+                                let sig_win = sig.clone();
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(1500),
+                                        sig_win.send_punch_win(&PunchWinPayload { cand_addr: src }),
+                                    )
+                                    .await;
+                                });
                                 abort_all(&mut stage0_tasks).await;
                                 abort_all(&mut spray_tasks).await;
                                 abort_all(&mut sig_tasks).await;
@@ -1338,28 +1469,10 @@ tokio::task::yield_now().await;
                                     sock_idx,
                                     peer: src,
                                     fingerprint: fp,
+                                    initial_packet: None,
                                 });
                             }
                         }
-                    }
-                }
-
-                if role == Role::Host {
-                    if let Some((win_idx, win_peer)) = host_acked {
-                        telemetry.stage = stage;
-                        telemetry.win_path = Some(classify_win_path(
-                            win_peer,
-                            stage,
-                            &remote_cand_kinds,
-                        ));
-                        abort_all(&mut stage0_tasks).await;
-                        abort_all(&mut spray_tasks).await;
-                        abort_all(&mut sig_tasks).await;
-                        return Ok(WinResult::Won {
-                            sock_idx: win_idx,
-                            peer: win_peer,
-                            fingerprint: String::new(),
-                        });
                     }
                 }
             }

@@ -132,6 +132,9 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
         }
     }
 
+    // v1/resolve is strictly an optional direct-route accelerator; only cancellation
+    // or an explicit hostId mismatch returns Invalid, while 404/429/5xx/empty/timeout
+    // soft-fallback as Unavailable into v2 P2P hole-punching below.
     match invite.resolve_direct(cached, cancelled) {
         Ok(endpoint) => return Ok(make_route(&invite, endpoint.moonlight_target(), None)),
         Err(DirectInviteError::Invalid(message)) => return Err(message),

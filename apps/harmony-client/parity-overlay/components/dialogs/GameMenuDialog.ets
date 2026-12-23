@@ -17,6 +17,11 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { StreamViewModel, TouchMode } from '../../viewmodel/StreamViewModel';
 import { VirtualKey, sendShortcutKeys } from '../../service/customkey/CustomKeyTypes';
 import { CustomKeyStore } from '../../service/customkey/CustomKeyStore';
+import {
+  VirtualControlPresetStore,
+  VirtualControlPresetRecord,
+  parseGamepadPresetData
+} from '../../service/VirtualControlPresetStore';
 import { ShortcutManager, Shortcut } from '../ShortcutManager';
 import { ActionDialog, ActionDialogConfig, ConfirmDialog, ConfirmDialogConfig } from './ConfirmDialog';
 import { DisplayScaleOptions, DisplayScaleResult, SuperCmd } from '../../service/streaming/NvHttp';
@@ -298,6 +303,7 @@ export interface GameMenuCallbacks {
   onChangeScreenOrientation?: (mode: 'auto' | 'landscape' | 'portrait') => void;
   onEditGamepadPosition?: () => void;
   onResetGamepadPosition?: () => void;
+  onApplyGamepadPreset?: (presetId: string) => void;
   onOpenInStreamTransfer?: () => void;
 }
 
@@ -433,6 +439,9 @@ export struct GameMenuDialog {
   private micTimer: number = -1;
   @State private customKeyProfileNames: string[] = [];
   @State private customKeyActiveProfile: string = '';
+  @State private virtualControlMode: 'gamepad' | 'keys' = 'gamepad';
+  @State private gamepadPresets: VirtualControlPresetRecord[] = [];
+  @State private activeGamepadPresetId: string = 'builtin_gamepad_0';
   @State private showControllerLocal: boolean = false;
   @State private controllerOpacityLocal: number = 0.75;
   @State private controllerScaleLocal: number = 1.0;
@@ -534,6 +543,10 @@ export struct GameMenuDialog {
     this.loadAsyncPreferences().catch(() => {});
     this.loadGyroSettings();
     this.loadCustomKeyProfiles();
+    this.loadGamepadPresets();
+    if (this.showCustomKeysLocal && !this.showControllerLocal) {
+      this.virtualControlMode = 'keys';
+    }
     this.refreshMic();
     if (this.micTimer !== -1) clearInterval(this.micTimer);
     this.micTimer = setInterval(() => this.refreshMic(), 500);
@@ -1251,6 +1264,15 @@ export struct GameMenuDialog {
     this.gyroInvertX = gyroAssist.invertX;
     this.gyroInvertY = gyroAssist.invertY;
     this.gyroActivationKey = gyroAssist.activationKey;
+  }
+
+  private async loadGamepadPresets(): Promise<void> {
+    try {
+      this.gamepadPresets = await VirtualControlPresetStore.list('gamepad');
+      this.activeGamepadPresetId = await VirtualControlPresetStore.getActiveId('gamepad');
+    } catch {
+      // ignore
+    }
   }
 
   private async loadCustomKeyProfiles(): Promise<void> {
@@ -2470,16 +2492,13 @@ export struct GameMenuDialog {
     .padding(11)
     .cardStyle()
 
-    // 3. 虚拟手柄
-    this.VirtualControllerCard()
+    // 3. 统一虚拟控制（虚拟手柄 / 虚拟按键）
+    this.VirtualControlsCard()
 
     // 4. 常用快捷组合键 + 自定义快捷键
     this.ShortcutCard()
 
-    // 5. 虚拟自定义按键
-    this.CustomKeyCard()
-
-    // 6. 体感助手
+    // 5. 体感助手
     if (this.hasGyroscope) {
       this.GyroAssistCard()
     }
@@ -3121,6 +3140,338 @@ export struct GameMenuDialog {
           this.callbacks.onEditShortcut?.(shortcut);
         })
     )
+  }
+
+  @Builder
+  VirtualControlsCard() {
+    Column({ space: 8 }) {
+      // 统一标题与总开关
+      Row() {
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_game_controller')).width(15).height(15).fillColor(PG.Glacier)
+          Text('虚拟手柄与按键')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+          this.HelpButton('gamepad')
+        }
+        Blank()
+        Toggle({ type: ToggleType.Switch, isOn: this.showControllerLocal || this.showCustomKeysLocal })
+          .selectedColor(PG.SwitchOn)
+          .switchPointColor('#F1F5F9')
+          .width(40)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            if (!isOn) {
+              if (this.viewModel.showController) {
+                this.viewModel.toggleController();
+              }
+              this.showControllerLocal = false;
+              if (this.showCustomKeysLocal) {
+                this.showCustomKeysLocal = false;
+                this.callbacks.onToggleCustomKeys?.();
+              }
+              ToastQueue.show({ message: '虚拟手柄 / 虚拟按键 · 已关闭', duration: 1500 });
+            } else if (this.virtualControlMode === 'gamepad') {
+              if (!this.viewModel.showController) {
+                this.viewModel.toggleController();
+              }
+              this.showControllerLocal = this.viewModel.showController;
+              if (this.showCustomKeysLocal) {
+                this.showCustomKeysLocal = false;
+                this.callbacks.onToggleCustomKeys?.();
+              }
+            } else {
+              if (this.viewModel.showController) {
+                this.viewModel.toggleController();
+              }
+              this.showControllerLocal = false;
+              if (!this.showCustomKeysLocal) {
+                this.showCustomKeysLocal = true;
+                this.callbacks.onToggleCustomKeys?.();
+              }
+            }
+          })
+      }
+      .width('100%')
+
+      // 分段切换：虚拟手柄 / 虚拟按键
+      Row({ space: 4 }) {
+        Text('虚拟手柄')
+          .fontSize(OV_FONT_SM)
+          .fontWeight(this.virtualControlMode === 'gamepad' ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.virtualControlMode === 'gamepad' ? PG.GlacierDark : PG.TextMedium)
+          .textAlign(TextAlign.Center)
+          .layoutWeight(1)
+          .height(28)
+          .borderRadius(8)
+          .backgroundColor(this.virtualControlMode === 'gamepad' ? PG.Glacier : Color.Transparent)
+          .onClick(() => {
+            this.virtualControlMode = 'gamepad';
+            if (this.showCustomKeysLocal) {
+              this.showCustomKeysLocal = false;
+              this.callbacks.onToggleCustomKeys?.();
+            }
+            if (!this.viewModel.showController) {
+              this.viewModel.toggleController();
+            }
+            this.showControllerLocal = this.viewModel.showController;
+          })
+
+        Text('虚拟按键')
+          .fontSize(OV_FONT_SM)
+          .fontWeight(this.virtualControlMode === 'keys' ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.virtualControlMode === 'keys' ? PG.GlacierDark : PG.TextMedium)
+          .textAlign(TextAlign.Center)
+          .layoutWeight(1)
+          .height(28)
+          .borderRadius(8)
+          .backgroundColor(this.virtualControlMode === 'keys' ? PG.Glacier : Color.Transparent)
+          .onClick(() => {
+            this.virtualControlMode = 'keys';
+            if (this.viewModel.showController) {
+              this.viewModel.toggleController();
+            }
+            this.showControllerLocal = false;
+            if (!this.showCustomKeysLocal) {
+              this.showCustomKeysLocal = true;
+              this.callbacks.onToggleCustomKeys?.();
+            }
+          })
+      }
+      .width('100%')
+      .padding(3)
+      .borderRadius(10)
+      .backgroundColor(PG.InsetBg)
+
+      if (this.virtualControlMode === 'gamepad' && this.showControllerLocal) {
+        // 预设方案选择
+        if (this.gamepadPresets.length > 0) {
+          Column({ space: 4 }) {
+            Text('预设方案').fontSize(OV_FONT_XS).fontColor(PG.TextMuted)
+            Scroll() {
+              Row({ space: 6 }) {
+                ForEach(this.gamepadPresets, (preset: VirtualControlPresetRecord) => {
+                  Text(preset.name)
+                    .fontSize(OV_FONT_XS)
+                    .fontWeight(preset.id === this.activeGamepadPresetId ? FontWeight.Bold : FontWeight.Medium)
+                    .fontColor(preset.id === this.activeGamepadPresetId ? PG.GlacierDark : PG.TextMedium)
+                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                    .borderRadius(9)
+                    .backgroundColor(preset.id === this.activeGamepadPresetId ? PG.Glacier : PG.InsetBg)
+                    .onClick(async () => {
+                      this.activeGamepadPresetId = preset.id;
+                      const parsed = parseGamepadPresetData(preset.data);
+                      if (parsed) {
+                        this.controllerScaleLocal = parsed.scale;
+                        this.controllerOpacityLocal = parsed.opacity;
+                        this.callbacks.onControllerScaleChange?.(parsed.scale);
+                        this.callbacks.onControllerOpacityChange?.(parsed.opacity);
+                      }
+                      await VirtualControlPresetStore.setActiveId('gamepad', preset.id);
+                      this.callbacks.onApplyGamepadPreset?.(preset.id);
+                    })
+                }, (preset: VirtualControlPresetRecord) => preset.id)
+              }
+            }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .width('100%')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+
+        this.VirtualControllerControls()
+      } else if (this.virtualControlMode === 'keys') {
+        this.CustomKeyControls()
+      }
+    }
+    .width('100%')
+    .padding(11)
+    .cardStyle()
+  }
+
+  @Builder
+  CustomKeyControls() {
+    if (this.customKeyProfileNames.length > 0) {
+      Column({ space: 4 }) {
+        Text('预设方案').fontSize(OV_FONT_XS).fontColor(PG.TextMuted)
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(this.customKeyProfileNames, (name: string) => {
+              Text(name)
+                .fontSize(OV_FONT_XS)
+                .fontWeight(name === this.customKeyActiveProfile ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(name === this.customKeyActiveProfile ? PG.GlacierDark : PG.TextMedium)
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(9)
+                .backgroundColor(name === this.customKeyActiveProfile ? PG.Glacier : PG.InsetBg)
+                .onClick(() => {
+                  if (name !== this.customKeyActiveProfile) {
+                    this.customKeyActiveProfile = name;
+                    this.callbacks.onSwitchCustomKeyProfile?.(name);
+                  }
+                })
+            }, (name: string) => name)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+
+    Row({ space: 6 }) {
+      Text('编辑布局')
+        .fontSize(OV_FONT_XS)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(PG.GlacierText)
+        .textAlign(TextAlign.Center)
+        .layoutWeight(1)
+        .padding({ top: 6, bottom: 6 })
+        .borderRadius(9)
+        .backgroundColor(PG.GlacierSoftBg)
+        .border({ width: 1, color: PG.GlacierSoftBorder })
+        .onClick(() => {
+          this.callbacks.onEditCustomKeys?.();
+          this.animateOut();
+        })
+      Text('导出')
+        .fontSize(OV_FONT_XS)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(PG.TextBright)
+        .textAlign(TextAlign.Center)
+        .layoutWeight(1)
+        .padding({ top: 6, bottom: 6 })
+        .borderRadius(9)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.callbacks.onExportCustomKeys?.();
+          this.animateOut();
+        })
+      Text('导入')
+        .fontSize(OV_FONT_XS)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(PG.TextBright)
+        .textAlign(TextAlign.Center)
+        .layoutWeight(1)
+        .padding({ top: 6, bottom: 6 })
+        .borderRadius(9)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.callbacks.onImportCustomKeys?.();
+          this.animateOut();
+        })
+    }
+    .width('100%')
+  }
+
+  @Builder
+  VirtualControllerControls() {
+    Row() {
+      Text('触摸穿透').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
+      Blank()
+      Toggle({ type: ToggleType.Switch, isOn: this.touchPassthroughLocal })
+        .selectedColor(PG.SwitchOn)
+        .switchPointColor('#F1F5F9')
+        .width(36)
+        .height(20)
+        .onChange((isOn: boolean) => {
+          this.touchPassthroughLocal = isOn;
+          this.callbacks.onTouchPassthroughChange?.(isOn);
+        })
+    }
+    .width('100%')
+
+    Column({ space: 2 }) {
+      Row() {
+        Text('透明度').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
+        Blank()
+        Text(`${Math.round(this.controllerOpacityLocal * 100)}%`)
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.Glacier)
+      }
+      .width('100%')
+      Slider({
+        value: this.controllerOpacityLocal * 100,
+        min: 20,
+        max: 100,
+        step: 5,
+        style: SliderStyle.OutSet
+      })
+        .width('100%')
+        .blockColor(PG.Glacier)
+        .trackColor(PG.Track)
+        .selectedColor(PG.Glacier)
+        .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
+        .onChange((value: number) => {
+          this.controllerOpacityLocal = value / 100;
+          this.callbacks.onControllerOpacityChange?.(this.controllerOpacityLocal);
+        })
+    }
+    .width('100%')
+
+    Column({ space: 2 }) {
+      Row() {
+        Text('大小').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
+        Blank()
+        Text(`${Math.round(this.controllerScaleLocal * 100)}%`)
+          .fontSize(OV_FONT_SM)
+          .fontColor(PG.Glacier)
+      }
+      .width('100%')
+      Slider({
+        value: this.controllerScaleLocal * 100,
+        min: 50,
+        max: 200,
+        step: 10,
+        style: SliderStyle.OutSet
+      })
+        .width('100%')
+        .blockColor(PG.Glacier)
+        .trackColor(PG.Track)
+        .selectedColor(PG.Glacier)
+        .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
+        .onChange((value: number) => {
+          this.controllerScaleLocal = Math.round(value) / 100;
+          this.callbacks.onControllerScaleChange?.(this.controllerScaleLocal);
+        })
+    }
+    .width('100%')
+
+    Row({ space: 8 }) {
+      Button('编辑手柄位置')
+        .layoutWeight(1)
+        .height(34)
+        .fontSize(OV_FONT_SM)
+        .fontColor(PG.GlacierText)
+        .backgroundColor(PG.GlacierSoftBg)
+        .border({ width: 1, color: PG.GlacierSoftBorder })
+        .borderRadius(9)
+        .onClick(() => {
+          this.callbacks.onEditGamepadPosition?.();
+          this.animateOut();
+        })
+
+      Button('重置位置')
+        .layoutWeight(1)
+        .height(34)
+        .fontSize(OV_FONT_SM)
+        .fontColor(PG.TextMedium)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .borderRadius(9)
+        .onClick(() => {
+          this.callbacks.onResetGamepadPosition?.();
+        })
+    }
+    .width('100%')
+    .padding({ top: 2 })
   }
 
   @Builder

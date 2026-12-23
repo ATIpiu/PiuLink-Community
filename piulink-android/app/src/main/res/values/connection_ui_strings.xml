@@ -3,12 +3,12 @@
     <string name="connect_input_invalid">Check the full invitation or enter a valid address. A port must be between 1 and 65535.</string>
     <string name="connect_input_title">Invitation or address</string>
     <string name="connect_input_hint">Link, IP or hostname</string>
-    <string name="connect_input_help">Copy the invitation from PiuLink Host on your computer. On the same network, you can also enter its address.</string>
+    <string name="connect_input_help">Scan the QR code or copy the invitation link from “Receive connections” in PiuLink on your computer. On the same Wi-Fi, you can also pick a discovered computer or enter its local IP.</string>
     <string name="connect_auto_action">Connect</string>
     <string name="connect_p2p_only">Use P2P only</string>
-    <string name="guide_remote_routes">Copy a direct invitation from PiuLink Host and paste it here. If you use Tailscale, connect both devices to your private network and enter the computer’s address.</string>
-    <string name="guide_pair_routes">Enter the invitation or computer address. Select the computer when it appears. If a PIN is shown, enter it on the Host to pair.</string>
-    <string name="guide_enter_invite">Use an invitation</string>
+    <string name="guide_remote_routes">In PiuLink on your computer, open “Receive connections” to show the invitation QR code or copy the invitation link. Scan the QR code or paste the link here to connect directly over native P2P.</string>
+    <string name="guide_pair_routes">Select a discovered computer on the same Wi-Fi or add it with an invitation QR code or link. Approve the request on the computer (or mark it trusted) or enter the computer’s PiuLink connection password to start.</string>
+    <string name="guide_enter_invite">Scan QR or paste invitation</string>
     <string name="guide_enter_address">Add a computer</string>
     <string name="close_library_search">Close search and filters</string>
     <string name="show_all_apps">Show all apps</string>
@@ -34,7 +34,7 @@
     <string name="share_load_failure">Unable to read saved computers: %1$s</string>
     <string name="share_send_to_piulink">Send to PiuLink</string>
     <string name="empty_no_computer">No computers found yet</string>
-    <string name="empty_discover_or_invite">Open PiuLink on the Windows PC. On the same network, select the PC when it appears or enter its local IP. Elsewhere, ask its owner for an invitation.</string>
+    <string name="empty_discover_or_invite">Open PiuLink on your Windows, macOS, or Linux computer. On the same Wi-Fi, select the discovered computer or enter its local IP; from another network, scan the QR code or paste an invitation link.</string>
     <string name="empty_add_invite_or_address">Enter an invitation or address</string>
     <string name="beginner_guide">Getting started with PiuLink</string>
     <string name="beginner_help_group">Help</string>

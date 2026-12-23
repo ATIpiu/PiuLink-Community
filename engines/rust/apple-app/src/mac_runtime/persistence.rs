@@ -450,7 +450,70 @@ pub fn write_host_super_screen_isolate(profile: &Path, enabled: bool) -> Result<
 
 // --- hosts.json Persistence ---
 
+fn global_stream_settings_path() -> PathBuf {
+    app_support_dir().join("stream-settings.json")
+}
+
+fn stream_settings_to_json(effective: &StreamSettingsState) -> Value {
+    json!({
+        "displayId": effective.display_id,
+        "resolution": effective.resolution,
+        "framesPerSecond": effective.fps.parse::<u32>().unwrap_or(60),
+        "bitrateKbps": effective.bitrate,
+        "displayMode": effective.display_mode,
+        "videoCodec": effective.codec,
+        "enableHdr": effective.hdr,
+        "desktopMouseMode": effective.desktop_mouse,
+        "gatherWindows": effective.gather_windows,
+        "autoBitrate": effective.bitrate_mode != "manual" && effective.bitrate_mode != "fixed",
+        "contentAdaptive": effective.content_adaptive,
+        "showPerformanceOverlay": effective.show_perf_overlay,
+        "showVirtualGamepad": effective.show_virtual_gamepad,
+        "enableVsync": effective.vsync,
+        "framePacing": effective.frame_pacing,
+        "audioConfiguration": effective.audio_mode,
+        "audioSink": effective.audio_sink,
+        "multiController": effective.multiple_gamepads,
+        "playAudioOnHost": effective.audio_on_host,
+        "muteOnFocusLoss": effective.mute_on_blur,
+        "backgroundGamepad": effective.background_gamepad,
+        "swapGamepadFaceButtons": effective.swap_gamepad_face_buttons,
+        "enableYuv444": effective.yuv444,
+        "captureSystemKeys": effective.capture_system_keys,
+        "colorRange": effective.color_range,
+        "gamepadDeadzonePercent": effective.gamepad_deadzone_percent,
+        "displayScalePercent": effective.display_scale_percent,
+        "shareClipboard": effective.share_clipboard,
+        "clipboardPrivacyFilter": effective.clipboard_privacy_filter,
+        "virtualFileDrag": effective.virtual_file_drag,
+        "privacyScreen": effective.privacy_screen,
+        "portraitSuperScreen": effective.portrait_super_screen,
+        "smartDisplay": effective.smart_display,
+        "autoBitratePreference": effective.bitrate_mode,
+        "holdQualityOnLoss": effective.hold_quality_on_loss,
+        "hostGamepad": effective.host_gamepad,
+        "hostMicrophone": effective.host_microphone,
+        "autoMicrophoneOnDemand": effective.auto_microphone_on_demand,
+        "customRendezvousServers": effective.custom_rendezvous_servers,
+        "macSharedRustReceiver": effective.shared_rust,
+    })
+}
+
 pub fn load_hosts_json(state: &mut AppleAppState) {
+    let mut restored_stream = false;
+    let global_stream_path = global_stream_settings_path();
+    if let Ok(raw_global) = fs::read_to_string(&global_stream_path) {
+        if let Ok(Value::Object(ss)) = serde_json::from_str::<Value>(&raw_global) {
+            apply_stream_settings_json(&mut state.stream, &ss);
+            if let Some(did) = ss.get("displayId").and_then(Value::as_str) {
+                if !did.is_empty() {
+                    state.stream.display_id = did.to_owned();
+                }
+            }
+            restored_stream = true;
+        }
+    }
+
     let path = hosts_json_path();
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
@@ -460,12 +523,15 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
     };
 
     let mut devices = Vec::new();
-    let mut restored_stream = false;
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        if !restored_stream {
+        let has_override = obj
+            .get("hasStreamOverride")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !restored_stream && !has_override {
             if let Some(ss) = obj.get("streamSettings").and_then(Value::as_object) {
                 apply_stream_settings_json(&mut state.stream, ss);
                 if let Some(did) = obj.get("displayId").and_then(Value::as_str) {
@@ -755,56 +821,26 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
                     .collect(),
             ),
         );
-        let effective = dev.stream_override.as_ref().unwrap_or(stream);
-        obj.insert("hasStreamOverride".into(), json!(dev.stream_override.is_some()));
-        if !effective.display_id.is_empty() {
-            obj.insert("displayId".into(), json!(effective.display_id));
+        if let Some(dev_override) = dev.stream_override.as_ref() {
+            obj.insert("hasStreamOverride".into(), json!(true));
+            if !dev_override.display_id.is_empty() {
+                obj.insert("displayId".into(), json!(dev_override.display_id));
+            } else {
+                obj.remove("displayId");
+            }
+            obj.insert("streamSettings".into(), stream_settings_to_json(dev_override));
+        } else {
+            obj.insert("hasStreamOverride".into(), json!(false));
+            obj.remove("displayId");
+            obj.remove("streamSettings");
         }
-        obj.insert(
-            "streamSettings".into(),
-            json!({
-                "resolution": effective.resolution,
-                "framesPerSecond": effective.fps.parse::<u32>().unwrap_or(60),
-                "bitrateKbps": effective.bitrate,
-                "displayMode": effective.display_mode,
-                "videoCodec": effective.codec,
-                "enableHdr": effective.hdr,
-                "desktopMouseMode": effective.desktop_mouse,
-                "gatherWindows": effective.gather_windows,
-                "autoBitrate": effective.bitrate_mode != "manual" && effective.bitrate_mode != "fixed",
-                "contentAdaptive": effective.content_adaptive,
-                "showPerformanceOverlay": effective.show_perf_overlay,
-                "showVirtualGamepad": effective.show_virtual_gamepad,
-                "enableVsync": effective.vsync,
-                "framePacing": effective.frame_pacing,
-                "audioConfiguration": effective.audio_mode,
-                "audioSink": effective.audio_sink,
-                "multiController": effective.multiple_gamepads,
-                "playAudioOnHost": effective.audio_on_host,
-                "muteOnFocusLoss": effective.mute_on_blur,
-                "backgroundGamepad": effective.background_gamepad,
-                "swapGamepadFaceButtons": effective.swap_gamepad_face_buttons,
-                "enableYuv444": effective.yuv444,
-                "captureSystemKeys": effective.capture_system_keys,
-                "colorRange": effective.color_range,
-                "gamepadDeadzonePercent": effective.gamepad_deadzone_percent,
-                "displayScalePercent": effective.display_scale_percent,
-                "shareClipboard": effective.share_clipboard,
-                "clipboardPrivacyFilter": effective.clipboard_privacy_filter,
-                "virtualFileDrag": effective.virtual_file_drag,
-                "privacyScreen": effective.privacy_screen,
-                "portraitSuperScreen": effective.portrait_super_screen,
-                "smartDisplay": effective.smart_display,
-                "autoBitratePreference": effective.bitrate_mode,
-                "holdQualityOnLoss": effective.hold_quality_on_loss,
-                "hostGamepad": effective.host_gamepad,
-                "hostMicrophone": effective.host_microphone,
-                "autoMicrophoneOnDemand": effective.auto_microphone_on_demand,
-                "customRendezvousServers": effective.custom_rendezvous_servers,
-                "macSharedRustReceiver": effective.shared_rust,
-            }),
-        );
         out_arr.push(Value::Object(obj));
+    }
+
+    if let Ok(global_serialized) = serde_json::to_string_pretty(&stream_settings_to_json(stream)) {
+        if let Err(err) = atomic_write_private(&global_stream_settings_path(), global_serialized.as_bytes()) {
+            eprintln!("[piulink-mac] failed to save stream-settings.json: {err}");
+        }
     }
 
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Array(out_arr)) {

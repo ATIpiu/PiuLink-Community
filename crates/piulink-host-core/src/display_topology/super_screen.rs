@@ -162,6 +162,7 @@ pub fn enter_super_screen_with_preexisting(
     }
 
     let vdd_before = inspect_vdd(None);
+    let virtual_was_preexisting = virtual_was_preexisting_override.unwrap_or(vdd_before.enabled);
     snapshot_super_screen_recovery_if_missing(journal, virtual_was_preexisting_override)?;
 
     let _ = ensure_vdd_curated_settings();
@@ -169,9 +170,11 @@ pub fn enter_super_screen_with_preexisting(
         let _ = ensure_vdd_custom_mode(w, h, fps);
     }
 
+    let mut enabled_vdd_here = false;
     if vdd_before.installed && !has_available_mttvdd_target() {
         if !vdd_before.enabled {
             set_vdd_enabled(true)?;
+            enabled_vdd_here = true;
         } else {
             let _ = set_vdd_monitor_count(1);
         }
@@ -183,12 +186,26 @@ pub fn enter_super_screen_with_preexisting(
         }
     }
 
-    if !activate_exclusive_display("", true)? {
-        bail!("output_unavailable: failed to isolate Super Screen virtual display exclusively");
+    let rollback_new_vdd = |enabled_here: bool, preexisting: bool| {
+        if should_rollback_newly_enabled_vdd(enabled_here, preexisting) {
+            let _ = set_vdd_enabled(false);
+        }
+    };
+
+    match activate_exclusive_display("", true) {
+        Ok(true) => {}
+        Ok(false) => {
+            rollback_new_vdd(enabled_vdd_here, virtual_was_preexisting);
+            bail!("output_unavailable: failed to isolate Super Screen virtual display exclusively");
+        }
+        Err(err) => {
+            rollback_new_vdd(enabled_vdd_here, virtual_was_preexisting);
+            return Err(err);
+        }
     }
 
     let displays_isolated = enumerate_displays();
-    let mut virt = displays_isolated
+    let mut virt = match displays_isolated
         .iter()
         .find(|d| {
             d.is_virtual && {
@@ -212,7 +229,13 @@ pub fn enter_super_screen_with_preexisting(
         })
         .or_else(|| displays_isolated.iter().find(|d| d.is_virtual))
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("output_unavailable: no virtual display available for Super Screen"))?;
+    {
+        Some(v) => v,
+        None => {
+            rollback_new_vdd(enabled_vdd_here, virtual_was_preexisting);
+            bail!("output_unavailable: no virtual display available for Super Screen");
+        }
+    };
 
     let (actual_w, actual_h, actual_fps, resized) = if let (Some(w), Some(h)) = (width, height) {
         let already_same = virt.width == w
@@ -387,6 +410,14 @@ pub fn prepare_physical_return_ex(
 /// Detaches virtual display paths from CCD and disables MttVDD (via `stream_admin`,
 /// `MTTVirtualDisplayPipe` `SETDISPLAYCOUNT 0` without UAC, or `pnputil`), ONLY when at
 /// least one physical display is confirmed active.
+fn should_rollback_newly_enabled_vdd(enabled_vdd_here: bool, virtual_was_preexisting: bool) -> bool {
+    enabled_vdd_here && !virtual_was_preexisting
+}
+
+fn is_vdd_teardown_cleared(has_mttvdd_target: bool, has_virtual_display: bool) -> bool {
+    !has_mttvdd_target && !has_virtual_display
+}
+
 pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
     teardown_virtual_display_with_primary(host_fp, None)
 }
@@ -408,8 +439,10 @@ pub fn teardown_virtual_display_with_primary(
             let _ = restore_available_physical_displays_with_primary(preferred_primary_path);
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
-        let cleared = !has_available_mttvdd_target()
-            || !enumerate_displays().iter().any(|d| d.is_virtual);
+        let cleared = is_vdd_teardown_cleared(
+            has_available_mttvdd_target(),
+            enumerate_displays().iter().any(|d| d.is_virtual),
+        );
         if cleared {
             let base = std::env::var_os("ProgramData")
                 .filter(|v| !v.is_empty())
@@ -523,12 +556,13 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
 /// Step 3 of zero-disconnect physical return (called ONLY AFTER `live_switch_capture` succeeds):
 /// Detaches/disables the virtual display if `teardown_virtual` is true, restores saved primary
 /// monitor + DPI scales + window placements from `pending`, and clears `journal`.
+/// Returns `true` when the virtual display teardown was confirmed cleared (or not required).
 pub fn finalize_physical_return(
     host_fp: Option<&str>,
     teardown_virtual: bool,
     pending: Option<&DisplayRecoveryEntry>,
     journal: Option<&DisplayRecoveryJournal>,
-) {
+) -> bool {
     let vdd_cleared = if teardown_virtual {
         let cleared = teardown_virtual_display_with_primary(
             host_fp,
@@ -586,6 +620,7 @@ pub fn finalize_physical_return(
             }
         }
     }
+    vdd_cleared
 }
 
 /// Exits Super Screen (non-streaming / standalone path):
@@ -743,5 +778,18 @@ mod zero_physical_tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vd08_rollback_and_teardown_cleared_predicates() {
+        assert!(should_rollback_newly_enabled_vdd(true, false));
+        assert!(!should_rollback_newly_enabled_vdd(true, true));
+        assert!(!should_rollback_newly_enabled_vdd(false, false));
+
+        // Both MttVDD target and virtual display enumeration must be absent to confirm cleared.
+        assert!(is_vdd_teardown_cleared(false, false));
+        assert!(!is_vdd_teardown_cleared(true, false));
+        assert!(!is_vdd_teardown_cleared(false, true));
+        assert!(!is_vdd_teardown_cleared(true, true));
     }
 }

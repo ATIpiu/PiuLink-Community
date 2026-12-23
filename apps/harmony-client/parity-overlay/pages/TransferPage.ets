@@ -16,6 +16,7 @@ import {
   TransferPairResponse,
   TransferRootEntry
 } from '../service/HostCompanionService';
+import { ComputerManager } from '../service/ComputerManager';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
 import { StringUtil } from '../utils/StringUtil';
 import { ToastQueue } from '../utils/ToastQueue';
@@ -112,9 +113,11 @@ struct TransferPage {
   @State isPickingFiles: boolean = false;
   @State isUploadingFiles: boolean = false;
   @State uploadProgressLabel: string = '';
+  @State activeUploadTaskId: number = 0;
   @State selectedFiles: SelectedFileInfo[] = [];
   @State transferLogs: TransferLogItem[] = [];
   @State private isDarkMode: boolean = false;
+  private uploadCancelled: boolean = false;
 
   // 远程电脑目录浏览与下载状态
   @State remoteRoots: TransferRootEntry[] = [];
@@ -518,13 +521,22 @@ struct TransferPage {
       }
       this.selectedFiles = picked.slice(0);
       this.isUploadingFiles = true;
+      this.uploadCancelled = false;
 
+      const tunnelFilePort = ComputerManager.getInstance().getP2pFileTransferPort(this.computerUuid);
       let succeeded = 0;
       let failed = 0;
       for (let i = 0; i < picked.length; i++) {
+        if (this.uploadCancelled) {
+          picked[i].status = '已取消';
+          this.selectedFiles = picked.slice(0);
+          continue;
+        }
         const item = picked[i];
         item.status = '上传中...';
         this.selectedFiles = picked.slice(0);
+        const taskId = ((Date.now() + i) & 0x7fffffff) || 1;
+        this.activeUploadTaskId = taskId;
         this.uploadProgressLabel = `正在上传 ${item.name} (${i + 1}/${picked.length})...`;
 
         const result = await HostCompanionService.uploadTransferFile(
@@ -540,8 +552,12 @@ struct TransferPage {
             } else {
               this.uploadProgressLabel = `正在上传 ${item.name} (${formatByteSize(sent)})`;
             }
-          }
+          },
+          tunnelFilePort,
+          taskId,
+          ctx.cacheDir
         );
+        this.activeUploadTaskId = 0;
 
         if (result.ok) {
           succeeded++;
@@ -553,6 +569,9 @@ struct TransferPage {
             ? `${item.sizeText} · 已保存到 ${result.savedPath}`
             : item.sizeText;
           this.appendLog('file', `上传: ${result.fileName || item.name}`, detailText, 'success');
+        } else if (this.uploadCancelled) {
+          item.status = '已取消';
+          this.appendLog('file', `已取消上传: ${item.name}`, '用户取消', 'pending');
         } else {
           failed++;
           const errText = result.error || '未知错误';
@@ -562,7 +581,9 @@ struct TransferPage {
         this.selectedFiles = picked.slice(0);
       }
 
-      if (succeeded > 0 && failed === 0) {
+      if (this.uploadCancelled) {
+        ToastQueue.show({ message: '已取消文件上传', duration: 1800 });
+      } else if (succeeded > 0 && failed === 0) {
         ToastQueue.show({ message: `已成功上传 ${succeeded} 个文件`, duration: 2200 });
       } else if (succeeded > 0 && failed > 0) {
         ToastQueue.show({ message: `上传完成：成功 ${succeeded} 个，失败 ${failed} 个`, duration: 2600 });
@@ -576,6 +597,7 @@ struct TransferPage {
     } finally {
       this.isPickingFiles = false;
       this.isUploadingFiles = false;
+      this.activeUploadTaskId = 0;
       this.uploadProgressLabel = '';
     }
   }
@@ -1071,6 +1093,20 @@ struct TransferPage {
       .onClick(() => {
         this.pickAndSendFiles().catch(() => {});
       })
+
+      if (this.isUploadingFiles && this.activeUploadTaskId > 0) {
+        Button('取消当前上传')
+          .width('100%')
+          .height(36)
+          .fontSize(13)
+          .fontColor(this.cRed())
+          .backgroundColor(this.cRose())
+          .borderRadius(9)
+          .onClick(() => {
+            this.uploadCancelled = true;
+            HostCompanionService.cancelTransferUpload(this.activeUploadTaskId);
+          })
+      }
 
       if (this.selectedFiles.length > 0) {
         Column({ space: 8 }) {

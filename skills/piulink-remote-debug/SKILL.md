@@ -20,6 +20,41 @@ Use this skill whenever you need to inspect, diagnose, or apply minimal fixes on
 
 ---
 
+## Step 0 — Fast Preflight & Device Discovery (Single Command)
+
+Use the **native + MeshCentral** script in `piulink-support` (`C:\Users\15227\Documents\Codex\piulink-support\assist\mc-shell.js`). It supports both native `rust-*` devices (via `PIULINK_ASSIST_KEY`, decrypted in-memory from `%LOCALAPPDATA%\PiuLinkAssist\operator.dpapi`) and MeshCentral devices (via User env `PIULINK_MC_PASS_FILE`).
+
+Run this **one** command first to list online devices and check port `18923` daemon state:
+
+```powershell
+$mcScript = "C:\Users\15227\Documents\Codex\piulink-support\assist\mc-shell.js"
+$env:NODE_PATH = "C:\Users\15227\Documents\Codex\PiuLink\assist\node_modules"
+if (-not $env:PIULINK_MC_PASS_FILE) {
+  $env:PIULINK_MC_PASS_FILE = [Environment]::GetEnvironmentVariable("PIULINK_MC_PASS_FILE", "User")
+}
+$dpapiPath = "$env:LOCALAPPDATA\PiuLinkAssist\operator.dpapi"
+if (Test-Path $dpapiPath) {
+  $sec = Get-Content $dpapiPath | ConvertTo-SecureString
+  $env:PIULINK_ASSIST_KEY = [Net.NetworkCredential]::new('', $sec).Password
+}
+try {
+  node $mcScript devices
+} finally {
+  Remove-Item Env:PIULINK_ASSIST_KEY -ErrorAction SilentlyContinue
+}
+$portListener = Get-NetTCPConnection -LocalPort 18923 -State Listen -ErrorAction SilentlyContinue
+[PSCustomObject]@{
+  port18923Pid   = if ($portListener) { ($portListener | Select-Object -First 1).OwningProcess } else { $null }
+  hasDaemonToken = Test-Path "$env:TEMP\piulink-mc-shell-18923.token"
+} | Format-List
+```
+
+- **Fail fast if missing credentials**: If `PIULINK_MC_PASS_FILE` is empty or missing, stop immediately and ask the user. **Do NOT** waste turns searching the disk, `cmdkey /list`, `.ssh`, `Keys\PiuLink`, or `piulink-host status`.
+- **Do NOT reuse a stale daemon**: If `port18923Pid` is non-null but `hasDaemonToken` is `False`, that daemon cannot be reused via `mc-shell.js exec`. Start the new daemon on another port (`--port 18924`) or confirm with the user before stopping the old PID.
+- **Note on `PiuLink\assist\mc-shell.js`**: The older copy in `C:\Users\15227\Documents\Codex\PiuLink\assist\mc-shell.js` only supports MeshCentral and will NOT list native `rust-*` devices. Always prefer `piulink-support\assist\mc-shell.js` with `NODE_PATH` pointing to `C:\Users\15227\Documents\Codex\PiuLink\assist\node_modules`.
+
+---
+
 ## Step 1 — Remote User Launch & Consent
 
 Ask the remote user to:

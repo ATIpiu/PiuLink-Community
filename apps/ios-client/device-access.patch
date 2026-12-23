@@ -51,11 +51,11 @@
 +
      NSURLComponents* url = [NSURLComponents componentsWithString:link];
      if (![url.scheme isEqual:@"https"] || !url.host.length || url.user || url.password || url.query ||
-         ![url.percentEncodedPath isEqual:@"/piulink/join"] || url.percentEncodedFragment.length != 101) return nil;
-@@ -37,6 +74,7 @@
-     if ([room rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet].location != NSNotFound ||
-         [link characterAtIndex:prefix.length + 64] != '.') return nil;
-     return [[NSUUID alloc] initWithUUIDString:[link substringFromIndex:prefix.length + 65]].UUIDString;
+         ![url.percentEncodedPath isEqual:@"/piulink/join"] || !url.percentEncodedFragment.length) return nil;
+@@ -38,6 +75,7 @@
+     if (room.length != 64 ||
+         [room rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet].location != NSNotFound) return nil;
+     return [[NSUUID alloc] initWithUUIDString:parts[1]].UUIDString;
 +#endif
  }
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin errorText:(NSString**)message {

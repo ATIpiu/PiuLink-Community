@@ -2001,28 +2001,14 @@ function prompt() {
       withAction('answer-confirm', info.confirm || '确认', null, 'p-btn p-primary'));
 }
 let hostOnboardingStep = 0;
-let hostOnboardingCopied = false;
-function hostOnboardingBugTemplate() {
-  const machine = state.hostSummary?.machineName || state.machineName || 'Mac（请补充具体型号）';
-  return '【电脑与系统】' + machine + ' | 系统：macOS（请补充版本号与芯片，如 M4 / macOS 15.4）\n' +
-    '【显卡信息】Apple Silicon 核显 / 独显型号（请补充）\n' +
-    '【连接端设备】手机/平板/电脑型号与 PiuLink 版本（例如：iPad / 小米平板 / Android 0.3.x）\n' +
-    '【网络环境】局域网同 Wi-Fi / 异地 P2P / Tailscale（选一个）\n' +
-    '【执行的操作】我在执行什么操作时遇到了问题？（例如：点击启动主机 / 开始串流桌面 / 切换虚拟屏 / P2P 输入密码后）\n' +
-    '【遇到的问题】实际现象或报错提示是什么？（例如：一直转圈 / 黑屏但有声音 / 键鼠无响应）\n' +
-    '【AI诊断/日志】已使用 AI 诊断报告排查 / 已附带主机日志文件';
-}
 function hostOnboardingModal() {
-  const allowSkip = !!state.hostOnboardingAllowSkip;
-  const steps = ['1. 功能总览', '2. 局域网连接', '3. 异地 P2P', '4. AI 诊断工具', '5. 提 Bug 与日志'];
+  const steps = ['1. 功能总览', '2. 局域网连接', '3. 异地 P2P'];
   const nextLabels = [
-    '下一步：学习局域网连接 →',
-    '下一步：学习异地 P2P 连接 →',
-    '下一步：了解 AI 诊断工具 →',
-    '下一步：如何提 Bug 与上传日志 →',
+    '下一步：局域网连接 →',
+    '下一步：异地 P2P 连接 →',
     '我已了解，开始使用 PiuLink'
   ];
-  const s = Math.max(0, Math.min(4, hostOnboardingStep));
+  const s = Math.max(0, Math.min(2, hostOnboardingStep));
   const pills = '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;">' +
     steps.map((label, i) => {
       const style = i === s
@@ -2032,10 +2018,7 @@ function hostOnboardingModal() {
           : 'background:transparent;color:var(--muted,#64748b);border:1px solid var(--line,rgba(128,128,128,0.22));';
       return '<span style="font-size:11.5px;padding:4px 9px;border-radius:9px;' + style + '">' + esc(label) + '</span>';
     }).join('') + '</div>';
-  const badge = '<div style="margin-bottom:12px;padding:9px 12px;border-radius:11px;font-size:12px;' +
-    (allowSkip
-      ? 'background:rgba(35,75,83,0.10);color:var(--ink);border:1px solid rgba(35,75,83,0.22);">随时可跳过 · 可在右上角「设置 → 新手使用引导」再次查看</div>'
-      : 'background:rgba(217,119,6,0.13);color:var(--pl-warn,#D97706);border:1px solid rgba(217,119,6,0.32);font-weight:600;">首次安装必读 · 请依次了解 5 步核心用法（完成后不再自动弹出）</div>');
+  const badge = '<div style="margin-bottom:12px;padding:9px 12px;border-radius:11px;font-size:12px;background:rgba(35,75,83,0.10);color:var(--ink);border:1px solid rgba(35,75,83,0.22);">随时可关闭或跳过 · 可在右上角「设置 → 新手使用引导」再次查看</div>';
   const card = (t, d, extra = '') =>
     '<div style="padding:12px 14px;border-radius:12px;margin-bottom:9px;background:var(--piu-glass-soft,rgba(255,255,255,0.06));border:1px solid var(--line,rgba(128,128,128,0.18));">' +
       '<div style="font-size:13.5px;font-weight:600;margin-bottom:4px;">' + t + '</div>' +
@@ -2043,57 +2026,29 @@ function hostOnboardingModal() {
     '</div>';
   let content = '';
   if (s === 0) {
-    content = '<p class="p-note" style="margin-top:0">这台 Mac 既可以做客户端，也可以做「被控端（Host）」。先花 30 秒了解被控端各个模块的作用：</p>' +
+    content = '<p class="p-note" style="margin-top:0">这台 Mac 既可以做客户端，也可以做「被控端（Host）」。先花 30 秒了解核心功能：</p>' +
       card('1. 串流引擎与 macOS 权限', '使用 ScreenCaptureKit 采集屏幕、VideoToolbox 硬件编码（H.264 / HEVC / HDR）。首次被控需要在系统设置中允许「屏幕录制」与「辅助功能」权限（后者用于远程键鼠控制）。') +
       card('2. 安全连接与设备授权（本机被控中心）', '设置「连接密码」或在新设备首次连接时通过弹窗确认，只有受信任设备可控制这台 Mac，随时可暂停或撤销。') +
       card('3. 虚拟屏幕与多屏切换', '支持串流物理屏幕或创建虚拟屏适配手机/平板比例，断开后自动清理临时虚拟屏并恢复原显示设置。') +
-      card('4. 文件传输、剪贴板、麦克风与远程唤醒', '支持局域网与 P2P 互传文件/文件夹（保存到「下载 → PiuLink」）、双向剪贴板同步、麦克风回传与远程唤醒。') +
-      card('5. 本机诊断与 AI 诊断报告', '遇到连不上、黑屏或键鼠失灵时，可在诊断面板一键检查权限与端口，并导出 AI 诊断报告快速定位。');
+      card('4. 文件传输、剪贴板、麦克风与远程唤醒', '支持局域网与 P2P 互传文件/文件夹（保存到「下载 → PiuLink」）、双向剪贴板同步、麦克风回传与远程唤醒。');
   } else if (s === 1) {
     content = card('为什么先试局域网（同 Wi-Fi）连接？', '手机和 Mac 连在同一个路由器/Wi-Fi 下延迟最低、最稳，建议新装后先在局域网跑通，再试异地连接。') +
-      card('第 1 步：确认主机已启动并授齐权限', '进入右上角「设置 → 本机被控中心」，确认主机处于运行状态，并在「macOS 权限」中允许「屏幕录制」与「辅助功能」。') +
+      card('第 1 步：确认主机已启动并授齐权限', '进入顶部「本机主机」，确认主机处于运行状态，并在「macOS 权限」中允许「屏幕录制」与「辅助功能」。') +
       card('第 2 步：客户端自动发现或填写本机地址', '同一 Wi-Fi 下客户端会自动发现这台 Mac；若未自动出现，在客户端输入本机局域网 IP（默认端口 ' + esc(state.defaultPort || 48989) + '）。') +
       card('第 3 步：完成连接授权', '输入你在 Mac 设置的「连接密码」，或在 Mac 弹出的「收到远程连接请求」窗口点击同意，即可选择 Desktop 开始串流。') +
-      card('小白避坑提示', '• 确保手机和 Mac 连的是同一个路由器（不要连访客 Wi-Fi 或开启 AP 隔离）。<br>• 如果 macOS 弹窗询问「本地网络」权限，请务必点「允许」。');
-  } else if (s === 2) {
+      card('连接小贴士', '• 确保手机和 Mac 连的是同一个路由器（不要连访客 Wi-Fi 或开启 AP 隔离）。<br>• 如果 macOS 弹窗询问「本地网络」权限，请务必点「允许」。');
+  } else {
     content = card('出门在外怎么连回家里的 Mac？用 P2P 打洞直连！', '无需公网 IP 和路由器映射，用手机 5G 或外地 Wi-Fi 即可通过 P2P 邀请链接/二维码建立加密直连。') +
-      card('第 1 步：先设置「连接密码」', '在「本机被控中心 → 安全与授权」设置连接密码，保障异地连接安全。') +
+      card('第 1 步：先设置「连接密码」', '在「本机主机 → 安全与授权」设置连接密码，保障异地连接安全。') +
       card('第 2 步：开启并复制 P2P 邀请链接 / 二维码', '开启外部 P2P 邀请后，复制邀请链接或展示二维码（链接支持随时刷新或关闭）。') +
       card('第 3 步：客户端粘贴或扫码打洞', '在客户端点击「粘贴邀请链接 / 扫码」，首次连接输入连接密码，两端会自动打洞建立直连。') +
       card('如果异地 P2P 偶尔不通怎么办？', '部分公司内网/校园网或严格对称 NAT 会限制 UDP 打洞。建议先用局域网或手机 5G 热点交叉验证，或在设置中核对打洞服务器。');
-  } else if (s === 3) {
-    content = '<div style="padding:13px 15px;border-radius:12px;margin-bottom:10px;background:rgba(22,163,74,0.14);border:1px solid rgba(22,163,74,0.35);">' +
-        '<div style="font-size:13.5px;font-weight:700;margin-bottom:4px;">⭐ 强烈推荐：遇到任何问题，优先使用 AI 诊断工具！</div>' +
-        '<div style="font-size:12.5px;line-height:1.65;">连不上、黑屏、没声音、键鼠不能动、P2P 失败……绝大多数问题把「AI 诊断报告」发给 AI 助手（Claude / Codex / Cursor / ChatGPT 等），1 分钟就能直接定位原因和修复步骤！</div>' +
-      '</div>' +
-      card('第一步：检查本机诊断与权限状态', '在「设置 → 诊断」与「本机被控中心 → macOS 权限」中确认屏幕录制、辅助功能、本地网络和 48989/48011 端口状态。') +
-      card('第二步：一键导出 AI 诊断报告', '导出脱敏后的系统、编码器、端口与近期运行日志，直接交给 AI 助手分析排查。',
-        '<div style="margin-top:10px;">' + withAction('export-skill', '立即导出 AI 诊断报告', null, 'p-btn p-secondary') + '</div>');
-  } else {
-    const tpl = hostOnboardingBugTemplate();
-    content = '<div style="padding:12px 14px;border-radius:12px;margin-bottom:10px;background:rgba(217,119,6,0.13);border:1px solid rgba(217,119,6,0.32);">' +
-        '<div style="font-size:13.5px;font-weight:700;margin-bottom:4px;">提问前请记住：只说「连不上 / 黑屏 / 闪退」完全无法排查！</div>' +
-        '<div style="font-size:12.5px;line-height:1.65;">如果 AI 诊断工具仍未解决，请先复制下面的标准提问模板说清楚你的电脑、系统、显卡、执行的操作和现象，并附上日志或诊断报告：</div>' +
-      '</div>' +
-      '<div style="margin-bottom:10px;">' +
-        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">' +
-          '<strong style="font-size:12.5px;">标准 Bug 提问模板</strong>' +
-          '<button type="button" class="p-btn p-secondary" data-action="host-onboarding-copy-template" style="padding:4px 10px;font-size:12px;">' + (hostOnboardingCopied ? '已复制模板 ✓' : '一键复制提问模板') + '</button>' +
-        '</div>' +
-        '<textarea id="p-onboarding-tpl" class="p-field" readonly rows="7" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.55;">' + esc(tpl) + '</textarea>' +
-      '</div>' +
-      card('上传 / 查看日志与反馈入口', '反馈时请一并附上「导出 AI 诊断报告」或日志目录里的脱敏日志，方便开发者一眼定位。',
-        '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">' +
-          withAction('open-log-dir', '打开日志目录', null, 'p-btn p-secondary') +
-          withAction('export-skill', '导出 AI 诊断报告', null, 'p-btn p-secondary') +
-          withAction('link', '加入 BUG 反馈群', null, 'p-btn p-secondary', 'data-index="1"') +
-        '</div>');
   }
-  const leftBtn = allowSkip ? withAction('close', '跳过引导', null, 'p-btn p-ghost') : '';
+  const leftBtn = withAction('close', '跳过引导', null, 'p-btn p-ghost');
   const prevBtn = s > 0 ? '<button type="button" class="p-btn p-secondary" data-action="host-onboarding-step" data-val="' + (s - 1) + '">← 上一步</button>' : '';
-  const nextBtn = s < 4
+  const nextBtn = s < 2
     ? '<button type="button" class="p-btn p-primary" data-action="host-onboarding-step" data-val="' + (s + 1) + '">' + esc(nextLabels[s]) + '</button>'
-    : '<button type="button" class="p-btn p-primary" data-action="host-onboarding-complete">' + esc(nextLabels[4]) + '</button>';
+    : '<button type="button" class="p-btn p-primary" data-action="host-onboarding-complete">' + esc(nextLabels[2]) + '</button>';
   return '<div class="p-modal-body">' + badge + pills + content + '</div>' +
     '<div class="p-modal-foot" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
       '<div>' + leftBtn + '</div>' +
@@ -2199,7 +2154,7 @@ function modal() {
     '<div class="p-empty-state">'+glyph('History',28)+'<p>暂无历史连接线路</p></div>')+formError()+'</div>'+foot(close());
   else return;
   const closeAction = localModal ? 'close-local-modal' : ((overlayMode === 'authorization' && state.prompt?.waiting) ? 'cancel-startup' : 'close');
-  const hideHeadClose = overlayMode === 'host-approval' || (overlayMode === 'host-onboarding' && !state.hostOnboardingAllowSkip);
+  const hideHeadClose = overlayMode === 'host-approval';
   const headCloseBtn = hideHeadClose ? '' : withAction(closeAction,'','X','p-icon-button','aria-label="关闭面板"');
   paint('#p-modal-content','<div class="p-modal-head"><h2>'+esc(title)+'</h2>'+headCloseBtn+'</div>'+body);
 }
@@ -2373,7 +2328,6 @@ document.addEventListener('click', event => {
       if (localModal) { localModal = ''; modal(); return; }
       const pendingApprovalOnly = (!state.modal || state.modal === 'settings') && !state.appStore && !!(state.hostSummary?.pendingApproval && state.hostSummary?.pendingApprovalId);
       if (pendingApprovalOnly) return;
-      if (state.modal === 'host-onboarding' && !state.hostOnboardingAllowSkip) return;
       const act=(state.modal==='authorization'&&state.prompt?.waiting)?'cancel-startup':'close';
       msg(act);
     }
@@ -2477,28 +2431,9 @@ document.addEventListener('click', event => {
     modal();
     return;
   }
-  if(action==='host-onboarding-step') { hostOnboardingStep=Math.max(0,Math.min(4,Number(button.dataset.val||0))); modal(); return; }
-  if(action==='host-onboarding-copy-template') {
-    const text = hostOnboardingBugTemplate();
-    if (window.webkit?.messageHandlers?.piulink) {
-      msg('host-onboarding-copy-template', { text });
-      return;
-    }
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-      toast('当前环境不支持自动复制，请手动选择并复制模板');
-      return;
-    }
-    navigator.clipboard.writeText(text).then(() => {
-      hostOnboardingCopied = true;
-      modal();
-      toast('已复制标准提问模板，可直接粘贴到反馈群或 GitHub Issue');
-    }).catch(() => {
-      toast('复制失败，请手动复制模板或检查剪贴板权限');
-    });
-    return;
-  }
-  if(action==='host-onboarding-open') { hostOnboardingStep=0; hostOnboardingCopied=false; msg(action); return; }
-  if(action==='host-onboarding-complete') { hostOnboardingStep=0; hostOnboardingCopied=false; msg(action); return; }
+  if(action==='host-onboarding-step') { hostOnboardingStep=Math.max(0,Math.min(2,Number(button.dataset.val||0))); modal(); return; }
+  if(action==='host-onboarding-open') { hostOnboardingStep=0; msg(action); return; }
+  if(action==='host-onboarding-complete') { hostOnboardingStep=0; msg(action); return; }
   if(action==='settings-scope') { scope=button.dataset.scope==='host'?'host':'client'; topView=scope==='host'?'host':'settings'; msg('settings-scope',{scope}); paintTitlebar(); paintWorkspace(); return; }
   if(action==='host-tab') { hostTab=normalizeHostTab(button.dataset.tab||'overview'); paintWorkspace(); return; }
   if(action==='host-create-vdd') {
@@ -2535,7 +2470,7 @@ document.addEventListener('click', event => {
   if(action==='apply-live-reconfigure') {
     if (!streamDraft) streamDraft = { ...(state.stream || {}) };
     streamSettingsDirty = false;
-    msg('save-settings', { draft: streamDraft });
+    msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
     msg('apply-live-reconfigure', { draft: streamDraft });
     toast('正在应用新设置并重连串流…');
     paintWorkspace();
@@ -2547,12 +2482,18 @@ document.addEventListener('click', event => {
     const host = hostObj.address || hostObj.id || hostObj.name;
     const id = hostObj.id || '';
     if (action === 'transfer-send-file') {
-      transferStatusLocal = '正在向 ' + hostObj.name + ' 发送文件…';
-      msg('send-file', { host, id });
+      const explicitPath = (button.dataset.path || '').trim();
+      transferStatusLocal = explicitPath
+        ? ('正在向 ' + hostObj.name + ' 发送文件…')
+        : ('正在选择要发送给 ' + hostObj.name + ' 的文件…');
+      msg('send-file', { host, id, path: explicitPath, directory: false });
       paintWorkspace();
     } else if (action === 'transfer-send-folder') {
-      transferStatusLocal = '正在向 ' + hostObj.name + ' 发送文件夹…';
-      msg('transfer-folder', { host, id });
+      const explicitPath = (button.dataset.path || '').trim();
+      transferStatusLocal = explicitPath
+        ? ('正在向 ' + hostObj.name + ' 发送文件夹…')
+        : ('正在选择要发送给 ' + hostObj.name + ' 的文件夹…');
+      msg('transfer-folder', { host, id, path: explicitPath, directory: true });
       paintWorkspace();
     } else if (action === 'transfer-roots') {
       transferPath = '';
@@ -2622,7 +2563,7 @@ document.addEventListener('click', event => {
   if(action==='set-theme') { msg('appearance',{key:'theme',value:button.dataset.tab||'light'});return; }
   if(action==='set-language') { msg('appearance',{key:'language',value:button.dataset.lang||'system'});return; }
   if(action==='app-filter') { filter=button.dataset.filter;modal();return; }
-  if(action==='save-settings') { msg(action,{draft:streamDraft});return; }
+  if(action==='save-settings') { msg(action,{draft:streamDraft,scope:window.__settingsDeviceScope||'__global__'});return; }
   if(action==='live-cmd') { msg('live-command',{cmd:button.dataset.cmd,value:button.dataset.val});return; }
   if(action==='live-display-mode') {
     const targetMode = button.dataset.val;
@@ -2698,7 +2639,7 @@ document.addEventListener('click', event => {
     if (!streamDraft) streamDraft = { ...(state.stream || {}) };
     streamDraft.resolution = val;
     streamSettingsDirty = true;
-    msg('save-settings', { draft: streamDraft });
+    msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
     toast('已应用自定义分辨率 ' + val);
     seen.delete($('#p-home-content'));
     paintWorkspace();
@@ -2713,7 +2654,7 @@ document.addEventListener('click', event => {
     if (!streamDraft) streamDraft = { ...(state.stream || {}) };
     streamDraft.fps = String(fps);
     streamSettingsDirty = true;
-    msg('save-settings', { draft: streamDraft });
+    msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
     toast('已应用自定义帧率 ' + fps + ' FPS');
     seen.delete($('#p-home-content'));
     paintWorkspace();
@@ -2824,7 +2765,7 @@ document.addEventListener('change', event => {
       streamSettingsDirty = true;
       paintWorkspace();
     }
-    if (state.selected && !state.busy) msg('save-settings', { draft: streamDraft });
+    if (state.selected && !state.busy) msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
     return;
   }
   if(event.target.id==='p-transfer-host') {
@@ -2897,7 +2838,7 @@ document.addEventListener('change', event => {
       streamSettingsDirty = true;
       paintWorkspace();
     }
-    if(state.selected && !state.busy) msg('save-settings',{draft:streamDraft});
+    if(state.selected && !state.busy) msg('save-settings',{draft:streamDraft,scope:window.__settingsDeviceScope||'__global__'});
   }
 });
 document.addEventListener('input', event => {
@@ -2972,7 +2913,6 @@ document.addEventListener('keydown', event => {
   if(event.key==='Escape') {
     event.preventDefault();
     if (localModal) { localModal = ''; modal(); return; }
-    if (state.modal === 'host-onboarding' && !state.hostOnboardingAllowSkip) return;
     const act=(state.modal==='authorization'&&state.prompt?.waiting)?'cancel-startup':(state.modal||state.menu?'close':'cancel-startup');
     msg(act);
     return;

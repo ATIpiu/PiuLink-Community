@@ -1,8 +1,8 @@
 <resources>
-    <string name="setup_pc_body">在 Windows 电脑上打开 PiuLink Host，并保持电脑唤醒。电视和电脑接入同一个家庭网络即可，可以用网线或 Wi-Fi。</string>
-    <string name="setup_lan_discover">查找局域网电脑</string>
-    <string name="setup_ts_body">从外网连接时，将电视和电脑接入同一个 Tailscale 网络。在电视上允许 VPN 连接，再返回这里。</string>
-    <string name="setup_ts_missing">这台电视尚未安装 Tailscale。</string>
-    <string name="setup_ts_installed">电视已安装 Tailscale。请打开它确认已登录并连接。</string>
-    <string name="setup_pair_body">选择电脑，或输入电脑的网络地址。如果电视显示配对码，在电脑的 PiuLink Host 中输入。电视会记住这次配对。</string>
+    <string name="setup_pc_body">在 Windows、macOS 或 Linux 电脑上打开 PiuLink，并保持电脑唤醒。电视和电脑接入同一家庭网络（网线或 Wi-Fi），列表即可自动发现电脑。</string>
+    <string name="setup_lan_discover">查找同一网络下的电脑</string>
+    <string name="setup_ts_body">异地跨网连接时，在电脑端 PiuLink 的「接收连接」复制邀请链接，在电视上粘贴即可通过原生 P2P 直连。</string>
+    <string name="setup_ts_missing">电视端无需额外安装组网软件，直接使用电脑端邀请链接即可跨网连接。</string>
+    <string name="setup_ts_installed">原生 P2P 邀请直连已就绪，输入电脑端邀请链接即可跨网连接。</string>
+    <string name="setup_pair_body">选择自动发现的电脑，或输入邀请链接/局域网 IP。首次连接时在电脑端点击同意（可设为信任设备），或输入电脑端设置的 PiuLink 连接密码。</string>
 </resources>

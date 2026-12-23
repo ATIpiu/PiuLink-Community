@@ -41,6 +41,25 @@ pub(crate) enum State {
     Unhealthy,
 }
 
+const DEFAULT_IO_TIMEOUT_MS: u32 = 3_000;
+const ENABLE_IO_TIMEOUT_MS: u32 = 15_000;
+const DEFAULT_WAIT_PIPE_MS: u32 = 1_200;
+const ENABLE_WAIT_PIPE_MS: u32 = 5_000;
+
+fn io_timeout_ms(action: Action) -> u32 {
+    match action {
+        Action::Enable => ENABLE_IO_TIMEOUT_MS,
+        Action::Status | Action::Disable => DEFAULT_IO_TIMEOUT_MS,
+    }
+}
+
+fn wait_pipe_timeout_ms(action: Action) -> u32 {
+    match action {
+        Action::Enable => ENABLE_WAIT_PIPE_MS,
+        Action::Status | Action::Disable => DEFAULT_WAIT_PIPE_MS,
+    }
+}
+
 impl State {
     pub(crate) fn available(self) -> bool {
         matches!(self, Self::Disabled | Self::Started)
@@ -56,6 +75,10 @@ impl State {
             [0, 1] => Ok(Self::Disabled),
             [0, 2] => Ok(Self::Started),
             [0, 3] => Ok(Self::Unhealthy),
+            [1, 1] => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "owned virtual display broker is busy rebuilding the driver",
+            )),
             _ => Err(io::Error::other(
                 "owned virtual display command was rejected",
             )),
@@ -91,6 +114,10 @@ impl Client {
             {
                 return Ok(State::Absent)
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && action == Action::Enable => {
+                // Broker is already executing an Enable/rebuild; wait for the target state.
+                State::Disabled
+            }
             result => result?,
         };
         let target = match action {
@@ -98,24 +125,17 @@ impl Client {
             Action::Enable => State::Started,
             Action::Disable => State::Disabled,
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut state = initial;
-        loop {
-            if state == target {
-                return Ok(state);
-            }
-            if state == State::Absent || Instant::now() >= deadline {
-                return Err(io::Error::other(
-                    "Windows did not confirm the owned virtual display state",
-                ));
-            }
-            thread::sleep(Duration::from_millis(120));
-            state = self.exchange(Action::Status)?;
-        }
+        wait_for_target_state(
+            initial,
+            target,
+            Duration::from_secs(5),
+            Duration::from_millis(120),
+            || self.exchange(Action::Status),
+        )
     }
 
     fn exchange(&self, action: Action) -> io::Result<State> {
-        if unsafe { WaitNamedPipeW(self.name.as_ptr(), 1200) } == 0 {
+        if unsafe { WaitNamedPipeW(self.name.as_ptr(), wait_pipe_timeout_ms(action)) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let raw = unsafe {
@@ -136,8 +156,9 @@ impl Client {
         if !system_owned(&pipe) {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
+        let timeout_ms = io_timeout_ms(action);
         let command = [action as u8];
-        if transfer(&pipe, |op, bytes| unsafe {
+        if transfer(&pipe, timeout_ms, |op, bytes| unsafe {
             WriteFile(raw, command.as_ptr(), 1, bytes, op)
         })? != 1
         {
@@ -148,7 +169,7 @@ impl Client {
         let mut received = 0;
         while received < reply.len() {
             let bytes = &mut reply[received..];
-            let read = transfer(&pipe, |op, count| unsafe {
+            let read = transfer(&pipe, timeout_ms, |op, count| unsafe {
                 ReadFile(raw, bytes.as_mut_ptr(), bytes.len() as u32, count, op)
             })?;
             if read == 0 {
@@ -160,8 +181,46 @@ impl Client {
     }
 }
 
+fn wait_for_target_state(
+    initial: State,
+    target: State,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut poll_status: impl FnMut() -> io::Result<State>,
+) -> io::Result<State> {
+    let deadline = Instant::now() + timeout;
+    let mut state = initial;
+    loop {
+        if state == target {
+            return Ok(state);
+        }
+        if state == State::Unhealthy {
+            return Err(io::Error::other(
+                "owned virtual display is unhealthy (driver failed to start or rebuild)",
+            ));
+        }
+        if state == State::Absent || Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "Windows did not confirm the owned virtual display state",
+            ));
+        }
+        thread::sleep(poll_interval);
+        state = match poll_status() {
+            Ok(next) => next,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+    }
+}
+
 fn transfer(
     pipe: &OwnedHandle,
+    timeout_ms: u32,
     start: impl FnOnce(&mut OVERLAPPED, &mut u32) -> i32,
 ) -> io::Result<u32> {
     let raw = pipe.as_raw_handle();
@@ -183,7 +242,7 @@ fn transfer(
         return Err(error);
     }
     unsafe {
-        if WaitForSingleObject(event.as_raw_handle(), 3000) != WAIT_OBJECT_0 {
+        if WaitForSingleObject(event.as_raw_handle(), timeout_ms) != WAIT_OBJECT_0 {
             // The I/O must finish or be cancelled before releasing its buffer and OVERLAPPED.
             CancelIoEx(raw, &operation);
             GetOverlappedResult(raw, &operation, &mut bytes, 1);
@@ -230,7 +289,52 @@ mod tests {
         assert!(State::parse([0, 1]).unwrap().available());
         assert!(State::parse([0, 2]).unwrap().enabled());
         assert!(!State::parse([0, 3]).unwrap().available());
+        assert_eq!(
+            State::parse([1, 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(State::parse([1, 0]).is_err());
         assert!(State::parse([0, 4]).is_err());
+    }
+
+    #[test]
+    fn enable_uses_extended_timeout_and_unhealthy_fails_fast() {
+        assert_eq!(io_timeout_ms(Action::Enable), ENABLE_IO_TIMEOUT_MS);
+        assert_eq!(io_timeout_ms(Action::Status), DEFAULT_IO_TIMEOUT_MS);
+        assert_eq!(io_timeout_ms(Action::Disable), DEFAULT_IO_TIMEOUT_MS);
+
+        let mut polls = 0usize;
+        let err = wait_for_target_state(
+            State::Unhealthy,
+            State::Started,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || {
+                polls += 1;
+                Ok(State::Unhealthy)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(polls, 0, "State::Unhealthy must fail fast without waiting");
+        assert!(err.to_string().contains("unhealthy"));
+
+        // Busy/rebuilding polls retry until Started arrives.
+        let mut seq = 0usize;
+        let settled = wait_for_target_state(
+            State::Disabled,
+            State::Started,
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+            || {
+                seq += 1;
+                match seq {
+                    1 => Err(io::Error::new(io::ErrorKind::WouldBlock, "rebuilding")),
+                    _ => Ok(State::Started),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(settled, State::Started);
+        assert_eq!(seq, 2);
     }
 }

@@ -162,6 +162,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "tunnelStatsJson", nullptr, TunnelNapi_StatsJson, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "tunnelFileTransferPort", nullptr, TunnelNapi_FileTransferPort, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "tunnelStop", nullptr, TunnelNapi_Stop, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "mobileSendFile", nullptr, TunnelNapi_SendFile, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "mobileCancelSendFile", nullptr, TunnelNapi_CancelSendFile, nullptr, nullptr, nullptr, napi_default, nullptr },
         
         // 工具函数
         { "testClientConnectivity", nullptr, MoonBridge_TestClientConnectivity, nullptr, nullptr, nullptr, napi_default, nullptr },

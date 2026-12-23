@@ -701,40 +701,54 @@ struct AddPcPageV2 {
             if (!probePorts.includes(DEFAULT_HTTP_PORT)) probePorts.push(DEFAULT_HTTP_PORT);
             if (!probePorts.includes(LEGACY_HTTP_PORT)) probePorts.push(LEGACY_HTTP_PORT);
 
-            const candidateHints: string[] = hints.slice();
+            const probedCandidates: Set<string> = new Set<string>();
+            const probeCandidateList = async (candidates: string[]): Promise<string> => {
+              for (const hint of candidates) {
+                const endpoint = parseAddressAndPort(hint);
+                const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
+                const ports = endpoint.port ? [endpoint.port] : probePorts;
+                for (const port of ports) {
+                  const candidate = `${base}:${port}`;
+                  if (probedCandidates.has(candidate)) {
+                    continue;
+                  }
+                  probedCandidates.add(candidate);
+                  try {
+                    const info = await new NvHttp(candidate, null, ctx).getServerInfo();
+                    if (!inviteUuid || info.uniqueId.toLowerCase() === inviteUuid) {
+                      return candidate;
+                    }
+                  } catch (_e) {
+                    continue;
+                  }
+                }
+              }
+              return '';
+            };
+
+            // 1) 局域网直连快探（lanHints）
+            if (hints.length > 0) {
+              this.statusMessage = '正在探测局域网主机...';
+              address = await probeCandidateList(hints);
+            }
+
+            // 2) 信令直连地址解析（InviteService.resolveV1，失败软降级进入 P2P）
             let resolveError = '';
-            if (candidateHints.length === 0 && parsedInvite && !parsedInvite.isPresentation) {
+            if (!address && parsedInvite && !parsedInvite.isPresentation) {
+              this.statusMessage = '局域网不可达，正在解析直连地址...';
               try {
                 const resolved = await InviteService.resolveV1(parsedInvite);
-                for (const addr of resolved) {
-                  candidateHints.push(addr);
+                if (resolved.length > 0) {
+                  address = await probeCandidateList(resolved);
                 }
               } catch (e) {
                 resolveError = (e as Error).message || String(e);
               }
             }
 
-            for (const hint of candidateHints) {
-              const endpoint = parseAddressAndPort(hint);
-              const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
-              const ports = endpoint.port ? [endpoint.port] : probePorts;
-              for (const port of ports) {
-                const candidate = `${base}:${port}`;
-                try {
-                  const info = await new NvHttp(candidate, null, ctx).getServerInfo();
-                  if (!inviteUuid || info.uniqueId.toLowerCase() === inviteUuid) {
-                    address = candidate;
-                    break;
-                  }
-                } catch (_e) {
-                  continue;
-                }
-              }
-              if (address) break;
-            }
-
+            // 3) P2P 打洞直连隧道（startP2pTunnelWithIdentity）
             if (!address) {
-              this.statusMessage = '局域网不可达，正在尝试 P2P 打洞直连...';
+              this.statusMessage = '正在建立 P2P 打洞直连隧道...';
               const tunnel = await this.startAuthenticatedP2pTunnel(rawInput, inviteUuid, ctx);
               if (tunnel && tunnel.localAddress) {
                 startedTunnelHandle = tunnel.handle;
@@ -863,7 +877,7 @@ struct AddPcPageV2 {
         pinnedDer = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.length);
       }
     }
-    return InviteService.startP2pTunnelWithIdentity(inviteUrl, certPem, keyPem, pinnedDer);
+    return await InviteService.startP2pTunnelWithIdentity(inviteUrl, certPem, keyPem, pinnedDer);
   }
 }
 

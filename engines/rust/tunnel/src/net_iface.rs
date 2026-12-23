@@ -122,6 +122,63 @@ pub(crate) fn physical(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+#[allow(dead_code)]
+pub(crate) fn is_ppp_interface(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("ppp")
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_global_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            let is_benchmark = a == 198 && matches!(b, 18 | 19);
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && a < 240
+                && !is_cgnat
+                && !is_benchmark
+        }
+        IpAddr::V6(v6) => is_global_ipv6(v6),
+    }
+}
+
+/// Returns true if `name` is a physical interface, or a `ppp*` interface (e.g. Linux PPPoE)
+/// holding a globally routable public IP address.
+#[allow(dead_code)]
+pub(crate) fn physical_for_addr(name: &str, ip: IpAddr) -> bool {
+    physical(name) || (is_ppp_interface(name) && is_global_public_ip(ip))
+}
+
+#[allow(dead_code)]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub(crate) fn apple_iface_sort_key(name: &str, is_macos: bool) -> (u8, u32, String) {
+    let lower = name.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("en") {
+        let num = rest.parse::<u32>().unwrap_or(u32::MAX);
+        if is_macos {
+            // On macOS, en0 is typically built-in Wi-Fi while en1+/en5/en6 are wired
+            // Ethernet / Thunderbolt / USB-C NICs. Prefer wired adapters ahead of en0.
+            let rank = if num == 0 { 1 } else { 0 };
+            return (rank, num, lower);
+        }
+        return (0, num, lower);
+    }
+    if lower.starts_with("pdp_ip") {
+        let num = lower
+            .strip_prefix("pdp_ip")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        return (if is_macos { 3 } else { 2 }, num, lower);
+    }
+    (if is_macos { 2 } else { 1 }, 0, lower)
+}
+
 #[cfg(any(windows, test))]
 fn windows_description_is_vpn_or_local_virtual(desc: &str) -> bool {
     let desc = desc.to_ascii_lowercase();
@@ -684,7 +741,7 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
             let Ok(name) = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_str() else {
                 continue;
             };
-            if !physical(name) {
+            if !physical(name) && !is_ppp_interface(name) {
                 continue;
             }
             let if_index = apple_if_index(name);
@@ -713,7 +770,10 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                 } else {
                     None
                 };
-                if usable(IpAddr::V4(ip)) && seen_v4.insert((name.to_owned(), ip)) {
+                if usable(IpAddr::V4(ip))
+                    && physical_for_addr(name, IpAddr::V4(ip))
+                    && seen_v4.insert((name.to_owned(), ip))
+                {
                     out.ipv4.push(V4IfaceAddr {
                         name: name.to_owned(),
                         ip,
@@ -724,7 +784,7 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
             } else if family == libc::AF_INET6 {
                 let sin6 = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
                 let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                if !usable(IpAddr::V6(ip)) {
+                if !usable(IpAddr::V6(ip)) || !physical_for_addr(name, IpAddr::V6(ip)) {
                     continue;
                 }
                 let mut deprecated = false;
@@ -752,32 +812,22 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
         }
         unsafe { libc::freeifaddrs(ifaddrs) };
 
-        let iface_rank = |name: &str| -> u8 {
-            let lower = name.to_ascii_lowercase();
-            if lower.starts_with("en") {
-                0
-            } else if lower.starts_with("pdp_ip") {
-                2
-            } else {
-                1
-            }
-        };
+        let is_macos = cfg!(target_os = "macos");
         out.ipv4.sort_by(|a, b| {
-            (iface_rank(&a.name), &a.name, a.ip).cmp(&(iface_rank(&b.name), &b.name, b.ip))
+            (apple_iface_sort_key(&a.name, is_macos), a.ip)
+                .cmp(&(apple_iface_sort_key(&b.name, is_macos), b.ip))
         });
         v6_with_dep.sort_by(|(da, a), (db, b)| {
             (
                 u8::from(!is_global_ipv6(a.ip)),
                 u8::from(*da),
-                iface_rank(&a.name),
-                &a.name,
+                apple_iface_sort_key(&a.name, is_macos),
                 a.ip,
             )
                 .cmp(&(
                     u8::from(!is_global_ipv6(b.ip)),
                     u8::from(*db),
-                    iface_rank(&b.name),
-                    &b.name,
+                    apple_iface_sort_key(&b.name, is_macos),
                     b.ip,
                 ))
         });
@@ -794,7 +844,7 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
         let mut seen_v6 = HashSet::new();
         for entry in ifs {
             let name = entry.name().to_owned();
-            if !physical(&name) {
+            if !physical(&name) && !is_ppp_interface(&name) {
                 continue;
             }
             #[cfg(unix)]
@@ -806,7 +856,11 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
             let if_index = 0u32;
             for net_addr in entry.addrs() {
                 match net_addr.addr() {
-                    IpAddr::V4(ip) if usable(IpAddr::V4(ip)) && seen_v4.insert((name.clone(), ip)) => {
+                    IpAddr::V4(ip)
+                        if usable(IpAddr::V4(ip))
+                            && physical_for_addr(&name, IpAddr::V4(ip))
+                            && seen_v4.insert((name.clone(), ip)) =>
+                    {
                         let netmask = match net_addr.netmask() {
                             IpAddr::V4(mask) if !mask.is_unspecified() => Some(mask),
                             _ => None,
@@ -818,7 +872,11 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                             netmask,
                         });
                     }
-                    IpAddr::V6(ip) if usable(IpAddr::V6(ip)) && seen_v6.insert((name.clone(), ip)) => {
+                    IpAddr::V6(ip)
+                        if usable(IpAddr::V6(ip))
+                            && physical_for_addr(&name, IpAddr::V6(ip))
+                            && seen_v6.insert((name.clone(), ip)) =>
+                    {
                         out.ipv6.push(V6IfaceAddr {
                             name: name.clone(),
                             ip,
@@ -996,7 +1054,10 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
         if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
             for line in table.lines().skip(1) {
                 let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 4 && cols[1] == "00000000" && physical(cols[0]) {
+                if cols.len() >= 4
+                    && cols[1] == "00000000"
+                    && (physical(cols[0]) || is_ppp_interface(cols[0]))
+                {
                     if let Ok(flags) = u32::from_str_radix(cols[3], 16) {
                         if (flags & 0x2) != 0 {
                             if let Ok(raw) = u32::from_str_radix(cols[2], 16) {
@@ -1012,7 +1073,7 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
         }
         None
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         // Verified against Darwin <net/route.h> & <sys/sysctl.h>.
         const NET_RT_FLAGS: libc::c_int = 2;
@@ -1148,7 +1209,13 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
         }
         fallback
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     {
         None
     }
@@ -1632,5 +1699,36 @@ enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
                 );
             }
         }
+    }
+
+    #[test]
+    fn ppp_allows_global_public_ip_and_macos_prefers_wired_over_en0() {
+        assert!(physical_for_addr(
+            "ppp0",
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
+        ));
+        assert!(physical_for_addr(
+            "ppp0",
+            IpAddr::V6("240e:1234::1".parse().unwrap())
+        ));
+        assert!(!physical_for_addr(
+            "ppp0",
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))
+        ));
+        assert!(!physical_for_addr(
+            "ppp0",
+            IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2))
+        ));
+        assert!(!physical_for_addr(
+            "tun0",
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
+        ));
+
+        // macOS: wired Ethernet en5/en6 sorts ahead of Wi-Fi en0, which sorts ahead of pdp_ip0.
+        assert!(apple_iface_sort_key("en5", true) < apple_iface_sort_key("en0", true));
+        assert!(apple_iface_sort_key("en6", true) < apple_iface_sort_key("en0", true));
+        assert!(apple_iface_sort_key("en0", true) < apple_iface_sort_key("pdp_ip0", true));
+        // iOS: en0 (Wi-Fi) sorts ahead of pdp_ip0 (cellular).
+        assert!(apple_iface_sort_key("en0", false) < apple_iface_sort_key("pdp_ip0", false));
     }
 }

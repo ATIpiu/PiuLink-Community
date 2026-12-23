@@ -333,6 +333,18 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     if cfg.desktop_mouse_mode {
         let _ = session::send_piulink_control(4, 1);
     }
+    if cfg.smart_super_screen {
+        // Record smart super-screen preference so the session state reflects the client setting
+        // (host display selection is negotiated before launch via Companion /v1/displays/select).
+        eprintln!(
+            "piulink-linux-player: session prefs pacing={:?} smart_super_screen={} privacy_screen={} lock_on_disconnect={} capture_system_keys={}",
+            pacing_mode,
+            cfg.smart_super_screen,
+            cfg.privacy_screen,
+            cfg.lock_on_disconnect,
+            cfg.capture_system_keys
+        );
+    }
     if cfg.privacy_screen {
         let _ = session::send_piulink_control(6, 1);
     }

@@ -983,13 +983,19 @@ impl Encoder {
             new_desc.Format.0,
             cur_desc.Format.0
         );
+        let expected_rows = if self.height > 0 && cur_desc.Height % self.height == 0 {
+            (cur_desc.Height / self.height).max(1)
+        } else {
+            1
+        };
+        let expected_h = height.saturating_mul(expected_rows);
         ensure!(
-            (new_desc.Width, new_desc.Height) == (width, height),
-            "AMF resized surface dimensions mismatch: got {}x{}, expected {}x{}",
+            (new_desc.Width, new_desc.Height) == (width, expected_h),
+            "AMF resized surface dimensions mismatch: got {}x{}, expected {}x{} (rows={expected_rows})",
             new_desc.Width,
             new_desc.Height,
             width,
-            height
+            expected_h
         );
         self.reconfigure_resolution(width, height)?;
         self.texture = new_texture.clone();

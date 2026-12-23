@@ -200,7 +200,14 @@ impl VirtualDisplays {
             .read_line(Instant::now() + CREATE_TIMEOUT)
             .map_err(|_| "virtual_display_failed")?;
         let text = std::str::from_utf8(&response).map_err(|_| "virtual_display_failed")?;
-        let Some(rest) = text.trim().strip_prefix("RESIZED ") else {
+        let trimmed = text.trim();
+        if let Some(error_body) = trimmed.strip_prefix("ERROR ") {
+            if error_body.starts_with("resize_timeout") {
+                return Err("resize_timeout");
+            }
+            return Err("display_mode_unavailable");
+        }
+        let Some(rest) = trimmed.strip_prefix("RESIZED ") else {
             return Err("display_mode_unavailable");
         };
         let mut parts = rest.split_whitespace();

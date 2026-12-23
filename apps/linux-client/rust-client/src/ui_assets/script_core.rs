@@ -80,8 +80,8 @@ pub(super) fn render_script_core(
         rotateInvite: '轮换',
         disableInvite: '关闭',
         copy: '复制',
-        accessPasswordCard: '连接访问密码 (Windows/Android 对齐)',
-        accessPasswordHint: '远程设备首次连接通过 TCP 48011 Marker 0x01 证书+访问密码授权（已停用 4 位 PIN）。',
+        accessPasswordCard: '连接访问密码',
+        accessPasswordHint: '远程设备首次连接需验证证书与连接访问密码，或在主机端弹窗确认授权。',
         setPassword: '保存密码',
         clearPassword: '清除',
         authModalTitle: '主机连接授权',
@@ -186,8 +186,8 @@ pub(super) fn render_script_core(
         rotateInvite: 'Rotate',
         disableInvite: 'Disable',
         copy: 'Copy',
-        accessPasswordCard: 'Host Access Password (Windows/Android)',
-        accessPasswordHint: 'First-time device access uses TCP 48011 Marker 0x01 cert + access password (4-digit PIN disabled).',
+        accessPasswordCard: 'Host Access Password',
+        accessPasswordHint: 'First-time remote connections verify the device certificate and access password, or require approval on the host.',
         setPassword: 'Save Password',
         clearPassword: 'Clear',
         authModalTitle: 'Host Access Authorization',
@@ -518,6 +518,11 @@ pub(super) fn render_script_core(
     async function refreshHosts() {{
       if (!TOKEN) return;
       HOSTS = await api('hosts');
+      const firstTimeBanner = document.getElementById('first-time-access');
+      if (firstTimeBanner) {{
+        const hasUnpaired = HOSTS.some(h => h.pairState !== 'paired');
+        firstTimeBanner.style.display = hasUnpaired ? '' : 'none';
+      }}
       const grid = document.getElementById('hosts-grid');
       const fileSel = document.getElementById('file-target-host');
       grid.innerHTML = '';

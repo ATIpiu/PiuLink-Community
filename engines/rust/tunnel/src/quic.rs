@@ -20,12 +20,13 @@ use rustls::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    future::Future,
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -79,11 +80,23 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 #[derive(Debug)]
+enum TxChannel {
+    Fixed(mpsc::Sender<Vec<u8>>),
+    Roaming(mpsc::Sender<(Vec<u8>, SocketAddr)>),
+}
+
+#[derive(Debug)]
+enum RxChannel {
+    Fixed(mpsc::Receiver<Vec<u8>>),
+    Roaming(mpsc::Receiver<(Vec<u8>, SocketAddr)>),
+}
+
+#[derive(Debug)]
 pub struct Socket {
     local: SocketAddr,
-    peer: SocketAddr,
-    tx: mpsc::Sender<Vec<u8>>,
-    rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    peer: Arc<RwLock<SocketAddr>>,
+    tx: TxChannel,
+    rx: Mutex<RxChannel>,
     tx_drop_full: AtomicU64,
     rx_drop_oversized: AtomicU64,
     rx_drop_empty: AtomicU64,
@@ -99,13 +112,45 @@ impl Socket {
     ) -> Self {
         Self {
             local,
-            peer,
-            tx,
-            rx: Mutex::new(rx),
+            peer: Arc::new(RwLock::new(peer)),
+            tx: TxChannel::Fixed(tx),
+            rx: Mutex::new(RxChannel::Fixed(rx)),
             tx_drop_full: AtomicU64::new(0),
             rx_drop_oversized: AtomicU64::new(0),
             rx_drop_empty: AtomicU64::new(0),
             last_drop_log_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub fn new_roaming(
+        local: SocketAddr,
+        peer: Arc<RwLock<SocketAddr>>,
+        tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+        rx: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
+    ) -> Self {
+        Self {
+            local,
+            peer,
+            tx: TxChannel::Roaming(tx),
+            rx: Mutex::new(RxChannel::Roaming(rx)),
+            tx_drop_full: AtomicU64::new(0),
+            rx_drop_oversized: AtomicU64::new(0),
+            rx_drop_empty: AtomicU64::new(0),
+            last_drop_log_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub fn current_peer(&self) -> SocketAddr {
+        *self.peer.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update_peer(&self, new_peer: SocketAddr) {
+        if new_peer.port() == 0 || new_peer.is_ipv4() != self.local.is_ipv4() {
+            return;
+        }
+        let mut guard = self.peer.write().unwrap_or_else(|e| e.into_inner());
+        if *guard != new_peer {
+            *guard = new_peer;
         }
     }
 
@@ -136,34 +181,109 @@ impl Socket {
     }
 }
 
-#[derive(Debug)]
-struct Ready;
+struct ChannelPoller {
+    socket: Arc<Socket>,
+    waiter: Mutex<Option<Pin<Box<dyn Future<Output = bool> + Send>>>>,
+}
 
-impl UdpPoller for Ready {
-    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+impl std::fmt::Debug for ChannelPoller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelPoller").finish()
+    }
+}
+
+impl UdpPoller for ChannelPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Ok(mut waiter_guard) = self.waiter.lock() else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        if waiter_guard.is_none() {
+            let (has_cap, is_closed) = match &self.socket.tx {
+                TxChannel::Fixed(tx) => (tx.capacity() > 0, tx.is_closed()),
+                TxChannel::Roaming(tx) => (tx.capacity() > 0, tx.is_closed()),
+            };
+            if is_closed {
+                return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+            }
+            if has_cap {
+                return Poll::Ready(Ok(()));
+            }
+            let fut: Pin<Box<dyn Future<Output = bool> + Send>> = match &self.socket.tx {
+                TxChannel::Fixed(tx) => {
+                    let tx = tx.clone();
+                    Box::pin(async move { tx.reserve_owned().await.is_ok() })
+                }
+                TxChannel::Roaming(tx) => {
+                    let tx = tx.clone();
+                    Box::pin(async move { tx.reserve_owned().await.is_ok() })
+                }
+            };
+            *waiter_guard = Some(fut);
+        }
+        let fut = waiter_guard.as_mut().expect("waiter initialized");
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(true) => {
+                *waiter_guard = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(false) => {
+                *waiter_guard = None;
+                Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
 impl AsyncUdpSocket for Socket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Ready)
+        Box::pin(ChannelPoller {
+            socket: self,
+            waiter: Mutex::new(None),
+        })
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        if transmit.destination != self.peer {
+        if transmit.destination.is_ipv4() != self.local.is_ipv4() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        match self.tx.try_send(transmit.contents.to_vec()) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let total = self.tx_drop_full.fetch_add(1, Ordering::Relaxed) + 1;
-                if self.should_log_drop() {
-                    eprintln!("[piulink-quic] tx queue full (would_block), total={total}");
+        match &self.tx {
+            TxChannel::Fixed(tx) => {
+                if transmit.destination != self.current_peer() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
                 }
-                Err(io::ErrorKind::WouldBlock.into())
+                match tx.try_send(transmit.contents.to_vec()) {
+                    Ok(()) => Ok(()),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let total = self.tx_drop_full.fetch_add(1, Ordering::Relaxed) + 1;
+                        if self.should_log_drop() {
+                            eprintln!("[piulink-quic] tx queue full (would_block), total={total}");
+                        }
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Err(io::ErrorKind::NotConnected.into())
+                    }
+                }
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::NotConnected.into()),
+            TxChannel::Roaming(tx) => {
+                match tx.try_send((transmit.contents.to_vec(), transmit.destination)) {
+                    Ok(()) => {
+                        self.update_peer(transmit.destination);
+                        Ok(())
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let total = self.tx_drop_full.fetch_add(1, Ordering::Relaxed) + 1;
+                        if self.should_log_drop() {
+                            eprintln!("[piulink-quic] tx queue full (would_block), total={total}");
+                        }
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Err(io::ErrorKind::NotConnected.into())
+                    }
+                }
+            }
         }
     }
 
@@ -179,8 +299,12 @@ impl AsyncUdpSocket for Socket {
         let mut received = 0;
         let mut idx = 0;
         while idx < bufs.len() && idx < meta.len() {
-            match rx.poll_recv(cx) {
-                Poll::Ready(Some(packet)) => {
+            let next = match &mut *rx {
+                RxChannel::Fixed(r) => r.poll_recv(cx).map(|opt| opt.map(|p| (p, self.current_peer()))),
+                RxChannel::Roaming(r) => r.poll_recv(cx),
+            };
+            match next {
+                Poll::Ready(Some((packet, src))) => {
                     if packet.is_empty() {
                         self.rx_drop_empty.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -198,7 +322,7 @@ impl AsyncUdpSocket for Socket {
                     }
                     bufs[idx][..packet.len()].copy_from_slice(&packet);
                     meta[idx] = RecvMeta {
-                        addr: self.peer,
+                        addr: src,
                         len: packet.len(),
                         stride: packet.len(),
                         ecn: None,
@@ -226,7 +350,7 @@ fn transport_config(idle_timeout: Duration) -> Result<quinn::TransportConfig, St
     if idle_timeout < Duration::from_millis(1) {
         return Err("invalid QUIC idle timeout".to_string());
     }
-    let keep_alive = Duration::from_secs(10).min((idle_timeout / 3).max(Duration::from_millis(1)));
+    let keep_alive = Duration::from_secs(4).min((idle_timeout / 3).max(Duration::from_millis(1)));
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_idle_timeout(Some(
@@ -255,7 +379,7 @@ pub async fn connect(
     fingerprint: &str,
     idle_timeout: Duration,
 ) -> Result<(quinn::Endpoint, quinn::Connection), String> {
-    let peer = socket.peer;
+    let peer = socket.current_peer();
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
         endpoint_config(),
         None,
@@ -536,4 +660,93 @@ async fn read_framed(recv: &mut quinn::RecvStream) -> Result<Auth, String> {
         .await
         .map_err(|e| e.to_string())?;
     serde_json::from_slice(&payload).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    #[tokio::test]
+    async fn poller_blocks_when_tx_queue_is_full_and_wakes_on_drain() {
+        let local: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        let (tx, mut rx_out) = mpsc::channel(1);
+        let (_tx_in, rx) = mpsc::channel(1);
+        let sock = Arc::new(Socket::new(local, peer, tx, rx));
+        let mut poller = sock.clone().create_io_poller();
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(poller.as_mut().poll_writable(&mut cx), Poll::Ready(Ok(()))));
+
+        let transmit = Transmit {
+            destination: peer,
+            ecn: None,
+            contents: b"pkt-1",
+            segment_size: None,
+            src_ip: None,
+        };
+        sock.try_send(&transmit).expect("first send fills queue");
+        assert_eq!(
+            sock.try_send(&transmit).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Must return Pending (no 100% CPU busy spin) while full.
+        assert!(matches!(poller.as_mut().poll_writable(&mut cx), Poll::Pending));
+
+        // Draining one packet frees capacity so poll_writable transitions back to Ready.
+        let _ = rx_out.recv().await.unwrap();
+        assert!(matches!(poller.as_mut().poll_writable(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[tokio::test]
+    async fn roaming_socket_accepts_and_migrates_peer_address() {
+        let local: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let initial_peer: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+        let migrated_peer: SocketAddr = "203.0.113.10:50099".parse().unwrap();
+        let peer_lock = Arc::new(RwLock::new(initial_peer));
+        let (tx, mut rx_out) = mpsc::channel(4);
+        let (tx_in, rx) = mpsc::channel(4);
+        let sock = Arc::new(Socket::new_roaming(local, peer_lock.clone(), tx, rx));
+
+        // Inbound packet from migrated NAT port must surface its actual source addr to quinn.
+        tx_in.send((b"quic-migrated".to_vec(), migrated_peer)).await.unwrap();
+        let mut buf = [0u8; 64];
+        let mut bufs = [IoSliceMut::new(&mut buf)];
+        let mut meta = [RecvMeta::default()];
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match sock.poll_recv(&mut cx, &mut bufs, &mut meta) {
+            Poll::Ready(Ok(1)) => {
+                assert_eq!(meta[0].addr, migrated_peer);
+                assert_eq!(&buf[..meta[0].len], b"quic-migrated");
+            }
+            other => panic!("expected 1 packet, got {other:?}"),
+        }
+
+        // Outbound transmit to migrated_peer succeeds and updates shared peer handle.
+        let transmit = Transmit {
+            destination: migrated_peer,
+            ecn: None,
+            contents: b"quic-path-response",
+            segment_size: None,
+            src_ip: None,
+        };
+        sock.try_send(&transmit).expect("roaming send should succeed");
+        assert_eq!(sock.current_peer(), migrated_peer);
+        assert_eq!(*peer_lock.read().unwrap(), migrated_peer);
+        let (sent_bytes, sent_dst) = rx_out.recv().await.unwrap();
+        assert_eq!(sent_bytes, b"quic-path-response");
+        assert_eq!(sent_dst, migrated_peer);
+    }
 }

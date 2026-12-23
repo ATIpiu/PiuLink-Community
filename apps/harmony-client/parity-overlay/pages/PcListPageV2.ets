@@ -342,12 +342,12 @@ struct PcListPageV2 {
         return;
       }
 
-      // 首次使用检查免责声明
+      // 首次冷启动不弹出壁纸免责声明，默认保持内置主题背景；
+      // 仅当用户在设置中主动确认免责声明后才加载在线壁纸。
       const disclaimerAccepted = await this.backgroundUtil.isDisclaimerAccepted();
       if (generation !== this.backgroundLoadGeneration) return;
       if (!disclaimerAccepted) {
-        // 显示免责声明弹窗
-        this.showBackgroundDisclaimerDialog();
+        this.setBackgroundImage('');
         return;
       }
 
@@ -436,9 +436,6 @@ struct PcListPageV2 {
       this.computerManager.startBackgroundScan();
 
       this.isInitializing = false;
-
-      // 首次安装检测：提示从备份恢复
-      this.checkFirstLaunchRestore();
 
       // 异步刷新状态
       this.computerManager.refreshAllComputers().then(() => {
@@ -846,15 +843,15 @@ struct PcListPageV2 {
         .margin({ top: 6 })
         .padding({ left: AppSpacing.Large, right: AppSpacing.Large })
 
-      // 快速操作按钮
+      // 快速操作按钮：首屏直接突出「扫码连接」主按钮 + 「输入邀请链接或 IP」次按钮
       Row({ space: 12 }) {
         Button({ type: ButtonType.Normal }) {
           Row({ space: 8 }) {
-            Image($r('app.media.ic_refresh'))
+            Image($r('app.media.ic_scan'))
               .width(18)
               .height(18)
               .fillColor('#FFFFFF')
-            Text('刷新')
+            Text('扫码连接')
               .fontSize(14.5)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
@@ -864,8 +861,7 @@ struct PcListPageV2 {
         .padding({ left: 22, right: 22 })
         .borderRadius(12)
         .backgroundColor('#3261E7')
-        .enabled(!this.isScanning)
-        .onClick(() => this.refreshKnownHosts())
+        .onClick(() => this.scanAndImportKeys())
 
         Button({ type: ButtonType.Normal }) {
           Row({ space: 8 }) {
@@ -873,14 +869,14 @@ struct PcListPageV2 {
               .width(18)
               .height(18)
               .fillColor(this.cBlue())
-            Text('新连接')
+            Text('输入邀请/IP')
               .fontSize(14.5)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.cBlue())
           }
         }
         .height(44)
-        .padding({ left: 22, right: 22 })
+        .padding({ left: 20, right: 20 })
         .borderRadius(12)
         .backgroundColor(this.cPaper())
         .borderWidth(1)
@@ -888,6 +884,31 @@ struct PcListPageV2 {
         .onClick(() => AppNav.push('AddPcPageV2'))
       }
       .margin({ top: AppSpacing.XXLarge })
+
+      // 底部轻量化文字链入口：刷新局域网 & 从备份文件恢复设置（替代冷启动阻断弹窗）
+      Row({ space: 18 }) {
+        Text(this.isScanning ? '正在刷新局域网...' : '刷新局域网')
+          .fontSize(13)
+          .fontColor(this.cBlue())
+          .opacity(this.isScanning ? 0.5 : 1)
+          .onClick(() => {
+            if (!this.isScanning) {
+              this.refreshKnownHosts();
+            }
+          })
+
+        Text('·')
+          .fontSize(13)
+          .fontColor(this.cMute())
+
+        Text('从备份文件恢复设置')
+          .fontSize(13)
+          .fontColor(this.cSub())
+          .onClick(async () => {
+            await SettingsBackupService.importFromFile();
+          })
+      }
+      .margin({ top: 18 })
     }
     .width('100%')
     .padding({ top: AppSpacing.Large, bottom: AppSpacing.Large })

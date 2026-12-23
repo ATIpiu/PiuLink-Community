@@ -8,7 +8,6 @@ use crate::{
     engine_config::display_preparation::{loses_output, prepare, Preparation},
 };
 use anyhow::{ensure, Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs, io, path::PathBuf};
 use windows_sys::Win32::{
@@ -169,8 +168,11 @@ impl Journal {
             .create(true)
             .truncate(false)
             .open(directory.join("topology.lock"))?;
-        lock.try_lock_exclusive()
-            .context("display topology is owned by another Host")?;
+        crate::display_persistence::lock_exclusive_with_timeout(
+            &lock,
+            crate::display_persistence::LOCK_RETRY_TIMEOUT,
+        )
+        .context("display topology is owned by another Host")?;
         Ok(Self { _lock: lock, path })
     }
 

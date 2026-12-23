@@ -3,12 +3,12 @@
     <string name="connect_input_invalid">请检查邀请链接是否完整，或输入有效的电脑地址。端口范围为 1–65535。</string>
     <string name="connect_input_title">邀请链接或电脑地址</string>
     <string name="connect_input_hint">邀请链接、IP 或主机名</string>
-    <string name="connect_input_help">在电脑的 PiuLink Host 里复制邀请链接。同一网络下，也可以直接输入电脑地址。</string>
+    <string name="connect_input_help">在电脑端 PiuLink 的「接收连接」中展示邀请二维码或复制邀请链接。同一 Wi-Fi 下，也可以直接点选自动发现的电脑或输入本机 IP。</string>
     <string name="connect_auto_action">连接电脑</string>
     <string name="connect_p2p_only">仅通过 P2P 连接</string>
-    <string name="guide_remote_routes">在电脑的 PiuLink Host 中复制直连邀请，在这里粘贴即可。如果使用 Tailscale，让两端连入同一个私有网络，再输入电脑地址。</string>
-    <string name="guide_pair_routes">添加邀请或地址后，在列表中点选电脑。如果出现配对码，请在电脑的 PiuLink Host 中输入。下次可以直接从电脑列表连接。</string>
-    <string name="guide_enter_invite">使用邀请链接</string>
+    <string name="guide_remote_routes">在电脑端 PiuLink 的「接收连接」中生成邀请二维码或复制邀请链接，在这里扫码或粘贴即可原生 P2P 跨网直连，无需第三方组网工具。</string>
+    <string name="guide_pair_routes">同一 Wi-Fi 下直接点击自动发现的电脑，或扫码/粘贴邀请链接添加。首次连接时在电脑端弹窗点击同意（可设为信任设备），或输入电脑端设置的 PiuLink 连接密码即可进入桌面。</string>
+    <string name="guide_enter_invite">扫码或粘贴邀请链接</string>
     <string name="guide_enter_address">添加电脑</string>
     <string name="close_library_search">关闭搜索和筛选</string>
     <string name="show_all_apps">查看全部应用</string>
@@ -34,7 +34,7 @@
     <string name="share_load_failure">无法读取电脑连接：%1$s</string>
     <string name="share_send_to_piulink">发送到 PiuLink</string>
     <string name="empty_no_computer">还没找到电脑</string>
-    <string name="empty_discover_or_invite">先在 Windows 电脑上打开 PiuLink。同一局域网选在线电脑，或输入电脑首页的本机 IP；异地连接请电脑主人分享邀请。</string>
+    <string name="empty_discover_or_invite">先在 Windows、macOS 或 Linux 电脑上打开 PiuLink。同一 Wi-Fi 下直接选在线电脑或输入本机 IP；异地跨网请扫码或粘贴邀请链接。</string>
     <string name="empty_add_invite_or_address">输入邀请链接或地址</string>
     <string name="beginner_guide">新手指南</string>
     <string name="beginner_help_group">帮助</string>

@@ -169,6 +169,59 @@ pub fn collect_local_candidate_ips() -> Vec<String> {
 }
 
 #[cfg(any(unix, test))]
+fn is_ppp_iface(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("ppp")
+}
+
+#[cfg(any(unix, test))]
+fn is_global_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || is_clash_fake_ipv4(v4)
+            {
+                return false;
+            }
+            let o = v4.octets();
+            // Reject 0.0.0.0/8, CGNAT 100.64.0.0/10, and >= 224.0.0.0
+            if o[0] == 0 || o[0] >= 224 || (o[0] == 100 && (o[1] & 0xc0) == 64) {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_global_public_ip(IpAddr::V4(v4));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let segs = v6.segments();
+            // Reject documentation 2001:db8::/32
+            if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+                return false;
+            }
+            // Global unicast 2000::/3 (excludes link-local fe80::/10 and ULA fc00::/7)
+            (segs[0] & 0xe000) == 0x2000
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+fn is_allowed_host_iface_ip(name: &str, ip: IpAddr) -> bool {
+    if is_ppp_iface(name) {
+        return is_global_public_ip(ip);
+    }
+    is_allowed_host_iface(name) && is_candidate_ip(ip)
+}
+
+#[cfg(any(unix, test))]
 fn is_allowed_host_iface(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     if lower.is_empty() || lower == "lo" || lower == "lo0" || lower.starts_with("loopback") {
@@ -238,23 +291,28 @@ fn enumerate_interface_ips() -> Vec<IpAddr> {
             let is_loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
             if is_up && !is_loopback && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
                 if let Ok(name) = std::ffi::CStr::from_ptr(ifa.ifa_name).to_str() {
-                    if is_allowed_host_iface(name) {
-                        let rank = host_iface_rank(name);
-                        let not_running = u8::from(!is_running);
-                        let family = (*ifa.ifa_addr).sa_family as i32;
-                        if family == libc::AF_INET {
-                            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                            let octets = sin.sin_addr.s_addr.to_ne_bytes();
-                            ranked.push((not_running, rank, IpAddr::V4(Ipv4Addr::from(octets))));
-                        } else if family == libc::AF_INET6 {
-                            let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                            if sin6.sin6_scope_id == 0 {
-                                ranked.push((
-                                    not_running,
-                                    rank,
-                                    IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)),
-                                ));
-                            }
+                    let family = (*ifa.ifa_addr).sa_family as i32;
+                    let maybe_ip = if family == libc::AF_INET {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let octets = sin.sin_addr.s_addr.to_ne_bytes();
+                        Some(IpAddr::V4(Ipv4Addr::from(octets)))
+                    } else if family == libc::AF_INET6 {
+                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        if sin6.sin6_scope_id == 0 {
+                            Some(IpAddr::V6(std::net::Ipv6Addr::from(
+                                sin6.sin6_addr.s6_addr,
+                            )))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ip) = maybe_ip {
+                        if is_allowed_host_iface_ip(name, ip) {
+                            let rank = host_iface_rank(name);
+                            let not_running = u8::from(!is_running);
+                            ranked.push((not_running, rank, ip));
                         }
                     }
                 }
@@ -1364,5 +1422,37 @@ mod tests {
         assert!(host_iface_rank("eth0") < host_iface_rank("wlan0"));
         assert!(host_iface_rank("enp3s0") < host_iface_rank("wlp2s0"));
         assert!(host_iface_rank("wlan0") < host_iface_rank("tailscale0"));
+
+        // P1-7: Linux PPPoE interfaces (ppp*) holding a global public IP must be allowed,
+        // while private/CGNAT/Clash ppp* VPN interfaces remain excluded.
+        assert!(is_allowed_host_iface_ip(
+            "ppp0",
+            IpAddr::V4(Ipv4Addr::new(114, 242, 10, 20))
+        ));
+        assert!(is_allowed_host_iface_ip(
+            "ppp1",
+            IpAddr::V6("2408:8207:1234::1".parse().unwrap())
+        ));
+        assert!(!is_allowed_host_iface_ip(
+            "ppp0",
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))
+        ));
+        assert!(!is_allowed_host_iface_ip(
+            "ppp0",
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))
+        ));
+        assert!(!is_allowed_host_iface_ip(
+            "ppp0",
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))
+        ));
+        assert!(!is_allowed_host_iface_ip(
+            "ppp0",
+            IpAddr::V6("fd00::1".parse().unwrap())
+        ));
+        // Non-PPP VPN/container interfaces stay excluded even with a public IP
+        assert!(!is_allowed_host_iface_ip(
+            "tun0",
+            IpAddr::V4(Ipv4Addr::new(114, 242, 10, 20))
+        ));
     }
 }

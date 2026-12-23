@@ -105,4 +105,20 @@ public class HostInviteTransportTest {
         assertEquals(serverError, HostInvite.selectPreferredFailure(java.util.Arrays.asList(tlsMismatch, serverError)));
         assertEquals(tlsMismatch, HostInvite.selectPreferredFailure(java.util.Collections.singletonList(tlsMismatch)));
     }
+
+    @Test public void v1ResolveFailuresSoftFallbackExceptHostIdentityMismatch() {
+        HostInvite.HostIdentityMismatch mismatch = new HostInvite.HostIdentityMismatch();
+        FileNotFoundException notFound = new FileNotFoundException("Host offline");
+        IOException rateLimited = new IOException("Directory unavailable (HTTP 429)");
+        HostInvite.ServiceUnavailable serverError = new HostInvite.ServiceUnavailable(503);
+        SocketTimeoutException timeout = new SocketTimeoutException("Read timed out");
+
+        assertTrue(HostInvite.shouldFallbackFromResolve(notFound));
+        assertTrue(HostInvite.shouldFallbackFromResolve(rateLimited));
+        assertTrue(HostInvite.shouldFallbackFromResolve(serverError));
+        assertTrue(HostInvite.shouldFallbackFromResolve(timeout));
+        assertFalse(HostInvite.shouldFallbackFromResolve(mismatch));
+        assertFalse(HostInvite.shouldFallbackFromResolve(new IOException("wrapped", mismatch)));
+        assertEquals(mismatch, HostInvite.selectPreferredFailure(java.util.Arrays.asList(notFound, mismatch)));
+    }
 }

@@ -11,13 +11,12 @@ impl AppleAppController {
         Some(match action {
             // --- Navigation / Modals / Window Chrome ---
             "close" | "home-view" | "answer-cancel" | "cancel-startup" => {
-                if self.state.modal.as_deref() == Some("host-onboarding")
-                    && !self.state.host_onboarding_allow_skip
-                {
-                    return Some(DispatchResult::ok(
-                        action,
-                        "首次安装引导不可跳过，请先依次了解全部步骤。",
-                    ));
+                if self.state.modal.as_deref() == Some("host-onboarding") {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = crate::mac_runtime::persistence::write_host_onboarding_completed(true);
+                    }
+                    self.state.host_onboarding_allow_skip = true;
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {

@@ -21,7 +21,10 @@ const STREAM_ERROR: VarInt = VarInt::from_u32(0x5049);
 const MAX_ACTIVE_STREAMS: usize = 64;
 const MAX_EPHEMERAL_PORT_ATTEMPTS: usize = 64;
 const TCP_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
-const VIDEO_UDP_PORT: u16 = 48998;
+
+fn is_video_udp_port(udp_ports: &[u16], port: u16) -> bool {
+    udp_ports.first().copied() == Some(port)
+}
 
 fn is_valid_ephemeral_file_port(port: u16, reverse_file_target_port: u16) -> bool {
     port >= 1024
@@ -166,9 +169,10 @@ pub async fn start_forwarders(
     reverse_transfer: bool,
     sender: raw::Sender,
     receiver: raw::Receiver,
-    raw_in: mpsc::Receiver<Vec<u8>>,
+    raw_in: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     priority_out: mpsc::Sender<Vec<u8>>,
     video_out: mpsc::Sender<Vec<u8>>,
+    on_authenticated_peer: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
 ) -> io::Result<StartedForwarders> {
     let listen_ip: IpAddr = cfg
         .listen_host
@@ -248,7 +252,7 @@ pub async fn start_forwarders(
 
             let sender = Arc::new(sender);
             for (&port, proxy) in &udp_proxies {
-                let out = if port == VIDEO_UDP_PORT {
+                let out = if is_video_udp_port(&cfg.udp_ports, port) {
                     video_out.clone()
                 } else {
                     priority_out.clone()
@@ -260,7 +264,12 @@ pub async fn start_forwarders(
                     out,
                 ));
             }
-            tokio::spawn(write_source_udp(udp_proxies, receiver, raw_in));
+            tokio::spawn(write_source_udp(
+                udp_proxies,
+                receiver,
+                raw_in,
+                on_authenticated_peer,
+            ));
 
             Ok(StartedForwarders {
                 file_transfer_port: file_port,
@@ -320,7 +329,7 @@ pub async fn start_forwarders(
 
             let sender = Arc::new(sender);
             for (&port, sock) in &host_udp {
-                let out = if port == VIDEO_UDP_PORT {
+                let out = if is_video_udp_port(&cfg.udp_ports, port) {
                     video_out.clone()
                 } else {
                     priority_out.clone()
@@ -332,7 +341,12 @@ pub async fn start_forwarders(
                     out,
                 ));
             }
-            tokio::spawn(write_host_udp(host_udp, receiver, raw_in));
+            tokio::spawn(write_host_udp(
+                host_udp,
+                receiver,
+                raw_in,
+                on_authenticated_peer,
+            ));
 
             Ok(StartedForwarders {
                 file_transfer_port: file_port,
@@ -530,12 +544,16 @@ async fn read_source_udp(
 async fn write_source_udp(
     proxies: HashMap<u16, Arc<SourceUdpProxy>>,
     mut receiver: raw::Receiver,
-    mut raw_in: mpsc::Receiver<Vec<u8>>,
+    mut raw_in: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
+    on_authenticated_peer: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
 ) {
-    while let Some(packet) = raw_in.recv().await {
+    while let Some((packet, src)) = raw_in.recv().await {
         let Some((port, payload)) = receiver.decode(&packet) else {
             continue;
         };
+        if let Some(ref update_peer) = on_authenticated_peer {
+            update_peer(src);
+        }
         if let Some(proxy) = proxies.get(&port) {
             let client = proxy.client.lock().ok().and_then(|v| *v);
             if let Some(dest) = client {
@@ -581,12 +599,16 @@ async fn read_host_udp(
 async fn write_host_udp(
     sockets: HashMap<u16, Arc<UdpSocket>>,
     mut receiver: raw::Receiver,
-    mut raw_in: mpsc::Receiver<Vec<u8>>,
+    mut raw_in: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
+    on_authenticated_peer: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
 ) {
-    while let Some(packet) = raw_in.recv().await {
+    while let Some((packet, src)) = raw_in.recv().await {
         let Some((port, payload)) = receiver.decode(&packet) else {
             continue;
         };
+        if let Some(ref update_peer) = on_authenticated_peer {
+            update_peer(src);
+        }
         if let Some(sock) = sockets.get(&port) {
             let _ = sock.send(&payload).await;
         }
@@ -657,5 +679,14 @@ mod tests {
             .expect_err("should fail without fallback when port is occupied");
         assert!(is_port_conflict_error(&err));
         assert!(err.to_string().contains(&busy_port.to_string()));
+    }
+
+    #[test]
+    fn video_udp_port_tracks_first_configured_port() {
+        assert!(is_video_udp_port(&[48998, 48999, 49000, 49010], 48998));
+        assert!(!is_video_udp_port(&[48998, 48999, 49000, 49010], 48999));
+        assert!(is_video_udp_port(&[52000, 52001, 52002, 52012], 52000));
+        assert!(!is_video_udp_port(&[52000, 52001, 52002, 52012], 48998));
+        assert!(!is_video_udp_port(&[], 48998));
     }
 }

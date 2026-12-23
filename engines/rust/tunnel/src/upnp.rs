@@ -2,6 +2,7 @@ use crate::transport::UdpSocketFactory;
 use rand::{Rng, RngCore};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::net::UdpSocket;
@@ -27,10 +28,125 @@ const URN_WAN_PPP_CONN_1: &str = "urn:schemas-upnp-org:service:WANPPPConnection:
 const URN_LEGACY_WAN_IP_CONN_1: &str = "urn:dslforum-org:service:WANIPConnection:1";
 const URN_LEGACY_WAN_PPP_CONN_1: &str = "urn:dslforum-org:service:WANPPPConnection:1";
 
+#[derive(Debug)]
+enum LeaseCleanup {
+    UpnpIgd {
+        control_url: String,
+        service_type: String,
+        external_port: u16,
+    },
+    Pcp {
+        target: SocketAddr,
+        local_ip: Ipv4Addr,
+        internal_port: u16,
+        nonce: [u8; 12],
+    },
+    NatPmp {
+        target: SocketAddr,
+        local_ip: Ipv4Addr,
+        internal_port: u16,
+    },
+}
+
+#[derive(Debug)]
+struct UpnpLeaseGuard(LeaseCleanup);
+
+impl Drop for UpnpLeaseGuard {
+    fn drop(&mut self) {
+        match &self.0 {
+            LeaseCleanup::UpnpIgd {
+                control_url,
+                service_type,
+                external_port,
+            } => {
+                let control_url = control_url.clone();
+                let service_type = service_type.clone();
+                let external_port = *external_port;
+                let _ = std::thread::Builder::new()
+                    .name("piulink-upnp-cleanup".into())
+                    .spawn(move || {
+                        delete_upnp_port_mapping(&control_url, &service_type, external_port);
+                    });
+            }
+            LeaseCleanup::Pcp {
+                target,
+                local_ip,
+                internal_port,
+                nonce,
+            } => {
+                delete_pcp_mapping(*target, *local_ip, *internal_port, *nonce);
+            }
+            LeaseCleanup::NatPmp {
+                target,
+                local_ip,
+                internal_port,
+            } => {
+                delete_nat_pmp_mapping(*target, *local_ip, *internal_port);
+            }
+        }
+    }
+}
+
+fn delete_upnp_port_mapping(control_url: &str, service_type: &str, external_port: u16) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_millis(800)))
+        .build()
+        .into();
+    let soap_body = format!(
+        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:DeletePortMapping xmlns:u="{service_type}"><NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort><NewProtocol>UDP</NewProtocol></u:DeletePortMapping></s:Body></s:Envelope>"#
+    );
+    let _ = agent
+        .post(control_url)
+        .header("Connection", "close")
+        .header("Content-Type", "text/xml; charset=\"utf-8\"")
+        .header("SOAPAction", &format!("\"{service_type}#DeletePortMapping\""))
+        .send(soap_body.as_bytes());
+}
+
+fn delete_pcp_mapping(
+    target: SocketAddr,
+    local_ip: Ipv4Addr,
+    internal_port: u16,
+    nonce: [u8; 12],
+) {
+    let Ok(sock) = std::net::UdpSocket::bind(SocketAddr::from((local_ip, 0))) else {
+        return;
+    };
+    let mut req = [0u8; 60];
+    req[0] = 2; // PCP version 2
+    req[1] = 1; // MAP opcode
+    // lifetime = 0 deletes the mapping (RFC 6887 §15.1)
+    req[18] = 0xff;
+    req[19] = 0xff;
+    req[20..24].copy_from_slice(&local_ip.octets());
+    req[24..36].copy_from_slice(&nonce);
+    req[36] = 17; // UDP
+    req[40..42].copy_from_slice(&internal_port.to_be_bytes());
+    req[54] = 0xff;
+    req[55] = 0xff;
+    let _ = sock.send_to(&req, target);
+}
+
+fn delete_nat_pmp_mapping(target: SocketAddr, local_ip: Ipv4Addr, internal_port: u16) {
+    let Ok(sock) = std::net::UdpSocket::bind(SocketAddr::from((local_ip, 0))) else {
+        return;
+    };
+    let mut req = [0u8; 12];
+    req[0] = 0; // version
+    req[1] = 1; // UDP MAP
+    req[4..6].copy_from_slice(&internal_port.to_be_bytes());
+    // external port = 0, lifetime = 0 deletes the mapping (RFC 6886 §3.4)
+    let _ = sock.send_to(&req, target);
+}
+
 #[derive(Clone, Debug)]
 pub struct UpnpLease {
     pub external: SocketAddr,
     pub protocol: &'static str,
+    _cleanup: Option<Arc<UpnpLeaseGuard>>,
 }
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
@@ -70,6 +186,7 @@ pub async fn try_map_port(
             .map(|external| UpnpLease {
                 external,
                 protocol: "sim-upnp",
+                _cleanup: None,
             });
     }
 
@@ -230,6 +347,11 @@ async fn try_nat_pmp_on_target(
             return Some(UpnpLease {
                 external: SocketAddr::new(IpAddr::V4(ext_ip), ext_port),
                 protocol: "nat-pmp",
+                _cleanup: Some(Arc::new(UpnpLeaseGuard(LeaseCleanup::NatPmp {
+                    target,
+                    local_ip,
+                    internal_port,
+                }))),
             });
         }
     }
@@ -322,6 +444,12 @@ async fn try_pcp_on_target(
         return Some(UpnpLease {
             external: SocketAddr::new(IpAddr::V4(ext_ip), ext_port),
             protocol: "pcp",
+            _cleanup: Some(Arc::new(UpnpLeaseGuard(LeaseCleanup::Pcp {
+                target,
+                local_ip,
+                internal_port,
+                nonce,
+            }))),
         });
     }
 
@@ -593,6 +721,11 @@ fn try_upnp_igd(
                 return Some(UpnpLease {
                     external: SocketAddr::new(IpAddr::V4(ext_ip), ext_port),
                     protocol: "upnp-igd",
+                    _cleanup: Some(Arc::new(UpnpLeaseGuard(LeaseCleanup::UpnpIgd {
+                        control_url,
+                        service_type: svc.service_type,
+                        external_port: ext_port,
+                    }))),
                 });
             }
         }
@@ -1346,6 +1479,50 @@ mod tests {
             lease.external,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)), 51234)
         );
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pcp_lease_drop_sends_lifetime_zero_delete() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut req = [0u8; 96];
+            let (n, dst) = server.recv_from(&mut req).await.unwrap();
+            assert_eq!(n, 60);
+            let nonce: [u8; 12] = req[24..36].try_into().unwrap();
+            let internal_port = u16::from_be_bytes([req[40], req[41]]);
+            let mut ok = [0u8; 60];
+            ok[0] = 2;
+            ok[1] = 0x81;
+            ok[4..8].copy_from_slice(&3600u32.to_be_bytes());
+            ok[24..36].copy_from_slice(&nonce);
+            ok[36] = 17;
+            ok[40..42].copy_from_slice(&internal_port.to_be_bytes());
+            ok[42..44].copy_from_slice(&51235u16.to_be_bytes());
+            ok[54] = 0xff;
+            ok[55] = 0xff;
+            ok[56..60].copy_from_slice(&[203, 0, 113, 99]);
+            server.send_to(&ok, dst).await.unwrap();
+
+            // Wait for the RAII Drop cleanup packet with lifetime = 0 and matching nonce.
+            let (dn, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut req))
+                .await
+                .expect("expected PCP delete packet on lease drop")
+                .unwrap();
+            assert_eq!(dn, 60);
+            assert_eq!(req[0], 2);
+            assert_eq!(req[1], 1);
+            assert_eq!(u32::from_be_bytes([req[4], req[5], req[6], req[7]]), 0);
+            assert_eq!(&req[24..36], &nonce);
+            assert_eq!(u16::from_be_bytes([req[40], req[41]]), internal_port);
+        });
+
+        let lease = try_pcp_on_target(server_addr, Ipv4Addr::LOCALHOST, 41235)
+            .await
+            .expect("PCP map should succeed");
+        drop(lease);
         srv_task.await.unwrap();
     }
 }

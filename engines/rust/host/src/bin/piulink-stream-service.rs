@@ -1196,6 +1196,7 @@ impl PreloginTrayRetry {
 #[derive(Default)]
 struct BridgeRestartState {
     started_at: Option<std::time::Instant>,
+    last_alive_at: Option<std::time::Instant>,
     retry_at: Option<std::time::Instant>,
     failures: u32,
 }
@@ -1204,13 +1205,28 @@ struct BridgeRestartState {
 impl BridgeRestartState {
     fn mark_started(&mut self, now: std::time::Instant) {
         self.started_at = Some(now);
+        self.last_alive_at = Some(now);
         self.retry_at = None;
     }
 
-    fn maybe_reset_healthy(&mut self, now: std::time::Instant) {
+    fn mark_alive(&mut self, now: std::time::Instant) {
+        if self.started_at.is_none() {
+            self.started_at = Some(now);
+        }
+        self.last_alive_at = Some(now);
+        self.maybe_reset_healthy();
+    }
+
+    fn confirmed_uptime(&self) -> Option<Duration> {
+        let started = self.started_at?;
+        let alive = self.last_alive_at?;
+        Some(alive.saturating_duration_since(started))
+    }
+
+    fn maybe_reset_healthy(&mut self) {
         if self
-            .started_at
-            .is_some_and(|at| now.saturating_duration_since(at) >= HEALTHY_UPTIME_RESET)
+            .confirmed_uptime()
+            .is_some_and(|uptime| uptime >= HEALTHY_UPTIME_RESET)
         {
             self.failures = 0;
         }
@@ -1221,9 +1237,10 @@ impl BridgeRestartState {
         now: std::time::Instant,
         exit_code: Option<u32>,
     ) -> Option<Duration> {
-        self.maybe_reset_healthy(now);
+        self.maybe_reset_healthy();
         self.failures = self.failures.saturating_add(1);
         self.started_at = None;
+        self.last_alive_at = None;
         let delay = if exit_code == Some(EXIT_ALREADY_RUNNING) {
             match self.failures {
                 1 => Some(Duration::from_secs(30)),
@@ -1247,9 +1264,23 @@ impl BridgeRestartState {
 
     fn clear(&mut self) {
         self.started_at = None;
+        self.last_alive_at = None;
         self.retry_at = None;
         self.failures = 0;
     }
+}
+
+#[cfg(windows)]
+fn reset_tray_watchdog_for_worker_restart(
+    tray_session: &mut Option<u32>,
+    tray_watchdog: &mut BridgeRestartState,
+    tray_check_at: &mut Option<std::time::Instant>,
+    tray_circuit_logged: &mut bool,
+) {
+    *tray_session = None;
+    tray_watchdog.clear();
+    *tray_check_at = None;
+    *tray_circuit_logged = false;
 }
 
 #[cfg(windows)]
@@ -1791,12 +1822,12 @@ impl Worker {
 
     fn reap_exited_prelogin_bridge(&mut self) {
         let now = std::time::Instant::now();
-        if self.prelogin_bridge.is_some() {
-            self.prelogin_bridge_state.maybe_reset_healthy(now);
-        }
         let exited = self.prelogin_bridge.as_ref().is_some_and(|bridge| {
             unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
         });
+        if self.prelogin_bridge.is_some() && !exited {
+            self.prelogin_bridge_state.mark_alive(now);
+        }
         if exited {
             let bridge_exit_code = self.prelogin_bridge.as_ref().and_then(|bridge| {
                 let mut code = 0u32;
@@ -2040,6 +2071,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             worker = match Worker::start(session) {
                 Ok(started) => {
                     worker_started_at = Some(std::time::Instant::now());
+                    reset_tray_watchdog_for_worker_restart(
+                        &mut tray_session,
+                        &mut tray_watchdog,
+                        &mut tray_check_at,
+                        &mut tray_circuit_logged,
+                    );
                     if should_run_worker_recovery(start_failures) {
                         let _ = thread::Builder::new()
                             .name("vdd-session-heal".into())
@@ -2074,10 +2111,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                     worker.take();
                     worker_started_at = None;
                     session_debouncer.reset();
-                    tray_session = None;
-                    tray_watchdog.clear();
-                    tray_check_at = None;
-                    tray_circuit_logged = false;
+                    reset_tray_watchdog_for_worker_restart(
+                        &mut tray_session,
+                        &mut tray_watchdog,
+                        &mut tray_check_at,
+                        &mut tray_circuit_logged,
+                    );
                     sign_in_restarts = sign_in_restarts.saturating_add(1);
                     let delay = Duration::from_secs(match sign_in_restarts {
                         1 => 1,
@@ -2103,14 +2142,18 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                     tray_watchdog.clear();
                     tray_check_at = Some(now);
                     tray_circuit_logged = false;
-                    match active.launch_tray() {
-                        Ok(()) => tray_watchdog.mark_started(now),
-                        Err(error) => {
-                            let delay = tray_watchdog.record_failure(now);
-                            eprintln!(
-                                "Service: launch_tray(session={}) failed (retry={delay:?}): {error:#}",
-                                active.session
-                            );
+                    if is_host_tray_running_in_session(active.session) == Some(true) {
+                        tray_watchdog.mark_started(now);
+                    } else {
+                        match active.launch_tray() {
+                            Ok(()) => tray_watchdog.mark_started(now),
+                            Err(error) => {
+                                let delay = tray_watchdog.record_failure(now);
+                                eprintln!(
+                                    "Service: launch_tray(session={}) failed (retry={delay:?}): {error:#}",
+                                    active.session
+                                );
+                            }
                         }
                     }
                 }
@@ -2126,11 +2169,13 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                             tray_circuit_logged = false;
                         } else if let Some(running) = is_host_tray_running_in_session(active.session) {
                             if running {
-                                if tray_watchdog.started_at.is_none() {
+                                if tray_circuit_logged {
+                                    tray_watchdog.clear();
                                     tray_watchdog.mark_started(now);
+                                    tray_circuit_logged = false;
+                                } else {
+                                    tray_watchdog.mark_alive(now);
                                 }
-                                tray_watchdog.maybe_reset_healthy(now);
-                                tray_circuit_logged = false;
                             } else if !tray_circuit_logged
                                 && (tray_watchdog.retry_at.is_none()
                                     || tray_watchdog.should_restart(now))
@@ -2544,13 +2589,48 @@ mod tests {
         assert_eq!(state.failures, MAX_PRELOGIN_BRIDGE_FAILURES);
         assert!(!state.should_restart(t4 + Duration::from_secs(3600)));
 
-        // Surviving past HEALTHY_UPTIME_RESET resets consecutive failure count.
+        // Surviving past HEALTHY_UPTIME_RESET (confirmed alive) resets consecutive failure count.
         let mut healthy_state = BridgeRestartState::default();
         healthy_state.record_failure(t0);
         healthy_state.record_failure(t0 + Duration::from_secs(3));
         healthy_state.mark_started(t0 + Duration::from_secs(10));
         let later = t0 + Duration::from_secs(10) + HEALTHY_UPTIME_RESET;
+        healthy_state.mark_alive(later);
+        assert_eq!(healthy_state.failures, 0);
         assert_eq!(healthy_state.record_failure(later), Some(Duration::from_secs(3)));
         assert_eq!(healthy_state.failures, 1);
+
+        // B306-2: A short-lived process observed alive at t=10s and missing at t=20s must NOT
+        // be treated as having survived 20s (>= HEALTHY_UPTIME_RESET); failure count must grow.
+        let mut sampled_state = BridgeRestartState::default();
+        sampled_state.mark_started(t0);
+        sampled_state.mark_alive(t0 + Duration::from_secs(10));
+        assert_eq!(sampled_state.record_failure(t0 + Duration::from_secs(20)), Some(Duration::from_secs(3)));
+        assert_eq!(sampled_state.failures, 1);
+        sampled_state.mark_started(t0 + Duration::from_secs(23));
+        sampled_state.mark_alive(t0 + Duration::from_secs(33));
+        assert_eq!(sampled_state.record_failure(t0 + Duration::from_secs(43)), Some(Duration::from_secs(6)));
+        assert_eq!(sampled_state.failures, 2);
+
+        // B306-2: Worker restart in the same session resets tray_session and watchdog circuit breaker.
+        let mut tray_session = Some(1u32);
+        let mut tray_watchdog = BridgeRestartState::default();
+        let mut tray_check_at = Some(t0);
+        let mut tray_circuit_logged = true;
+        for step in 0..MAX_PRELOGIN_BRIDGE_FAILURES {
+            tray_watchdog.record_failure(t0 + Duration::from_secs(step as u64));
+        }
+        assert_eq!(tray_watchdog.failures, MAX_PRELOGIN_BRIDGE_FAILURES);
+        reset_tray_watchdog_for_worker_restart(
+            &mut tray_session,
+            &mut tray_watchdog,
+            &mut tray_check_at,
+            &mut tray_circuit_logged,
+        );
+        assert_eq!(tray_session, None);
+        assert_eq!(tray_watchdog.failures, 0);
+        assert!(tray_watchdog.retry_at.is_none());
+        assert!(tray_check_at.is_none());
+        assert!(!tray_circuit_logged);
     }
 }

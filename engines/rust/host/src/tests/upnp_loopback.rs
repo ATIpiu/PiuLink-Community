@@ -205,9 +205,9 @@ fn loopback_gateway_maps_refreshes_and_cleans_only_owned_stream_ports() {
         .commands
         .iter()
         .filter(|(action, _, _)| action != "GetSpecificPortMappingEntry");
-    assert!(changes
-        .clone()
-        .all(|(_, port, _)| [BASE, BASE + 10, BASE + 21].contains(port)));
+    assert!(changes.clone().all(|(_, port, _)| {
+        [BASE, BASE + 10, BASE + 21, upnp_policy::companion_port()].contains(port)
+    }));
     assert!(changes
         .clone()
         .any(|(action, port, lease)| action == "AddPortMapping"

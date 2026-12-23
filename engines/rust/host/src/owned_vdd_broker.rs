@@ -49,6 +49,7 @@ const HARDWARE_ID: &str = r"ROOT\MttVDD";
 const FRIENDLY_NAME: &str = "PiuLink Virtual Display";
 const IO_TIMEOUT_MS: u32 = 1_000;
 const REFUSED: [u8; 2] = [1, 0];
+const BUSY: [u8; 2] = [1, 1];
 
 fn lease_marker_path() -> PathBuf {
     let base = env::var_os("ProgramData")
@@ -812,7 +813,7 @@ impl Server {
 
     fn command(&self, request: Command) -> [u8; 2] {
         let Ok(_operation) = DEVICE_OPERATION.try_lock() else {
-            return REFUSED;
+            return BUSY;
         };
         if !self.peer_is_worker() {
             return REFUSED;
@@ -854,7 +855,12 @@ impl Server {
                                 .as_deref()
                                 .is_some_and(rebuild_vdd_from_driver_store);
                             if !rebuilt {
-                                return REFUSED;
+                                let after = inspect().1;
+                                return if after == DeviceState::Unhealthy {
+                                    [0, DeviceState::Unhealthy as u8]
+                                } else {
+                                    REFUSED
+                                };
                             }
                         }
                     } else {
@@ -876,7 +882,14 @@ impl Server {
                             update_lease_marker(&marker, request, DeviceState::Disabled, after);
                             return [0, after as u8];
                         }
+                        let after = inspect().1;
+                        if after == DeviceState::Unhealthy {
+                            return [0, DeviceState::Unhealthy as u8];
+                        }
                     }
+                }
+                if state == DeviceState::Unhealthy {
+                    return [0, DeviceState::Unhealthy as u8];
                 }
                 return REFUSED;
             }

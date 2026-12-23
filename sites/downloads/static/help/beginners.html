@@ -1,38 +1,50 @@
 <!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>PiuLink 新手指南：安装与连接</title><meta name="description" content="了解如何安装 PiuLink、配对电脑并从另一台设备连接桌面。"/><link rel="canonical" href="https://blog.atipiu.org/piulink/help/beginners.html"/><link rel="alternate" hreflang="en" href="https://blog.atipiu.org/piulink/help/beginners-en.html"/><link rel="stylesheet" href="guide.css"/></head>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>PiuLink 新手指南：安装与连接</title><meta name="description" content="了解如何在 Windows、macOS、Linux 上准备 PiuLink 被控端，并通过同 Wi-Fi 自动发现或跨网扫码/邀请链接远程连接桌面。"/><link rel="canonical" href="https://blog.atipiu.org/piulink/help/beginners.html"/><link rel="alternate" hreflang="en" href="https://blog.atipiu.org/piulink/help/beginners-en.html"/><link rel="stylesheet" href="guide.css"/></head>
 <body><main>
 <h1>PiuLink 新手指南</h1>
-<p>第一次远程控制，先在要分享桌面的电脑上打开 PiuLink，再用另一台设备发起连接。</p>
-<details open="open"><summary>先准备两台设备</summary>
-<p>被控端是要把桌面分享出去的电脑。安装 Windows 整合版，在开始菜单打开 PiuLink，找到首页的「允许连接本机」。让这台电脑保持开机，并请主人留意连接请求。</p>
-<p>主控端是用来看桌面的手机、平板或另一台电脑。在手机打开「电脑」，在 Windows 打开「连接其他电脑」。</p>
+<p>第一次远程控制，只需先在要分享桌面的电脑（Windows / macOS / Linux）上打开 PiuLink，再用手机、平板或另一台电脑发起连接。</p>
+
+<details open="open"><summary>1. 准备被控电脑（Windows / macOS / Linux）</summary>
+<p>在被控电脑上安装并打开 PiuLink，查看右侧的「接收连接」卡片，保持电脑开机且网络畅通：</p>
+<p><strong>Windows：</strong>打开 PiuLink 后串流服务会自动就绪。若是无显示器主机、笔记本合盖使用，或希望手机/平板满屏比例远控，可在设置中启用<strong>虚拟显示器</strong>。</p>
+<p><strong>macOS：</strong>请将 PiuLink 移入「应用程序（/Applications）」目录后启动，并按提示在系统设置中授予<strong>屏幕录制</strong>（采集画面）与<strong>辅助功能</strong>（远程键鼠）权限；macOS 15 及以上系统弹出本地网络权限时请点允许。</p>
+<p><strong>Linux：</strong>打开 PiuLink 后按环境自查提示确认画面采集与键鼠输入就绪，在「接收连接」中即可查看本机名称与局域网 IP。</p>
 </details>
-<details><summary>找到电脑，发起连接</summary>
-<p>在家或办公室，两台设备连同一局域网。在手机的「电脑」页点在线的电脑。列表为空时，点「添加电脑」，输入被控电脑首页的本机 IP。使用另一台 Windows 时，把 IP 填进首页的对方地址框，点「连接」。</p>
-<p>异地时，请电脑主人在「允许连接本机」复制邀请链接或显示邀请二维码。手机打开 PiuLink 的扫一扫，也可以粘贴链接。应用会先找可用的本地线路，异网时再尝试 P2P；能否连通取决于双方网络和主机设置。</p>
+
+<details open="open"><summary>2. 同一 Wi-Fi 自动发现，或跨网扫码 / 邀请链接直连</summary>
+<p><strong>同一 Wi-Fi / 局域网：</strong>在手机、平板或另一台电脑上打开 PiuLink，设备列表会自动搜索同一网络下的电脑，直接点击在线电脑卡片即可连接。如果未自动出现，点击「添加电脑 / 输入邀请链接或 IP」，填入被控端「接收连接」显示的局域网 IP。</p>
+<p><strong>异地 / 手机 5G 跨网：</strong>在被控电脑的「接收连接」中生成<strong>邀请二维码</strong>或复制<strong>邀请链接</strong>。主控端直接点击「扫码连接」扫描二维码，或粘贴邀请链接即可。PiuLink 会优先探测可用本地线路，异网时自动建立原生 P2P 加密直连，无需额外安装第三方组网工具。</p>
 </details>
-<details><summary>到被控电脑确认</summary>
-<p>使用主机审批时，主控端的连接密码可以留空。若提示核对主机标识，请与电脑主人核对后继续。现在看被控电脑上的「远程连接请求」，核对请求方的设备名和标识。</p>
-<p>临时使用，电脑主人点「允许本次」；也可以在控制端直接输入被控电脑设置的<strong>连接密码</strong>，输入正确会自动关闭等待弹窗并进入桌面。需要长期免密连接时，须在被控端「安全与已配对设备」中手动开启<strong>永久信任</strong>（前提是已设置连接密码）。</p>
-<p>收到陌生请求就拒绝。邀请只发给认识的人，远控期间请勿转账或展示验证码。新版已停用旧版 4 位 PIN，统一采用连接密码 + <code>48011</code> 设备证书授权。</p>
+
+<details><summary>3. 首次授权、连接密码与信任设备</summary>
+<p>通过邀请二维码或邀请链接连接时，链接已携带主机身份摘要，会自动完成主机校验。仅在局域网使用裸 IP 首次直连时，请核对被控端「接收连接」中显示的 <strong>8 位安全核验码</strong>。</p>
+<p><strong>方式一（主机弹窗审批）：</strong>如果被控电脑未设置连接密码，直接发起连接即可。在被控电脑弹出的「远程连接请求」中核对设备名后，临时协助可点「允许本次」；若是你自己的常用设备，勾选或选择<strong>「允许并记住此设备」</strong>，下次重连即可免弹窗直连。</p>
+<p><strong>方式二（连接密码直连）：</strong>在被控电脑的「接收连接」中设置 8 位以上 <strong>PiuLink 连接密码</strong>（与电脑开机锁屏密码无关）。主控端输入该连接密码即可直接通过授权并进入桌面。</p>
+<p>安全提示：收到陌生请求请直接拒绝；邀请链接与二维码只发给信任的人，远控期间请勿进行转账或展示验证码。</p>
 </details>
-<details><summary>进入桌面，操作与断开</summary>
-<p>授权后回到主控端，等待 Windows 桌面画面出现。如果停在设备列表，打开对应电脑的「桌面」。电脑显示在线，只说明找到了它。</p>
-<p>手机串流时，从左侧菜单开关底部快捷键，从键盘入口打开键盘。要调整快捷键的排列、大小或虚拟键盘，在手机「设置」的输入相关选项中调整。</p>
-<p>用完在主控端的会话菜单选择断开。仅本次授权随会话结束，下次重连需再验证。使用隐私屏时，断开后请确认电脑的物理显示器恢复。</p>
+
+<details><summary>4. 进入桌面、手势快捷键与断开</summary>
+<p>授权通过后即可直接进入远程桌面。如果停留在设备列表，点击对应电脑的「桌面」即可开始串流。</p>
+<p><strong>手机 / 平板主控：</strong>点击屏幕左侧把手可打开控制菜单（切换屏幕、开关快捷键栏、呼出虚拟键盘、断开连接）；三指轻点屏幕可快速呼出键盘。在手势说明弹窗或「设置」中可随时切换<strong>触控板模式</strong>（推荐手机小屏）与<strong>直接触控</strong>（推荐平板大屏）。</p>
+<p><strong>电脑主控：</strong>通过顶部悬浮控制条可切换显示器、切换全屏、释放鼠标以及断开会话。</p>
+<p>使用完毕后请在会话菜单选择断开。若开启了隐私屏，断开后请确认被控电脑的物理显示器已恢复显示。</p>
 </details>
-<details><summary>按需调整画面、声音和输入</summary>
-<p>想切换显示器或调整清晰度，在会话中打开「屏幕」查看电脑支持的选项。要让现场显示器暂时停止显示，连接前选择「隐私屏」。它需要被控电脑上有可用的虚拟显示器。</p>
-<p>手机要在远端会议里说话，可在会话中开启麦克风并允许录音。只想听电脑声音时，查看手机「设置」中的声音选项。触控方式、快捷键单双排和虚拟键盘可按使用习惯调整。</p>
+
+<details><summary>5. 按需调整画面、声音与文件传输</summary>
+<p>在会话菜单中打开「屏幕」，可按需切换多显示器或调整串流分辨率与帧率。如需让现场显示器暂时黑屏，可在连接前或会话中启用「隐私屏」（需被控端已启用虚拟显示器）。</p>
+<p>需要在远端会议中发言时，可在会话中开启麦克风并授予录音权限；音频输出与输入习惯均可在「设置」中调整。</p>
+<p>从手机向电脑传文件时，在系统分享菜单选择 PiuLink 并选择目标电脑；已被设为信任设备的手机可直接发起文件传输。</p>
 </details>
-<details><summary>管理信任与更新</summary>
-<p>从安卓分享文件时，在系统分享菜单选择 PiuLink，再选要接收文件的电脑。已被这台 Windows 电脑设为长期信任的手机，首次发送文件也可以直接传输。</p>
-<p>在被控电脑首页点「管理连接权限」，按标识选择设备。点「取消信任」并按本机提示确认后，该设备下次连接会重新请求授权。要清理旧设备，可以移除对应记录。</p>
-<p>检查版本时，安卓点底部「设置」再点右上角「检查更新」。Windows 在「帮助与更新」查看已装版本和可用更新。</p>
+
+<details><summary>6. 管理信任设备与检查更新</summary>
+<p>在被控电脑的「接收连接」→「已配对 / 信任设备」列表中，可以随时查看、取消信任或移除历史设备。取消信任后，该设备下次连接会重新要求审批或输入连接密码。</p>
+<p>检查版本更新时，在手机、平板或桌面端的「设置」中点击「检查更新」即可查看当前版本与最新安装包。</p>
 </details>
-<details><summary>连接卡住了怎么办</summary>
-<p id="connection-help">同网找不到电脑，先核对双方网络和被控电脑首页当前显示的 IP，再用 IP 直连。异地扫码一直在查找时，请主人检查邀请是否开启，重新分享当前邀请，并核对主机的公网连接设置。</p>
-<p>提示审批超时，请先让主人打开 PiuLink 并准备好，再从主控端重新连接。一直没看到请求时，请检查 Windows 通知及安全软件的拦截记录。</p>
-<p>密码错误时，核对被控电脑设置的连接密码。只有系统在被控电脑本地验证身份时才使用 Windows PIN。仍无法进入桌面，可在 Windows「帮助与更新」中查看运行记录。</p>
+
+<details><summary>7. 连接卡住了怎么办</summary>
+<p id="connection-help"><strong>同网找不到电脑：</strong>确认两端在同一局域网且未开启访客 Wi-Fi 隔离，核对被控端「接收连接」显示的当前 IP 并尝试直接输入 IP 连接，同时检查系统防火墙是否已放行 PiuLink。</p>
+<p><strong>异地扫码一直在连接：</strong>确认被控端已开启跨网邀请/公网直连，重新生成最新邀请二维码或链接后重试；若当前 Wi-Fi 限制了 UDP 穿透，可切换至手机 5G 网络再试。</p>
+<p><strong>macOS 连接后黑屏或键鼠无法点击：</strong>请在被控 Mac 的「系统设置 → 隐私与安全性」中确认已勾选 PiuLink 的「屏幕录制」与「辅助功能」权限，并在授权后重启 PiuLink。</p>
+<p><strong>审批超时或密码错误：</strong>审批超时请确认被控端 PiuLink 处于运行状态并留意系统通知拦截；密码错误请核对被控端设置的 <strong>PiuLink 连接密码</strong>（不要填写电脑开机锁屏密码）。如仍未解决，可在各端「设置 → 诊断与日志」查看运行日志或导出脱敏诊断报告。</p>
 </details>
 </main></body></html>

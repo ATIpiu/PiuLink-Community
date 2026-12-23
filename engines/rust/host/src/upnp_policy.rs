@@ -2,6 +2,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 pub const LEASE_SECONDS: u32 = 3600;
 pub const REFRESH_SECONDS: u64 = 120;
+pub const DEFAULT_COMPANION_PORT: u16 = 48011;
+pub const MAPPING_COUNT: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Mapping {
@@ -10,27 +12,63 @@ pub struct Mapping {
     pub description: &'static str,
 }
 
-pub fn mappings(base: u16) -> [Mapping; 6] {
+pub fn companion_port() -> u16 {
+    std::env::var("PIULINK_COMPANION_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_COMPANION_PORT)
+}
+
+pub fn mappings(base: u16) -> [Mapping; MAPPING_COUNT] {
+    let companion = companion_port();
     [
-        (21, "TCP", "PiuLink - RTSP"),
-        (9, "UDP", "PiuLink - Video"),
-        (11, "UDP", "PiuLink - Audio"),
-        (10, "UDP", "PiuLink - Control"),
-        (0, "TCP", "PiuLink - Client HTTP"),
-        (-5, "TCP", "PiuLink - Client HTTPS"),
+        Mapping {
+            port: base.checked_add_signed(21).expect("validated listener port"),
+            protocol: "TCP",
+            description: "PiuLink - RTSP",
+        },
+        Mapping {
+            port: base.checked_add_signed(21).expect("validated listener port"),
+            protocol: "UDP",
+            description: "PiuLink - Mic / Aux",
+        },
+        Mapping {
+            port: base.checked_add_signed(9).expect("validated listener port"),
+            protocol: "UDP",
+            description: "PiuLink - Video",
+        },
+        Mapping {
+            port: base.checked_add_signed(11).expect("validated listener port"),
+            protocol: "UDP",
+            description: "PiuLink - Audio",
+        },
+        Mapping {
+            port: base.checked_add_signed(10).expect("validated listener port"),
+            protocol: "UDP",
+            description: "PiuLink - Control",
+        },
+        Mapping {
+            port: base,
+            protocol: "TCP",
+            description: "PiuLink - Client HTTP",
+        },
+        Mapping {
+            port: base.checked_add_signed(-5).expect("validated listener port"),
+            protocol: "TCP",
+            description: "PiuLink - Client HTTPS",
+        },
+        Mapping {
+            port: companion,
+            protocol: "TCP",
+            description: "PiuLink - Companion",
+        },
     ]
-    .map(|(offset, protocol, description)| Mapping {
-        port: base
-            .checked_add_signed(offset)
-            .expect("validated listener port"),
-        protocol,
-        description,
-    })
 }
 
 pub fn refresh_pinholes(
     status: Option<(bool, bool)>,
-    mappings: &[Mapping; 6],
+    mappings: &[Mapping],
     mut should_stop: impl FnMut() -> bool,
     mut add: impl FnMut(Mapping, u32) -> bool,
 ) -> usize {
@@ -107,5 +145,24 @@ pub fn release(control: &impl Control, mapping: Mapping, destination: Ipv4Addr) 
             }
         }
         Err(()) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p1_3_mappings_include_companion_tcp_48011_and_udp_base_plus_21() {
+        let list = mappings(48989);
+        assert_eq!(list.len(), MAPPING_COUNT);
+        assert!(list.iter().any(|m| m.protocol == "TCP" && m.port == 49010));
+        assert!(list.iter().any(|m| m.protocol == "UDP" && m.port == 49010));
+        assert!(list.iter().any(|m| m.protocol == "UDP" && m.port == 48998));
+        assert!(list.iter().any(|m| m.protocol == "UDP" && m.port == 48999));
+        assert!(list.iter().any(|m| m.protocol == "UDP" && m.port == 49000));
+        assert!(list.iter().any(|m| m.protocol == "TCP" && m.port == 48989));
+        assert!(list.iter().any(|m| m.protocol == "TCP" && m.port == 48984));
+        assert!(list.iter().any(|m| m.protocol == "TCP" && m.port == companion_port()));
     }
 }

@@ -185,8 +185,14 @@ static size_t display_refresh_rates(unsigned initial_fps, BOOL multi, unsigned r
     return count;
 }
 
+static Geometry g_catalog_geometries[kModeCapacity];
+static size_t g_catalog_count = 0;
+static unsigned g_catalog_rates[4];
+static size_t g_catalog_rate_count = 0;
+static BOOL g_catalog_multi = NO;
+
 static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry *geometries,
-                                        size_t count, unsigned fps, BOOL multi) {
+                                        size_t count, unsigned fps, BOOL multi, BOOL hidpi) {
     id<PreviewDescriptor> descriptor = [[classes.descriptor alloc] init];
     if (descriptor == nil) return nil;
     [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0)];
@@ -204,12 +210,15 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
         if (geometries[i].width > maximum.width) maximum.width = geometries[i].width;
         if (geometries[i].height > maximum.height) maximum.height = geometries[i].height;
     }
-    // Pre-allocate a 4K-capable descriptor envelope so in-place applySettings:
-    // resizes can grow or shrink dynamically without recreating the display.
-    if (maximum.width < 3840) maximum.width = 3840;
-    if (maximum.height < 3840) maximum.height = 3840;
-    [descriptor setMaxPixelsWide:maximum.width];
-    [descriptor setMaxPixelsHigh:maximum.height];
+    // Pre-allocate a dynamic pixel envelope based on requested modes and HiDPI
+    // headroom (up to 2x for 2K/4K HiDPI resizes such as 5120x2880 / 7680x4320)
+    // so in-place applySettings: resizes never hit a hard 3840px ceiling.
+    unsigned logical_max_w = maximum.width < 3840 ? 3840 : maximum.width;
+    unsigned logical_max_h = maximum.height < 3840 ? 3840 : maximum.height;
+    unsigned max_pixels_w = (hidpi || multi) ? (logical_max_w * 2u) : (maximum.width * 2u < 7680u ? 7680u : maximum.width * 2u);
+    unsigned max_pixels_h = (hidpi || multi) ? (logical_max_h * 2u) : (maximum.height * 2u < 7680u ? 7680u : maximum.height * 2u);
+    [descriptor setMaxPixelsWide:max_pixels_w];
+    [descriptor setMaxPixelsHigh:max_pixels_h];
     [descriptor setSizeInMillimeters:CGSizeMake(geometries[0].width * 25.4 / 110.0,
                                                  geometries[0].height * 25.4 / 110.0)];
     [descriptor setWhitePoint:CGPointMake(0.3127, 0.3290)];
@@ -230,11 +239,23 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
             [modes addObject:mode];
         }
     }
-    [settings setHiDPI:0];
+    [settings setHiDPI:(hidpi ? 1u : 0u)];
     [settings setModes:modes];
     if (!desktop_available() || !host_pipe_open()) return nil;
     id<PreviewDisplay> display = [(id<PreviewDisplay>)[classes.display alloc] initWithDescriptor:descriptor];
     if (display == nil || ![display applySettings:settings]) return nil;
+
+    // Remember the registered mode catalog so subsequent in-place resizes keep
+    // all existing modes while placing the new target mode first.
+    g_catalog_count = count < kModeCapacity ? count : kModeCapacity;
+    for (size_t i = 0; i < g_catalog_count; ++i) {
+        g_catalog_geometries[i] = geometries[i];
+    }
+    g_catalog_rate_count = rate_count < 4 ? rate_count : 4;
+    for (size_t r = 0; r < g_catalog_rate_count; ++r) {
+        g_catalog_rates[r] = rates[r];
+    }
+    g_catalog_multi = multi;
     return display;
 }
 
@@ -350,9 +371,50 @@ bool piulink_virtual_display_update_mode(
         id<PreviewMode> primary = [(id<PreviewMode>)[classes.mode alloc]
             initWithWidth:width height:height refreshRate:refresh_rate];
         if (primary == nil) return false;
+        NSMutableArray *modes = [NSMutableArray arrayWithObject:primary];
+        Geometry target = {.width = width, .height = height};
+        Geometry fallback_geometries[kModeCapacity];
+        const Geometry *catalog = g_catalog_geometries;
+        size_t catalog_count = g_catalog_count;
+        unsigned fallback_rates[4];
+        const unsigned *rates = g_catalog_rates;
+        size_t rate_count = g_catalog_rate_count;
+        if (catalog_count == 0) {
+            catalog_count = display_modes(target, YES, fallback_geometries);
+            catalog = fallback_geometries;
+            rate_count = display_refresh_rates((unsigned)llround(refresh_rate), YES, fallback_rates);
+            rates = fallback_rates;
+        }
+        for (size_t i = 0; i < catalog_count; ++i) {
+            for (size_t r = 0; r < rate_count; ++r) {
+                if (catalog[i].width == width && catalog[i].height == height &&
+                    fabs((double)rates[r] - refresh_rate) <= 0.01) {
+                    continue;
+                }
+                id<PreviewMode> extra = [(id<PreviewMode>)[classes.mode alloc]
+                    initWithWidth:catalog[i].width height:catalog[i].height refreshRate:(double)rates[r]];
+                if (extra != nil) {
+                    [modes addObject:extra];
+                }
+            }
+        }
         [settings setHiDPI:(hidpi ? 1u : 0u)];
-        [settings setModes:@[primary]];
-        return [display applySettings:settings] ? true : false;
+        [settings setModes:modes];
+        if (![display applySettings:settings]) {
+            return false;
+        }
+        // Keep the newly requested geometry in the preserved catalog if space permits.
+        BOOL known = NO;
+        for (size_t i = 0; i < g_catalog_count; ++i) {
+            if (same_geometry(g_catalog_geometries[i], target)) {
+                known = YES;
+                break;
+            }
+        }
+        if (!known && g_catalog_count < kModeCapacity) {
+            g_catalog_geometries[g_catalog_count++] = target;
+        }
+        return true;
     }
 }
 
@@ -448,7 +510,10 @@ static int hold_display(id<PreviewDisplay> display_obj, CGDirectDisplayID displa
             } else {
                 uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
                 if (inactive_since == 0) inactive_since = now;
-                if (!multi || now - inactive_since >= 500000000) {
+                // Allow a 2.5s grace window across both single-mode and multi-mode
+                // displays so transient WindowServer reconfigurations do not tear
+                // down the virtual display mid-stream.
+                if (now - inactive_since >= 2500000000ULL) {
                     return fail("The virtual display is no longer active.");
                 }
             }
@@ -496,7 +561,7 @@ static int run(int argc, const char **argv) {
         return fail("The existing display topology could not be read.");
     }
     __attribute__((objc_precise_lifetime))
-    id<PreviewDisplay> display = create_display(classes, geometries, mode_count, fps, multi);
+    id<PreviewDisplay> display = create_display(classes, geometries, mode_count, fps, multi, NO);
     if (display == nil) return fail("The system rejected the virtual display.");
     CGDirectDisplayID id = [display displayID];
     if (id == 0) return fail("The system did not assign a display ID.");

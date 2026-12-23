@@ -501,7 +501,17 @@ pub(crate) fn send_dropped_files_on(
             Err(SendItemError::CancelledAwaitingAck) => {
                 return Err(format_batch_ack_cancel(&confirmed, total, name));
             }
-            Err(SendItemError::Other(_v2_err)) => {
+            Err(SendItemError::Other(v2_err)) => {
+                // Only fall back to PIULINK1/PIUDIR01 when the peer rejects the V2 protocol header.
+                let v2_unsupported = v2_err.contains("PIULINK2")
+                    || v2_err.contains("PIUDIR02")
+                    || v2_err.contains("unsupported")
+                    || v2_err.contains("invalid_header")
+                    || v2_err.contains("unknown protocol")
+                    || v2_err.contains("拒绝");
+                if !v2_unsupported {
+                    return Err(format_batch_error(&confirmed, total, name, v2_err));
+                }
                 // Backward-compatible fallback to PIULINK1/PIUDIR01 for older hosts.
                 let (mut input_v1, size_v1) =
                     open_selected_file(payload_path).map_err(|error| {

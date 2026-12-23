@@ -536,163 +536,9 @@ impl<'a> Invite<'a> {
             return Ok(endpoint);
         }
 
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Presence {
-            host_id: String,
-            addresses: Vec<String>,
-        }
-
-        enum ResolveOutcome {
-            Ok(Vec<String>),
-            NotFound,
-            Unavailable,
-            Invalid(String),
-        }
-
         let candidates = crate::devices::candidate_rendezvous_servers(&self.service_base());
-        let (tx, rx) = mpsc::channel::<ResolveOutcome>();
-        let expected_host_id = self.host_id;
-        let room = Zeroizing::new(self.room.to_owned());
-        let total = candidates.len();
-
-        for base in candidates {
-            let tx = tx.clone();
-            let room = room.clone();
-            thread::spawn(move || {
-                let directory: Agent = Agent::config_builder()
-                    .max_redirects(0)
-                    .timeout_global(Some(Duration::from_secs(6)))
-                    .build()
-                    .into();
-                let service = format!("{base}v1/resolve");
-                let authorization = Zeroizing::new(format!("Bearer {}", room.as_str()));
-                let Ok(mut header) = ureq::http::HeaderValue::from_str(&authorization) else {
-                    let _ = tx.send(ResolveOutcome::Invalid("邀请凭据无效。".into()));
-                    return;
-                };
-                header.set_sensitive(true);
-                let response = directory
-                    .post(service)
-                    .header("Authorization", header)
-                    .send_empty();
-                let response = match response {
-                    Err(ureq::Error::StatusCode(404)) => {
-                        let _ = tx.send(ResolveOutcome::NotFound);
-                        return;
-                    }
-                    Err(ureq::Error::StatusCode(408 | 502 | 503 | 504)) => {
-                        let _ = tx.send(ResolveOutcome::Unavailable);
-                        return;
-                    }
-                    Err(ureq::Error::StatusCode(code @ (401 | 403))) => {
-                        let _ = tx.send(ResolveOutcome::Invalid(format!(
-                            "邀请凭据被拒绝（HTTP {code}）。请重新复制被控端邀请。"
-                        )));
-                        return;
-                    }
-                    Err(ureq::Error::StatusCode(429)) => {
-                        let _ = tx.send(ResolveOutcome::Invalid(
-                            "邀请服务请求过于频繁（HTTP 429），请稍后重试。".into(),
-                        ));
-                        return;
-                    }
-                    Err(ureq::Error::StatusCode(code)) => {
-                        let _ = tx.send(ResolveOutcome::Invalid(format!(
-                            "暂时无法访问邀请服务（HTTP {code}）。请检查网络连接。"
-                        )));
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = tx.send(ResolveOutcome::Unavailable);
-                        return;
-                    }
-                    Ok(response) if response.status().is_success() => response,
-                    Ok(response) => {
-                        let _ = tx.send(ResolveOutcome::Invalid(format!(
-                            "暂时无法访问邀请服务（HTTP {}）。请检查网络连接。",
-                            response.status().as_u16()
-                        )));
-                        return;
-                    }
-                };
-                let presence: Presence = match response
-                    .into_body()
-                    .into_with_config()
-                    .limit(4096)
-                    .read_json()
-                {
-                    Ok(p) => p,
-                    Err(error) => {
-                        let _ = tx.send(ResolveOutcome::Invalid(format!(
-                            "邀请服务返回了无效的主机信息（{error}）。"
-                        )));
-                        return;
-                    }
-                };
-                if presence.host_id.parse::<Uuid>().ok() != Some(expected_host_id) {
-                    let _ = tx.send(ResolveOutcome::Invalid(
-                        "邀请与服务返回的主机信息不符。".into(),
-                    ));
-                    return;
-                }
-                if presence.addresses.is_empty() {
-                    let _ = tx.send(ResolveOutcome::NotFound);
-                    return;
-                }
-                if presence.addresses.len() > 13 {
-                    let _ = tx.send(ResolveOutcome::Invalid(
-                        "邀请服务返回了无效的主机地址数量。".into(),
-                    ));
-                    return;
-                }
-                let _ = tx.send(ResolveOutcome::Ok(presence.addresses));
-            });
-        }
-        drop(tx);
-
-        let mut remaining = total;
-        let mut not_found_count = 0usize;
-        let mut saw_unavailable = false;
-        let mut first_invalid: Option<String> = None;
-        let resolved_addresses = loop {
-            check_cancelled(cancelled).map_err(Invalid)?;
-            if remaining == 0 {
-                if not_found_count > 0 {
-                    return Err(Invalid(
-                        "邀请已关闭或主机离线。请在被控端检查邀请状态。".into(),
-                    ));
-                }
-                if saw_unavailable {
-                    return Err(Unavailable);
-                }
-                return Err(Invalid(
-                    first_invalid
-                        .unwrap_or_else(|| "暂时无法访问邀请服务。请检查网络连接。".into()),
-                ));
-            }
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(ResolveOutcome::Ok(addresses)) => break addresses,
-                Ok(ResolveOutcome::NotFound) => {
-                    not_found_count += 1;
-                    remaining -= 1;
-                }
-                Ok(ResolveOutcome::Unavailable) => {
-                    saw_unavailable = true;
-                    remaining -= 1;
-                }
-                Ok(ResolveOutcome::Invalid(msg)) => {
-                    if first_invalid.is_none() {
-                        first_invalid = Some(msg);
-                    }
-                    remaining -= 1;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    remaining = 0;
-                }
-            }
-        };
+        let resolved_addresses =
+            resolve_v1_from_candidates(&candidates, self.room, self.host_id, cancelled)?;
 
         let addresses = resolved_addresses.iter().filter_map(|address| {
             address
@@ -741,6 +587,122 @@ impl<'a> Invite<'a> {
         });
         check_cancelled(cancelled)?;
         Ok(rx.try_recv().ok())
+    }
+}
+
+fn resolve_v1_from_candidates(
+    candidates: &[String],
+    room: &str,
+    expected_host_id: Uuid,
+    cancelled: &AtomicBool,
+) -> Result<Vec<String>, DirectInviteError> {
+    use DirectInviteError::{Invalid, Unavailable};
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Presence {
+        host_id: String,
+        addresses: Vec<String>,
+    }
+
+    enum ResolveOutcome {
+        Ok(Vec<String>),
+        Unavailable,
+        HostMismatch(String),
+    }
+
+    if candidates.is_empty() {
+        return Err(Unavailable);
+    }
+
+    let (tx, rx) = mpsc::channel::<ResolveOutcome>();
+    let room = Zeroizing::new(room.to_owned());
+    let total = candidates.len();
+
+    for base in candidates {
+        let tx = tx.clone();
+        let base = base.clone();
+        let room = room.clone();
+        thread::spawn(move || {
+            let directory: Agent = Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(6)))
+                .build()
+                .into();
+            let service = format!("{base}v1/resolve");
+            let authorization = Zeroizing::new(format!("Bearer {}", room.as_str()));
+            let Ok(mut header) = ureq::http::HeaderValue::from_str(&authorization) else {
+                let _ = tx.send(ResolveOutcome::Unavailable);
+                return;
+            };
+            header.set_sensitive(true);
+            let response = match directory
+                .post(service)
+                .header("Authorization", header)
+                .send_empty()
+            {
+                Ok(response) if response.status().is_success() => response,
+                // v1/resolve is strictly an optional direct-route accelerator.
+                // 404 / 429 / 5xx / network errors soft-fallback to v2 P2P signaling.
+                Ok(_) | Err(_) => {
+                    let _ = tx.send(ResolveOutcome::Unavailable);
+                    return;
+                }
+            };
+            let presence: Presence = match response
+                .into_body()
+                .into_with_config()
+                .limit(4096)
+                .read_json()
+            {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = tx.send(ResolveOutcome::Unavailable);
+                    return;
+                }
+            };
+            if presence.host_id.parse::<Uuid>().ok() != Some(expected_host_id) {
+                let _ = tx.send(ResolveOutcome::HostMismatch(
+                    "邀请与服务返回的主机信息不符。".into(),
+                ));
+                return;
+            }
+            if presence.addresses.is_empty() || presence.addresses.len() > 13 {
+                let _ = tx.send(ResolveOutcome::Unavailable);
+                return;
+            }
+            let _ = tx.send(ResolveOutcome::Ok(presence.addresses));
+        });
+    }
+    drop(tx);
+
+    let mut remaining = total;
+    let mut host_mismatch: Option<String> = None;
+    loop {
+        check_cancelled(cancelled).map_err(Invalid)?;
+        if remaining == 0 {
+            if let Some(msg) = host_mismatch {
+                return Err(Invalid(msg));
+            }
+            return Err(Unavailable);
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ResolveOutcome::Ok(addresses)) => return Ok(addresses),
+            Ok(ResolveOutcome::HostMismatch(msg)) => {
+                if host_mismatch.is_none() {
+                    host_mismatch = Some(msg);
+                }
+                remaining -= 1;
+            }
+            Ok(ResolveOutcome::Unavailable) => {
+                remaining -= 1;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                remaining = 0;
+            }
+        }
     }
 }
 
@@ -1385,5 +1347,83 @@ mod tests {
         assert!(!is_virtual_windows_adapter_description(
             "Intel(R) Wi-Fi 6E AX211 160MHz"
         ));
+    }
+
+    #[test]
+    fn v1_resolve_soft_falls_back_on_404_429_5xx_and_empty_but_rejects_host_mismatch() {
+        fn spawn_mock_v1(response: &'static str) -> (String, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    if socket.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    req.push(byte[0]);
+                }
+                let _ = socket.write_all(response.as_bytes());
+            });
+            (format!("http://127.0.0.1:{port}/piulink/"), handle)
+        }
+
+        let expected: Uuid = "2ada6f80-d8de-4aa3-9dda-6d586923f155".parse().unwrap();
+        let room = "a".repeat(64);
+        let cancelled = AtomicBool::new(false);
+
+        // 404, 429, 502, 503, and 200 with empty addresses must all soft-fallback (Unavailable)
+        // so invite::resolve proceeds to v2 P2P hole-punching.
+        for response in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 65\r\n\r\n{\"hostId\":\"2ada6f80-d8de-4aa3-9dda-6d586923f155\",\"addresses\":[]}",
+        ] {
+            let (base, handle) = spawn_mock_v1(response);
+            let result = resolve_v1_from_candidates(&[base], &room, expected, &cancelled);
+            handle.join().unwrap();
+            assert!(
+                matches!(result, Err(DirectInviteError::Unavailable)),
+                "expected Unavailable for response: {response}"
+            );
+        }
+
+        // Mixed 404 + valid 200 across two servers returns the valid addresses.
+        let (base_404, h1) = spawn_mock_v1("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        let valid_body = "{\"hostId\":\"2ada6f80-d8de-4aa3-9dda-6d586923f155\",\"addresses\":[\"192.168.1.9\"]}";
+        let valid_resp: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                valid_body.len(),
+                valid_body
+            )
+            .into_boxed_str(),
+        );
+        let (base_ok, h2) = spawn_mock_v1(valid_resp);
+        let result = resolve_v1_from_candidates(&[base_404, base_ok], &room, expected, &cancelled);
+        let _ = h1.join();
+        let _ = h2.join();
+        assert_eq!(result.ok(), Some(vec!["192.168.1.9".to_owned()]));
+
+        // Explicit hostId mismatch must remain fatal (Invalid) to prevent connecting to wrong host.
+        let mismatch_body = "{\"hostId\":\"00000000-0000-0000-0000-000000000001\",\"addresses\":[\"192.168.1.9\"]}";
+        let mismatch_resp: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                mismatch_body.len(),
+                mismatch_body
+            )
+            .into_boxed_str(),
+        );
+        let (base_mismatch, h3) = spawn_mock_v1(mismatch_resp);
+        let result = resolve_v1_from_candidates(&[base_mismatch], &room, expected, &cancelled);
+        h3.join().unwrap();
+        assert!(matches!(result, Err(DirectInviteError::Invalid(_))));
     }
 }

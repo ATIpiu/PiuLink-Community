@@ -18,9 +18,20 @@ pub struct Bind {
 
 impl Bind {
     pub fn configured(config: &str) -> Result<Self> {
-        let both =
-            crate::engine_config::option(config, "address_family").as_deref() == Some("both");
-        let address = match crate::engine_config::option(config, "bind_address") {
+        let family = crate::engine_config::option(config, "address_family");
+        let bind_address = crate::engine_config::option(config, "bind_address");
+        let both = match family.as_deref() {
+            Some("ipv4") => false,
+            Some("both") => true,
+            Some(_) => false,
+            None => match &bind_address {
+                Some(value) => parse_address(value)
+                    .context("invalid bind_address")?
+                    .is_ipv6(),
+                None => true,
+            },
+        };
+        let address = match bind_address {
             Some(value) => parse_address(&value).context("invalid bind_address")?,
             None => SocketAddr::new(
                 if both {
@@ -96,12 +107,48 @@ impl Bind {
         if !self.dual_stack {
             return TcpListener::bind(address);
         }
-        let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
-        socket.set_only_v6(false)?;
-        socket.bind(&address.into())?;
-        socket.listen(4096)?;
-        Ok(socket.into())
+        match bind_dual_stack_tcp(address) {
+            Ok(listener) => Ok(listener),
+            Err(error)
+                if address.ip().is_unspecified() && is_ipv6_unavailable_error(&error) =>
+            {
+                eprintln!(
+                    "Dual-stack IPv6 bind on {address} unavailable ({error}); falling back to 0.0.0.0:{port}"
+                );
+                TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+            }
+            Err(error) => Err(error),
+        }
     }
+}
+
+fn bind_dual_stack_tcp(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    socket.bind(&address.into())?;
+    socket.listen(4096)?;
+    Ok(socket.into())
+}
+
+fn is_ipv6_unavailable_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10043 | 10044 | 10047 | 10049)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::EADDRNOTAVAIL)
+    ) {
+        return true;
+    }
+    false
 }
 
 impl fmt::Display for Bind {
@@ -123,8 +170,12 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn binding_selection_keeps_the_original_ipv4_default() {
-        for config in ["", "address_family = ipv4", "address_family = invalid"] {
+    fn binding_selection_defaults_to_dual_stack_and_honors_explicit_overrides() {
+        let default_bind = Bind::configured("").unwrap();
+        assert_eq!(default_bind.address, "[::]:0".parse().unwrap());
+        assert!(default_bind.dual_stack);
+
+        for config in ["address_family = ipv4", "address_family = invalid"] {
             let bind = Bind::configured(config).unwrap();
             assert_eq!(bind.address, "0.0.0.0:0".parse().unwrap());
             assert!(!bind.dual_stack);
@@ -134,9 +185,12 @@ mod tests {
         assert!(bind.dual_stack);
         let bind = Bind::configured("address_family=both\nbind_address=fe80::1%11").unwrap();
         assert_eq!(bind.address, "[fe80::1%11]:0".parse().unwrap());
+        let bind_v4_only = Bind::configured("bind_address=127.0.0.1").unwrap();
+        assert_eq!(bind_v4_only.address, "127.0.0.1:0".parse().unwrap());
+        assert!(!bind_v4_only.dual_stack);
         for config in [
             "address_family=both\nbind_address=127.0.0.1",
-            "bind_address=::1",
+            "address_family=ipv4\nbind_address=::1",
             "address_family=both\nbind_address=invalid",
         ] {
             assert!(Bind::configured(config).is_err());
@@ -206,7 +260,16 @@ mod tests {
 
     #[test]
     fn upnp_v6_requires_a_wildcard_dual_stack_or_global_ipv6_listener() {
-        assert!(Bind::configured("").unwrap().upnp_ipv6().is_none());
+        assert!(Bind::configured("address_family=ipv4")
+            .unwrap()
+            .upnp_ipv6()
+            .is_none());
+        assert!(Bind::configured("")
+            .unwrap()
+            .upnp_ipv6()
+            .unwrap()
+            .ip()
+            .is_unspecified());
         assert!(Bind::configured("address_family=both")
             .unwrap()
             .upnp_ipv6()

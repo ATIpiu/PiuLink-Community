@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
+use fs2::FileExt;
 use serde::Serialize;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::Storage::FileSystem::{
@@ -17,6 +20,23 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const STATE: &str = "display_device.state";
 pub(crate) const MAX_SUPERSEDED_FILES: usize = 10;
+pub(crate) const LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(1500);
+const LOCK_RETRY_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+pub(crate) fn lock_exclusive_with_timeout(file: &File, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                thread::sleep(LOCK_RETRY_POLL_INTERVAL);
+            }
+        }
+    }
+}
 
 pub(crate) fn recovery_dir() -> Result<PathBuf> {
     Ok(
@@ -183,6 +203,36 @@ fn rename(state: &File, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_exclusive_with_timeout_waits_for_holder_to_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lease.lock");
+        let first = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        first.try_lock_exclusive().unwrap();
+
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            drop(first);
+        });
+
+        let second = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        lock_exclusive_with_timeout(&second, Duration::from_secs(1))
+            .expect("lock_exclusive_with_timeout must succeed once holder drops");
+        holder.join().unwrap();
+    }
 
     #[test]
     fn native_archive_retires_only_the_active_leaf() {

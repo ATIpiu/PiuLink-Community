@@ -355,7 +355,8 @@ public final class DeviceAccessFlow {
                         + auth.getClass().getSimpleName() + ": " + auth.getMessage());
                 return null;
             } catch (Exception failure) {
-                com.limelight.LimeLog.warning("DeviceAccessFlow warm permit failed for " + hostId + " (" + address + "): "
+                com.limelight.LimeLog.warning("DeviceAccessFlow warm permit failed for " + hostId + " (" + address
+                        + ", companion 48011 — verify PiuLink.Host is running and reachable): "
                         + failure.getClass().getSimpleName() + ": " + failure.getMessage());
                 return null;
             }

@@ -2,7 +2,7 @@
 
 这台服务器负责登记 Host 地址、交换短期 ICE 信令和响应 STUN Binding。串流建立后，画面、声音和输入直接在两台设备间传输。当前协议没有 TURN 中继；两端没有可用的直连路径时，连接会失败。
 
-准备一台装有 systemd、Caddy、Python 3、curl 和 Go 1.22 或更新版本的 Linux 服务器。将自己的域名解析到 VPS，允许入站 TCP 443 和 UDP 3478。使用 Caddy 的 HTTP 证书验证时，还需要开放 TCP 80。使用自定义 HTTPS 端口时，在下面的地址和防火墙中均指定该端口。
+准备一台装有 systemd、Caddy、Python 3、curl 和 Go 1.22 或更新版本的 Linux 服务器。将自己的域名解析到 VPS，允许入站 TCP 443、UDP 3478 和 UDP 3479（STUN 主端口与备用双端口 NAT 探测端口）。使用 Caddy 的 HTTP 证书验证时，还需要开放 TCP 80。使用自定义 HTTPS 端口时，在下面的地址和防火墙中均指定该端口。
 
 在本目录构建并安装。将示例域名换成自己的域名。
 
@@ -14,7 +14,7 @@ systemctl status piulink-rendezvous
 curl -fsS https://connect.example.org/piulink/join
 ```
 
-在 Windows Host 的「连接信息 → 邀请设置」填写 `https://connect.example.org/piulink/`。如已有邀请，先关闭该邀请，再保存新服务地址并生成新链接。客户端粘贴完整链接即可选择同一台服务器。默认服务此前发出的活动邀请可继续使用。自建服务使用该域名的 UDP 3478 做 STUN。
+在 Windows Host 的「连接信息 → 邀请设置」填写 `https://connect.example.org/piulink/`。如已有邀请，先关闭该邀请，再保存新服务地址并生成新链接。客户端粘贴完整链接即可选择同一台服务器。默认服务此前发出的活动邀请可继续使用。自建服务使用该域名的 UDP 3478 与 UDP 3479 做双端口 STUN 探测。
 
 ### 用浏览器连接 Windows Host
 

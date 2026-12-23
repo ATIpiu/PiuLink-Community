@@ -5,7 +5,6 @@ use crate::{
     engine_config::display_remap::{ModeChange, RefreshRate},
 };
 use anyhow::{ensure, Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs, io, path::PathBuf};
 use windows_sys::Win32::Devices::Display::*;
@@ -296,7 +295,11 @@ impl ModeRecovery {
             .create(true)
             .truncate(false)
             .open(directory.join("mode.lock"))?;
-        lock.try_lock_exclusive().context("display mode is owned by another Host")?;
+        crate::display_persistence::lock_exclusive_with_timeout(
+            &lock,
+            crate::display_persistence::LOCK_RETRY_TIMEOUT,
+        )
+        .context("display mode is owned by another Host")?;
         Ok(Self { _lock: lock, path })
     }
 
@@ -466,11 +469,11 @@ fn reposition(position: [i32; 2], from: [i32; 2], to: [i32; 2]) -> Option<[i32; 
 
 impl Topology {
     fn read() -> Result<Self> {
-        Self::query(QDC_ONLY_ACTIVE_PATHS)
+        Self::query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)
     }
 
     fn available_devices() -> Result<BTreeSet<DisplayTarget>> {
-        Ok(Self::query(QDC_ALL_PATHS)?
+        Ok(Self::query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE)?
             .paths
             .into_iter()
             .filter(|path| path.targetInfo.targetAvailable != 0)
@@ -633,7 +636,7 @@ impl Topology {
                 self.paths.as_ptr(),
                 self.modes.len() as u32,
                 self.modes.as_ptr(),
-                SDC_USE_SUPPLIED_DISPLAY_CONFIG | operation,
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | operation,
             )
         })
     }

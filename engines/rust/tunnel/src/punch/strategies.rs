@@ -230,7 +230,7 @@ pub(super) fn launch_sym_easy_side(
                         // Guard shared v4_sock with v4_ttl_lock so TTL warmup never races with Stage 0 or Confirm.
                         let _guard = v4_ttl_lock.lock().await;
                         if wave == 0 {
-                            let _ = sock.set_ttl_v4(6);
+                            let _ = sock.set_ttl_v4(3);
                         }
                         let _ = sock.send_to(&frame.encode(&crypto), target).await;
                         if wave == 0 {
@@ -238,7 +238,7 @@ pub(super) fn launch_sym_easy_side(
                         }
                     } else {
                         if wave == 0 {
-                            let _ = sock.set_ttl_v4(6);
+                            let _ = sock.set_ttl_v4(3);
                         } else {
                             let _ = sock.set_ttl_v4(64);
                         }
@@ -427,6 +427,7 @@ pub(super) fn launch_birthday_side(
     start_after_ms: u64,
     spray_sockets: usize,
     probe_count: usize,
+    prior_consumed_ports: i32,
     pool: &mut SocketPool,
     tasks: &mut Vec<JoinHandle<()>>,
     started: Instant,
@@ -487,31 +488,38 @@ pub(super) fn launch_birthday_side(
             let n_entries = hard_entries.len();
             let mut sent_in_batch = 0usize;
             let mut tx = 40_000u64;
+            // Warmup wave: TTL=3 across all sockets first, staggered 20ms before TTL=64 packets
+            // so local router pinholes open without reaching nearby peer NATs prematurely.
+            for (s_idx, (_, sock)) in hard_entries.iter().enumerate() {
+                let port_idx = s_idx % spray_ports.len();
+                let dport = spray_ports[port_idx];
+                let dip = target_ips[s_idx % target_ips.len()];
+                let dst = SocketAddr::new(dip, dport);
+                let _ = sock.set_ttl_v4(3);
+                let warm = PunchFrame {
+                    kind: FrameKind::Ping,
+                    stage: 2,
+                    flags: 1,
+                    tx_id: tx,
+                    cand_id: 0,
+                    send_ts_ms: started.elapsed().as_millis() as u32,
+                };
+                tx += 1;
+                let _ = sock.send_to(&warm.encode(&crypto), dst).await;
+                let _ = sock.set_ttl_v4(64);
+                sent_in_batch += 1;
+                if sent_in_batch >= batch_size {
+                    sent_in_batch = 0;
+                    tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
             for round in 0..ports_per_sock {
                 for (s_idx, (_, sock)) in hard_entries.iter().enumerate() {
                     let port_idx = (round * n_entries + s_idx) % spray_ports.len();
                     let dport = spray_ports[port_idx];
                     let dip = target_ips[(s_idx + round) % target_ips.len()];
                     let dst = SocketAddr::new(dip, dport);
-                    if round == 0 {
-                        let _ = sock.set_ttl_v4(6);
-                        let warm = PunchFrame {
-                            kind: FrameKind::Ping,
-                            stage: 2,
-                            flags: 1,
-                            tx_id: tx,
-                            cand_id: 0,
-                            send_ts_ms: started.elapsed().as_millis() as u32,
-                        };
-                        tx += 1;
-                        let _ = sock.send_to(&warm.encode(&crypto), dst).await;
-                        let _ = sock.set_ttl_v4(64);
-                        sent_in_batch += 1;
-                        if sent_in_batch >= batch_size {
-                            sent_in_batch = 0;
-                            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
-                        }
-                    }
                     let real = PunchFrame {
                         kind: FrameKind::Ping,
                         stage: 2,
@@ -585,7 +593,12 @@ pub(super) fn launch_birthday_side(
         if n == 0 {
             return;
         }
-        let target_addrs = build_hard_target_addrs(target, peer_srflx_list, remote_nat);
+        let target_addrs = build_hard_target_addrs_with_offset(
+            target,
+            peer_srflx_list,
+            remote_nat,
+            prior_consumed_ports,
+        );
         let sockets = factory.bind_ephemeral_v4_many(iface.ip, n, iface.if_index);
         let mut hard_entries = Vec::with_capacity(sockets.len());
         for s in sockets {
@@ -606,33 +619,34 @@ pub(super) fn launch_birthday_side(
             let mut tx = 40_000u64;
             let pace_start = tokio::time::Instant::now();
             let mut paced_pkts = 0u64;
-            // Initial wave: TTL=6 warmup then normal pings per (sock, dst) with smooth pacing (~2000 pps).
-            // When targeting a sequential SymEasy peer (target_addrs.len() > 1), invert the loop order
-            // so all sockets cover predicted port k=0, then k=1, k=2, ... in lock-step with SymEasy's
-            // sequential outbound port allocation instead of letting socket #0 monopolize the first 100ms.
-            if remote_easy && target_addrs.len() > 1 {
-                for (_, sock) in &hard_entries {
-                    let _ = sock.set_ttl_v4(6);
-                    let warm = PunchFrame {
-                        kind: FrameKind::Ping,
-                        stage: 2,
-                        flags: 1,
-                        tx_id: tx,
-                        cand_id: 0,
-                        send_ts_ms: started.elapsed().as_millis() as u32,
-                    };
-                    tx += 1;
-                    let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
-                    let _ = sock.set_ttl_v4(64);
-                    paced_pkts += 1;
-                    if paced_pkts % 4 == 0 {
-                        let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
-                        let now = tokio::time::Instant::now();
-                        if target_t > now {
-                            tokio::time::sleep_until(target_t).await;
-                        }
+            // Initial wave: TTL=3 warmup across all sockets, staggered 20ms before TTL=64 real pings
+            // so local router pinholes open cleanly without hitting nearby peer NATs prematurely.
+            for (_, sock) in &hard_entries {
+                let _ = sock.set_ttl_v4(3);
+                let warm = PunchFrame {
+                    kind: FrameKind::Ping,
+                    stage: 2,
+                    flags: 1,
+                    tx_id: tx,
+                    cand_id: 0,
+                    send_ts_ms: started.elapsed().as_millis() as u32,
+                };
+                tx += 1;
+                let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
+                let _ = sock.set_ttl_v4(64);
+                paced_pkts += 1;
+                if paced_pkts % 4 == 0 {
+                    let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                    let now = tokio::time::Instant::now();
+                    if target_t > now {
+                        tokio::time::sleep_until(target_t).await;
                     }
                 }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let real_pace_start = tokio::time::Instant::now();
+            let mut real_paced_pkts = 0u64;
+            if remote_easy && target_addrs.len() > 1 {
                 for &dst in &target_addrs {
                     for (_, sock) in &hard_entries {
                         for _ in 0..pkts_per_dst {
@@ -646,9 +660,10 @@ pub(super) fn launch_birthday_side(
                             };
                             tx += 1;
                             let _ = sock.send_to(&real.encode(&crypto), dst).await;
-                            paced_pkts += 1;
-                            if paced_pkts % 4 == 0 {
-                                let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                            real_paced_pkts += 1;
+                            if real_paced_pkts % 4 == 0 {
+                                let target_t =
+                                    real_pace_start + Duration::from_millis(real_paced_pkts / 2);
                                 let now = tokio::time::Instant::now();
                                 if target_t > now {
                                     tokio::time::sleep_until(target_t).await;
@@ -659,18 +674,6 @@ pub(super) fn launch_birthday_side(
                 }
             } else {
                 for (_, sock) in &hard_entries {
-                    let _ = sock.set_ttl_v4(6);
-                    let warm = PunchFrame {
-                        kind: FrameKind::Ping,
-                        stage: 2,
-                        flags: 1,
-                        tx_id: tx,
-                        cand_id: 0,
-                        send_ts_ms: started.elapsed().as_millis() as u32,
-                    };
-                    tx += 1;
-                    let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
-                    let _ = sock.set_ttl_v4(64);
                     for &dst in &target_addrs {
                         for _ in 0..pkts_per_dst {
                             let real = PunchFrame {
@@ -683,9 +686,10 @@ pub(super) fn launch_birthday_side(
                             };
                             tx += 1;
                             let _ = sock.send_to(&real.encode(&crypto), dst).await;
-                            paced_pkts += 1;
-                            if paced_pkts % 4 == 0 {
-                                let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                            real_paced_pkts += 1;
+                            if real_paced_pkts % 4 == 0 {
+                                let target_t =
+                                    real_pace_start + Duration::from_millis(real_paced_pkts / 2);
                                 let now = tokio::time::Instant::now();
                                 if target_t > now {
                                     tokio::time::sleep_until(target_t).await;
@@ -763,7 +767,12 @@ pub(super) fn launch_birthday_side(
         let per_ip_budgets = allocate_ip_budgets(total_budget, target_ips.len());
         let mut per_ip_ports: Vec<(IpAddr, Vec<u16>)> = Vec::with_capacity(target_ips.len());
         for (addr, ip_budget) in target_ips.iter().zip(per_ip_budgets) {
-            let mut ports = build_birthday_spray_ports(addr.port(), remote_nat, ip_budget);
+            let mut ports = build_birthday_spray_ports_with_offset(
+                addr.port(),
+                remote_nat,
+                ip_budget,
+                prior_consumed_ports,
+            );
             if !ports.contains(&addr.port()) {
                 ports.insert(0, addr.port());
             }
@@ -900,10 +909,20 @@ fn build_hard_peer_ports(anchor_port: u16, hint: PortPoolHint, count: usize) -> 
 /// When the remote side is a predictable symmetric NAT (`SymEasyInc` / `SymEasyDec` /
 /// `SymPortPreserve`), prepend ports predicted from its STUN anchor and measured delta
 /// before filling the remainder with stratified random ports.
+#[cfg(test)]
 pub(super) fn build_birthday_spray_ports(
     anchor_port: u16,
     remote_nat: &NatProfile,
     random_count: usize,
+) -> Vec<u16> {
+    build_birthday_spray_ports_with_offset(anchor_port, remote_nat, random_count, 0)
+}
+
+pub(super) fn build_birthday_spray_ports_with_offset(
+    anchor_port: u16,
+    remote_nat: &NatProfile,
+    random_count: usize,
+    prior_consumed_ports: i32,
 ) -> Vec<u16> {
     let mut ports = Vec::new();
     let mut seen = HashSet::new();
@@ -920,21 +939,34 @@ pub(super) fn build_birthday_spray_ports(
     if remote_nat.v4_kind.is_easy_sym() {
         let anchor = anchor_port as i32;
         let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 64);
+        let consumed = prior_consumed_ports.max(0);
         match remote_nat.v4_kind {
             NatKind::SymEasyInc => {
+                let shifted = anchor + consumed * delta;
                 for k in 0..=300 {
-                    push_predict(anchor + k * delta);
+                    push_predict(shifted + k * delta);
                 }
                 for j in -16..=64 {
-                    push_predict(anchor + j);
+                    push_predict(shifted + j);
+                }
+                if consumed > 0 {
+                    for k in 0..consumed {
+                        push_predict(anchor + k * delta);
+                    }
                 }
             }
             NatKind::SymEasyDec => {
+                let shifted = anchor - consumed * delta;
                 for k in 0..=300 {
-                    push_predict(anchor - k * delta);
+                    push_predict(shifted - k * delta);
                 }
                 for j in -64..=16 {
-                    push_predict(anchor + j);
+                    push_predict(shifted + j);
+                }
+                if consumed > 0 {
+                    for k in 0..consumed {
+                        push_predict(anchor - k * delta);
+                    }
                 }
             }
             NatKind::SymPortPreserve => {
@@ -1014,20 +1046,36 @@ pub(super) fn compute_hard_socket_count(
 /// birthday punch. When the remote NAT is `SymEasy*` and all predicted ports
 /// fall outside `1024..=65535` (for example `SymEasyDec` from a privileged
 /// anchor port), falls back to `[target]` so callers never receive an empty list.
+#[cfg(test)]
 pub(super) fn build_hard_target_addrs(
     target: SocketAddr,
     peer_srflx_list: Vec<SocketAddr>,
     remote_nat: &NatProfile,
 ) -> Vec<SocketAddr> {
+    build_hard_target_addrs_with_offset(target, peer_srflx_list, remote_nat, 0)
+}
+
+pub(super) fn build_hard_target_addrs_with_offset(
+    target: SocketAddr,
+    peer_srflx_list: Vec<SocketAddr>,
+    remote_nat: &NatProfile,
+    prior_consumed_ports: i32,
+) -> Vec<SocketAddr> {
     if remote_nat.v4_kind.is_easy_sym() {
         let anchor = target.port() as i32;
         let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 64);
+        let consumed = prior_consumed_ports.max(0);
+        let shifted = match remote_nat.v4_kind {
+            NatKind::SymEasyDec => anchor - consumed * delta,
+            NatKind::SymEasyInc => anchor + consumed * delta,
+            _ => anchor,
+        };
         let count = 256i32;
         let mut addrs = Vec::with_capacity(count as usize);
         for k in 0..count {
             let p = match remote_nat.v4_kind {
-                NatKind::SymEasyDec => anchor - k * delta,
-                _ => anchor + k * delta,
+                NatKind::SymEasyDec => shifted - k * delta,
+                _ => shifted + k * delta,
             };
             if (1024..=65535).contains(&p) {
                 addrs.push(SocketAddr::new(target.ip(), p as u16));
@@ -1306,5 +1354,22 @@ mod tests {
             is_plausible_lan_target(&[local_lan], &[], None, &remote_lan, &[remote_lan.clone()]),
             "different 192.168.x subnets should be tried when STUN srflx is missing"
         );
+    }
+
+    #[test]
+    fn stage2_predicted_ports_compensate_prior_consumed_offset() {
+        let inc_nat = sample_nat(NatKind::SymEasyInc, 2);
+        let target: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        let shifted = build_hard_target_addrs_with_offset(target, vec![target], &inc_nat, 32);
+        // 40000 + 32 * 2 = 40064
+        assert_eq!(shifted[0].port(), 40064);
+        assert_eq!(shifted[1].port(), 40066);
+
+        let dec_nat = sample_nat(NatKind::SymEasyDec, -1);
+        let shifted_dec = build_hard_target_addrs_with_offset(target, vec![target], &dec_nat, 40);
+        assert_eq!(shifted_dec[0].port(), 39960);
+
+        let spray_inc = build_birthday_spray_ports_with_offset(40000, &inc_nat, 64, 32);
+        assert_eq!(spray_inc[0], 40064);
     }
 }

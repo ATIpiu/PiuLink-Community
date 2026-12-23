@@ -89,7 +89,7 @@ impl MacRuntime {
 
         if should_show_first_install_onboarding {
             state.modal = Some("host-onboarding".into());
-            state.host_onboarding_allow_skip = false;
+            state.host_onboarding_allow_skip = true;
         }
     }
 

@@ -14,7 +14,11 @@ use rsa::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -235,6 +239,135 @@ fn record_invite_error(best: &mut Option<(u8, String)>, next: (u8, String)) {
     }
 }
 
+pub fn loopback_ipv4_for_host_id(host_id: &str) -> Ipv4Addr {
+    let digest = Sha256::digest(host_id.as_bytes());
+    let b1 = 1 + (digest[0] % 250);
+    let b2 = digest[1];
+    let b3 = 1 + (digest[2] % 253);
+    Ipv4Addr::new(127, b1, b2, b3)
+}
+
+pub fn loopback_host_for_id(host_id: &str) -> String {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        let _ = host_id;
+        "127.0.0.1".to_owned()
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    {
+        if host_id.trim().is_empty() {
+            "127.0.0.1".to_owned()
+        } else {
+            loopback_ipv4_for_host_id(host_id).to_string()
+        }
+    }
+}
+
+fn parse_retry_after_duration(header: Option<&str>) -> Duration {
+    const MIN_BACKOFF: Duration = Duration::from_millis(200);
+    const MAX_BACKOFF: Duration = Duration::from_millis(3000);
+    const DEFAULT_BACKOFF: Duration = Duration::from_millis(500);
+    let Some(raw) = header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_BACKOFF;
+    };
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Duration::from_secs(secs).clamp(MIN_BACKOFF, MAX_BACKOFF);
+    }
+    if let Some(target_unix) = parse_http_date_unix(raw) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let delta = target_unix.saturating_sub(now_unix).max(0) as u64;
+        return Duration::from_secs(delta).clamp(MIN_BACKOFF, MAX_BACKOFF);
+    }
+    DEFAULT_BACKOFF
+}
+
+fn post_identity_with_retry(
+    client: &ureq::Agent,
+    candidate: &str,
+    auth_hdr: &str,
+    done: &AtomicBool,
+) -> Result<ureq::http::Response<ureq::Body>, (u8, String)> {
+    const MAX_429_RETRIES: usize = 2;
+    let url = format!("{candidate}v2/identity");
+    for attempt in 0..=MAX_429_RETRIES {
+        if done.load(Ordering::Acquire) {
+            return Err((0, "cancelled".into()));
+        }
+        match client
+            .post(&url)
+            .header("Authorization", auth_hdr)
+            .send_empty()
+        {
+            Ok(resp) if resp.status().is_success() => return Ok(resp),
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if code == 429 && attempt < MAX_429_RETRIES && !done.load(Ordering::Acquire) {
+                    let delay = parse_retry_after_duration(
+                        resp.headers()
+                            .get("Retry-After")
+                            .and_then(|v| v.to_str().ok()),
+                    );
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                return Err(map_invite_status(code));
+            }
+            Err(err) => return Err(map_invite_error(err)),
+        }
+    }
+    Err(map_invite_status(429))
+}
+
+fn race_identity_requests(
+    client: &ureq::Agent,
+    candidates: &[String],
+    auth_hdr: &str,
+) -> Result<(String, ureq::http::Response<ureq::Body>), String> {
+    if candidates.len() <= 1 {
+        let candidate = candidates
+            .first()
+            .ok_or_else(|| "could not contact the invitation service".to_string())?;
+        let done = AtomicBool::new(false);
+        return post_identity_with_retry(client, candidate, auth_hdr, &done)
+            .map(|resp| (candidate.clone(), resp))
+            .map_err(|(_, msg)| msg);
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    for candidate in candidates {
+        let client_c = client.clone();
+        let cand_c = candidate.clone();
+        let auth_c = auth_hdr.to_owned();
+        let done_c = done.clone();
+        let tx_c = tx.clone();
+        std::thread::spawn(move || {
+            let res = post_identity_with_retry(&client_c, &cand_c, &auth_c, &done_c);
+            let _ = tx_c.send((cand_c, res));
+        });
+    }
+    drop(tx);
+
+    let mut best_err: Option<(u8, String)> = None;
+    for _ in 0..candidates.len() {
+        let Ok((cand, res)) = rx.recv() else {
+            break;
+        };
+        match res {
+            Ok(resp) => {
+                done.store(true, Ordering::Release);
+                return Ok((cand, resp));
+            }
+            Err(err) => record_invite_error(&mut best_err, err),
+        }
+    }
+    Err(best_err
+        .map(|(_, msg)| msg)
+        .unwrap_or_else(|| "could not contact the invitation service".to_string()))
+}
+
 pub fn start_invite(
     link: &str,
     cert_pem: &[u8],
@@ -277,32 +410,7 @@ pub fn start_invite(
         #[serde(default)]
         public_direct: Option<String>,
     }
-    let mut best_identity_err: Option<(u8, String)> = None;
-    let mut identity_hit = None;
-    for candidate in &candidates {
-        match client
-            .post(&format!("{candidate}v2/identity"))
-            .header("Authorization", &auth_hdr)
-            .send_empty()
-        {
-            Ok(resp) if resp.status().is_success() => {
-                identity_hit = Some((candidate.clone(), resp));
-                break;
-            }
-            Ok(resp) => {
-                record_invite_error(
-                    &mut best_identity_err,
-                    map_invite_status(resp.status().as_u16()),
-                );
-            }
-            Err(err) => record_invite_error(&mut best_identity_err, map_invite_error(err)),
-        }
-    }
-    let (identity_base, identity_resp) = identity_hit.ok_or_else(|| {
-        best_identity_err
-            .map(|(_, msg)| msg)
-            .unwrap_or_else(|| "could not contact the invitation service".to_string())
-    })?;
+    let (identity_base, identity_resp) = race_identity_requests(&client, &candidates, &auth_hdr)?;
     let server_clock = identity_resp
         .headers()
         .get("Date")
@@ -366,7 +474,9 @@ pub fn start_invite(
     let mut open_hit = None;
     for candidate in ordered {
         let mut local_clock = server_clock;
-        for clock_attempt in 0..2 {
+        let mut clock_retried = false;
+        let mut rate_limit_retries = 0usize;
+        loop {
             let now = anchored_unix_secs(local_clock)?;
             let digest = Sha256::digest(
                 format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
@@ -402,8 +512,19 @@ pub fn start_invite(
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_http_date_unix)
                         .map(|unix| (unix, Instant::now()));
-                    if code == 400 && clock_attempt == 0 && resp_clock.is_some() {
+                    if code == 400 && !clock_retried && resp_clock.is_some() {
+                        clock_retried = true;
                         local_clock = resp_clock;
+                        continue;
+                    }
+                    if code == 429 && rate_limit_retries < 2 {
+                        rate_limit_retries += 1;
+                        let delay = parse_retry_after_duration(
+                            resp.headers()
+                                .get("Retry-After")
+                                .and_then(|v| v.to_str().ok()),
+                        );
+                        std::thread::sleep(delay);
                         continue;
                     }
                     record_invite_error(&mut best_open_err, map_invite_status(code));
@@ -444,7 +565,7 @@ pub fn start_invite(
             },
             client_id: "source".into(),
             role: Role::Source,
-            listen_host: "127.0.0.1".into(),
+            listen_host: loopback_host_for_id(&details.host_id),
             forward_host: "127.0.0.1".into(),
             private_companion: false,
             private_file_transfer_port: 0,
@@ -453,7 +574,7 @@ pub fn start_invite(
             tcp_ports: Vec::new(),
             udp_ports: Vec::new(),
             reverse_file_transfer: false,
-            allow_ephemeral_port_fallback: false,
+            allow_ephemeral_port_fallback: true,
             default_gateway_v4: None,
         },
         true,
@@ -580,8 +701,86 @@ fn anchored_unix_secs(server_clock: Option<(i64, Instant)>) -> Result<u64, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{anchored_unix_secs, candidate_bases, parse_http_date_unix, record_invite_error};
-    use std::time::Instant;
+    use super::{
+        anchored_unix_secs, candidate_bases, loopback_ipv4_for_host_id, parse_http_date_unix,
+        parse_retry_after_duration, race_identity_requests, record_invite_error,
+    };
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn loopback_ipv4_for_host_id_is_deterministic_and_valid() {
+        let ip1 = loopback_ipv4_for_host_id("host-alpha");
+        let ip2 = loopback_ipv4_for_host_id("host-alpha");
+        let ip3 = loopback_ipv4_for_host_id("host-beta");
+        assert_eq!(ip1, ip2);
+        assert_ne!(ip1, ip3);
+        assert!(ip1.is_loopback());
+        assert_ne!(ip1, std::net::Ipv4Addr::LOCALHOST);
+        assert!(ip3.is_loopback());
+    }
+
+    #[test]
+    fn parse_retry_after_duration_clamps_and_defaults() {
+        assert_eq!(parse_retry_after_duration(None), Duration::from_millis(500));
+        assert_eq!(parse_retry_after_duration(Some("0")), Duration::from_millis(200));
+        assert_eq!(parse_retry_after_duration(Some("1")), Duration::from_secs(1));
+        assert_eq!(parse_retry_after_duration(Some("99")), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn race_identity_requests_picks_fast_server_and_retries_429() {
+        // Server 1 returns 429 once with Retry-After: 0 (clamped to 200ms) then 200 OK.
+        let srv1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = srv1.local_addr().unwrap();
+        let hits1 = Arc::new(AtomicUsize::new(0));
+        let hits1_c = hits1.clone();
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = srv1.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let n = hits1_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let body = r#"{"cert":""}"#;
+                        let _ = s.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
+            }
+        });
+
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(3)))
+            .build()
+            .into();
+        let base1 = format!("http://{addr1}/piulink/");
+        let (won, resp) =
+            race_identity_requests(&client, &[base1.clone()], "Bearer deadbeef").unwrap();
+        assert_eq!(won, base1);
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(hits1.load(Ordering::SeqCst), 2);
+        let _ = t1.join();
+    }
 
     #[test]
     fn parse_http_date_unix_valid_and_invalid() {

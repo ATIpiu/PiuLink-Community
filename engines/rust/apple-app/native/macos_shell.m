@@ -353,7 +353,7 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.window.contentView = self.vibrancyView;
 
     WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
-    cfg.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    cfg.websiteDataStore = WKWebsiteDataStore.defaultDataStore;
     cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     PLRustMacScriptSink *sink = [PLRustMacScriptSink new];
     sink.owner = self;

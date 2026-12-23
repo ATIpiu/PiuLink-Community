@@ -51,6 +51,9 @@ const PRIORITY_OUT_QUEUE: usize = 256;
 // 2K/4K keyframes + 20% FEC can burst 300-600 shards; 2048 absorbs bursts on
 // both TX and RX without silent drops on the single-threaded tunnel runtime.
 const VIDEO_OUT_QUEUE: usize = 2048;
+const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const QUIC_AUTH_TIMEOUT: Duration = Duration::from_secs(8);
+const POST_PATH_STARTUP_BUDGET: Duration = Duration::from_secs(18);
 
 pub type SocketBinder = dyn Fn(i32) -> io::Result<()> + Send + Sync;
 
@@ -484,7 +487,8 @@ impl TunnelSession {
             })
             .map_err(|e| format!("spawn tunnel worker: {e}"))?;
 
-        let deadline = Instant::now() + startup_timeout + Duration::from_secs(2);
+        let deadline =
+            Instant::now() + startup_timeout + POST_PATH_STARTUP_BUDGET + Duration::from_secs(2);
         let info = loop {
             if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
                 let _ = stop_tx.send(());
@@ -624,15 +628,9 @@ fn run_worker(
 
     runtime.block_on(async move {
         let stopping = Arc::new(AtomicBool::new(false));
-        let startup = cfg.startup_timeout;
         let established = tokio::select! {
             _ = &mut stop_rx => Err("cancelled".into()),
-            res = tokio::time::timeout(startup, establish(&cfg, &base, &secret, bound.as_ref(), stopping.clone())) => {
-                match res {
-                    Ok(inner) => inner,
-                    Err(_) => Err("tunnel establishment timed out".into()),
-                }
-            }
+            res = establish(&cfg, &base, &secret, bound.as_ref(), stopping.clone()) => res,
         };
         stopping.store(true, Ordering::Release);
 
@@ -781,7 +779,12 @@ async fn establish(
     };
     let host_fp_ref = host_cert.as_ref().map(|c| c.fingerprint.as_str());
 
-    let path = establish_path(cfg, base, secret, bound, host_fp_ref, stopping).await?;
+    let path = tokio::time::timeout(
+        cfg.startup_timeout,
+        establish_path(cfg, base, secret, bound, host_fp_ref, stopping),
+    )
+    .await
+    .map_err(|_| "tunnel path establishment timed out".to_string())??;
 
     let (quic_in, quic_recv) = asynchronous::channel(QUIC_QUEUE);
     let (quic_send, quic_out) = asynchronous::channel(QUIC_QUEUE);
@@ -789,6 +792,25 @@ async fn establish(
     let (priority_send, priority_out) = asynchronous::channel(PRIORITY_OUT_QUEUE);
     let (video_send, video_out) = asynchronous::channel(VIDEO_OUT_QUEUE);
     let ice_overflow = Arc::new(AtomicU64::new(0));
+
+    let peer_handle = path
+        .connection()
+        .as_any()
+        .downcast_ref::<punch::PunchedConn>()
+        .map(punch::PunchedConn::peer_handle)
+        .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(path.peer())));
+    let on_authenticated_peer: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>> = path
+        .connection()
+        .as_any()
+        .downcast_ref::<punch::PunchedConn>()
+        .map(|_| {
+            let conn = path.connection().clone();
+            Arc::new(move |src: SocketAddr| {
+                if let Some(pc) = conn.as_any().downcast_ref::<punch::PunchedConn>() {
+                    pc.update_peer(src);
+                }
+            }) as Arc<dyn Fn(SocketAddr) + Send + Sync>
+        });
 
     struct AbortOnDrop(Option<tokio::task::JoinHandle<Option<String>>>);
     impl AbortOnDrop {
@@ -806,6 +828,7 @@ async fn establish(
 
     let from_ice = AbortOnDrop(Some(tokio::spawn(read_ice(
         path.connection().clone(),
+        path.peer(),
         quic_in,
         raw_in,
         ice_overflow.clone(),
@@ -816,10 +839,10 @@ async fn establish(
         priority_out,
         video_out,
     ))));
-    let socket = quic::Socket::new(path.local(), path.peer(), quic_send, quic_recv);
+    let socket = quic::Socket::new_roaming(path.local(), peer_handle, quic_send, quic_recv);
 
     let setup = async {
-        let (endpoint, connection) = tokio::time::timeout(Duration::from_secs(8), async {
+        let (endpoint, connection) = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, async {
             match cfg.role {
                 Role::Source => quic::connect(socket, path.fingerprint(), cfg.idle_timeout).await,
                 Role::Host => quic::accept(socket, host_cert.unwrap(), cfg.idle_timeout).await,
@@ -829,7 +852,7 @@ async fn establish(
         .map_err(|_| "QUIC handshake timed out".to_string())??;
 
         let reverse = match tokio::time::timeout(
-            Duration::from_secs(8),
+            QUIC_AUTH_TIMEOUT,
             quic::authenticate(
                 &connection,
                 cfg.role,
@@ -871,6 +894,7 @@ async fn establish(
             raw_recv,
             priority_send,
             video_send,
+            on_authenticated_peer,
         )
         .await
         .map_err(|e| format!("start forwarders: {e}"))?;
@@ -913,15 +937,27 @@ async fn establish(
 
 async fn read_ice(
     connection: Arc<dyn Conn + Send + Sync>,
-    quic_in: asynchronous::Sender<Vec<u8>>,
-    raw_in: asynchronous::Sender<Vec<u8>>,
+    default_peer: SocketAddr,
+    quic_in: asynchronous::Sender<(Vec<u8>, SocketAddr)>,
+    raw_in: asynchronous::Sender<(Vec<u8>, SocketAddr)>,
     overflow: Arc<AtomicU64>,
 ) -> Option<String> {
     let mut packet = vec![0u8; 65535];
+    let is_punched = connection
+        .as_any()
+        .downcast_ref::<punch::PunchedConn>()
+        .is_some();
     loop {
-        let length = match connection.recv(&mut packet).await {
-            Ok(length) => length,
-            Err(err) => return Some(format!("tunnel recv failed: {err}")),
+        let (length, src) = if is_punched {
+            match connection.recv_from(&mut packet).await {
+                Ok(pair) => pair,
+                Err(err) => return Some(format!("tunnel recv failed: {err}")),
+            }
+        } else {
+            match connection.recv(&mut packet).await {
+                Ok(length) => (length, default_peer),
+                Err(err) => return Some(format!("tunnel recv failed: {err}")),
+            }
         };
         if length == 0 {
             continue;
@@ -931,10 +967,10 @@ async fn read_ice(
             continue;
         }
         if payload.len() >= raw::MIN_WIRE_LEN && payload[..2] == [raw::MAGIC, 1] {
-            if raw_in.try_send(payload).is_err() {
+            if raw_in.try_send((payload, src)).is_err() {
                 overflow.fetch_add(1, Ordering::Relaxed);
             }
-        } else if quic_in.try_send(payload).is_err() {
+        } else if quic_in.try_send((payload, src)).is_err() {
             overflow.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -944,45 +980,50 @@ const MAX_NETWORK_UNREACHABLE_DURATION: Duration = Duration::from_secs(15);
 
 async fn write_ice(
     connection: Arc<dyn Conn + Send + Sync>,
-    mut quic_out: asynchronous::Receiver<Vec<u8>>,
+    mut quic_out: asynchronous::Receiver<(Vec<u8>, SocketAddr)>,
     mut priority_out: asynchronous::Receiver<Vec<u8>>,
     mut video_out: asynchronous::Receiver<Vec<u8>>,
 ) -> Option<String> {
+    let is_punched = connection
+        .as_any()
+        .downcast_ref::<punch::PunchedConn>()
+        .is_some();
     let mut unreachable_since: Option<Instant> = None;
     let mut priority_open = true;
     let mut video_open = true;
     let mut consecutive_quic = 0u8;
     const MAX_CONSECUTIVE_QUIC_BURST: u8 = 8;
     loop {
-        let packet = if consecutive_quic >= MAX_CONSECUTIVE_QUIC_BURST
+        let (packet, explicit_dst): (Vec<u8>, Option<SocketAddr>) = if consecutive_quic
+            >= MAX_CONSECUTIVE_QUIC_BURST
             && (priority_open || video_open)
         {
             consecutive_quic = 0;
             if priority_open {
                 if let Ok(p) = priority_out.try_recv() {
-                    p
+                    (p, None)
                 } else if video_open {
                     if let Ok(p) = video_out.try_recv() {
-                        p
+                        (p, None)
                     } else {
                         tokio::select! {
                             biased;
                             packet = quic_out.recv() => match packet {
-                                Some(p) => {
+                                Some((p, dst)) => {
                                     consecutive_quic = consecutive_quic.saturating_add(1);
-                                    p
+                                    (p, Some(dst))
                                 }
                                 None => return None,
                             },
                             packet = priority_out.recv(), if priority_open => match packet {
-                                Some(p) => p,
+                                Some(p) => (p, None),
                                 None => {
                                     priority_open = false;
                                     continue;
                                 }
                             },
                             packet = video_out.recv(), if video_open => match packet {
-                                Some(p) => p,
+                                Some(p) => (p, None),
                                 None => {
                                     video_open = false;
                                     continue;
@@ -994,14 +1035,14 @@ async fn write_ice(
                     tokio::select! {
                         biased;
                         packet = quic_out.recv() => match packet {
-                            Some(p) => {
+                            Some((p, dst)) => {
                                 consecutive_quic = consecutive_quic.saturating_add(1);
-                                p
+                                (p, Some(dst))
                             }
                             None => return None,
                         },
                         packet = priority_out.recv(), if priority_open => match packet {
-                            Some(p) => p,
+                            Some(p) => (p, None),
                             None => {
                                 priority_open = false;
                                 continue;
@@ -1010,19 +1051,19 @@ async fn write_ice(
                     }
                 }
             } else if let Ok(p) = video_out.try_recv() {
-                p
+                (p, None)
             } else {
                 tokio::select! {
                     biased;
                     packet = quic_out.recv() => match packet {
-                        Some(p) => {
+                        Some((p, dst)) => {
                             consecutive_quic = consecutive_quic.saturating_add(1);
-                            p
+                            (p, Some(dst))
                         }
                         None => return None,
                     },
                     packet = video_out.recv(), if video_open => match packet {
-                        Some(p) => p,
+                        Some(p) => (p, None),
                         None => {
                             video_open = false;
                             continue;
@@ -1034,16 +1075,16 @@ async fn write_ice(
             tokio::select! {
                 biased;
                 packet = quic_out.recv() => match packet {
-                    Some(p) => {
+                    Some((p, dst)) => {
                         consecutive_quic = consecutive_quic.saturating_add(1);
-                        p
+                        (p, Some(dst))
                     }
                     None => return None,
                 },
                 packet = priority_out.recv(), if priority_open => match packet {
                     Some(p) => {
                         consecutive_quic = 0;
-                        p
+                        (p, None)
                     }
                     None => {
                         priority_open = false;
@@ -1053,7 +1094,7 @@ async fn write_ice(
                 packet = video_out.recv(), if video_open => match packet {
                     Some(p) => {
                         consecutive_quic = 0;
-                        p
+                        (p, None)
                     }
                     None => {
                         video_open = false;
@@ -1062,7 +1103,11 @@ async fn write_ice(
                 },
             }
         };
-        match connection.send(&packet).await {
+        let send_res = match explicit_dst {
+            Some(dst) if is_punched => connection.send_to(&packet, dst).await,
+            _ => connection.send(&packet).await,
+        };
+        match send_res {
             Ok(_) => {
                 unreachable_since = None;
             }
@@ -1412,7 +1457,10 @@ mod tests {
             video_tx.try_send(b"video-1".to_vec()).unwrap();
             video_tx.try_send(b"video-2".to_vec()).unwrap();
             priority_tx.try_send(b"enet-rtt".to_vec()).unwrap();
-            quic_tx.try_send(b"quic-ctrl".to_vec()).unwrap();
+            let dummy_peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+            quic_tx
+                .try_send((b"quic-ctrl".to_vec(), dummy_peer))
+                .unwrap();
             drop(video_tx);
             drop(priority_tx);
             // Closing quic_tx terminates write_ice after draining pending packets.

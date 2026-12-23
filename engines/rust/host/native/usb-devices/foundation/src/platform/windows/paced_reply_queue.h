@@ -129,14 +129,16 @@ namespace platf {
      * `packets` periods long and starts when the previous URB of the same
      * endpoint ended, or now when the endpoint ran dry.
      */
-    void
+    bool
     schedule_iso(lane which, std::uint32_t sequence, std::uint32_t packets, std::vector<std::uint8_t> wire) {
+      if (!valid()) return false;
       std::lock_guard lock(mutex_);
       auto &next = next_free_[static_cast<std::size_t>(which)];
       const auto start = std::max(clock::now(), next);
       const auto end = start + kIsoPacketPeriod * packets;
       next = end;
       insert_locked(end, sequence, [wire = std::move(wire)]() mutable { return std::move(wire); });
+      return true;
     }
 
     /**
@@ -144,15 +146,17 @@ namespace platf {
      * a device that streams live data (a microphone) delivers the freshest
      * packets the bus clock allows instead of data fixed at submit time.
      */
-    void
+    bool
     schedule_iso_lazy(lane which, std::uint32_t sequence, std::uint32_t packets,
       std::chrono::nanoseconds packet_period, make_wire_t make_wire) {
+      if (!valid()) return false;
       std::lock_guard lock(mutex_);
       auto &next = next_free_[static_cast<std::size_t>(which)];
       const auto start = std::max(clock::now(), next);
       const auto end = start + packet_period * packets;
       next = end;
       insert_locked(end, sequence, std::move(make_wire));
+      return true;
     }
 
     /**
@@ -161,8 +165,9 @@ namespace platf {
      * reply otherwise.  The payload is built when the reply is due so it
      * carries the latest state.
      */
-    void
+    bool
     schedule_interrupt(lane which, std::uint32_t sequence, interrupt_wire_t make_wire) {
+      if (!valid()) return false;
       std::lock_guard lock(mutex_);
       auto &lane_state = interrupt_[static_cast<std::size_t>(which)];
       const bool was_empty = lane_state.held() == 0;
@@ -170,6 +175,7 @@ namespace platf {
       /* The due time of a held reply does not depend on which URB it answers, so another URB
        * behind one that is already held needs no wake of the worker. */
       if (was_empty && wake_) SetEvent(wake_);
+      return true;
     }
 
     /**
@@ -180,6 +186,7 @@ namespace platf {
      */
     void
     notify_interrupt_data(lane which, report_change change = report_change::stream) {
+      if (!valid()) return;
       std::lock_guard lock(mutex_);
       auto &lane_state = interrupt_[static_cast<std::size_t>(which)];
       /* The worker only needs to wake when the due time of the held reply moves up: from the

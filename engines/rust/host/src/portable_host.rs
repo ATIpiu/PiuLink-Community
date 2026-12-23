@@ -663,6 +663,34 @@ impl PortableHost {
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
+fn bind_portable_tcp(bind_ip: Option<IpAddr>, port: u16) -> io::Result<TcpListener> {
+    if let Some(ip) = bind_ip {
+        if ip != IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) {
+            return TcpListener::bind((ip, port));
+        }
+    }
+    let v6_addr = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port);
+    let try_dual_stack = || -> io::Result<TcpListener> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_only_v6(false)?;
+        socket.bind(&v6_addr.into())?;
+        socket.listen(4096)?;
+        Ok(socket.into())
+    };
+    match try_dual_stack() {
+        Ok(listener) => Ok(listener),
+        Err(err) if bind_ip.is_none() => {
+            eprintln!("Dual-stack bind on [::]:{port} unavailable ({err}); falling back to 0.0.0.0:{port}");
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn run() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     ensure!(
@@ -674,10 +702,9 @@ pub fn run() -> Result<()> {
     ensure!(port > 5 && port <= u16::MAX - 21, "invalid base port");
     let name = args[3].clone();
 
-    let bind_ip: IpAddr = env::var("PIULINK_BIND_ADDRESS")
-        .unwrap_or_else(|_| "0.0.0.0".into())
-        .parse()
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let bind_ip: Option<IpAddr> = env::var("PIULINK_BIND_ADDRESS")
+        .ok()
+        .and_then(|v| v.parse().ok());
 
     let identity = Identity::open_or_create(&profile)?;
     let platform = platform::active_backend();
@@ -687,9 +714,9 @@ pub fn run() -> Result<()> {
         profile.display()
     );
 
-    let http = TcpListener::bind((bind_ip, port))?;
-    let https = TcpListener::bind((bind_ip, port - 5))?;
-    let rtsp = TcpListener::bind((bind_ip, port + 21))?;
+    let http = bind_portable_tcp(bind_ip, port)?;
+    let https = bind_portable_tcp(bind_ip, port - 5)?;
+    let rtsp = bind_portable_tcp(bind_ip, port + 21)?;
 
     let host = Arc::new(PortableHost {
         identity,
@@ -729,7 +756,11 @@ pub fn run() -> Result<()> {
         }
     });
 
-    println!("PiuLink Rust Host listening on {bind_ip} port {port}");
+    let listening_ip = http
+        .local_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "::".into());
+    println!("PiuLink Rust Host listening on {listening_ip} port {port}");
     for sock in http.incoming().flatten() {
         let Ok(peer) = sock.peer_addr() else {
             continue;

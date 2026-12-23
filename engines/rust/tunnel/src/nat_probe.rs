@@ -85,6 +85,43 @@ pub struct ProbeResult {
     pub lan_v4: Vec<SocketAddr>,
     pub extra_v4_socks: Vec<(Arc<dyn UdpSocketLike>, SocketAddr)>,
     pub primary_stun_v4: Option<SocketAddr>,
+    pub v4_samples: usize,
+    pub v4_s2_mapped: Option<SocketAddr>,
+}
+
+impl ProbeResult {
+    /// Incorporates an extra STUN binding sample (e.g. from `ack.extra_stun`) and
+    /// recalculates `v4_kind`, `v4_delta`, `v4_port_hint`, and `v4_anchor`.
+    pub fn reclassify_with_extra_sample(&mut self, mapped: SocketAddr, distinct_stun_ip: bool) {
+        self.v4_samples = self.v4_samples.saturating_add(1);
+        let mut observed = self.v4_srflx.clone();
+        observed.push(mapped);
+        if !self.v4_srflx.contains(&mapped) {
+            self.v4_srflx.push(mapped);
+        }
+        let Some(local) = self.v4_local else {
+            return;
+        };
+        let has_multi_ip_stun = distinct_stun_ip && self.v4_samples >= 2;
+        let (kind, delta, hint) = classify_v4_nat_with_distinct_ips(
+            local,
+            &observed,
+            self.v4_s2_mapped,
+            self.v4_upnp.as_ref(),
+            has_multi_ip_stun,
+        );
+        let anchor = compute_v4_anchor(
+            kind,
+            delta,
+            &observed,
+            self.v4_s2_mapped,
+            self.v4_upnp.as_ref(),
+        );
+        self.profile.v4_kind = kind;
+        self.profile.v4_delta = delta_or_zero(kind, delta);
+        self.profile.v4_port_hint = hint;
+        self.profile.v4_anchor = anchor;
+    }
 }
 
 async fn resolve_stun_v6_target(host: &str, extra_stun: &[String]) -> Option<SocketAddr> {
@@ -264,20 +301,25 @@ pub async fn probe_nat_profile_with_deadline(
                 let s2 = factory.bind_v4(iface.ip, 0, iface.if_index).ok();
                 let targets = stun_targets.clone();
                 set.spawn(async move {
-                    let (batch_res, s2_res) = tokio::join!(
-                        probe_stun_batch(s1.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS),
-                        async {
-                            if let Some(ref sock2) = s2 {
-                                probe_stun_batch(sock2.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS)
-                                    .await
-                                    .into_iter()
-                                    .flatten()
-                                    .next()
-                            } else {
-                                None
-                            }
+                    // Probe s1 alone first (with micro-stagger inside probe_stun_batch) so s1 and s2
+                    // never interleave NAT port allocations; then probe s2 against a single target
+                    // to verify cross-socket delta cleanly without burning 5 extra NAT ports.
+                    let batch_res =
+                        probe_stun_batch(s1.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS).await;
+                    let s2_res = if let Some(ref sock2) = s2 {
+                        let s2_target = batch_res
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, r)| r.and_then(|_| targets.get(i).copied()))
+                            .or_else(|| targets.first().copied());
+                        if let Some(target) = s2_target {
+                            probe_binding(sock2.as_ref(), target, &[120, 220]).await
+                        } else {
+                            None
                         }
-                    );
+                    } else {
+                        None
+                    };
                     (idx, s1, iface, local, batch_res, s2_res)
                 });
             }
@@ -344,24 +386,27 @@ pub async fn probe_nat_profile_with_deadline(
                     if let Ok(os_local) = os_s1.local_addr() {
                         let os_s2 = factory.bind_v4(Ipv4Addr::UNSPECIFIED, 0, 0).ok();
                         let os_probe = async {
-                            tokio::join!(
-                                probe_stun_batch(os_s1.as_ref(), &stun_targets, DEFAULT_STUN_DELAYS_MS),
-                                async {
-                                    if let Some(ref sock2) = os_s2 {
-                                        probe_stun_batch(
-                                            sock2.as_ref(),
-                                            &stun_targets,
-                                            DEFAULT_STUN_DELAYS_MS,
-                                        )
-                                        .await
-                                        .into_iter()
-                                        .flatten()
-                                        .next()
-                                    } else {
-                                        None
-                                    }
-                                }
+                            let os_batch = probe_stun_batch(
+                                os_s1.as_ref(),
+                                &stun_targets,
+                                DEFAULT_STUN_DELAYS_MS,
                             )
+                            .await;
+                            let os_s2_res = if let Some(ref sock2) = os_s2 {
+                                let s2_target = os_batch
+                                    .iter()
+                                    .enumerate()
+                                    .find_map(|(i, r)| r.and_then(|_| stun_targets.get(i).copied()))
+                                    .or_else(|| stun_targets.first().copied());
+                                if let Some(target) = s2_target {
+                                    probe_binding(sock2.as_ref(), target, &[120, 220]).await
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            (os_batch, os_s2_res)
                         };
                         if let Ok((os_batch, os_s2_res)) =
                             tokio::time::timeout(fallback_budget, os_probe).await
@@ -514,6 +559,19 @@ pub async fn probe_nat_profile_with_deadline(
     }
     if mapped_local != selected_local {
         upnp_rx = None;
+        if let Some(local) = selected_local {
+            if let IpAddr::V4(lip) = local.ip() {
+                if !lip.is_unspecified() && local.port() != 0 {
+                    let (tx, rx) = oneshot::channel();
+                    let f_clone = factory.clone();
+                    let lport = local.port();
+                    tokio::spawn(async move {
+                        let _ = tx.send(try_map_port(f_clone.as_ref(), lip, lport).await);
+                    });
+                    upnp_rx = Some(rx);
+                }
+            }
+        }
     }
 
     // Give UPnP a short 60ms inline budget; if still pending, let punch loop trickle it asynchronously.
@@ -541,8 +599,11 @@ pub async fn probe_nat_profile_with_deadline(
     }
 
     let mut first_replied_stun: Option<SocketAddr> = None;
+    let mut v4_samples: usize = 0;
+    let mut v4_s2_mapped: Option<SocketAddr> = None;
     let (v4_sock, v4_iface, v4_local, v4_srflx, v4_kind, v4_delta, v4_port_hint, v4_anchor) =
         if let Some((sock, iface, local, batch, s2_mapped)) = chosen_v4 {
+            v4_s2_mapped = s2_mapped;
             let mut observed: Vec<SocketAddr> = Vec::new();
             let mut replied_stun_ips: HashSet<IpAddr> = HashSet::new();
             for (idx, mapped_opt) in batch.into_iter().enumerate() {
@@ -556,6 +617,7 @@ pub async fn probe_nat_profile_with_deadline(
                     }
                 }
             }
+            v4_samples = observed.len();
             let has_multi_ip_stun = replied_stun_ips.len() >= 2;
             let (kind, delta, hint) = classify_v4_nat_with_distinct_ips(
                 local,
@@ -637,6 +699,8 @@ pub async fn probe_nat_profile_with_deadline(
         lan_v4,
         extra_v4_socks,
         primary_stun_v4: first_replied_stun.or_else(|| stun_targets.first().copied()),
+        v4_samples,
+        v4_s2_mapped,
     }
 }
 
@@ -1226,5 +1290,68 @@ mod tests {
             probe.v4_iface.as_ref().map(|i| i.ip),
             Some(Ipv4Addr::UNSPECIFIED)
         );
+    }
+
+    #[test]
+    fn reclassify_with_extra_sample_upgrades_unknown_to_cone_or_sym_easy() {
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let mut cone_probe = ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::Unknown,
+                v4_delta: 0,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: None,
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: Some(local),
+            v4_srflx: vec!["203.0.113.5:50000".parse().unwrap()],
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: vec![local],
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: None,
+            v4_samples: 1,
+            v4_s2_mapped: None,
+        };
+        cone_probe.reclassify_with_extra_sample("203.0.113.5:50000".parse().unwrap(), true);
+        assert_eq!(cone_probe.v4_samples, 2);
+        assert_eq!(cone_probe.profile.v4_kind, NatKind::Cone);
+
+        let mut sym_probe = ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::Unknown,
+                v4_delta: 0,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: None,
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: Some(local),
+            v4_srflx: vec!["203.0.113.5:41000".parse().unwrap()],
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: vec![local],
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: None,
+            v4_samples: 1,
+            v4_s2_mapped: None,
+        };
+        sym_probe.reclassify_with_extra_sample("203.0.113.5:41001".parse().unwrap(), true);
+        assert_eq!(sym_probe.v4_samples, 2);
+        assert_eq!(sym_probe.profile.v4_kind, NatKind::SymEasyInc);
+        assert_eq!(sym_probe.profile.v4_delta, 1);
     }
 }

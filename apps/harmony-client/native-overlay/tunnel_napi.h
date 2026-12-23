@@ -18,6 +18,8 @@ napi_value TunnelNapi_PeerAddress(napi_env env, napi_callback_info info);
 napi_value TunnelNapi_StatsJson(napi_env env, napi_callback_info info);
 napi_value TunnelNapi_FileTransferPort(napi_env env, napi_callback_info info);
 napi_value TunnelNapi_Stop(napi_env env, napi_callback_info info);
+napi_value TunnelNapi_SendFile(napi_env env, napi_callback_info info);
+napi_value TunnelNapi_CancelSendFile(napi_env env, napi_callback_info info);
 
 #ifdef __cplusplus
 }

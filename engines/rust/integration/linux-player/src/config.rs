@@ -278,6 +278,25 @@ impl PlayerConfig {
             }
             self.color_range = normalized;
         }
+        if self.frame_pacing.trim().is_empty() {
+            self.frame_pacing = default_frame_pacing();
+        } else {
+            let normalized = self.frame_pacing.trim().to_ascii_lowercase();
+            self.frame_pacing = match normalized.as_str() {
+                "lowest_latency" | "lowest-latency" | "lowestlatency" => {
+                    "lowest_latency".to_string()
+                }
+                "smoothest_video" | "smoothest-video" | "smoothestvideo" | "smoothest" => {
+                    "smoothest_video".to_string()
+                }
+                "balanced" => "balanced".to_string(),
+                other => {
+                    return Err(format!(
+                        "invalid frame_pacing '{other}', expected balanced|lowest_latency|smoothest_video"
+                    ))
+                }
+            };
+        }
         Ok(())
     }
 
@@ -495,6 +514,21 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     .ok_or("--display-mode requires windowed|fullscreen|borderless")?
                     .to_string();
             }
+            "--frame-pacing" => {
+                i += 1;
+                cfg.frame_pacing = args
+                    .get(i)
+                    .ok_or("--frame-pacing requires balanced|lowest_latency|smoothest_video")?
+                    .to_string();
+            }
+            "--smart-super-screen" => cfg.smart_super_screen = true,
+            "--no-smart-super-screen" => cfg.smart_super_screen = false,
+            "--privacy-screen" => cfg.privacy_screen = true,
+            "--no-privacy-screen" => cfg.privacy_screen = false,
+            "--lock-on-disconnect" => cfg.lock_on_disconnect = true,
+            "--no-lock-on-disconnect" => cfg.lock_on_disconnect = false,
+            "--capture-system-keys" => cfg.capture_system_keys = true,
+            "--no-capture-system-keys" => cfg.capture_system_keys = false,
             "--title" => {
                 i += 1;
                 cfg.title = Some(args.get(i).ok_or("--title requires a value")?.to_string());

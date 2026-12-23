@@ -52,7 +52,7 @@ impl Worker {
                             }
                             owned = Some(Lease {
                                 gateway,
-                                owned: [false; 6],
+                                owned: [false; upnp_policy::MAPPING_COUNT],
                             });
                         }
                         owned.as_mut().unwrap().refresh(&mappings, stop);
@@ -134,7 +134,7 @@ impl Drop for Worker {
 
 struct Lease {
     gateway: Gateway,
-    owned: [bool; 6],
+    owned: [bool; upnp_policy::MAPPING_COUNT],
 }
 
 #[cfg(test)]
@@ -142,7 +142,7 @@ struct Lease {
 mod tests;
 
 impl Lease {
-    fn refresh(&mut self, mappings: &[Mapping; 6], stop: &AtomicBool) {
+    fn refresh(&mut self, mappings: &[Mapping], stop: &AtomicBool) {
         let mut available = 0;
         for (mapping, owned) in mappings.iter().zip(&mut self.owned) {
             if stop.load(Ordering::Acquire) {
@@ -165,7 +165,7 @@ impl Lease {
         }
     }
 
-    fn release(self, mappings: &[Mapping; 6]) {
+    fn release(self, mappings: &[Mapping]) {
         for (mapping, owned) in mappings.iter().zip(self.owned) {
             if owned && !upnp_policy::release(&self.gateway, *mapping, self.gateway.local) {
                 eprintln!(

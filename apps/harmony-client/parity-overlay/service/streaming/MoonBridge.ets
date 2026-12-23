@@ -854,8 +854,8 @@ class MoonBridgeClass {
     return nativeLib.tunnelStartJson(configJson) as number;
   }
 
-  tunnelStartInvite(inviteUrl: string, localPort: number = 0): number {
-    return nativeLib.tunnelStartInvite(inviteUrl, localPort) as number;
+  tunnelStartInvite(inviteUrl: string, localPort: number = 0): Promise<number> {
+    return Promise.resolve(nativeLib.tunnelStartInvite(inviteUrl, localPort) as Promise<number> | number);
   }
 
   tunnelStartInviteWithIdentity(
@@ -863,11 +863,15 @@ class MoonBridgeClass {
     certPem: string | Uint8Array | ArrayBuffer,
     keyPem: string | Uint8Array | ArrayBuffer,
     pinnedDer?: Uint8Array | ArrayBuffer
-  ): number {
+  ): Promise<number> {
     if (pinnedDer !== undefined) {
-      return nativeLib.tunnelStartInvite(inviteUrl, certPem, keyPem, pinnedDer) as number;
+      return Promise.resolve(
+        nativeLib.tunnelStartInvite(inviteUrl, certPem, keyPem, pinnedDer) as Promise<number> | number
+      );
     }
-    return nativeLib.tunnelStartInvite(inviteUrl, certPem, keyPem) as number;
+    return Promise.resolve(
+      nativeLib.tunnelStartInvite(inviteUrl, certPem, keyPem) as Promise<number> | number
+    );
   }
 
   tunnelAlive(handle: number): boolean {
@@ -888,6 +892,63 @@ class MoonBridgeClass {
 
   tunnelStop(handle: number): void {
     nativeLib.tunnelStop(handle);
+  }
+
+  mobileSendFile(
+    host: string,
+    companionPort: number,
+    tunnelFilePort: number,
+    hostCertDer: Uint8Array | ArrayBuffer,
+    clientCertPem: string | Uint8Array | ArrayBuffer,
+    clientKeyPem: string | Uint8Array | ArrayBuffer,
+    deviceName: string,
+    filePath: string,
+    taskId: number = 0,
+    onProgress?: (sent: number, total: number) => void
+  ): Promise<MobileSendFileResult> {
+    if (typeof nativeLib.mobileSendFile !== 'function') {
+      const fallback: MobileSendFileResult = {
+        code: -1,
+        error: 'Native mobileSendFile bridge unavailable'
+      };
+      return Promise.resolve(fallback);
+    }
+    if (onProgress) {
+      return Promise.resolve(
+        nativeLib.mobileSendFile(
+          host,
+          companionPort,
+          tunnelFilePort,
+          hostCertDer,
+          clientCertPem,
+          clientKeyPem,
+          deviceName,
+          filePath,
+          taskId,
+          onProgress
+        ) as Promise<MobileSendFileResult>
+      );
+    }
+    return Promise.resolve(
+      nativeLib.mobileSendFile(
+        host,
+        companionPort,
+        tunnelFilePort,
+        hostCertDer,
+        clientCertPem,
+        clientKeyPem,
+        deviceName,
+        filePath,
+        taskId
+      ) as Promise<MobileSendFileResult>
+    );
+  }
+
+  mobileCancelSendFile(taskId: number): boolean {
+    if (typeof nativeLib.mobileCancelSendFile !== 'function') {
+      return false;
+    }
+    return nativeLib.mobileCancelSendFile(taskId) as boolean;
   }
 
   // ==========================================================================
@@ -928,6 +989,11 @@ class MoonBridgeClass {
 }
 
 // 导出类型和单例
+export interface MobileSendFileResult {
+  code: number;
+  error: string;
+}
+
 export { MoonBridgeClass };
 export const MoonBridge = new MoonBridgeClass();
 export default MoonBridge;

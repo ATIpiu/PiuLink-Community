@@ -17,6 +17,8 @@ struct ControlSocket<'a> {
     socket: &'a UdpSocket,
     registered: HashMap<SocketAddr, usize>,
     clients: HashMap<SocketAddr, usize>,
+    allowed_tokens: HashSet<u32>,
+    migrated_peers: HashSet<SocketAddr>,
     tags: HashMap<SocketAddr, PeerQos<'a>>,
 }
 
@@ -31,8 +33,18 @@ impl<'a> ControlSocket<'a> {
             socket,
             registered: HashMap::new(),
             clients: HashMap::new(),
+            allowed_tokens: HashSet::new(),
+            migrated_peers: HashSet::new(),
             tags: HashMap::new(),
         }
+    }
+
+    fn register_token(&mut self, token: u32) {
+        self.allowed_tokens.insert(token);
+    }
+
+    fn unregister_token(&mut self, token: u32) {
+        self.allowed_tokens.remove(&token);
     }
 
     fn register_client(&mut self, client: HostAddress) {
@@ -75,11 +87,27 @@ impl<'a> ControlSocket<'a> {
 
     fn discard(&mut self, peer: SocketAddr) {
         self.tags.remove(&peer);
+        self.migrated_peers.remove(&peer);
     }
 
     fn retain_peers(&mut self, live: &HashSet<SocketAddr>) {
         self.tags.retain(|peer, _| live.contains(peer));
+        self.migrated_peers.retain(|peer| live.contains(peer));
     }
+}
+
+// Extract the 32-bit ENet connect_data from an incoming ENET_PROTOCOL_COMMAND_CONNECT datagram
+// so multi-exit CGNAT clients with a registered connect token are accepted while unauthenticated
+// connect floods from unknown IPs are dropped before consuming ENet peer slots.
+fn extract_enet_connect_data(packet: &[u8]) -> Option<u32> {
+    let flags = *packet.first()?;
+    let header_len = if flags & 0x80 != 0 { 4 } else { 2 };
+    let cmd = packet.get(header_len..)?;
+    if cmd.len() < 48 || (cmd[0] & 0x0f) != 2 {
+        return None;
+    }
+    let bytes: [u8; 4] = cmd[44..48].try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
 }
 
 // The ENet Host uses no checksum or compression. VERIFY_CONNECT
@@ -123,10 +151,11 @@ impl Socket for ControlSocket<'_> {
 
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
         let addr = HostAddress::from(peer).with_port(0);
-        if !self.registered.contains_key(&addr) {
+        if !self.registered.contains_key(&addr) && !self.migrated_peers.contains(&peer) {
             return Ok(packet.len());
         }
-        let verify = self.clients.contains_key(&addr) && verification(packet);
+        let verify = (self.clients.contains_key(&addr) || self.migrated_peers.contains(&peer))
+            && verification(packet);
         let mut tag = verify.then(|| {
             self.tags.entry(peer).or_insert_with(|| PeerQos {
                 handshake: Handshake::Starting,
@@ -168,11 +197,16 @@ impl Socket for ControlSocket<'_> {
         for _ in 0..32 {
             match self.socket.recv_from(buffer) {
                 Ok((size, peer)) => {
-                    if !self
-                        .registered
-                        .contains_key(&HostAddress::from(peer).with_port(0))
+                    let addr = HostAddress::from(peer).with_port(0);
+                    if !self.registered.contains_key(&addr) && !self.migrated_peers.contains(&peer)
                     {
-                        continue;
+                        if extract_enet_connect_data(&buffer[..size])
+                            .is_some_and(|token| self.allowed_tokens.contains(&token))
+                        {
+                            self.migrated_peers.insert(peer);
+                        } else {
+                            continue;
+                        }
                     }
                     return Ok(Some((peer, PacketReceived::Complete(size))));
                 }

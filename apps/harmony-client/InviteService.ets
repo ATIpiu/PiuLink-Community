@@ -337,6 +337,32 @@ export class InviteService {
     }
   }
 
+  private static formatErrorMessage(err: Object | null | undefined): string {
+    if (err instanceof Error) {
+      return err.message || String(err);
+    }
+    if (err && typeof err === 'object') {
+      const record = err as Record<string, Object | undefined>;
+      const msg = record['message'];
+      const code = record['code'];
+      if (typeof msg === 'string' && msg.length > 0) {
+        return code !== undefined ? `${msg} (code=${String(code)})` : msg;
+      }
+      if (code !== undefined) {
+        return `BusinessError code=${String(code)}`;
+      }
+      try {
+        const json = JSON.stringify(err);
+        if (json && json !== '{}') {
+          return json;
+        }
+      } catch (_e) {
+        // ignore serialization error
+      }
+    }
+    return String(err);
+  }
+
   static async resolveV1(invite: ParsedPiuLinkInvite): Promise<string[]> {
     const servers = InviteService.buildResolveServers(invite.baseUrl);
     const failures: Error[] = [];
@@ -345,9 +371,9 @@ export class InviteService {
       try {
         return await InviteService.resolveV1FromServer(serverBase, invite);
       } catch (err) {
-        const error = err instanceof Error ? err : new Error(String(err));
-        Logger.warn(TAG, `resolveV1 failed on ${serverBase}: ${error.message}`);
-        failures.push(new Error(`${serverBase}: ${error.message}`));
+        const detail = InviteService.formatErrorMessage(err as Object);
+        Logger.warn(TAG, `resolveV1 failed on ${serverBase}: ${detail}`);
+        failures.push(new Error(`${serverBase}: ${detail}`));
       }
     }
     const preferred = InviteService.selectPreferredFailure(failures);
@@ -357,13 +383,13 @@ export class InviteService {
     throw preferred || new Error('邀请服务不可用');
   }
 
-  static startP2pTunnel(inviteUrl: string, localHttpPort?: number): P2pTunnelSession | null {
+  static async startP2pTunnel(inviteUrl: string, localHttpPort?: number): Promise<P2pTunnelSession | null> {
     const trimmed = inviteUrl ? inviteUrl.trim() : '';
     if (!trimmed) {
       return null;
     }
     try {
-      const handle = MoonBridge.tunnelStartInvite(trimmed, localHttpPort ?? 0);
+      const handle = await MoonBridge.tunnelStartInvite(trimmed, localHttpPort ?? 0);
       if (handle <= 0) {
         Logger.warn(TAG, `startP2pTunnel failed: native handle=${handle}`);
         return null;
@@ -382,18 +408,18 @@ export class InviteService {
     }
   }
 
-  static startP2pTunnelWithIdentity(
+  static async startP2pTunnelWithIdentity(
     inviteUrl: string,
     certPem: string | Uint8Array,
     keyPem: string | Uint8Array,
     pinnedDer?: Uint8Array
-  ): P2pTunnelSession | null {
+  ): Promise<P2pTunnelSession | null> {
     const trimmed = inviteUrl ? inviteUrl.trim() : '';
     if (!trimmed) {
       return null;
     }
     try {
-      const handle = MoonBridge.tunnelStartInviteWithIdentity(trimmed, certPem, keyPem, pinnedDer);
+      const handle = await MoonBridge.tunnelStartInviteWithIdentity(trimmed, certPem, keyPem, pinnedDer);
       if (handle <= 0) {
         Logger.warn(TAG, `startP2pTunnelWithIdentity failed: native handle=${handle}`);
         return null;

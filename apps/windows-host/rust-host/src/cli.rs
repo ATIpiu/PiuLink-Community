@@ -19,6 +19,7 @@ PiuLink Host CLI for Windows (Pure Rust)
   piulink-host end-stream [--pipe-name <name>]
   piulink-host repair-desktop [--pipe-name <name>]
   piulink-host probe <host[:port]> [--json]
+  piulink-host logs [--lines <n>] [--json]
   piulink-host terminal-helper --pipe <name> --token <hex> [--shell <name>] [--cols N] [--rows M]
   piulink-host terminal-attach <id> --pipe <name> --token <hex>
 ";
@@ -258,6 +259,42 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
                 }
             }
             Ok(if report.tcp_reachable { 0 } else { 1 })
+        }
+        "logs" => {
+            let max_lines: usize = extract_flag_value(&mut args, "--lines")?
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 500);
+            let config = make_config();
+            let mut entries: Vec<serde_json::Value> = Vec::new();
+            for (source, name) in [
+                ("display-recovery.log", "display-recovery.log"),
+                ("last-launch-error.log", "last-launch-error.log"),
+            ] {
+                let path = config.root_dir.join(name);
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    let lines: Vec<&str> = content.lines().collect();
+                    let start = lines.len().saturating_sub(max_lines);
+                    for line in &lines[start..] {
+                        entries.push(serde_json::json!({
+                            "source": source,
+                            "line": line,
+                        }));
+                    }
+                }
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if entries.is_empty() {
+                println!("No Host log entries found in {}.", config.root_dir.display());
+            } else {
+                for item in &entries {
+                    let src = item.get("source").and_then(|v| v.as_str()).unwrap_or("log");
+                    let line = item.get("line").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("[{src}] {line}");
+                }
+            }
+            Ok(0)
         }
         "terminal-helper" => crate::terminal::run_terminal_helper(&args[1..]),
         "terminal-attach" => crate::terminal::run_terminal_attach(&args[1..]),

@@ -1472,12 +1472,22 @@ fn dispatch_api(
         }
         "files/cancel" => {
             let id = body["id"].as_str().unwrap_or("");
+            let _guard = state
+                .file_queue
+                .store_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
             let ok = store.cancel(id);
             store.save(&state.paths.files_file())?;
             Ok(json!({ "id": id, "cancelled": ok }))
         }
         "files/clear" => {
+            let _guard = state
+                .file_queue
+                .store_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
             let removed = store.clear_finished();
             store.save(&state.paths.files_file())?;

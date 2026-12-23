@@ -571,13 +571,35 @@ async fn punch_v3_quic_and_raw_end_to_end_over_sym_hard() {
     let (_h_vsend, h_vout) = asynchronous::channel(64);
 
     let ov = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let s_r = tokio::spawn(crate::read_ice(sp.connection.clone(), s_qin, s_rin, ov.clone()));
+    let s_r = tokio::spawn(crate::read_ice(
+        sp.connection.clone(),
+        sp.peer,
+        s_qin,
+        s_rin,
+        ov.clone(),
+    ));
     let s_w = tokio::spawn(crate::write_ice(sp.connection.clone(), s_qout, s_rout, s_vout));
-    let h_r = tokio::spawn(crate::read_ice(hp.connection.clone(), h_qin, h_rin, ov));
+    let h_r = tokio::spawn(crate::read_ice(
+        hp.connection.clone(),
+        hp.peer,
+        h_qin,
+        h_rin,
+        ov,
+    ));
     let h_w = tokio::spawn(crate::write_ice(hp.connection.clone(), h_qout, h_rout, h_vout));
 
-    let s_sock = quic::Socket::new(sp.local, sp.peer, s_qsend, s_qrecv);
-    let h_sock = quic::Socket::new(hp.local, hp.peer, h_qsend, h_qrecv);
+    let s_sock = quic::Socket::new_roaming(
+        sp.local,
+        Arc::new(std::sync::RwLock::new(sp.peer)),
+        s_qsend,
+        s_qrecv,
+    );
+    let h_sock = quic::Socket::new_roaming(
+        hp.local,
+        Arc::new(std::sync::RwLock::new(hp.peer)),
+        h_qsend,
+        h_qrecv,
+    );
 
     let (c_res, a_res) = tokio::time::timeout(
         Duration::from_secs(5),

@@ -220,7 +220,7 @@ impl Firewall {
 
 fn refresh_with(
     interfaces: Vec<Interface>,
-    mappings: &[Mapping; 6],
+    mappings: &[Mapping],
     stop: &AtomicBool,
 ) -> Result<usize> {
     let firewall = discover(interfaces, stop)?;
@@ -235,7 +235,7 @@ fn refresh_with(
     ))
 }
 
-pub fn refresh(bind: SocketAddrV6, mappings: &[Mapping; 6], stop: &AtomicBool) -> Result<usize> {
+pub fn refresh(bind: SocketAddrV6, mappings: &[Mapping], stop: &AtomicBool) -> Result<usize> {
     refresh_with(interfaces(bind)?, mappings, stop)
 }
 

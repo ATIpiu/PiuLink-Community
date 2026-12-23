@@ -1598,10 +1598,14 @@ public class ComputerManagerService extends Service {
                 ComputerDetails reachable = pollAddresses(details, preferred, SystemClock.elapsedRealtime() + DIRECT_LAN_PREFERENCE_WINDOW_MS);
                 if (reachable != null) return reachable;
             } catch (IOException failure) {
-                if (!HostInvite.isTransient(failure)) throw failure;
-                // The address directory and the authenticated punch exchange are separate requests.
-                LimeLog.info("PiuLink invitation address lookup interrupted (" + failure.getClass().getSimpleName() +
-                        "); trying P2P signaling");
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException("Interrupted during invitation address lookup");
+                }
+                if (!HostInvite.shouldFallbackFromResolve(failure)) throw failure;
+                // v1/resolve is an optional direct-route accelerator; 404, 429, 5xx, timeouts,
+                // and other directory failures soft-fallback into v2 P2P signaling.
+                LimeLog.info("PiuLink v1/resolve soft-fallback (" + failure.getClass().getSimpleName() +
+                        "); trying v2 P2P signaling");
             }
         }
         if (active != null) {

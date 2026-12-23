@@ -52,7 +52,7 @@ enum RestorePlan {
 
 impl Snapshot {
     pub(super) fn read() -> Result<Self> {
-        Self::read_flags(QDC_ONLY_ACTIVE_PATHS)
+        Self::read_flags(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)
     }
 
     fn read_flags(flags: u32) -> Result<Self> {
@@ -308,7 +308,7 @@ impl RestorePlan {
                     paths.as_ptr(),
                     modes.len().try_into()?,
                     modes.as_ptr(),
-                    SDC_USE_SUPPLIED_DISPLAY_CONFIG | operation,
+                    SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | operation,
                 ),
                 Self::Database => {
                     SetDisplayConfig(0, null(), 0, null(), SDC_USE_DATABASE_CURRENT | operation)

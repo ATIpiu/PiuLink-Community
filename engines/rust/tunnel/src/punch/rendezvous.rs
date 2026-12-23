@@ -203,27 +203,38 @@ pub async fn rendezvous_v3_with_deps(
 
     // The server's alternate list arrives after the initial hello. Probe before handing
     // this socket to the packet reader so they cannot consume each other's replies.
-    if probe.v4_srflx.is_empty() && !ack.extra_stun.is_empty() {
+    // Whenever we collected fewer than 2 IPv4 STUN samples (including 0 or 1 sample where
+    // NatKind degenerates to Unknown), supplement with ack.extra_stun and reclassify NatKind.
+    if probe.v4_samples < 2 && !ack.extra_stun.is_empty() {
         if let Some(sock) = probe.v4_sock.as_deref() {
-            let primary = probe.primary_stun_v4.map(|addr| addr.ip())
+            let primary = probe
+                .primary_stun_v4
+                .map(|addr| addr.ip())
                 .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
             let extra = async {
                 let server = crate::stun::resolve_extra_stun_v4(&ack.extra_stun, primary).await?;
                 crate::stun::probe_binding(sock, server, &[150, 250]).await
             };
             if let Ok(Some(addr)) = tokio::time::timeout(Duration::from_millis(800), extra).await {
-                let candidate = SignalCandidate {
-                    id: local_cands.iter().map(|candidate| candidate.id).max().unwrap_or(0) + 1,
-                    kind: CandidateKind::SrflxV4,
-                    addr,
-                    pri: 120,
-                };
-                local_cands.push(candidate.clone());
-                probe.v4_srflx.push(addr);
-                let signal = sig.clone();
-                tokio::spawn(async move {
-                    let _ = signal.send_candidates(&CandidatesPayload { candidates: vec![candidate] }).await;
-                });
+                let already_advertised = local_cands.iter().any(|c| c.addr == addr);
+                probe.reclassify_with_extra_sample(addr, true);
+                if !already_advertised {
+                    let candidate = SignalCandidate {
+                        id: local_cands.iter().map(|candidate| candidate.id).max().unwrap_or(0) + 1,
+                        kind: CandidateKind::SrflxV4,
+                        addr,
+                        pri: 120,
+                    };
+                    local_cands.push(candidate.clone());
+                    let signal = sig.clone();
+                    tokio::spawn(async move {
+                        let _ = signal
+                            .send_candidates(&CandidatesPayload {
+                                candidates: vec![candidate],
+                            })
+                            .await;
+                    });
+                }
             }
         }
     }
@@ -307,6 +318,7 @@ pub async fn rendezvous_v3_with_deps(
             sock_idx,
             peer,
             fingerprint,
+            initial_packet,
         }) => {
             let (sock, local) = pool
                 .close_all_except(Some(sock_idx))
@@ -323,6 +335,10 @@ pub async fn rendezvous_v3_with_deps(
                 }
             }
             sock.tune_media_buffers();
+            let mut buffered = std::collections::VecDeque::new();
+            if let Some(pkt) = initial_packet {
+                buffered.push_back(pkt);
+            }
             let conn = Arc::new(PunchedConn {
                 sock,
                 local,
@@ -330,7 +346,7 @@ pub async fn rendezvous_v3_with_deps(
                 crypto,
                 created_at: Instant::now(),
                 tx_lock: AsyncMutex::new(()),
-                buffered: AsyncMutex::new(std::collections::VecDeque::new()),
+                buffered: AsyncMutex::new(buffered),
             });
             let resolved_fp = match role {
                 Role::Source => fingerprint,
@@ -457,6 +473,7 @@ pub(super) enum WinResult {
         sock_idx: usize,
         peer: SocketAddr,
         fingerprint: String,
+        initial_packet: Option<(Vec<u8>, SocketAddr)>,
     },
 }
 

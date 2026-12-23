@@ -51,6 +51,7 @@ export struct InStreamTransferDialog {
   controller: CustomDialogController;
   host: string = '';
   companionPort: number = DEFAULT_COMPANION_PORT;
+  tunnelFilePort: number = 0;
   computerName: string = '目标主机';
   serverCert?: string = undefined;
   onDismiss: () => void = () => {};
@@ -69,16 +70,23 @@ export struct InStreamTransferDialog {
   @State private isPickingFiles: boolean = false;
   @State private isUploadingFiles: boolean = false;
   @State private uploadProgressText: string = '';
+  @State private activeUploadTaskId: number = 0;
   @State private recentResults: string[] = [];
 
   private sessionId: string = StringUtil.generateUUID();
   private clipboardSeq: number = 1;
+  private uploadCancelled: boolean = false;
 
   aboutToAppear(): void {
     this.loadRoots().catch(() => {});
   }
 
   aboutToDisappear(): void {
+    if (this.activeUploadTaskId > 0) {
+      this.uploadCancelled = true;
+      HostCompanionService.cancelTransferUpload(this.activeUploadTaskId);
+      this.activeUploadTaskId = 0;
+    }
     this.onDismiss();
   }
 
@@ -238,11 +246,17 @@ export struct InStreamTransferDialog {
       if (!uris || uris.length === 0) return;
 
       this.isUploadingFiles = true;
+      this.uploadCancelled = false;
       let succeeded = 0;
       let failed = 0;
       for (let i = 0; i < uris.length; i++) {
+        if (this.uploadCancelled) {
+          break;
+        }
         const uri = uris[i];
         const name = extractNameFromUri(uri);
+        const taskId = ((Date.now() + i) & 0x7fffffff) || 1;
+        this.activeUploadTaskId = taskId;
         this.uploadProgressText = `正在上传 ${name} (${i + 1}/${uris.length})...`;
         const res = await HostCompanionService.uploadTransferFile(
           this.host,
@@ -257,12 +271,19 @@ export struct InStreamTransferDialog {
             } else {
               this.uploadProgressText = `上传中 ${name} (${formatBytes(sent)})`;
             }
-          }
+          },
+          this.tunnelFilePort,
+          taskId,
+          ctx.cacheDir
         );
+        this.activeUploadTaskId = 0;
         if (res.ok) {
           succeeded++;
           const sizeStr = formatBytes(res.size ?? 0);
           this.pushResult(`已上传: ${res.fileName || name} (${sizeStr})`);
+        } else if (this.uploadCancelled) {
+          this.pushResult(`已取消上传: ${name}`);
+          break;
         } else {
           failed++;
           const errText = res.error || '未知错误';
@@ -270,7 +291,9 @@ export struct InStreamTransferDialog {
           ToastQueue.show({ message: `上传失败: ${name} - ${errText}`, duration: 2600 });
         }
       }
-      if (succeeded > 0 && failed === 0) {
+      if (this.uploadCancelled) {
+        ToastQueue.show({ message: '已取消文件上传', duration: 1800 });
+      } else if (succeeded > 0 && failed === 0) {
         ToastQueue.show({ message: `已成功上传 ${succeeded} 个文件`, duration: 2200 });
       } else if (succeeded > 0 && failed > 0) {
         ToastQueue.show({ message: `上传完成：成功 ${succeeded} 个，失败 ${failed} 个`, duration: 2600 });
@@ -282,6 +305,7 @@ export struct InStreamTransferDialog {
     } finally {
       this.isPickingFiles = false;
       this.isUploadingFiles = false;
+      this.activeUploadTaskId = 0;
       this.uploadProgressText = '';
     }
   }
@@ -486,10 +510,26 @@ export struct InStreamTransferDialog {
             })
 
           if (this.uploadProgressText) {
-            Text(this.uploadProgressText)
-              .fontSize(12)
-              .fontColor('#63DFB6')
-              .width('100%')
+            Row({ space: 8 }) {
+              Text(this.uploadProgressText)
+                .fontSize(12)
+                .fontColor('#63DFB6')
+                .layoutWeight(1)
+              if (this.isUploadingFiles && this.activeUploadTaskId > 0) {
+                Button('取消')
+                  .height(26)
+                  .fontSize(11)
+                  .fontColor('#FF949A')
+                  .backgroundColor('#47212C')
+                  .borderRadius(7)
+                  .padding({ left: 8, right: 8 })
+                  .onClick(() => {
+                    this.uploadCancelled = true;
+                    HostCompanionService.cancelTransferUpload(this.activeUploadTaskId);
+                  })
+              }
+            }
+            .width('100%')
           }
 
           Row({ space: 8 }) {

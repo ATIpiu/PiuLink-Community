@@ -132,12 +132,18 @@ pub async fn probe_stun_batch(
 
     let has_diff_ip_target = targets.len() >= 2
         && targets[1..].iter().any(|t| t.ip() != targets[0].ip());
+    let batch_started = tokio::time::Instant::now();
 
     for (attempt_idx, &wait_ms) in delays_ms.iter().enumerate() {
         let mut sent_any = false;
         for (idx, &target) in targets.iter().enumerate() {
             if results[idx].is_some() {
                 continue;
+            }
+            // Micro-stagger initial probes on multi-target batches so sequential symmetric NATs
+            // allocate ports in deterministic target order (targets[0] -> [1] -> [2]).
+            if attempt_idx == 0 && sent_any && targets.len() > 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
             let req = build_binding_request(txids[idx]);
             if sock.send_to(&req, target).await.is_ok() {
@@ -161,6 +167,14 @@ pub async fn probe_stun_batch(
             }
             false
         };
+        let has_primary_and_diff_ip = |res: &[Option<SocketAddr>]| -> bool {
+            res[0].is_some()
+                && res
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .any(|(i, r)| r.is_some() && targets[i].ip() != targets[0].ip())
+        };
         let has_same_ip_pair = |res: &[Option<SocketAddr>]| -> bool {
             targets.len() >= 2 && res[0].is_some() && res[1..].iter().any(Option::is_some)
         };
@@ -176,11 +190,18 @@ pub async fn probe_stun_batch(
                 break;
             }
             if has_diff_ip_target {
-                if has_diff_ip_reply(&results) {
-                    // Got >=2 distinct-IP STUN replies; allow a brief 25ms window for any remaining alt port.
-                    grace_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + Duration::from_millis(25)
-                    });
+                if has_primary_and_diff_ip(&results) {
+                    // Got primary target[0] + at least one different-IP STUN reply;
+                    // allow a brief 25ms window for the same-IP alt port (:3479) to arrive.
+                    let g = tokio::time::Instant::now() + Duration::from_millis(25);
+                    grace_deadline = Some(grace_deadline.map_or(g, |prev| prev.min(g)));
+                } else if has_diff_ip_reply(&results) {
+                    // Two non-primary STUNs replied fast, but primary target[0] hasn't replied yet.
+                    // Keep waiting up to 120ms from batch start so higher-RTT primary :3478/:3479
+                    // replies are not truncated.
+                    let min_wait_until = batch_started + Duration::from_millis(120);
+                    let g = min_wait_until.max(tokio::time::Instant::now() + Duration::from_millis(25));
+                    grace_deadline.get_or_insert(g);
                 } else if has_same_ip_pair(&results) && attempt_idx == 0 {
                     // Primary + same-IP alt port replied on attempt 0; keep at least 150ms open for a
                     // different-IP secondary STUN before retransmitting, so slower/cross-ISP STUN
@@ -216,7 +237,8 @@ pub async fn probe_stun_batch(
             }
         }
         if results.iter().all(Option::is_some)
-            || has_diff_ip_reply(&results)
+            || has_primary_and_diff_ip(&results)
+            || (has_diff_ip_reply(&results) && batch_started.elapsed() >= Duration::from_millis(120))
             || (!has_diff_ip_target && has_same_ip_pair(&results))
             || (!has_diff_ip_target && attempt_idx >= 1 && results.iter().any(Option::is_some))
         {

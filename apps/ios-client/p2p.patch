@@ -14,20 +14,10 @@ index 49c4417..0b6a9ad 100644
  #import "CryptoManager.h"
  #import "HttpManager.h"
  #import "Utils.h"
-@@ -24,20 +29,55 @@
- @implementation PiuLinkInvite
- + (NSString*)storageKey:(NSString*)uuid { return [@"PiuLink.Invite." stringByAppendingString:uuid.lowercaseString]; }
- + (NSString*)hostID:(NSString*)link {
--    NSString* prefix = @"https://atipiu.org:8443/piulink/join#";
--    if (![link hasPrefix:prefix] || link.length != prefix.length + 101) return nil;
-+    NSURLComponents* url = [NSURLComponents componentsWithString:link];
-+    if (![url.scheme isEqual:@"https"] || !url.host.length || url.user || url.password || url.query ||
-+        ![url.percentEncodedPath isEqual:@"/piulink/join"] || url.percentEncodedFragment.length != 101) return nil;
-+    NSString* prefix = [link substringToIndex:link.length - 101];
-     NSString* room = [link substringWithRange:NSMakeRange(prefix.length, 64)];
-     if ([room rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet].location != NSNotFound ||
-         [link characterAtIndex:prefix.length + 64] != '.') return nil;
-     return [[NSUUID alloc] initWithUUIDString:[link substringFromIndex:prefix.length + 65]].UUIDString;
+@@ -33,9 +38,39 @@
+     if (room.length != 64 ||
+         [room rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet].location != NSNotFound) return nil;
+     return [[NSUUID alloc] initWithUUIDString:parts[1]].UUIDString;
  }
 ++ (NSString*)punch:(NSString*)link pin:(NSData*)pin errorText:(NSString**)message {
 +#if !TARGET_OS_TV
@@ -61,19 +51,10 @@ index 49c4417..0b6a9ad 100644
 +}
  - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task willPerformHTTPRedirection:(NSHTTPURLResponse*)response
            newRequest:(NSURLRequest*)request completionHandler:(void (^)(NSURLRequest*))completionHandler { completionHandler(nil); }
- + (NSArray<NSString*>*)addresses:(NSString*)link errorText:(NSString**)message {
-     NSString* uuid = [self hostID:link];
-     if (!uuid) return @[];
-     NSString* room = [[link componentsSeparatedByString:@"#"].lastObject substringToIndex:64];
--    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://atipiu.org:8443/piulink/v1/resolve"]];
-+    NSURLComponents* endpoint = [NSURLComponents componentsWithString:link];
-+    endpoint.fragment = nil;
-+    endpoint.path = @"/piulink/v1/resolve";
-+    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:endpoint.URL];
      request.HTTPMethod = @"POST";
      request.timeoutInterval = 5;
      [request setValue:[@"Bearer " stringByAppendingString:room] forHTTPHeaderField:@"Authorization"];
-@@ -192,7 +232,6 @@
+@@ -198,7 +233,6 @@
      if (expected) {
          NSString* error = nil;
          NSArray* addresses = [PiuLinkInvite addresses:invitation errorText:&error];
@@ -81,7 +62,7 @@ index 49c4417..0b6a9ad 100644
          NSObject* lock = [NSObject new];
          dispatch_semaphore_t ready = dispatch_semaphore_create(0);
          __block NSString* winner;
-@@ -212,9 +251,18 @@
+@@ -218,9 +252,18 @@
                  }
              });
          }
@@ -102,7 +83,7 @@ index 49c4417..0b6a9ad 100644
      }
      if (hostAddress.length == 0 ||
          [hostAddress rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound ||
-@@ -398,6 +446,7 @@
+@@ -404,6 +447,7 @@
  }
  
  - (void) removeHostFromDiscovery:(TemporaryHost *)host {
@@ -110,7 +91,7 @@ index 49c4417..0b6a9ad 100644
      if (host.uuid) [NSUserDefaults.standardUserDefaults removeObjectForKey:[PiuLinkInvite storageKey:host.uuid]];
      @synchronized (_hostQueue) {
          for (DiscoveryWorker* worker in [_opQueue operations]) {
-@@ -457,7 +506,7 @@
+@@ -463,7 +507,7 @@
  - (TemporaryHost*) getHostInDiscovery:(NSString*)uuidString {
      @synchronized (_hostQueue) {
          for (TemporaryHost* discoveredHost in _hostQueue) {

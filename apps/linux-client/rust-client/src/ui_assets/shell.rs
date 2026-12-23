@@ -65,7 +65,7 @@ pub(super) fn render_shell_html(
 
           <div id="pl-notices-stack" class="p-notice-stack" style="display:none;"></div>
 
-          <section id="first-time-access" class="pl-card pl-banner">
+          <section id="first-time-access" class="pl-card pl-banner" style="display:none;">
             <div>
               <strong data-i18n="firstTimeTitle">首次连接设备</strong>
               <div class="pl-muted" data-i18n="firstTimeHint">未授权主机需先完成设备指纹验证与授权，再拉取远程应用列表。</div>
@@ -534,8 +534,8 @@ pub(super) fn render_shell_html(
 
             <section class="sec-row">
               <div class="sec-meta">
-                <h2 data-i18n="accessPasswordCard">连接访问密码 (Windows/Android 对齐)</h2>
-                <p data-i18n="accessPasswordHint">远程设备首次连接通过 TCP 48011 Marker 0x01 证书+访问密码授权（已停用 4 位 PIN）。</p>
+                <h2 data-i18n="accessPasswordCard">连接访问密码</h2>
+                <p data-i18n="accessPasswordHint">远程设备首次连接需验证证书与连接访问密码，或在主机端弹窗确认授权。</p>
               </div>
               <div class="sec-card">
                 <div class="surface pad">
@@ -694,7 +694,7 @@ pub(super) fn render_shell_html(
     <div class="pl-modal-card" style="max-width:680px;width:92vw;max-height:86vh;display:flex;flex-direction:column;">
       <div class="pl-row-between" style="margin-bottom:8px;">
         <div>
-          <div id="ob-step-counter" class="pl-muted" style="font-size:12px;">第 1 步 / 共 5 步</div>
+          <div id="ob-step-counter" class="pl-muted" style="font-size:12px;">第 1 步 / 共 3 步</div>
           <h2 id="ob-step-title" style="margin:2px 0 0;">PiuLink Host · 首次使用引导</h2>
         </div>
         <button id="btn-ob-close" class="p-btn pl-mini-btn" type="button" aria-label="关闭">×</button>

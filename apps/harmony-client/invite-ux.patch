@@ -2,16 +2,19 @@ diff --git a/entry/src/main/ets/pages/AddPcPageV2.ets b/entry/src/main/ets/pages
 index 607f571..afd34be 100644
 --- a/entry/src/main/ets/pages/AddPcPageV2.ets
 +++ b/entry/src/main/ets/pages/AddPcPageV2.ets
-@@ -14,7 +14,7 @@ import { common } from '@kit.AbilityKit';
+@@ -14,7 +14,10 @@ import { common } from '@kit.AbilityKit';
  import { AppNav } from '../common/AppNav';
  import { ComputerManager } from '../service/ComputerManager';
  import { AppColors, AppSizes, AppSpacing, AppAnimation, AppShadows } from '../common/Theme';
 -import { DEFAULT_HTTP_PORT, MIN_CUSTOM_PORT, MAX_CUSTOM_PORT } from '../common/NetworkConstants';
 +import { DEFAULT_HTTP_PORT, LEGACY_HTTP_PORT, MIN_CUSTOM_PORT, MAX_CUSTOM_PORT } from '../common/NetworkConstants';
++import { InviteService } from '../service/InviteService';
++import { PairingManager } from '../service/network/PairingManager';
++import { fileIo } from '@kit.CoreFileKit';
  import { parseAddressAndPort } from '../utils/NetHelper';
  import { ToastQueue } from '../utils/ToastQueue';
  
-@@ -513,6 +513,7 @@ struct AddPcPageV2 {
+@@ -513,6 +516,7 @@ struct AddPcPageV2 {
          this.TipChip($r('app.media.ic_globe'), 'IPv4 / IPv6')
          this.TipChip($r('app.media.ic_plug'), '自定义端口')
          this.TipChip($r('app.media.ic_note_pencil'), `[::1]:${this.getEffectivePort()}`)
@@ -19,30 +22,65 @@ index 607f571..afd34be 100644
        }
        .width('100%')
      }
-@@ -622,12 +623,21 @@ struct AddPcPageV2 {
+@@ -622,12 +626,55 @@ struct AddPcPageV2 {
        if (invite) {
          address = '';
          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
 +        const probePorts: number[] = [this.getEffectivePort()];
 +        if (!probePorts.includes(DEFAULT_HTTP_PORT)) probePorts.push(DEFAULT_HTTP_PORT);
 +        if (!probePorts.includes(LEGACY_HTTP_PORT)) probePorts.push(LEGACY_HTTP_PORT);
-         for (const hint of invite.hints) {
++        const parsedInvite = InviteService.parseInvite(invite.raw);
++        const probeList = async (candidates: string[]): Promise<string> => {
++          for (const hint of candidates) {
++            const endpoint = parseAddressAndPort(hint);
++            const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
++            const ports = endpoint.port ? [endpoint.port] : probePorts;
++            for (const port of ports) {
++              const candidate = `${base}:${port}`;
++              try {
++                const info = await new NvHttp(candidate, null, ctx).getServerInfo();
++                if (info.uniqueId.toLowerCase() === invite.uuid) { return candidate; }
++              } catch { continue; }
++            }
++          }
++          return '';
++        };
+-        for (const hint of invite.hints) {
 -          const candidate = hint.includes(':') ? '[' + hint + ']' : hint;
--          try {
++        address = await probeList(invite.hints);
++        if (!address && parsedInvite && !parsedInvite.isPresentation) {
+           try {
 -            const info = await new NvHttp(candidate, null, ctx).getServerInfo();
 -            if (info.uniqueId.toLowerCase() === invite.uuid) { address = candidate; break; }
 -          } catch { continue; }
-+          const endpoint = parseAddressAndPort(hint);
-+          const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
-+          const ports = endpoint.port ? [endpoint.port] : probePorts;
-+          for (const port of ports) {
-+            const candidate = `${base}:${port}`;
-+            try {
-+              const info = await new NvHttp(candidate, null, ctx).getServerInfo();
-+              if (info.uniqueId.toLowerCase() === invite.uuid) { address = candidate; break; }
-+            } catch { continue; }
++            const resolved = await InviteService.resolveV1(parsedInvite);
++            address = await probeList(resolved);
++          } catch { /* soft fallback to P2P */ }
++        }
++        if (!address) {
++          const certPath = `${ctx.filesDir}/client_cert.pem`;
++          const keyPath = `${ctx.filesDir}/client_key.pem`;
++          if (!(fileIo.accessSync(certPath) && fileIo.accessSync(keyPath))) {
++            const pm = new PairingManager('127.0.0.1', invite.uuid || 'pending', ctx);
++            await pm.initialize();
 +          }
-+          if (address) break;
++          const readAll = (p: string): Uint8Array => {
++            const st = fileIo.statSync(p);
++            const buf = new ArrayBuffer(st.size);
++            const f = fileIo.openSync(p, fileIo.OpenMode.READ_ONLY);
++            try { fileIo.readSync(f.fd, buf); } finally { fileIo.closeSync(f); }
++            return new Uint8Array(buf);
++          };
++          const tunnel = await InviteService.startP2pTunnelWithIdentity(
++            invite.raw,
++            readAll(certPath),
++            readAll(keyPath)
++          );
++          if (tunnel && tunnel.localAddress) {
++            this.computerManager.registerP2pTunnel(invite.uuid, tunnel.handle);
++            address = tunnel.localAddress;
++          }
          }
-         if (!address) throw new Error('当前网络无法通过邀请中的局域网地址找到主机。可输入可达的 IP 地址直连。');
+-        if (!address) throw new Error('当前网络无法通过邀请中的局域网地址找到主机。可输入可达的 IP 地址直连。');
++        if (!address) throw new Error('当前网络无法通过局域网或 P2P 直连找到主机，可改输可达 IP 地址直连。');
        }

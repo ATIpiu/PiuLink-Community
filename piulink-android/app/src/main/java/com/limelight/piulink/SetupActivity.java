@@ -13,8 +13,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import com.limelight.R;
 import com.limelight.preferences.AddComputerManually;
-import com.limelight.utils.HelpLauncher;
-import com.limelight.utils.TailscaleLauncher;
 import com.limelight.utils.UiHelper;
 
 /** Resumable preparation guide. Installation is never treated as proof of connectivity. */
@@ -65,12 +63,7 @@ public final class SetupActivity extends ThemedActivity {
             button(body, R.string.setup_lan_discover, true, v -> showComputers());
             button(body, R.string.setup_pc_ready, v -> advance(1));
         } else if (step == 1) {
-            boolean installed = TailscaleLauncher.isInstalled(this);
             button(body, R.string.guide_enter_invite, true, v -> enterAddress());
-            button(body, installed ? R.string.setup_ts_open : R.string.setup_ts_install,
-                    v -> TailscaleLauncher.openAppOrPlayStore(this));
-            if (!installed) button(body, R.string.setup_ts_download,
-                    v -> HelpLauncher.launchUrl(this, "https://tailscale.com/download/android"));
             button(body, R.string.setup_ts_next, v -> advance(2));
             button(body, R.string.setup_lan_discover, v -> showComputers());
         } else {

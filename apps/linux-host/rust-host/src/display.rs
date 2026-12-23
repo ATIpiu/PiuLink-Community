@@ -482,10 +482,17 @@ pub fn plan_display_selection(
     let width = req.width.unwrap_or(target.width);
     let height = req.height.unwrap_or(target.height);
     let fps = req.fps.unwrap_or(target.refresh_rate);
+    let effective_backend = resolve_effective_backend(
+        target.backend,
+        std::env::var_os("DISPLAY").is_some(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var("PIULINK_CAPTURE_BACKEND").ok().as_deref() == Some("niri")
+            || std::env::var_os("NIRI_SOCKET").is_some(),
+    );
 
     let mut plans = Vec::new();
-    match target.backend {
-        DisplayBackend::X11 | DisplayBackend::Headless | DisplayBackend::Mutter | DisplayBackend::DrmVirtual => {
+    match effective_backend {
+        DisplayBackend::X11 => {
             let mut args = vec![
                 "--output".to_string(),
                 target.connector.clone(),
@@ -536,6 +543,30 @@ pub fn plan_display_selection(
                 }
             }
         }
+        DisplayBackend::Mutter => {
+            let selected: Vec<LinuxDisplay> = displays
+                .iter()
+                .filter(|d| !req.exclusive || d.connector == target.connector)
+                .map(|d| {
+                    let mut clone = d.clone();
+                    if clone.connector == target.connector {
+                        clone.width = width;
+                        clone.height = height;
+                        clone.refresh_rate = fps;
+                        clone.bounds.width = width;
+                        clone.bounds.height = height;
+                        clone.is_primary = true;
+                    } else {
+                        clone.is_primary = false;
+                    }
+                    clone
+                })
+                .collect();
+            if let Some(plan) = plan_mutter_apply_command(None, &selected) {
+                plans.push(plan);
+            }
+        }
+        DisplayBackend::DrmVirtual | DisplayBackend::Headless => {}
     }
     Ok(plans)
 }
@@ -804,8 +835,16 @@ pub fn parse_mutter_display_state(raw: &str) -> Vec<LinuxDisplay> {
     displays
 }
 
-/// Discovers monitors from GNOME Mutter's `DisplayConfig` D-Bus interface on Wayland.
-pub fn detect_mutter_displays() -> Vec<LinuxDisplay> {
+/// Extracts the leading `uint32` configuration serial from
+/// `org.gnome.Mutter.DisplayConfig.GetCurrentState` GVariant text output.
+pub fn parse_mutter_serial(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().strip_prefix('(')?;
+    let first_field = trimmed.split(',').next()?.trim();
+    let num = first_field.strip_prefix("uint32").unwrap_or(first_field).trim();
+    num.parse::<u32>().ok()
+}
+
+fn fetch_mutter_state_raw() -> Option<String> {
     let mut cmd = Command::new("gdbus");
     cmd.args([
         "call",
@@ -820,13 +859,68 @@ pub fn detect_mutter_displays() -> Vec<LinuxDisplay> {
     if let Some(addr) = resolve_session_dbus_address() {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
     }
-    let Some(output) = run_command_with_timeout(cmd, DISPLAY_SUBPROCESS_TIMEOUT) else {
+    let output = run_command_with_timeout(cmd, DISPLAY_SUBPROCESS_TIMEOUT)?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+const MUTTER_SERIAL_PLACEHOLDER: &str = "__MUTTER_SERIAL__";
+
+fn format_mutter_logical_monitors(displays: &[LinuxDisplay]) -> String {
+    let mut entries = Vec::with_capacity(displays.len());
+    for (idx, d) in displays.iter().enumerate() {
+        let is_primary = d.is_primary || (idx == 0 && !displays.iter().any(|x| x.is_primary));
+        let mode_id = format!("{}x{}@{}.000", d.width, d.height, d.refresh_rate.max(30));
+        let connector = d.connector.replace('\'', "");
+        entries.push(format!(
+            "({}, {}, 1.0, uint32 0, {}, [('{}', '{}', {{}})])",
+            d.bounds.x,
+            d.bounds.y,
+            if is_primary { "true" } else { "false" },
+            connector,
+            mode_id
+        ));
+    }
+    format!("[{}]", entries.join(", "))
+}
+
+pub fn plan_mutter_apply_command(
+    serial: Option<u32>,
+    displays: &[LinuxDisplay],
+) -> Option<DisplayCommandPlan> {
+    if displays.is_empty() {
+        return None;
+    }
+    let serial_arg = serial
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| MUTTER_SERIAL_PLACEHOLDER.to_string());
+    let logical_monitors = format_mutter_logical_monitors(displays);
+    Some(DisplayCommandPlan {
+        program: "gdbus".to_string(),
+        args: vec![
+            "call".to_string(),
+            "--session".to_string(),
+            "--dest".to_string(),
+            "org.gnome.Mutter.DisplayConfig".to_string(),
+            "--object-path".to_string(),
+            "/org/gnome/Mutter/DisplayConfig".to_string(),
+            "--method".to_string(),
+            "org.gnome.Mutter.DisplayConfig.ApplyMonitorsConfig".to_string(),
+            serial_arg,
+            "1".to_string(),
+            logical_monitors,
+            "{}".to_string(),
+        ],
+    })
+}
+
+/// Discovers monitors from GNOME Mutter's `DisplayConfig` D-Bus interface on Wayland.
+pub fn detect_mutter_displays() -> Vec<LinuxDisplay> {
+    let Some(raw) = fetch_mutter_state_raw() else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let raw = String::from_utf8_lossy(&output.stdout);
     parse_mutter_display_state(&raw)
 }
 
@@ -1088,6 +1182,128 @@ pub fn virtual_display_status() -> VirtualDisplayStatus {
     }
 }
 
+fn resolve_effective_backend(
+    backend: DisplayBackend,
+    has_x11: bool,
+    has_wayland: bool,
+    has_niri: bool,
+) -> DisplayBackend {
+    match backend {
+        DisplayBackend::X11 => DisplayBackend::X11,
+        DisplayBackend::Niri => DisplayBackend::Niri,
+        DisplayBackend::Mutter => DisplayBackend::Mutter,
+        DisplayBackend::DrmVirtual => {
+            if has_niri {
+                DisplayBackend::Niri
+            } else if has_wayland {
+                DisplayBackend::Mutter
+            } else if has_x11 {
+                DisplayBackend::X11
+            } else {
+                DisplayBackend::DrmVirtual
+            }
+        }
+        DisplayBackend::Headless => {
+            if has_x11 && !has_wayland && !has_niri {
+                DisplayBackend::X11
+            } else {
+                DisplayBackend::Headless
+            }
+        }
+    }
+}
+
+/// Plans backend commands to apply target resolution & refresh rate to a newly created
+/// virtual display connector on X11, Niri, or GNOME Mutter.
+pub fn plan_virtual_display_mode_commands(
+    backend: DisplayBackend,
+    displays: &[LinuxDisplay],
+    connector: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Vec<DisplayCommandPlan> {
+    match backend {
+        DisplayBackend::X11 => vec![DisplayCommandPlan {
+            program: "xrandr".to_string(),
+            args: vec![
+                "--output".to_string(),
+                connector.to_string(),
+                "--mode".to_string(),
+                format!("{width}x{height}"),
+                "--rate".to_string(),
+                fps.to_string(),
+            ],
+        }],
+        DisplayBackend::Niri => vec![
+            DisplayCommandPlan {
+                program: "niri".to_string(),
+                args: vec![
+                    "msg".to_string(),
+                    "output".to_string(),
+                    connector.to_string(),
+                    "on".to_string(),
+                ],
+            },
+            DisplayCommandPlan {
+                program: "niri".to_string(),
+                args: vec![
+                    "msg".to_string(),
+                    "output".to_string(),
+                    connector.to_string(),
+                    "mode".to_string(),
+                    format!("{width}x{height}@{fps}"),
+                ],
+            },
+        ],
+        DisplayBackend::Mutter => {
+            let mut updated: Vec<LinuxDisplay> = displays.to_vec();
+            let mut matched = false;
+            for d in &mut updated {
+                if d.connector.eq_ignore_ascii_case(connector) {
+                    d.width = width;
+                    d.height = height;
+                    d.refresh_rate = fps;
+                    d.bounds.width = width;
+                    d.bounds.height = height;
+                    matched = true;
+                }
+            }
+            if !matched {
+                let next_x = updated
+                    .iter()
+                    .map(|d| d.bounds.x + d.bounds.width as i32)
+                    .max()
+                    .unwrap_or(0);
+                updated.push(LinuxDisplay {
+                    capture_index: updated.len() as u32,
+                    capture_output: updated.len().to_string(),
+                    device_id: format!("linux-vkms-{connector}"),
+                    name: format!("PiuLink 超级屏 ({connector})"),
+                    connector: connector.to_string(),
+                    backend: DisplayBackend::Mutter,
+                    is_primary: updated.is_empty(),
+                    is_virtual: true,
+                    width,
+                    height,
+                    refresh_rate: fps,
+                    bounds: DisplayBounds {
+                        x: next_x,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    modes: vec![DisplayMode { width, height, fps }],
+                });
+            }
+            plan_mutter_apply_command(None, &updated)
+                .into_iter()
+                .collect()
+        }
+        DisplayBackend::DrmVirtual | DisplayBackend::Headless => Vec::new(),
+    }
+}
+
 pub fn create_virtual_display(width: u32, height: u32, fps: u32) -> Result<VirtualDisplayStatus> {
     if !vkms_module_available() {
         bail!("当前 Linux 内核未安装 vkms 虚拟屏驱动模块（modinfo vkms 失败）");
@@ -1111,10 +1327,51 @@ pub fn create_virtual_display(width: u32, height: u32, fps: u32) -> Result<Virtu
         std::thread::sleep(Duration::from_millis(120));
     }
 
-    let status = virtual_display_status();
+    let mut status = virtual_display_status();
     if !status.active {
         bail!("vkms 模块已加载，但未检测到 /sys/class/drm/card*-Virtual-* 连接器");
     }
+
+    // Apply the requested resolution and refresh rate through the active compositor backend
+    // (Niri / GNOME Mutter D-Bus / X11 xrandr) instead of only saving the preference file.
+    if let Some(vdisp) = status.displays.first() {
+        let has_niri = std::env::var("PIULINK_CAPTURE_BACKEND").ok().as_deref() == Some("niri")
+            || std::env::var_os("NIRI_SOCKET").is_some();
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let has_x11 = std::env::var_os("DISPLAY").is_some();
+        let active_displays = detect_displays_or_fallback();
+        let active_backend = active_displays
+            .iter()
+            .find(|d| d.connector.eq_ignore_ascii_case(&vdisp.connector))
+            .map(|d| resolve_effective_backend(d.backend, has_x11, has_wayland, has_niri))
+            .unwrap_or_else(|| {
+                resolve_effective_backend(DisplayBackend::DrmVirtual, has_x11, has_wayland, has_niri)
+            });
+
+        let plans = plan_virtual_display_mode_commands(
+            active_backend,
+            &active_displays,
+            &vdisp.connector,
+            pref.width,
+            pref.height,
+            pref.fps,
+        );
+        let mut apply_err: Option<String> = None;
+        for plan in &plans {
+            if let Err(err) = execute_display_command(plan) {
+                apply_err = Some(err.to_string());
+                break;
+            }
+        }
+        status = virtual_display_status();
+        if let Some(err) = apply_err {
+            status.message = format!(
+                "{}（已应用模式偏好，但合成器模式切换返回警告：{err}）",
+                status.message
+            );
+        }
+    }
+
     Ok(status)
 }
 
@@ -1460,13 +1717,32 @@ impl DisplayRestoreJournal {
 }
 
 fn execute_display_command(plan: &DisplayCommandPlan) -> Result<()> {
+    let mut args = plan.args.clone();
+    if plan.program == "gdbus" && args.iter().any(|a| a == MUTTER_SERIAL_PLACEHOLDER) {
+        let serial = fetch_mutter_state_raw()
+            .as_deref()
+            .and_then(parse_mutter_serial)
+            .ok_or_else(|| {
+                anyhow::anyhow!("failed to fetch current Mutter DisplayConfig serial via gdbus")
+            })?;
+        for arg in &mut args {
+            if arg == MUTTER_SERIAL_PLACEHOLDER {
+                *arg = serial.to_string();
+            }
+        }
+    }
     let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args);
+    cmd.args(&args);
+    if plan.program == "gdbus" {
+        if let Some(addr) = resolve_session_dbus_address() {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+        }
+    }
     let output = run_command_with_timeout(cmd, DISPLAY_SUBPROCESS_TIMEOUT).ok_or_else(|| {
         anyhow::anyhow!(
             "failed to spawn or timed out running {} {}",
             plan.program,
-            plan.args.join(" ")
+            args.join(" ")
         )
     })?;
     if !output.status.success() {
@@ -1485,9 +1761,24 @@ pub fn plan_restore_commands(
     backend: DisplayBackend,
     displays: &[LinuxDisplay],
 ) -> Vec<DisplayCommandPlan> {
+    let has_x11 = std::env::var_os("DISPLAY").is_some();
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let has_niri = std::env::var("PIULINK_CAPTURE_BACKEND").ok().as_deref() == Some("niri")
+        || std::env::var_os("NIRI_SOCKET").is_some();
+    plan_restore_commands_for_env(backend, displays, has_x11, has_wayland, has_niri)
+}
+
+pub fn plan_restore_commands_for_env(
+    backend: DisplayBackend,
+    displays: &[LinuxDisplay],
+    has_x11: bool,
+    has_wayland: bool,
+    has_niri: bool,
+) -> Vec<DisplayCommandPlan> {
     let mut commands = Vec::new();
-    match backend {
-        DisplayBackend::X11 | DisplayBackend::Headless | DisplayBackend::Mutter | DisplayBackend::DrmVirtual => {
+    let effective = resolve_effective_backend(backend, has_x11, has_wayland, has_niri);
+    match effective {
+        DisplayBackend::X11 => {
             if !displays.is_empty() {
                 let mut args = Vec::new();
                 for d in displays {
@@ -1532,6 +1823,12 @@ pub fn plan_restore_commands(
                 });
             }
         }
+        DisplayBackend::Mutter => {
+            if let Some(plan) = plan_mutter_apply_command(None, displays) {
+                commands.push(plan);
+            }
+        }
+        DisplayBackend::DrmVirtual | DisplayBackend::Headless => {}
     }
     commands
 }
@@ -1568,4 +1865,129 @@ pub fn validate_selection(display: &LinuxDisplay, req: &DisplaySelectionRequest)
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_display(connector: &str, backend: DisplayBackend, is_virtual: bool) -> LinuxDisplay {
+        LinuxDisplay {
+            capture_index: 0,
+            capture_output: "0".to_string(),
+            device_id: format!("linux-{connector}"),
+            name: connector.to_string(),
+            connector: connector.to_string(),
+            backend,
+            is_primary: true,
+            is_virtual,
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60,
+            bounds: DisplayBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            modes: vec![DisplayMode {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            }],
+        }
+    }
+
+    #[test]
+    fn parse_mutter_serial_reads_leading_uint32() {
+        assert_eq!(parse_mutter_serial("(uint32 42, [], [], {})"), Some(42));
+        assert_eq!(parse_mutter_serial("(7, [], [], {})"), Some(7));
+        assert_eq!(parse_mutter_serial("invalid"), None);
+    }
+
+    #[test]
+    fn restore_commands_separate_x11_from_wayland_mutter_niri_and_drm() {
+        let mutter_disp = sample_display("DP-1", DisplayBackend::Mutter, false);
+        let mutter_cmds =
+            plan_restore_commands_for_env(DisplayBackend::Mutter, &[mutter_disp], false, true, false);
+        assert_eq!(mutter_cmds.len(), 1);
+        assert_eq!(mutter_cmds[0].program, "gdbus");
+        assert!(mutter_cmds[0]
+            .args
+            .iter()
+            .any(|a| a.contains("ApplyMonitorsConfig")));
+
+        let drm_disp = sample_display("Virtual-1", DisplayBackend::DrmVirtual, true);
+        // Pure headless DRM (no X11, no Wayland, no Niri) must never emit xrandr
+        let headless_drm = plan_restore_commands_for_env(
+            DisplayBackend::DrmVirtual,
+            std::slice::from_ref(&drm_disp),
+            false,
+            false,
+            false,
+        );
+        assert!(headless_drm.is_empty());
+
+        // DRM on Wayland/Mutter must emit gdbus, not xrandr
+        let wayland_drm = plan_restore_commands_for_env(
+            DisplayBackend::DrmVirtual,
+            std::slice::from_ref(&drm_disp),
+            false,
+            true,
+            false,
+        );
+        assert_eq!(wayland_drm.len(), 1);
+        assert_eq!(wayland_drm[0].program, "gdbus");
+
+        // DRM on X11 emits xrandr
+        let x11_drm =
+            plan_restore_commands_for_env(DisplayBackend::DrmVirtual, &[drm_disp], true, false, false);
+        assert_eq!(x11_drm.len(), 1);
+        assert_eq!(x11_drm[0].program, "xrandr");
+    }
+
+    #[test]
+    fn virtual_display_mode_planner_targets_active_backend() {
+        let vdisp = sample_display("Virtual-1", DisplayBackend::DrmVirtual, true);
+
+        let x11 = plan_virtual_display_mode_commands(
+            DisplayBackend::X11,
+            std::slice::from_ref(&vdisp),
+            "Virtual-1",
+            2560,
+            1440,
+            120,
+        );
+        assert_eq!(x11.len(), 1);
+        assert_eq!(x11[0].program, "xrandr");
+        assert!(x11[0].args.contains(&"2560x1440".to_string()));
+        assert!(x11[0].args.contains(&"120".to_string()));
+
+        let niri = plan_virtual_display_mode_commands(
+            DisplayBackend::Niri,
+            std::slice::from_ref(&vdisp),
+            "Virtual-1",
+            2560,
+            1440,
+            120,
+        );
+        assert_eq!(niri.len(), 2);
+        assert_eq!(niri[1].program, "niri");
+        assert!(niri[1].args.contains(&"2560x1440@120".to_string()));
+
+        let mutter = plan_virtual_display_mode_commands(
+            DisplayBackend::Mutter,
+            std::slice::from_ref(&vdisp),
+            "Virtual-1",
+            2560,
+            1440,
+            120,
+        );
+        assert_eq!(mutter.len(), 1);
+        assert_eq!(mutter[0].program, "gdbus");
+        assert!(mutter[0]
+            .args
+            .iter()
+            .any(|a| a.contains("2560x1440@120.000")));
+    }
 }

@@ -36,16 +36,11 @@ fn modern_cookie(packet: &[u8]) -> Option<Cookie> {
 
 impl Route {
     fn receive(&mut self, from: SocketAddr) {
-        if HostAddress::from(from) != self.client
-            || self
-                .destination
-                .is_some_and(|destination| destination != from)
-        {
-            return;
-        }
+        // The 16-byte random one-time X-SS-Ping-Payload already authenticates the session.
+        // Accept pings across multi-exit CGNAT source IPs and NAT port rebindings, and
+        // dynamically update the active media destination.
+        self.client = HostAddress::from(from);
         self.destination = Some(from);
-        // Repeated pings from the pinned endpoint are interchangeable. A
-        // delayed consumer needs only one notification waiting for it.
         let _ = self.notify.try_send(from);
     }
 }
@@ -346,10 +341,11 @@ mod tests {
             assert_eq!(first.wait(wait).unwrap(), Some(a.local_addr().unwrap()));
             assert_eq!(second.wait(wait).unwrap(), Some(b.local_addr().unwrap()));
 
+            // A matching 16-byte cookie from a rebound source port updates destination dynamically.
             ping(&b, fixed, first.cookie, 20);
             ping(&b, fixed, second.cookie, 20);
             assert_eq!(second.wait(wait).unwrap(), Some(b.local_addr().unwrap()));
-            assert_eq!(first.poll().unwrap(), None);
+            assert_eq!(first.wait(wait).unwrap(), Some(b.local_addr().unwrap()));
             let retired = first.cookie;
             drop(first);
 
@@ -372,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_foreign_sources_short_packets_and_unknown_tokens() {
+    fn rejects_short_packets_and_unknown_tokens_while_accepting_cgnat_cookie_migration() {
         let network = MediaUdp::default();
         let host: HostAddress = "127.0.0.1".parse().unwrap();
         let client = UdpSocket::bind(host.with_port(0)).unwrap();
@@ -380,15 +376,19 @@ mod tests {
             .subscribe(host.with_port(0), host, [1; 16], true)
             .unwrap();
         let fixed = selected.socket().local_addr().unwrap();
-        let foreign = network
+        let cgnat_migrated = network
             .subscribe(fixed, "127.0.0.2".parse().unwrap(), [2; 16], true)
             .unwrap();
         client.send_to(b"PING", fixed).unwrap();
         ping(&client, fixed, [3; 16], 20);
         ping(&client, fixed, selected.cookie, 19);
-        ping(&client, fixed, foreign.cookie, 20);
         assert_eq!(selected.wait(Duration::from_millis(75)).unwrap(), None);
-        assert_eq!(foreign.poll().unwrap(), None);
+        // Matching 16-byte cookie from a different CGNAT exit IP is accepted and updates destination.
+        ping(&client, fixed, cgnat_migrated.cookie, 20);
+        assert_eq!(
+            cgnat_migrated.wait(Duration::from_secs(2)).unwrap(),
+            Some(client.local_addr().unwrap())
+        );
         ping(&client, fixed, selected.cookie, 20);
         assert_eq!(
             selected.wait(Duration::from_secs(2)).unwrap(),

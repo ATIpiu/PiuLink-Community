@@ -53,6 +53,9 @@ pub struct MacPlatformBridge {
     host_latency_100us: Arc<AtomicU32>,
     decode_time_us: Arc<AtomicU32>,
     audio_packets_played: Arc<AtomicU64>,
+    audio_muted: Arc<AtomicBool>,
+    vsync: AtomicBool,
+    frame_pacing: AtomicBool,
     connection_started: AtomicBool,
     terminated: AtomicBool,
     terminated_code: AtomicI32,
@@ -81,6 +84,9 @@ impl MacPlatformBridge {
             host_latency_100us: Arc::new(AtomicU32::new(0)),
             decode_time_us: Arc::new(AtomicU32::new(0)),
             audio_packets_played: Arc::new(AtomicU64::new(0)),
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            vsync: AtomicBool::new(true),
+            frame_pacing: AtomicBool::new(false),
             connection_started: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
             terminated_code: AtomicI32::new(0),
@@ -94,6 +100,15 @@ impl MacPlatformBridge {
 
     pub fn clear_window_handle(&self) {
         self.window_handle.store(0, Ordering::Release);
+    }
+
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_muted.store(muted, Ordering::Release);
+    }
+
+    pub fn set_presentation_options(&self, vsync: bool, frame_pacing: bool) {
+        self.vsync.store(vsync, Ordering::Release);
+        self.frame_pacing.store(frame_pacing, Ordering::Release);
     }
 
     pub fn frames_decoded(&self) -> u64 {
@@ -221,6 +236,9 @@ impl IdrBackoff {
 struct MacVideoSink {
     decoder: VtDecoder,
     headless: bool,
+    frame_pacing: bool,
+    target_fps: u32,
+    last_present: Option<std::time::Instant>,
     units_submitted: Arc<AtomicU64>,
     video_bytes: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
@@ -261,6 +279,21 @@ impl VideoSink for MacVideoSink {
                 0
             }
             BUFFER_TYPE_PICDATA => {
+                if self.frame_pacing && !self.headless && self.target_fps > 0 {
+                    let frame_interval =
+                        std::time::Duration::from_nanos(1_000_000_000u64 / u64::from(self.target_fps));
+                    if let Some(prev) = self.last_present {
+                        let elapsed = prev.elapsed();
+                        if elapsed < frame_interval {
+                            let wait = (frame_interval - elapsed)
+                                .min(std::time::Duration::from_millis(20));
+                            if wait >= std::time::Duration::from_millis(1) {
+                                std::thread::sleep(wait);
+                            }
+                        }
+                    }
+                    self.last_present = Some(std::time::Instant::now());
+                }
                 let t0 = std::time::Instant::now();
                 match self.decoder.decode_picture(data) {
                     Ok(total) => {
@@ -305,6 +338,7 @@ struct MacAudioSink {
     next_reopen_at: Option<std::time::Instant>,
     reopen_backoff: std::time::Duration,
     packets_played: Arc<AtomicU64>,
+    audio_muted: Arc<AtomicBool>,
 }
 
 impl MacAudioSink {
@@ -359,7 +393,12 @@ impl AudioSink for MacAudioSink {
                     self.try_open_output();
                 }
             }
-            self.ring.push(pcm);
+            if self.audio_muted.load(Ordering::Acquire) {
+                let silence = vec![0i16; pcm.len()];
+                self.ring.push(&silence);
+            } else {
+                self.ring.push(pcm);
+            }
         }
         self.packets_played.fetch_add(1, Ordering::Relaxed);
     }
@@ -438,6 +477,10 @@ impl ClientPlatformBridge for MacPlatformBridge {
                 Some(Box::new(MacVideoSink {
                     decoder,
                     headless: self.headless,
+                    frame_pacing: self.frame_pacing.load(Ordering::Acquire)
+                        && self.vsync.load(Ordering::Acquire),
+                    target_fps: self.fps.load(Ordering::Acquire),
+                    last_present: None,
                     units_submitted: Arc::clone(&self.video_units_submitted),
                     video_bytes: Arc::clone(&self.video_bytes),
                     frames_decoded: Arc::clone(&self.frames_decoded),
@@ -479,6 +522,7 @@ impl ClientPlatformBridge for MacPlatformBridge {
             next_reopen_at: None,
             reopen_backoff: std::time::Duration::from_millis(250),
             packets_played: Arc::clone(&self.audio_packets_played),
+            audio_muted: Arc::clone(&self.audio_muted),
         };
         sink.try_open_output();
         Some(Box::new(sink))

@@ -266,7 +266,7 @@ pub struct ParsedClientInvite {
 }
 
 const DEFAULT_GAMESTREAM_HTTP_PORT: u16 = 48989;
-const TUNNEL_TCP_PORTS: [u16; 4] = [48984, 48989, 49010, 48011];
+const TUNNEL_TCP_PORTS: [u16; 5] = [48984, 48989, 49010, 48011, 48012];
 const TUNNEL_UDP_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
 
 fn parse_local_invite_hint(hint: &str) -> Result<(String, u16), String> {
@@ -746,18 +746,32 @@ fn race_p2p_open_client_with_room(
         let room_clone = room_opt.clone();
         thread::spawn(move || {
             let url = format!("{base}v2/open");
-            let res = match curl_post_rendezvous(&url, room_clone.as_deref(), Some(&body_clone), 8)
-            {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    match serde_json::from_str::<Value>(&resp.body) {
-                        Ok(val) => Ok((base, val)),
-                        Err(e) => Err((1, format!("解析 P2P open 响应失败 ({url})：{e}"))),
+            let mut last_res = Err((0, "所有打洞服务器 v2/open 均失败。".to_owned()));
+            for retry_429 in 0..=2u64 {
+                match curl_post_rendezvous(&url, room_clone.as_deref(), Some(&body_clone), 8) {
+                    Ok(resp) if (200..300).contains(&resp.status) => {
+                        last_res = match serde_json::from_str::<Value>(&resp.body) {
+                            Ok(val) => Ok((base.clone(), val)),
+                            Err(e) => Err((1, format!("解析 P2P open 响应失败 ({url})：{e}"))),
+                        };
+                        break;
+                    }
+                    Ok(resp) if resp.status == 429 && retry_429 < 2 => {
+                        last_res = Err(map_rendezvous_http_error(resp.status));
+                        thread::sleep(Duration::from_millis(600 * (retry_429 + 1)));
+                        continue;
+                    }
+                    Ok(resp) => {
+                        last_res = Err(map_rendezvous_http_error(resp.status));
+                        break;
+                    }
+                    Err(e) => {
+                        last_res = Err((0, e));
+                        break;
                     }
                 }
-                Ok(resp) => Err(map_rendezvous_http_error(resp.status)),
-                Err(e) => Err((0, e)),
-            };
-            let _ = tx_clone.send(res);
+            }
+            let _ = tx_clone.send(last_res);
         });
     }
     drop(tx);
@@ -1586,7 +1600,9 @@ pub fn redeem_invite_endpoint(
 
     for server in ordered_servers {
         let mut local_clock = identity_winner.server_clock;
-        for clock_attempt in 0..2 {
+        let mut clock_retried = false;
+        let mut rate_limit_retries: u64 = 0;
+        loop {
             let offer_id = Uuid::new_v4().simple().to_string();
             let offer_time = anchored_unix_secs(local_clock).map_err(&record_fail)?;
             let wrapped_b64 = rsa_oaep_wrap_secret(&host_pub_pem, &secret).map_err(&record_fail)?;
@@ -1626,11 +1642,17 @@ pub fn redeem_invite_endpoint(
                     break;
                 }
                 Ok(resp) => {
-                    if resp.status == 400 && clock_attempt == 0 {
+                    if resp.status == 400 && !clock_retried {
                         if let Some(unix) = resp.server_date {
                             local_clock = Some((unix, Instant::now()));
+                            clock_retried = true;
                             continue;
                         }
+                    }
+                    if resp.status == 429 && rate_limit_retries < 2 {
+                        rate_limit_retries += 1;
+                        thread::sleep(Duration::from_millis(600 * rate_limit_retries));
+                        continue;
                     }
                     record_prioritized_error(
                         &mut best_open_err,

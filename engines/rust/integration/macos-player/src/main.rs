@@ -241,6 +241,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
 
     let win_handle = window.as_ref().map_or(0, NativeWindow::raw_handle);
     let bridge = Arc::new(MacPlatformBridge::new(cfg.headless, win_handle));
+    bridge.set_presentation_options(cfg.vsync, cfg.frame_pacing);
     struct WindowHandleGuard(Arc<MacPlatformBridge>);
     impl Drop for WindowHandleGuard {
         fn drop(&mut self) {
@@ -596,12 +597,25 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                 win.set_cursor_shape(shape);
             }
 
+            let focused = win.is_focused();
+            if cfg.mute_on_focus_loss {
+                bridge.set_audio_muted(!focused);
+            }
+
             // Poll connected macOS GameControllers
-            if !view_only {
+            if !view_only && (focused || cfg.background_gamepad) {
                 for gp in poll_gamepads(cfg.swap_gamepad_buttons) {
+                    if !cfg.multi_controller && gp.slot != 0 {
+                        continue;
+                    }
+                    let active_mask = if cfg.multi_controller {
+                        gp.active_mask
+                    } else {
+                        gp.active_mask & 0x1
+                    };
                     session::send_multi_controller(
                         gp.slot,
-                        gp.active_mask,
+                        active_mask,
                         gp.button_flags,
                         gp.lt,
                         gp.rt,
@@ -833,7 +847,13 @@ fn main() -> ExitCode {
                 eprintln!("PiuLinkStream: failed to negotiate stream session: {err}");
                 return ExitCode::FAILURE;
             }
-            run_session(*cfg)
+            let quit_after = cfg.quit_after;
+            let endpoint = cfg.endpoint.clone();
+            let code = run_session(*cfg);
+            if quit_after {
+                let _ = quit_remote_app(&endpoint, Duration::from_secs(4));
+            }
+            code
         }
         Ok(CliAction::RunDirect(cfg)) => run_session(*cfg),
         Err(err) => {

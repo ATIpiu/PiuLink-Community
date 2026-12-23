@@ -1335,6 +1335,11 @@ bool pl_window_is_desktop_mouse_mode(PLWindowHandle *h) {
     return h ? h->desktop_mouse_mode : true;
 }
 
+bool pl_window_is_focused(PLWindowHandle *h) {
+    if (!h || !h->window) return false;
+    return h->window.isKeyWindow || h->window.isMainWindow;
+}
+
 void pl_window_toggle_fullscreen(PLWindowHandle *h) {
     if (!h || !h->window) return;
     [h->window toggleFullScreen:nil];

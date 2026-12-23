@@ -68,6 +68,8 @@ interface AddComputerInternalOptions {
 
 /** 轮询间隔（毫秒），参照 Android ComputerManagerService */
 const SERVERINFO_POLLING_PERIOD_MS = 5000;
+/** P2P 隧道重建失败后的冷却时间（毫秒），防止 5s 列表轮询反复重打洞风暴 */
+const P2P_TUNNEL_RETRY_COOLDOWN_MS = 15_000;
 
 /**
  * ServerInfo 缓存有效期（毫秒）。
@@ -136,6 +138,8 @@ export class ComputerManager {
   private p2pTunnels: Map<string, number> = new Map();
   /** 正在建立中的 P2P 隧道 Promise（key=computer uuid），避免并发重复建链 */
   private p2pTunnelInFlight: Map<string, Promise<string | null>> = new Map();
+  /** P2P 隧道最近一次失败时间戳（key=computer uuid），避免 5s 轮询风暴 */
+  private p2pTunnelLastFailAt: Map<string, number> = new Map();
 
   /**
    * ServerInfo 缓存（key=computer uuid）。
@@ -1021,6 +1025,10 @@ export class ComputerManager {
     if (this.isRefreshingAll) {
       return;
     }
+    // 串流活跃期暂停列表轮询与 P2P 重建，避免抢占带宽或触发重复打洞风暴
+    if (MoonBridge.isConnectionActive()) {
+      return;
+    }
     this.isRefreshingAll = true;
     try {
       await Promise.all(
@@ -1093,6 +1101,7 @@ export class ComputerManager {
       this.netConnection.on('netAvailable', () => {
         Logger.info('ComputerManager', 'ComputerManager: 网络变为可用，重置并重新轮询');
         this.invalidateDnsCache();
+        this.p2pTunnelLastFailAt.clear();
         this.computers.forEach(c => { c.state = ComputerState.UNKNOWN; });
         this.offlineCount.clear(); // 网络恢复，清空失败计数
 
@@ -1176,6 +1185,22 @@ export class ComputerManager {
       InviteService.stopP2pTunnel(existing);
     }
     this.p2pTunnels.set(uuid, handle);
+    this.p2pTunnelLastFailAt.delete(uuid);
+  }
+
+  getP2pFileTransferPort(uuid: string): number {
+    if (!uuid) {
+      return 0;
+    }
+    const handle = this.p2pTunnels.get(uuid);
+    if (handle === undefined || !InviteService.isTunnelAlive(handle)) {
+      return 0;
+    }
+    try {
+      return MoonBridge.tunnelFileTransferPort(handle) || 0;
+    } catch (_e) {
+      return 0;
+    }
   }
 
   stopP2pTunnel(uuid: string): void {
@@ -1184,6 +1209,7 @@ export class ComputerManager {
       this.p2pTunnels.delete(uuid);
       InviteService.stopP2pTunnel(handle);
     }
+    this.p2pTunnelLastFailAt.delete(uuid);
   }
 
   private async startInviteTunnel(inviteLink: string, computer: ComputerInfo): Promise<P2pTunnelSession | null> {
@@ -1220,7 +1246,7 @@ export class ComputerManager {
             const rawBuf = buffer.from(computer.serverCert.trim(), 'base64');
             pinnedDer = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.length);
           }
-          const pinnedSession = InviteService.startP2pTunnelWithIdentity(
+          const pinnedSession = await InviteService.startP2pTunnelWithIdentity(
             inviteLink,
             certPem,
             keyPem,
@@ -1236,11 +1262,14 @@ export class ComputerManager {
         return null;
       }
     }
-    return InviteService.startP2pTunnel(inviteLink);
+    return await InviteService.startP2pTunnel(inviteLink);
   }
 
   private async ensureP2pTunnelAddress(computer: ComputerInfo): Promise<string | null> {
     if (this.computers.get(computer.uuid) !== computer) {
+      return null;
+    }
+    if (MoonBridge.isConnectionActive()) {
       return null;
     }
     const inviteLink = computer.inviteLink?.trim();
@@ -1273,8 +1302,14 @@ export class ComputerManager {
         InviteService.stopP2pTunnel(existing);
       }
 
+      const lastFail = this.p2pTunnelLastFailAt.get(key) ?? 0;
+      if (lastFail > 0 && (Date.now() - lastFail) < P2P_TUNNEL_RETRY_COOLDOWN_MS) {
+        return null;
+      }
+
       const session = await this.startInviteTunnel(inviteLink, computer);
       if (!session) {
+        this.p2pTunnelLastFailAt.set(key, Date.now());
         return null;
       }
       if (this.computers.get(key) !== computer) {
@@ -1288,6 +1323,7 @@ export class ComputerManager {
         if (session.handle > 0) {
           InviteService.stopP2pTunnel(session.handle);
         }
+        this.p2pTunnelLastFailAt.set(key, Date.now());
         return null;
       }
       this.registerP2pTunnel(key, session.handle);

@@ -310,8 +310,11 @@ impl Drop for Route {
     }
 }
 
-fn can_claim(client: HostAddress, address: SocketAddr, available: bool) -> bool {
-    available && HostAddress::from(address) == client
+fn can_claim(_client: HostAddress, _address: SocketAddr, available: bool) -> bool {
+    // Session claiming is authenticated by the per-session 32-bit X-SS-Connect-Data token
+    // (and verified by AES-128-GCM on the first control frame), allowing multi-exit CGNAT
+    // clients whose UDP source IP differs from their TCP RTSP source IP.
+    available
 }
 
 #[derive(Default)]
@@ -398,6 +401,7 @@ impl Routes {
                 let result = match self.by_token.entry(token) {
                     Entry::Vacant(entry) => {
                         host.socket_mut().register_client(route.client);
+                        host.socket_mut().register_token(token);
                         entry.insert(route);
                         Ok(())
                     }
@@ -451,6 +455,7 @@ impl Routes {
                         host.socket_mut().remove_client(route.client);
                     }
                     host.socket_mut().unregister_client(route.client);
+                    host.socket_mut().unregister_token(token);
                 }
                 let _ = reply.send(Ok(()));
             }
@@ -672,19 +677,22 @@ mod tests {
             b.activate().unwrap();
             deny.activate().unwrap();
 
-            let mut wrong_source = client(address, 333);
+            // P0-3: A client with a valid registered connect_data token (333) from a different
+            // source IP (multi-exit CGNAT) is allowed to claim its route, while an unknown token (444)
+            // is rejected.
+            let mut cgnat_migrated = client(address, 333);
             let mut wrong_token = client(address, 444);
+            let mut migrated_connected = false;
             until(|| {
-                pump(&mut wrong_source, |_| {
-                    panic!("foreign address received control")
-                })
+                pump(&mut cgnat_migrated, |_| ());
+                migrated_connected |= matches!(deny.poll(), Some(Incoming::Connected));
+                migrated_connected
             });
             until(|| {
                 pump(&mut wrong_token, |_| {
                     panic!("unknown token received control")
                 })
             });
-            assert!(deny.poll().is_none());
 
             let mut second = client(address, 222);
             let mut first = client(address, 111);

@@ -108,13 +108,19 @@ pub fn init(cfg: TelemetryConfig) -> io::Result<()> {
             .map_err(|_| io::Error::other("telemetry worker lock poisoned"))?;
         if guard.is_none() {
             rt.signal.reset();
-            let worker = FlushWorker::spawn_with_stats(
+            let worker = match FlushWorker::spawn_with_stats(
                 Arc::clone(&rt.bus),
                 Arc::clone(&rt.signal),
                 cfg.log_dir,
                 cfg.prefix,
                 Arc::clone(&rt.stats),
-            )?;
+            ) {
+                Ok(worker) => worker,
+                Err(err) => {
+                    rt.signal.request_stop();
+                    return Err(err);
+                }
+            };
             *guard = Some(worker);
             if let Ok(mut role) = rt.role.lock() {
                 *role = cfg.role;
