@@ -11,29 +11,27 @@ Use this skill whenever the user asks you to diagnose a PiuLink streaming, conne
 
 ## Quick Install / Self-Bootstrap from CLI
 
-Both `piulink.exe` (Client) and `piulink-host.exe` (Host) embed this exact `SKILL.md`. You can inspect or install it into common AI agent skill directories directly from either CLI:
+`piulink.exe` (Client) embeds this exact `SKILL.md`. You can inspect or install it into common AI agent skill directories directly from the Client CLI:
 
 ```powershell
 # Print the embedded SKILL.md
 & $client skill show
-& $hostCli skill show
 
 # Check installation status across Claude Code, Codex, Cursor, and universal (~/.agents)
 & $client skill status --json
-& $hostCli skill status --json
 
 # Install for all supported agents (or pass --agent claude|codex|cursor|agents, or --path <dir>)
 & $client skill install --json
-& $hostCli skill install --json
 ```
 
 ## Core Design Principles
 
 1. **Stateless Single-Shot CLI**: Every `piulink` and `piulink-host` diagnostic command runs once, mutates no persistent state, holds no background daemon session, and returns structured JSON (`--json`) with deterministic exit codes:
-   - `0`: Healthy / ready / dry-run succeeded
-   - `1`: Operation or execution failure
-   - `2`: Service/network self-check failed (`check`, `doctor`, `probe`), or upload paused pending explicit user confirmation
+   - `0`: Command succeeded (note: `piulink-host doctor` and `piulink-host check` return `0` after collecting the diagnostic snapshot — always inspect the JSON fields such as `snapshot`, `localAccessRunning`, and `ready` to judge health)
+   - `1`: Operation or execution failure (also returned by `piulink-host probe` when unreachable and `piulink-host repair-desktop` on failure)
+   - `2`: Client (`piulink.exe`) `probe` unreachable, `tunnel` UDP bind failed, or non-interactive `upload-logs`/`diagnose --upload` paused pending explicit `--yes` user confirmation
    - `64`: Invalid arguments
+   - `130`: Cancelled by user (`piulink.exe` Ctrl+C)
 2. **ERROR/WARN First — Keep Outputs Compact**:
    - Focus directly on structured state fields (`status`, `check`, `doctor`, `tunnel`, `stream-stats`) and filter local or uploaded logs to **ERROR / WARN / failure events** (`error`, `warning`, `*_failed`, `connect.*`, `crash.*`) plus key environment/state fields.
    - For mobile/secondary devices or non-CLI platforms, guide the user to click **「上传诊断日志」 (Upload Diagnostic Logs)** in PiuLink settings and share the **20-character `receipt` ID**.
@@ -79,9 +77,8 @@ Run only the probes relevant to the reported symptom first, without modifying co
   & $hostCli check --json
   & $hostCli doctor --json
   & $hostCli status --json
-  & $hostCli service status --json
-  & $hostCli port
-  & $hostCli stream-stats --json # when stuttering / encode errors occur
+  & $hostCli port --json
+  Get-Service PiuLinkRustStream -ErrorAction SilentlyContinue
   ```
 - **Targeted reachability & paired-host inspection** (replace `<host>` locally only for diagnosis; never echo private IPs/hostnames into uploaded reports):
   ```powershell
@@ -174,8 +171,8 @@ When troubleshooting connection, pairing, P2P/tunnel, or streaming failures:
 
 | Symptom / Field | Likely Cause | Recommended Action |
 | --- | --- | --- |
-| `Services.PiuLinkRustStream != "Running"` or `service status` stopped | Pure-Rust streaming service stopped or blocked | Run `piulink-host service start --json` (elevated) or `Start-Service PiuLinkRustStream` |
-| `Listeners["TCP/<base>(HTTP)"] == "NotListening"` or `LoopbackOnly` | Port conflict or binding failure on default `48989` (or custom port) | Run `piulink-host port` to check derived ports; change base port via `piulink-host set-port <port>` + `piulink-host service restart --json` |
+| `Services.PiuLinkRustStream != "Running"` or `Get-Service PiuLinkRustStream` stopped | Pure-Rust streaming service stopped or blocked | Run `Start-Service PiuLinkRustStream` (elevated PowerShell) |
+| `Listeners["TCP/<base>(HTTP)"] == "NotListening"` or `LoopbackOnly` | Port conflict or binding failure on default `48989` (or custom port) | Run `piulink-host port` to check derived ports; change base port via `piulink-host set-port <port>` and restart service via elevated `Restart-Service PiuLinkRustStream` |
 | `LocalServerInfo != "Ready"` | AV/firewall blocking `piulink-stream-host.exe` or service starting up | Inspect Host firewall rules and check `Suggestions` array in `piulink-host check --json` |
 | `CredentialReady == false` | Secure Host control credential missing for current Windows user | Launch `PiuLink Host` UI once under that Windows user account |
 | `piulink probe <host>` returns exit `2` (`isReachable: false`) | Wrong base port (`48989` vs custom), LAN/Tailscale unreachable, or Host firewall blocking incoming TCP | Compare `piulink-host port` on Host vs Client custom port setting |
@@ -184,22 +181,22 @@ When troubleshooting connection, pairing, P2P/tunnel, or streaming failures:
 | Black screen / stuck virtual display after disconnect | Display topology not restored cleanly | Run `piulink-host doctor` then `piulink-host repair-desktop` |
 | No audio / virtual sound device missing | Audio output or virtual audio device not ready | Check Host audio output device & virtual mic driver in Host settings and `piulink-host doctor` |
 | P2P / direct tunnel connection fails | UDP socket bind blocked or STUN/ICE unreachable | Run `piulink tunnel --json` on the client and `piulink-host check --json` on the host (or compare both receipts) |
-| Stuttering / frame drops / encode-decode errors | Hardware encoder/decoder fallback or bitrate/RTT spike | Run `piulink stream-stats --json` and `piulink-host stream-stats --json` |
+| Stuttering / frame drops / encode-decode errors | Hardware encoder/decoder fallback or bitrate/RTT spike | Run `piulink stream-stats --json` on Client and `piulink-host check --json` / `piulink-host logs --lines 50 --json` on Host |
 | Diagnostic log upload fails with `HTTP 400` (`invalid_payload: ...`) | Payload violates `POST /piulink/v1/diagnostics` schema: unknown top-level field, unsupported `platform` (e.g. older HarmonyOS/client build), non-whitelisted `events[].code`, `reason`/`symbol` on disallowed event codes in older builds, `description > 500` runes, or UTF-8 body `> 32768` bytes (`> 16384` bytes on legacy collectors) | Run `upload-logs --dry-run --json` to inspect the exact payload and read the server's `invalid_payload: ...` detail; ensure no unknown top-level fields, keep `description` concise (`<= 500` chars), and update older clients/collectors to a fixed release |
 
 ## Step 4 — Privacy-First Two-Phase Upload Protocol
 
-Always follow the transparent two-phase stateless protocol:
+CLI diagnostic log upload (`upload-logs` / `diagnose --upload`) is provided by the Client CLI (`piulink.exe`). For the Host machine (or mobile platforms), guide the user to click **「上传诊断日志」** in the PiuLink Host/App UI and share the resulting 20-character `receipt` ID.
+
+Always follow the transparent two-phase stateless protocol for Client CLI uploads:
 
 1. **Dry-Run Preview (100% Stateless, Zero Network Traffic)**:
    ```powershell
    & $client upload-logs --dry-run --json --description "<brief symptom without personal data>"
-   # or for Host:
-   & $hostCli upload-logs --dry-run --json --description "<brief symptom without personal data>"
    ```
-   Also supported combined with self-check:
+   Also supported combined with `diagnose`:
    ```powershell
-   & $hostCli check --json --upload --dry-run
+   & $client diagnose --json --upload --dry-run --description "<brief symptom without personal data>"
    ```
 2. **Verify Schema & Privacy, Then Present to User**:
    - Inspect the returned JSON `payload` against the `POST /piulink/v1/diagnostics` contract:
@@ -212,7 +209,5 @@ Always follow the transparent two-phase stateless protocol:
    - Wait for explicit user confirmation in chat, then run with `--yes`:
      ```powershell
      & $client upload-logs --yes --json --description "<same brief symptom>"
-     # or for Host:
-     & $hostCli upload-logs --yes --json --description "<same brief symptom>"
      ```
    - Report the returned 20-character `receipt` ID to the user. If diagnosing a two-sided connection/streaming issue, remind them they can also upload logs from the other device so both `receipt` IDs can be correlated together.

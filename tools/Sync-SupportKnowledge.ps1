@@ -30,6 +30,37 @@ if ($SkipUpload) {
     exit 0
 }
 
+function Assert-SafeSshHost {
+    param([string]$HostName)
+    if ([string]::IsNullOrWhiteSpace($HostName) -or $HostName -notmatch '^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$') {
+        throw "Unsafe SSH host name: '$HostName'"
+    }
+}
+
+function Assert-SafeRemoteKnowledgeDir {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^(~/|/)?[A-Za-z0-9._/-]+$' -or $Path -eq '/' -or $Path -eq '~' -or $Path -eq '~/' -or $Path -match '(^|/)\.\.(/|$)') {
+        throw "Unsafe remote knowledge directory: '$Path'"
+    }
+}
+
+function ConvertTo-PosixSingleQuoted {
+    param([string]$Value)
+    return "'" + $Value.Replace("'", "'\''") + "'"
+}
+
+function ConvertTo-RemotePosixPathExpr {
+    param([string]$Path)
+    if ($Path.StartsWith("~/")) {
+        $rest = $Path.Substring(2)
+        return '"$HOME"/' + (ConvertTo-PosixSingleQuoted $rest)
+    }
+    return ConvertTo-PosixSingleQuoted $Path
+}
+
+Assert-SafeSshHost -HostName $RemoteHost
+Assert-SafeRemoteKnowledgeDir -Path $RemoteKnowledgeDir
+
 Write-Host "[2/2] Syncing knowledge (*.md + code_index.json + lookup.py + src/) to $RemoteHost`:$RemoteKnowledgeDir..."
 $TarName = "piulink-support-knowledge-src-$PID.tar.gz"
 $SrcTar = Join-Path $env:TEMP $TarName
@@ -45,23 +76,14 @@ $Files += (Join-Path $KnowledgeDir "code_index.json")
 $Files += (Join-Path $KnowledgeDir "lookup.py")
 $Files += $SrcTar
 
-& scp -o ConnectTimeout=8 @Files "${RemoteHost}:${RemoteKnowledgeDir}/"
+& scp -o ConnectTimeout=8 -- @Files "${RemoteHost}:${RemoteKnowledgeDir}/"
 if ($LASTEXITCODE -ne 0) {
     throw "scp sync failed with exit code $LASTEXITCODE"
 }
 
-function ConvertTo-RemotePosixPathExpr {
-    param([string]$Path)
-    if ($Path -eq "~") { return '$HOME' }
-    if ($Path.StartsWith("~/")) {
-        $rest = $Path.Substring(2).Replace("'", "'\''")
-        return "`$HOME/'$rest'"
-    }
-    return "'" + $Path.Replace("'", "'\''") + "'"
-}
 $RemoteDirExpr = ConvertTo-RemotePosixPathExpr $RemoteKnowledgeDir
-$TarNameExpr = "'" + $TarName.Replace("'", "'\''") + "'"
-ssh -o ConnectTimeout=8 $RemoteHost "mkdir -p $RemoteDirExpr/src && tar -xzf $RemoteDirExpr/$TarNameExpr -C $RemoteDirExpr/src && rm -f $RemoteDirExpr/$TarNameExpr"
+$TarNameExpr = ConvertTo-PosixSingleQuoted $TarName
+& ssh -o ConnectTimeout=8 -- $RemoteHost "set -eu; dir=$RemoteDirExpr; tar_name=$TarNameExpr; mkdir -p -- `"`$dir/src`" && tar -xzf `"`$dir/`$tar_name`" -C `"`$dir/src`" && rm -f -- `"`$dir/`$tar_name`""
 if ($LASTEXITCODE -ne 0) {
     throw "remote extract failed with exit code $LASTEXITCODE"
 }

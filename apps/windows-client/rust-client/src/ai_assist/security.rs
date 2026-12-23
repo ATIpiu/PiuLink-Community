@@ -1,13 +1,18 @@
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::CommandProposal;
 
 pub const MAX_COMMAND_BYTES: usize = 512;
 pub const MAX_OUTPUT_BYTES: usize = 4096;
+const MAX_STREAM_CAPTURE_BYTES: usize = 256 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const READER_JOIN_GRACE_NORMAL: Duration = Duration::from_secs(2);
+const READER_JOIN_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 严格校验单行排障命令：拒绝空命令、超长、CR/LF、控制字符、ANSI 转义与危险 shell 注入语法。
 pub fn validate_single_line_command(command: &str) -> Result<(), &'static str> {
@@ -67,9 +72,55 @@ pub struct CommandExecutionResult {
     pub sanitized_output: String,
 }
 
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = captured_clone.lock() {
+                        if guard.len() < max_bytes {
+                            let take = n.min(max_bytes - guard.len());
+                            guard.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    (captured, done_rx)
+}
+
+fn kill_process_tree(pid: u32) {
+    let _ = Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
 /// 在用户明确点击确认/回车后，于用户本机执行已校验的单行 PowerShell 命令。
 /// 输出会立即脱敏并截断至 MAX_OUTPUT_BYTES。
 pub fn execute_confirmed_command(command: &str) -> Result<CommandExecutionResult, String> {
+    execute_confirmed_command_with_timeout(command, COMMAND_TIMEOUT)
+}
+
+fn execute_confirmed_command_with_timeout(
+    command: &str,
+    timeout: Duration,
+) -> Result<CommandExecutionResult, String> {
     validate_single_line_command(command).map_err(|e| format!("命令校验未通过：{e}"))?;
 
     let mut child = Command::new("powershell.exe")
@@ -88,31 +139,59 @@ pub fn execute_confirmed_command(command: &str) -> Result<CommandExecutionResult
         .spawn()
         .map_err(|e| format!("启动本机 PowerShell 失败：{e}"))?;
 
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法接管 PowerShell 标准输出管道".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法接管 PowerShell 标准错误管道".to_string())?;
+
+    let (stdout_buf, stdout_done) =
+        spawn_bounded_pipe_reader(stdout_pipe, MAX_STREAM_CAPTURE_BYTES);
+    let (stderr_buf, stderr_done) =
+        spawn_bounded_pipe_reader(stderr_pipe, MAX_STREAM_CAPTURE_BYTES);
+
     let started = Instant::now();
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if started.elapsed() >= COMMAND_TIMEOUT {
+                if started.elapsed() >= timeout {
                     timed_out = true;
+                    kill_process_tree(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(format!("等待命令执行失败：{e}")),
+            Err(e) => {
+                kill_process_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待命令执行失败：{e}"));
+            }
         }
     };
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("读取命令输出失败：{e}"))?;
+    let grace = if timed_out {
+        READER_JOIN_GRACE_TIMEOUT
+    } else {
+        READER_JOIN_GRACE_NORMAL
+    };
+    let drain_deadline = Instant::now() + grace;
+    let _ = stdout_done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+    let _ = stderr_done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+
+    let stdout_bytes = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
 
     let mut combined = String::new();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !stdout.trim().is_empty() {
         combined.push_str(stdout.trim_end());
     }
@@ -126,13 +205,18 @@ pub fn execute_confirmed_command(command: &str) -> Result<CommandExecutionResult
         if !combined.is_empty() {
             combined.push('\n');
         }
-        combined.push_str("[执行超时：超过 20 秒已自动中止]");
+        combined.push_str(&format!(
+            "[执行超时：超过 {} 秒已自动中止]",
+            timeout.as_secs().max(1)
+        ));
     }
     if combined.trim().is_empty() {
         combined.push_str("(命令已执行，无标准输出)");
     }
 
-    let exit_code = status.and_then(|s| s.code()).unwrap_or(if timed_out { -1 } else { 1 });
+    let exit_code = status
+        .and_then(|s| s.code())
+        .unwrap_or(if timed_out { -1 } else { 1 });
     Ok(CommandExecutionResult {
         exit_code,
         timed_out,
@@ -450,5 +534,42 @@ LAN 192.168.1.30 and loopback 127.0.0.1 and WAN 47.93.41.226"#;
         assert!(clean.contains("token=<REDACTED>"));
         assert!(clean.contains("secret=<REDACTED>"));
         assert!(clean.contains("值"));
+    }
+
+    #[test]
+    fn large_output_over_32kb_completes_without_pipe_deadlock() {
+        let started = Instant::now();
+        let res = execute_confirmed_command_with_timeout(
+            "Write-Output ('A' * 49152)",
+            Duration::from_secs(10),
+        )
+        .expect("large output command should succeed");
+        assert!(!res.timed_out, "command should not time out on >32KB output");
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "command took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(res.sanitized_output.contains("AAAA"));
+        assert!(res.sanitized_output.len() <= MAX_OUTPUT_BYTES + 64);
+    }
+
+    #[test]
+    fn slow_command_hits_timeout_cleanly() {
+        let started = Instant::now();
+        let res = execute_confirmed_command_with_timeout(
+            "Start-Sleep -Seconds 15",
+            Duration::from_secs(2),
+        )
+        .expect("timeout should return Ok(CommandExecutionResult)");
+        assert!(res.timed_out, "slow command must report timed_out=true");
+        assert_eq!(res.exit_code, -1);
+        assert!(res.sanitized_output.contains("执行超时"));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "timeout cleanup took too long: {:?}",
+            started.elapsed()
+        );
     }
 }
