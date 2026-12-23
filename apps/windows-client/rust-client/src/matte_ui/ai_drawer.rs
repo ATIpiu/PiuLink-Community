@@ -331,6 +331,7 @@ pub(super) fn AiAssistDrawer(mut state: Signal<MatteUiState>) -> Element {
                             let mut st = state.write();
                             st.ai_messages.clear();
                             st.ai_quick_replies.clear();
+                            st.ai_input.clear();
                             st.ai_busy = false;
                             st.ai_serial = st.ai_serial.saturating_add(1);
                         },
@@ -455,11 +456,19 @@ pub(super) fn AiAssistDrawer(mut state: Signal<MatteUiState>) -> Element {
                                             r#type: "button",
                                             class: "p-ai-mini-btn",
                                             onclick: move |_| {
-                                                let mut st = state.write();
-                                                st.ai_drawer_open = false;
-                                                st.set_settings_scope(SettingsScope::Client);
-                                                st.set_settings_tab(SettingsTab::Diagnostics);
-                                                st.navigate_to_modal(ModalKind::Settings);
+                                                let tx = {
+                                                    let mut st = state.write();
+                                                    st.ai_drawer_open = false;
+                                                    st.set_settings_scope(SettingsScope::Client);
+                                                    st.set_settings_tab(SettingsTab::Diagnostics);
+                                                    st.logs_loading = true;
+                                                    st.navigate_to_modal(ModalKind::Settings);
+                                                    st.tx.clone()
+                                                };
+                                                super::spawn_refresh_host_all(state);
+                                                std::thread::spawn(move || {
+                                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                                });
                                             },
                                             "前往设备自查 / 生成诊断回执"
                                         }

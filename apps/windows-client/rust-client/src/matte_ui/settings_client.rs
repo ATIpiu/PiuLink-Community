@@ -245,6 +245,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                 let on = e.checked();
                                                 state.write().transparent = on;
                                                 if let Err(err) = settings::save_matte_transparent(on) {
+                                                    state.write().transparent = !on;
                                                     announce(state, err);
                                                 }
                                             },
@@ -263,6 +264,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                 let on = e.checked();
                                                 state.write().reduced_motion = on;
                                                 if let Err(err) = settings::save_matte_reduced_motion(on) {
+                                                    state.write().reduced_motion = !on;
                                                     announce(state, err);
                                                 }
                                             },
@@ -423,8 +425,11 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             class: "p-btn p-ghost v6-sm",
                                             onclick: move |_| match settings::log_directory() {
                                                 Ok(dir) => {
-                                                    let _ = std::fs::create_dir_all(&dir);
-                                                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                                                    if let Err(err) = std::fs::create_dir_all(&dir) {
+                                                        announce(state, format!("无法创建日志目录：{err}"));
+                                                    } else if let Err(err) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
+                                                        announce(state, format!("无法打开日志目录：{err}"));
+                                                    }
                                                 }
                                                 Err(e) => announce(state, e),
                                             },

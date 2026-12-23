@@ -709,7 +709,10 @@ pub(super) fn handle_ui_event(
                                             s.host_port_error = localized.clone();
                                             s.revert_host_port_controls();
                                         }
-                                        HostUpdateKind::General => {}
+                                        HostUpdateKind::General => {
+                                            s.public_toggle_rev =
+                                                s.public_toggle_rev.saturating_add(1);
+                                        }
                                     }
                                     s.local_host_error = localized.clone();
                                     drop(s);

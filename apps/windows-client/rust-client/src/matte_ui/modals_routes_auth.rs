@@ -183,7 +183,7 @@ pub(super) fn render_history_routes_modal(
                 onclick: move |_| {
                     let mut st = state.write();
                     clear_host_passwords(&mut st);
-                    st.modal = ModalKind::None;
+                    st.navigate_back_home();
                 },
                 "关闭"
             }
@@ -510,7 +510,7 @@ pub(super) fn render_unlock_credential_modal(mut state: Signal<MatteUiState>) ->
                 onclick: move |_| {
                     let mut st = state.write();
                     clear_host_passwords(&mut st);
-                    st.modal = ModalKind::None;
+                    st.navigate_back_home();
                 },
                 "取消"
             }
