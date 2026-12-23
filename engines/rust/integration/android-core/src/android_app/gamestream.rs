@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::android_app::identity::AndroidIdentity;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-const IO_TIMEOUT: Duration = Duration::from_secs(12);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +84,9 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+    if raw.is_empty() {
+        bail!("connection closed before HTTP response (EOF)");
+    }
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")

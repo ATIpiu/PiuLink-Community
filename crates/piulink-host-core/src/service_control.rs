@@ -254,7 +254,7 @@ pub fn probe_local_stream_engine(port: u16, expected_host_id: Option<&str>) -> L
         (true, None, None);
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(220)) {
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
         Ok(s) => s,
         Err(_) => {
             return LocalEngineProbe {
@@ -286,8 +286,8 @@ pub fn probe_local_stream_engine(port: u16, expected_host_id: Option<&str>) -> L
         }
     }
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let req = format!(
         "GET /serverinfo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
@@ -938,7 +938,13 @@ fn ensure_windows_failure_recovery(service_name: &str) -> Result<()> {
 #[cfg(windows)]
 fn start_windows_service(service_name: &str) -> Result<ServiceStatusSnapshot> {
     if let Err(err) = ensure_windows_failure_recovery(service_name) {
-        eprintln!("service_control: failure recovery not ensured: {err}");
+        let is_access_denied = err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(5))
+            || err.to_string().contains("(os error 5)");
+        if !is_access_denied {
+            eprintln!("service_control: failure recovery not ensured: {err}");
+        }
     }
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, StartServiceW, SC_MANAGER_CONNECT,

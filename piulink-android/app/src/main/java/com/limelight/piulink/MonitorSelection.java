@@ -237,7 +237,8 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                         (android.os.SystemClock.elapsedRealtime() - inventoryStarted) + " ms");
             }
             catch (Exception error) {
-                LimeLog.warning("Unable to load display inventory for launch from " + address + ": " +
+                LimeLog.warning("Unable to load display inventory for launch from " + address
+                        + " (companion 48011 — verify PiuLink.Host is running and reachable): " +
                         error.getClass().getSimpleName() + ": " + error.getMessage());
                 activity.runOnUiThread(() -> {
                     loading.dismiss();
@@ -1922,6 +1923,8 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                     }
                 } else {
                     LimeLog.warning("Unable to prepare display: " + result.getMessage());
+                    com.limelight.DiagnosticReport.connection(activity, "host", "display", 0,
+                            result.getClass().getSimpleName(), result.getMessage());
                     ReminderPreferences.retryNotice(activity, R.string.monitor_prepare_failed_title,
                             R.string.monitor_prepare_failed_title, preparationError(activity, result),
                             result instanceof DisplayInventoryClient.StreamActiveException ?

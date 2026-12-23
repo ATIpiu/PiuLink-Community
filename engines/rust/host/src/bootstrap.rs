@@ -237,9 +237,26 @@ fn initialize(
     }
     drop(identity);
     if !profile_exists {
-        return publish(&stage.0, profile);
+        match publish(&stage.0, profile) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_already_exists(&err) && path_present(profile, true)? => {
+                if has_identity(profile, PROFILE_FILES)? {
+                    return Ok(());
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
     publish_into_existing_profile(&stage.0, profile, &publish)
+}
+
+fn is_already_exists(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|io_err| {
+            io_err.kind() == io::ErrorKind::AlreadyExists
+                || matches!(io_err.raw_os_error(), Some(80 | 183))
+        })
+    })
 }
 
 fn publish_into_existing_profile(
@@ -739,6 +756,40 @@ mod tests {
         assert_eq!(
             fs::read(fixture.profile.join("host.conf"))?,
             b"port = 48989\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_profile_creation_during_bootstrap_falls_back_to_existing_profile() -> Result<()> {
+        let fixture = Fixture::new(true)?;
+        let raced = RefCell::new(false);
+
+        initialize(
+            &fixture.profile,
+            &fixture.engine,
+            || Ok(None),
+            |_| Ok(()),
+            |src, dst| {
+                if dst == fixture.profile && !*raced.borrow() {
+                    raced.replace(true);
+                    fs::create_dir_all(&fixture.profile)?;
+                    fs::write(fixture.profile.join("host-tls-cert.pem"), b"legacy-tls-cert")?;
+                    fs::write(fixture.profile.join("apps.json"), b"{\"apps\":[]}")?;
+                }
+                windows::publish_directory(src, dst)
+            },
+        )?;
+
+        assert!(*raced.borrow());
+        let _identity = identity::Identity::open(&fixture.profile)?;
+        assert_eq!(
+            fs::read(fixture.profile.join("host-tls-cert.pem"))?,
+            b"legacy-tls-cert"
+        );
+        assert_eq!(
+            fs::read(fixture.profile.join("apps.json"))?,
+            b"{\"apps\":[]}"
         );
         Ok(())
     }

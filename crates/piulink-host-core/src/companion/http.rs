@@ -289,6 +289,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     } else {
                         "stream_launch_arm_failed"
                     };
+                    if let Some(r) = ctx.recovery.as_ref() {
+                        r.append_diag_line(&format!(
+                            "PREPARE_ERR status={status} code={code} detail={detail}"
+                        ));
+                    }
                     return write_json_response(
                         reader.into_inner(),
                         status,
@@ -427,7 +432,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     }
                     let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
                     if !has_available_mttvdd_target() {
-                        for _ in 0..30 {
+                        // Cold MttVDD enable + PnP arrival on multi-monitor GPUs can take >3s.
+                        for _ in 0..100 {
                             std::thread::sleep(Duration::from_millis(100));
                             if has_available_mttvdd_target() {
                                 break;
@@ -587,6 +593,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     } else {
                         (503, "display_prepare_failed")
                     };
+                    if let Some(r) = ctx.recovery.as_ref() {
+                        r.append_diag_line(&format!(
+                            "PREPARE_ERR status={status_code} code={err_code} detail={detail}"
+                        ));
+                    }
                     write_json_response(
                         reader.into_inner(),
                         status_code,

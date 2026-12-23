@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class LimeLog {
     public enum Level { DEBUG, INFO, ERR }
 
-    public static final Level MINIMUM_LEVEL = Level.INFO;
+    public static final Level MINIMUM_LEVEL = Level.DEBUG;
     public static final int RETENTION_DAYS = 7;
     public static final long MAX_FILE_BYTES = 1L * 1024L * 1024L;
     public static final long MAX_TOTAL_BYTES = 4L * 1024L * 1024L;

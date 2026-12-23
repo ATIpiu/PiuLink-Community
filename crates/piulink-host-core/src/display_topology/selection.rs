@@ -158,16 +158,28 @@ pub fn apply_display_selection(
     }
 
     let mut already_isolated = false;
+    let mut fallback_to_physical = false;
     if wants_managed_vdd && req.exclusive_display == Some(true) {
-        if !activate_exclusive_display("", true)? {
+        if activate_exclusive_display("", true)? {
+            already_isolated = true;
+            displays = enumerate_displays();
+        } else if displays.iter().any(|d| !d.is_virtual) {
+            // Graceful degradation: if MttVDD fails to isolate (e.g. driver crash),
+            // fall back to the primary physical display instead of locking out the user.
+            if let Some(j) = journal {
+                j.append_diag_line(
+                    "SUPER_SCREEN_FALLBACK_PHYSICAL reason=managed_vdd_isolate_failed",
+                );
+            }
+            fallback_to_physical = true;
+            already_isolated = true;
+        } else {
             bail!("Managed virtual display could not be isolated exclusively");
         }
-        already_isolated = true;
-        displays = enumerate_displays();
     }
 
     let target = match requested_id {
-        Some(id) if id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID) => displays
+        Some(id) if id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID) && !fallback_to_physical => displays
             .iter()
             .find(|d| {
                 d.is_virtual && {
@@ -191,6 +203,12 @@ pub fn apply_display_selection(
             .or_else(|| displays.iter().find(|d| d.is_virtual))
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Managed virtual display is not active"))?,
+        Some(id) if id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID) && fallback_to_physical => displays
+            .iter()
+            .find(|d| !d.is_virtual && d.is_primary)
+            .or_else(|| displays.iter().find(|d| !d.is_virtual))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Managed virtual display could not be isolated exclusively"))?,
         Some(id) => displays
             .iter()
             .find(|d| d.device_id == id || d.windows_name == id || d.name == id)

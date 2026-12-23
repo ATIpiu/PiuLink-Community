@@ -351,20 +351,97 @@ pub const COMMON_ASPECT_PRESETS: &[(u32, u32)] = &[
     (1440, 2160),
 ];
 
+/// Maximum `<resolution>` entries safe for MttVDD v2.35.0 (`mttvdd.dll` crashes with
+/// `0xC0000005` `WUDFUnhandledException` when `vdd_settings.xml` bloats past ~20 entries).
+const MAX_SAFE_VDD_RESOLUTIONS: usize = 12;
+
+/// Compact core resolutions ensured in `vdd_settings.xml` without overflowing MttVDD's mode table.
+const CURATED_CORE_RESOLUTIONS: &[(u32, u32)] = &[
+    (1280, 720),
+    (1920, 1080),
+    (1920, 1200),
+    (2560, 1440),
+    (2560, 1600),
+    (3840, 2160),
+    (1440, 2160),
+];
+
+fn ensure_global_refresh_rate_in_xml(xml_path: &Path, fps: u32) -> Result<bool> {
+    if !xml_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(xml_path)?;
+    let mut xml = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+    if xml.to_ascii_lowercase().contains("<customedid>true</customedid>") {
+        return Ok(false);
+    }
+    let Some(global_end) = xml.find("</global>") else {
+        return Ok(false);
+    };
+    let global_start = xml[..global_end].rfind("<global>").unwrap_or(0);
+    let global_slice = &xml[global_start..global_end];
+    let tag = format!("<g_refresh_rate>{fps}</g_refresh_rate>");
+    if global_slice.contains(&tag) {
+        return Ok(false);
+    }
+    xml.insert_str(global_end, &format!("  {tag}\n  "));
+    atomic_write(xml_path, xml.as_bytes())?;
+    Ok(true)
+}
+
+fn prune_excess_vdd_resolutions(xml_path: &Path) -> Result<bool> {
+    if !xml_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(xml_path)?;
+    let mut xml = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+    if xml.to_ascii_lowercase().contains("<customedid>true</customedid>") {
+        return Ok(false);
+    }
+    let Some(res_end) = xml.find("</resolutions>") else {
+        return Ok(false);
+    };
+    let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = res_start;
+    while let Some(rel_open) = xml[cursor..res_end].find("<resolution>") {
+        let open_idx = cursor + rel_open;
+        let Some(rel_close) = xml[open_idx..res_end].find("</resolution>") else {
+            break;
+        };
+        let close_idx = open_idx + rel_close + "</resolution>".len();
+        spans.push((open_idx, close_idx));
+        cursor = close_idx;
+    }
+    if spans.len() <= MAX_SAFE_VDD_RESOLUTIONS {
+        return Ok(false);
+    }
+    // Keep the last MAX_SAFE_VDD_RESOLUTIONS entries (newest/most relevant) and prune older bloat.
+    let to_remove = spans.len() - MAX_SAFE_VDD_RESOLUTIONS;
+    for &(start, end) in spans.iter().take(to_remove).rev() {
+        xml.replace_range(start..end, "");
+    }
+    atomic_write(xml_path, xml.as_bytes())?;
+    Ok(true)
+}
+
 fn ensure_curated_modes(xml_path: &Path) -> Result<bool> {
     if !xml_path.is_file() {
         return Ok(false);
     }
-    let mut any_changed = false;
-    for &(w, h) in COMMON_ASPECT_PRESETS {
+    let mut any_changed = prune_excess_vdd_resolutions(xml_path)?;
+    for fps in [60, 120] {
+        if ensure_global_refresh_rate_in_xml(xml_path, fps)? {
+            any_changed = true;
+        }
+    }
+    for &(w, h) in CURATED_CORE_RESOLUTIONS {
         if ensure_vdd_resolution_in_xml(xml_path, w, h, Some(60))? {
             any_changed = true;
         }
     }
-    for hz in [60, 90, 120, 144] {
-        if ensure_vdd_resolution_in_xml(xml_path, 1920, 1080, Some(hz))? {
-            any_changed = true;
-        }
+    if prune_excess_vdd_resolutions(xml_path)? {
+        any_changed = true;
     }
     Ok(any_changed)
 }

@@ -304,7 +304,10 @@ final class DisplayInventoryClient {
                 if (body.startsWith("{")) {
                     JSONObject obj = new JSONObject(body);
                     String code = obj.optString("error", "").trim();
+                    String detail = obj.optString("detail", "").trim();
+                    if (!code.isEmpty() && !detail.isEmpty()) return code + ": " + detail;
                     if (!code.isEmpty()) return code;
+                    if (!detail.isEmpty()) return detail;
                 }
             }
         } catch (Exception ignored) {
@@ -518,9 +521,17 @@ final class DisplayInventoryClient {
                     throw new IOException("电脑仍保留原应用。可用原屏幕恢复，或先结束应用再更换屏幕。");
                 throw new StreamActiveException("display_recovering".equals(reason), retrySamePermit);
             }
-            if (status == HttpURLConnection.HTTP_FORBIDDEN) throw new IOException("Host 拒绝了设备身份，请检查配对记录。");
-            if (status == HttpURLConnection.HTTP_UNAVAILABLE) throw new IOException("Host 串流服务暂不可用，请在电脑上检查引擎状态。");
-            if (status != HttpURLConnection.HTTP_OK) throw new IOException("Host 请求失败（HTTP " + status + "）。");
+            if (status == HttpURLConnection.HTTP_FORBIDDEN || status == HttpURLConnection.HTTP_UNAVAILABLE || status != HttpURLConnection.HTTP_OK) {
+                String serverCode = readServerErrorCode(connection);
+                String codeTag = serverCode.isEmpty()
+                        ? "HTTP_" + status
+                        : "HTTP_" + status + " / " + serverCode;
+                if (status == HttpURLConnection.HTTP_FORBIDDEN)
+                    throw new IOException("[" + codeTag + "] Host 拒绝了设备身份，请检查配对记录。");
+                if (status == HttpURLConnection.HTTP_UNAVAILABLE)
+                    throw new IOException("[" + codeTag + "] Host 串流服务暂不可用，请在电脑上检查引擎状态。");
+                throw new IOException("[" + codeTag + "] Host 请求失败（HTTP " + status + "）。");
+            }
             try (BufferedInputStream input = new BufferedInputStream(connection.getInputStream());
                  ByteArrayOutputStream output = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[512]; int count;

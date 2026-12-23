@@ -455,7 +455,9 @@ fn cache_entry_reusable(
         return false;
     }
     if factory_is_current {
-        return avc_supported || age < Duration::from_secs(8);
+        // Negative probe results only need periodic rechecks while the DXGI factory is unchanged;
+        // an 8s TTL caused /serverinfo health probes to block on ffmpeg/vendor re-probes (~800ms+).
+        return avc_supported || age < Duration::from_secs(60);
     }
     // Display topology shifts (e.g. activating a virtual display) invalidate IDXGIFactory1
     // without changing the physical GPU adapters that run the hardware encoder.
@@ -629,6 +631,13 @@ fn probe_backend(
     options: EncoderOptions,
     hardware_420: &mut [[bool; 2]; 3],
 ) -> Probe {
+    // Skip spawning probe child processes when the corresponding GPU vendor is absent.
+    match backend {
+        Backend::Nvenc if !adapter_present(0x10de) => return Probe::default(),
+        Backend::AmdVce if !adapter_present(0x1002) => return Probe::default(),
+        Backend::QuickSync if !adapter_present(0x8086) => return Probe::default(),
+        _ => {}
+    }
     let vendor = VendorFrames::for_backend(backend).filter(|input| adapter_present(input.vendor()));
     let amf_version = if backend == Backend::AmdVce { amf_runtime_version() } else { None };
     let native = |args: &[&str]| {
@@ -794,7 +803,8 @@ mod cache_tests {
         assert!(!cache_entry_reusable(opts, other, true, Duration::ZERO, false, &adapters_a, &adapters_a));
         assert!(!cache_entry_reusable(opts, opts, false, Duration::ZERO, false, &adapters_a, &adapters_a));
         assert!(cache_entry_reusable(opts, opts, false, Duration::from_secs(2), true, &adapters_a, &adapters_a));
-        assert!(!cache_entry_reusable(opts, opts, false, Duration::from_secs(10), true, &adapters_a, &adapters_a));
+        assert!(cache_entry_reusable(opts, opts, false, Duration::from_secs(10), true, &adapters_a, &adapters_a));
+        assert!(!cache_entry_reusable(opts, opts, false, Duration::from_secs(61), true, &adapters_a, &adapters_a));
     }
 
     #[test]

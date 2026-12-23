@@ -728,6 +728,12 @@ public class ComputerManagerService extends Service {
             int lanHeadStart = queue.isEmpty() || lastUsedInvite ? 0 : DIRECT_LAN_PREFERENCE_WINDOW_MS;
             addresses.removeAll(queue);
             queue.addAll(addresses);
+            LimeLog.warning("[route-probe] start host=" + saved.name +
+                    " candidates=" + queue.size() +
+                    " preferredLan=" + preferredLan.size() +
+                    " hasInvite=" + (invite != null) +
+                    " lanHeadStartMs=" + lanHeadStart +
+                    " vpn=" + vpn);
             return DesktopRouteSelector.firstVerified(queue, preferredLan, address -> verifyDesktopEndpoint(saved, address),
                     invite == null ? null : () -> verifyInvitation(saved, invite, false, progress),
                     lanHeadStart, invite == null ? 10_000 : invitationTimeoutMs);
@@ -735,21 +741,40 @@ public class ComputerManagerService extends Service {
 
         private ComputerDetails verifyInvitation(ComputerDetails saved, HostInvite invite, boolean explicit,
                                                  java.util.function.IntConsumer progress) throws IOException, InterruptedException {
+            long t0 = SystemClock.elapsedRealtime();
             DirectInviteTunnel.Path active = DirectInviteTunnel.active(ComputerManagerService.this, invite);
+            LimeLog.warning("[route-probe] invite start host=" + saved.name + " hasActiveTunnel=" + (active != null));
             if (active != null && !(explicit && active.retryForExplicitInvite(ComputerManagerService.this))) {
                 if (progress != null) progress.accept(R.string.connection_verifying_saved_host);
                 ComputerDetails peer = verifyDesktopEndpoint(saved, active.address);
+                LimeLog.warning("[route-probe] invite reuse-verify ok=" + (peer != null) +
+                        " ms=" + (SystemClock.elapsedRealtime() - t0));
                 if (peer != null) return peer;
             }
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            DirectInviteTunnel.Path path = DirectInviteTunnel.connect(ComputerManagerService.this, invite, saved.serverCert, active, progress);
+            long tConn = SystemClock.elapsedRealtime();
+            DirectInviteTunnel.Path path;
+            try {
+                path = DirectInviteTunnel.connect(ComputerManagerService.this, invite, saved.serverCert, active, progress);
+            } catch (IOException e) {
+                LimeLog.warning("[route-probe] invite connect FAILED ms=" +
+                        (SystemClock.elapsedRealtime() - tConn) + " err=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                throw e;
+            }
+            LimeLog.warning("[route-probe] invite connect OK ms=" + (SystemClock.elapsedRealtime() - tConn));
             if (progress != null) progress.accept(R.string.connection_verifying_saved_host);
-            return verifyDesktopEndpoint(saved, path.address);
+            long tVer = SystemClock.elapsedRealtime();
+            ComputerDetails verified = verifyDesktopEndpoint(saved, path.address);
+            LimeLog.warning("[route-probe] invite post-verify ok=" + (verified != null) +
+                    " verifyMs=" + (SystemClock.elapsedRealtime() - tVer) +
+                    " totalMs=" + (SystemClock.elapsedRealtime() - t0));
+            return verified;
         }
 
         private ComputerDetails verifyDesktopEndpoint(ComputerDetails saved, ComputerDetails.AddressTuple address) {
             if (DirectInviteTunnel.isEndpoint(address.address) &&
                     !address.equals(DirectInviteTunnel.preferred(ComputerManagerService.this, saved.uuid))) return null;
+            long t0 = SystemClock.elapsedRealtime();
             try {
                 int httpsPort = address.equals(saved.activeAddress) ? saved.httpsPort : 0;
                 NvHTTP http = new NvHTTP(address, httpsPort, idManager.getUniqueId(), saved.serverCert,
@@ -765,13 +790,23 @@ public class ComputerManagerService extends Service {
                             PlatformBinding.getCryptoProvider(ComputerManagerService.this));
                     peer = http.getPinnedLanComputerDetails();
                 }
-                if (!saved.uuid.equalsIgnoreCase(peer.uuid) || peer.pairState != PairingManager.PairState.PAIRED) return null;
+                if (!saved.uuid.equalsIgnoreCase(peer.uuid) || peer.pairState != PairingManager.PairState.PAIRED) {
+                    LimeLog.warning("[route-probe] endpoint mismatch ms=" +
+                            (SystemClock.elapsedRealtime() - t0) + " paired=" + peer.pairState);
+                    return null;
+                }
                 peer.activeAddress = address;
                 peer.serverCert = saved.serverCert;
                 DirectInviteTunnel.retainVerified(ComputerManagerService.this, saved.uuid, address,
                         idManager.getUniqueId());
+                LimeLog.warning("[route-probe] endpoint OK ms=" +
+                        (SystemClock.elapsedRealtime() - t0) + " isTunnel=" + DirectInviteTunnel.isEndpoint(address.address));
                 return peer;
             } catch (IOException | XmlPullParserException unavailable) {
+                LimeLog.warning("[route-probe] endpoint FAIL ms=" +
+                        (SystemClock.elapsedRealtime() - t0) +
+                        " isTunnel=" + DirectInviteTunnel.isEndpoint(address.address) +
+                        " err=" + unavailable.getClass().getSimpleName() + ": " + unavailable.getMessage());
                 return null;
             }
         }

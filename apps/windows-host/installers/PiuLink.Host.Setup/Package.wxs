@@ -274,7 +274,6 @@
                                         Profile="all"
                                         Scope="any"
                                         IgnoreFailure="yes" />
-            <?if $(var.PureRust) != 1 ?>
             <firewall:FirewallException Id="DirectTunnelUdpFirewallException"
                                         Name="PiuLink direct P2P tunnel"
                                         Program="[INSTALLFOLDER]piulink-direct.exe"
@@ -282,7 +281,6 @@
                                         Profile="all"
                                         Scope="any"
                                         IgnoreFailure="yes" />
-            <?endif?>
             <RegistryValue Root="HKLM"
                            Key="Software\ATIPiu Labs\PiuLink Host"
                            Name="DisplayCompanionFirewall"

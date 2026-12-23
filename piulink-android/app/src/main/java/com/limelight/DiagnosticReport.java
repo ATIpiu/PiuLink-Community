@@ -243,12 +243,14 @@ public final class DiagnosticReport {
                         }
                         JSONObject event = entry(ts, code);
                         String rawLevel = local.optString("level", "");
-                        if (code.equals("transfer.android.pair_refresh_failed") && "INFO".equalsIgnoreCase(rawLevel)) {
-                            event.put("level", "info");
-                        } else if ("ERROR".equalsIgnoreCase(rawLevel) || "SEVERE".equalsIgnoreCase(rawLevel)) {
+                        if ("ERROR".equalsIgnoreCase(rawLevel) || "SEVERE".equalsIgnoreCase(rawLevel) || "ERR".equalsIgnoreCase(rawLevel)) {
                             event.put("level", "error");
                         } else if ("WARN".equalsIgnoreCase(rawLevel) || "WARNING".equalsIgnoreCase(rawLevel)) {
                             event.put("level", "warning");
+                        } else if ("DEBUG".equalsIgnoreCase(rawLevel)) {
+                            event.put("level", "debug");
+                        } else if ("INFO".equalsIgnoreCase(rawLevel)) {
+                            event.put("level", "info");
                         }
                         if (code.equals("stream.android.video_stalled")) {
                             JSONObject fields = local.optJSONObject("fields");
@@ -263,7 +265,7 @@ public final class DiagnosticReport {
                             Integer state = playbackState(code, local.optJSONObject("fields"));
                             if (state != null) event.put("value", state);
                         }
-                        if (isPriorityEvent(event) || !"legacy.message".equals(code)) {
+                        {
                             StringBuilder detailBuf = new StringBuilder();
                             String mod = local.optString("module", "").trim();
                             if (!mod.isEmpty() && !"legacy".equals(mod)) {
@@ -298,23 +300,23 @@ public final class DiagnosticReport {
             } catch (java.io.FileNotFoundException ignored) { }
         }
         TreeSet<Integer> selected = new TreeSet<>();
-        int maxRecent = 44;
-        // 1) Reserve up to 30 newest ERROR/WARN/failure events first.
-        for (int i = priorityIndices.size() - 1; i >= 0 && selected.size() < 30; i--) {
+        int maxRecent = 72;
+        // 1) Reserve up to 44 newest ERROR/WARN/failure events first.
+        for (int i = priorityIndices.size() - 1; i >= 0 && selected.size() < 44; i--) {
             selected.add(priorityIndices.get(i));
         }
-        // 2) Add meaningful milestones up to 40 total.
+        // 2) Add meaningful milestones up to 56 total.
         ArrayList<Integer> milestoneList = new ArrayList<>(milestones.values());
-        for (int i = milestoneList.size() - 1; i >= 0 && selected.size() < 40; i--) {
+        for (int i = milestoneList.size() - 1; i >= 0 && selected.size() < 56; i--) {
             selected.add(milestoneList.get(i));
         }
-        // 3) Fill remaining slots up to 44 with at most 4 newest routine legacy.message events.
+        // 3) Fill remaining slots up to 72 with up to 16 newest INFO/DEBUG context events.
         int routineAdded = 0;
         for (int i = recent.size() - 1; i >= 0 && selected.size() < maxRecent; i--) {
             if (selected.contains(i)) continue;
             String c = recent.get(i).optString("code", "");
             if ("legacy.message".equals(c)) {
-                if (routineAdded >= 4) continue;
+                if (routineAdded >= 16) continue;
                 routineAdded++;
             }
             selected.add(i);

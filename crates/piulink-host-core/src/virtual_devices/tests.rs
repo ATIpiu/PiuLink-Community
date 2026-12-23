@@ -183,6 +183,38 @@ fn provision_vdd_settings_copies_and_upgrades_from_driver_dir() {
 }
 
 #[test]
+fn provision_vdd_settings_prunes_bloated_resolution_table_to_safe_cap() {
+    let dir = temp_dir("vdd-prune-bloat");
+    let driver_dir = dir.join("drivers").join("display");
+    let target_dir = dir.join("vdd_target");
+    fs::create_dir_all(&driver_dir).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+    let inf = driver_dir.join("MttVDD.inf");
+    fs::write(&inf, "; inf").unwrap();
+
+    let mut resolutions = String::new();
+    for i in 0..27 {
+        let w = 1000 + i * 16;
+        let h = 600 + i * 10;
+        resolutions.push_str(&format!(
+            "  <resolution><width>{w}</width><height>{h}</height><refresh_rate>60</refresh_rate></resolution>\n"
+        ));
+    }
+    let bloated = format!(
+        "<vdd_settings><monitors><count>1</count></monitors><global></global><resolutions>\n{resolutions}</resolutions></vdd_settings>"
+    );
+    fs::write(target_dir.join("vdd_settings.xml"), bloated).unwrap();
+
+    assert!(provision_vdd_settings_from_dir(&inf, &target_dir).unwrap());
+    let pruned = fs::read_to_string(target_dir.join("vdd_settings.xml")).unwrap();
+    let count = pruned.matches("<resolution>").count();
+    assert!(count <= 12, "expected <= 12 resolutions after pruning, got {count}");
+    assert!(pruned.contains("<g_refresh_rate>120</g_refresh_rate>"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn vdd_1167_recovery_trigger_only_on_enable_1167() {
     assert!(vdd::should_attempt_1167_recovery(true, Some(1167)));
     assert!(!vdd::should_attempt_1167_recovery(false, Some(1167)));

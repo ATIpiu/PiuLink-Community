@@ -29,7 +29,7 @@ final class DesktopRouteSelector {
                                          Function<AddressTuple, ComputerDetails> verify, Callable<ComputerDetails> invite,
                                          long headStartMs, long timeoutMs) throws InterruptedException {
         ConcurrentLinkedQueue<AddressTuple> pending = new ConcurrentLinkedQueue<>(addresses);
-        int remaining = Math.min(4, pending.size());
+        int remaining = Math.min(10, pending.size());
         ExecutorService workers = Executors.newFixedThreadPool(remaining + 1);
         ExecutorCompletionService<ComputerDetails> completed = new ExecutorCompletionService<>(workers);
         long start = System.nanoTime();
@@ -53,6 +53,8 @@ final class DesktopRouteSelector {
                 if (now >= deadline || (alternate != null && (remaining == 0 || now >= lanDeadline)))
                     return alternate;
                 if (invite != null && (remaining == 0 || now >= punchAt)) {
+                    com.limelight.LimeLog.warning("[route-probe] submitting invite elapsedMs=" +
+                            TimeUnit.NANOSECONDS.toMillis(now - start) + " remainingDirect=" + remaining);
                     completed.submit(invite);
                     invite = null;
                     remaining++;
@@ -65,13 +67,22 @@ final class DesktopRouteSelector {
                 try {
                     ComputerDetails peer = reply.get();
                     if (peer != null) {
-                        if (preferredLan.isEmpty() || preferredLan.contains(peer.activeAddress)) return peer;
+                        if (preferredLan.isEmpty() || preferredLan.contains(peer.activeAddress)) {
+                            com.limelight.LimeLog.warning("[route-probe] winner selected elapsedMs=" +
+                                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                            return peer;
+                        }
                         if (alternate == null) alternate = peer;
                     }
                 } catch (ExecutionException unavailable) {
-                    // Other methods of reaching the same Host may still succeed.
+                    Throwable cause = unavailable.getCause();
+                    com.limelight.LimeLog.warning("[route-probe] worker failed elapsedMs=" +
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) +
+                            " err=" + (cause == null ? unavailable.getMessage() : cause.getClass().getSimpleName() + ": " + cause.getMessage()));
                 }
             }
+            com.limelight.LimeLog.warning("[route-probe] finished alternate=" + (alternate != null) +
+                    " totalMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
             return alternate;
         } finally {
             workers.shutdownNow();

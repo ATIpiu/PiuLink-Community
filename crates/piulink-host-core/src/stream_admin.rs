@@ -200,6 +200,7 @@ fn send_admin_request(
     method: &str,
     path: &str,
     body: Option<&serde_json::Value>,
+    csrf_token: Option<&str>,
 ) -> Result<(u16, serde_json::Value)> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -241,6 +242,9 @@ fn send_admin_request(
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth_header}\r\nConnection: close\r\n"
     );
+    if let Some(token) = csrf_token.filter(|s| !s.is_empty()) {
+        req.push_str(&format!("X-CSRF-Token: {token}\r\n"));
+    }
     if let Some(ref bytes) = payload {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -271,6 +275,88 @@ fn send_admin_request(
     Ok((status_code, val))
 }
 
+fn fetch_csrf_token(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+) -> Option<String> {
+    let (status, val) = send_admin_request(
+        port,
+        expected_spki_upper,
+        auth_header,
+        "GET",
+        "/api/csrf-token",
+        None,
+        None,
+    )
+    .ok()?;
+    if status != 200 {
+        return None;
+    }
+    val.get("csrf_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn csrf_token_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u16, String>> {
+    static TOKENS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u16, String>>> =
+        std::sync::OnceLock::new();
+    TOKENS.get_or_init(Default::default)
+}
+
+fn cached_csrf_token(port: u16) -> Option<String> {
+    csrf_token_cache().lock().ok()?.get(&port).cloned()
+}
+
+fn store_csrf_token(port: u16, token: String) {
+    if let Ok(mut map) = csrf_token_cache().lock() {
+        map.insert(port, token);
+    }
+}
+
+fn is_csrf_error(status: u16, val: &serde_json::Value) -> bool {
+    matches!(status, 400 | 403)
+        && val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .is_some_and(|e| e.to_ascii_lowercase().contains("csrf"))
+}
+
+fn send_admin_post_with_csrf(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, serde_json::Value)> {
+    let cached = cached_csrf_token(port);
+    let (status, val) = send_admin_request(
+        port,
+        expected_spki_upper,
+        auth_header,
+        "POST",
+        path,
+        body,
+        cached.as_deref(),
+    )?;
+    if is_csrf_error(status, &val) {
+        if let Some(fresh) = fetch_csrf_token(port, expected_spki_upper, auth_header) {
+            store_csrf_token(port, fresh.clone());
+            return send_admin_request(
+                port,
+                expected_spki_upper,
+                auth_header,
+                "POST",
+                path,
+                body,
+                Some(&fresh),
+            );
+        }
+    }
+    Ok((status, val))
+}
+
 fn post_admin_json_response(
     port: u16,
     expected_spki_upper: Option<&str>,
@@ -278,14 +364,8 @@ fn post_admin_json_response(
     path: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let (status, val) = send_admin_request(
-        port,
-        expected_spki_upper,
-        auth_header,
-        "POST",
-        path,
-        Some(body),
-    )?;
+    let (status, val) =
+        send_admin_post_with_csrf(port, expected_spki_upper, auth_header, path, Some(body))?;
     if status != 200 {
         let server_detail = val
             .get("detail")
@@ -638,6 +718,7 @@ fn get_stream_state_at(
         "GET",
         "/api/piulink/state",
         None,
+        None,
     )?;
     if status != 200 {
         bail!("Stream admin /api/piulink/state failed with HTTP {status}");
@@ -664,14 +745,8 @@ fn close_active_app_at(
     expected_spki_upper: Option<&str>,
     auth_header: &str,
 ) -> Result<bool> {
-    let (status, val) = send_admin_request(
-        port,
-        expected_spki_upper,
-        auth_header,
-        "POST",
-        "/api/apps/close",
-        None,
-    )?;
+    let (status, val) =
+        send_admin_post_with_csrf(port, expected_spki_upper, auth_header, "/api/apps/close", None)?;
     if status != 200 {
         bail!("Stream admin /api/apps/close failed with HTTP {status}");
     }
@@ -758,11 +833,10 @@ fn check_live_session_at(
     session_id: &str,
     peer_fp_upper: &str,
 ) -> Result<bool> {
-    let (status, val) = send_admin_request(
+    let (status, val) = send_admin_post_with_csrf(
         port,
         expected_spki_upper,
         auth_header,
-        "POST",
         "/api/piulink/prepared",
         Some(&serde_json::json!({
             "requestId": session_id.to_ascii_lowercase(),
@@ -1005,6 +1079,59 @@ mod tests {
         let (req_line, _) = handle.join().unwrap();
         assert_eq!(req_line, "POST /api/apps/close HTTP/1.1");
         assert!(closed);
+    }
+
+    #[test]
+    fn post_retries_with_csrf_token_after_403_missing_csrf() {
+        let id = HostTlsIdentity::generate().unwrap();
+        let tls_cfg = id.build_server_config().unwrap();
+        let spki = id.spki_fingerprint_sha256_upper.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen_csrf_header = false;
+            for step in 0..3 {
+                let (tcp, _) = listener.accept().unwrap();
+                let conn = rustls::ServerConnection::new(tls_cfg.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (code, body) = match step {
+                    0 => {
+                        assert!(raw.starts_with("POST /api/piulink/device-access "));
+                        (403, r#"{"status":false,"error":"Missing CSRF token"}"#)
+                    }
+                    1 => {
+                        assert!(raw.starts_with("GET /api/csrf-token "));
+                        (200, r#"{"csrf_token":"tok-12345"}"#)
+                    }
+                    _ => {
+                        assert!(raw.starts_with("POST /api/piulink/device-access "));
+                        seen_csrf_header = raw.contains("X-CSRF-Token: tok-12345");
+                        (200, r#"{"status":true}"#)
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            seen_csrf_header
+        });
+
+        let val = post_admin_json_response(
+            port,
+            Some(&spki),
+            "Basic dGVzdDp0ZXN0",
+            "/api/piulink/device-access",
+            &serde_json::json!({ "action": "arm" }),
+        )
+        .unwrap();
+        assert_eq!(val["status"], serde_json::json!(true));
+        assert!(handle.join().unwrap(), "retry POST must carry X-CSRF-Token");
     }
 
     #[test]

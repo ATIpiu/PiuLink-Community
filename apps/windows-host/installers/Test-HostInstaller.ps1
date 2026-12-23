@@ -319,4 +319,29 @@ if ($nativeMicrophone -or $WithVirtualDisplay) {
     }
     Write-Output 'PASS bundled driver install and rollback sequence.'
 }
+if ($rust) {
+    $fwTable = $null
+    foreach ($candidate in 'Wix6FirewallException', 'Wix5FirewallException', 'Wix4FirewallException', 'WixFirewallException') {
+        $checkView = $database.OpenView(('SELECT `Name` FROM `_Tables` WHERE `Name`=''{0}''' -f $candidate))
+        $checkView.Execute()
+        if ($checkView.Fetch()) { $fwTable = $candidate }
+        $checkView.Close()
+        if ($fwTable) { break }
+    }
+    if (-not $fwTable) {
+        throw 'Host MSI is missing WixFirewallException table for inbound UDP firewall rules.'
+    }
+    $fwView = $database.OpenView(('SELECT `Name`, `Program` FROM `{0}`' -f $fwTable))
+    $fwView.Execute()
+    $hasDirectFirewall = $false
+    while ($row = $fwView.Fetch()) {
+        if ($row.StringData(1) -eq 'PiuLink direct P2P tunnel' -and $row.StringData(2) -like '*piulink-direct.exe*') {
+            $hasDirectFirewall = $true
+        }
+    }
+    $fwView.Close()
+    if (!$hasDirectFirewall) {
+        throw "Host MSI is missing required inbound UDP firewall rule 'PiuLink direct P2P tunnel' for piulink-direct.exe."
+    }
+}
 Write-Output 'PASS embedded engine, share target, service registration, migration guard, persistent identity, no nested installer or runtime config'
