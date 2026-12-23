@@ -156,19 +156,11 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
 
     public static void setGlobalDefaultVirtualScreen(android.content.Context context, boolean enabled) {
         if (context == null) return;
+        // Persist only the global fallback default; preserve all explicit per-host
+        // display mode preferences stored in monitor_selection.
         android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit()
                 .putBoolean(PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN, enabled)
                 .apply();
-        // Make the new global default take effect for all hosts; explicit per-host choices
-        // made later inside the stream still override it until this switch changes again.
-        SharedPreferences saved = context.getSharedPreferences(PREFERENCES, 0);
-        SharedPreferences.Editor editor = saved.edit();
-        for (String savedKey : new ArrayList<>(saved.getAll().keySet())) {
-            if (savedKey.endsWith(DISPLAY_MODE_SUFFIX) || savedKey.endsWith(PREFER_SUPER_SCREEN_SUFFIX)) {
-                editor.remove(savedKey);
-            }
-        }
-        editor.apply();
     }
 
     public static String getPreferredDisplayMode(android.content.Context context, String host) {

@@ -628,12 +628,13 @@ PerformanceOverlayView performanceOverlayView;
         spinner = SpinnerDialog.displayConnection(this, R.string.conn_establishing_title,
                 getResources().getString(R.string.conn_establishing_msg), true);
 
-        // Read the stream preferences
-        prefConfig = PreferenceConfiguration.readPreferences(this);
-        hostScreenOffEnabled = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
-                .getBoolean(PREF_HOST_SCREEN_OFF, false);
-        lockOnDisconnectEnabled = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
-                .getBoolean(PREF_LOCK_ON_DISCONNECT, false);
+        // Read the stream preferences (with per-host overrides applied)
+        String initialHostUuid = currentHostUuid();
+        prefConfig = PreferenceConfiguration.readPreferences(this, initialHostUuid);
+        hostScreenOffEnabled = com.limelight.preferences.HostStreamPreferences.getBoolean(
+                this, initialHostUuid, PREF_HOST_SCREEN_OFF, false);
+        lockOnDisconnectEnabled = com.limelight.preferences.HostStreamPreferences.getBoolean(
+                this, initialHostUuid, PREF_LOCK_ON_DISCONNECT, false);
         initialPrefWidth = prefConfig.width;
         initialPrefHeight = prefConfig.height;
         initialPrefFps = prefConfig.fps;
@@ -672,7 +673,9 @@ PerformanceOverlayView performanceOverlayView;
         streamView = findViewById(R.id.surfaceView);
         touchCursor = findViewById(R.id.touchpadLocalCursor);
         layoutPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
-        viewport.setKeepKeyboardZoom(layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
+        viewport.setKeepKeyboardZoom(com.limelight.preferences.HostStreamPreferences.getBoolean(
+                this, initialHostUuid, StreamLayout.KEEP_KEYBOARD_ZOOM,
+                layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false)));
         applyCursorSize(StreamLayout.CURSOR_SIZE.read(layoutPrefs));
         streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> {
             drawTouchPointer();
@@ -814,6 +817,7 @@ PerformanceOverlayView performanceOverlayView;
 
         app = new NvApp(appName != null ? appName : "app", appId, appSupportsHdr);
         if (app.hasDesktopName() && prefConfig.touchscreenTrackpad && com.limelight.computers.DirectInviteTunnel.isEndpoint(host) &&
+                !com.limelight.preferences.HostStreamPreferences.has(this, pcUuid, "checkbox_local_cursor") &&
                 !android.preference.PreferenceManager.getDefaultSharedPreferences(this).contains("checkbox_local_cursor"))
             prefConfig.localCursor = true;
 
@@ -1114,9 +1118,20 @@ PerformanceOverlayView performanceOverlayView;
         streamView.getHolder().addCallback(this);
     }
 
+    private String currentHostUuid() {
+        Intent intent = getIntent();
+        return intent != null ? intent.getStringExtra(EXTRA_PC_UUID) : null;
+    }
+
+    private int currentOrientationMode() {
+        int fallback = layoutPrefs != null ? StreamLayout.orientationMode(layoutPrefs) : StreamLayout.ORIENTATION_STREAM_DEFAULT;
+        return com.limelight.preferences.HostStreamPreferences.getInt(
+                this, currentHostUuid(), StreamLayout.ORIENTATION_MODE, fallback);
+    }
+
     private void setPreferredOrientationForCurrentDisplay() {
         if (layoutPrefs != null) {
-            int mode = StreamLayout.orientationMode(layoutPrefs);
+            int mode = currentOrientationMode();
             if (mode == StreamLayout.ORIENTATION_SYSTEM_AUTO) {
                 setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
                 return;
@@ -2754,7 +2769,8 @@ PerformanceOverlayView performanceOverlayView;
             boolean enabled = !kbChips[0].isActive();
             kbChips[0].setActive(enabled);
             prefConfig.autoTextKeyboard = enabled;
-            settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
+            com.limelight.preferences.HostStreamPreferences.putBoolean(
+                    this, currentHostUuid(), "checkbox_auto_text_keyboard", enabled);
             showStreamToast(enabled ? "点文本框自动弹键盘 · 已开启" : "点文本框自动弹键盘 · 已关闭");
         });
         kbChips[1] = new GameStreamBentoUiHelper.BentoToggleChip(
@@ -4423,10 +4439,8 @@ PerformanceOverlayView performanceOverlayView;
 
     private void setVirtualGamepadEnabled(boolean enabled) {
         prefConfig.onscreenController = enabled;
-        android.preference.PreferenceManager.getDefaultSharedPreferences(this)
-                .edit()
-                .putBoolean("checkbox_show_onscreen_controls", enabled)
-                .apply();
+        com.limelight.preferences.HostStreamPreferences.putBoolean(
+                this, currentHostUuid(), "checkbox_show_onscreen_controls", enabled);
         if (enabled) {
             if (virtualController == null && streamView != null && streamView.getParent() instanceof FrameLayout) {
                 virtualController = new VirtualController(controllerHandler,
@@ -5183,17 +5197,21 @@ PerformanceOverlayView performanceOverlayView;
                     });
         }
         if (usesBottomShortcuts()) {
-            SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
             addStreamBentoSwitch(keyboardCard, R.string.auto_input_title, prefConfig.autoTextKeyboard)
                     .setOnCheckedChangeListener((button, enabled) -> {
                         prefConfig.autoTextKeyboard = enabled;
-                        settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
+                        com.limelight.preferences.HostStreamPreferences.putBoolean(
+                                this, currentHostUuid(), "checkbox_auto_text_keyboard", enabled);
                     });
+            boolean keepKeyboardZoom = com.limelight.preferences.HostStreamPreferences.getBoolean(
+                    this, currentHostUuid(), StreamLayout.KEEP_KEYBOARD_ZOOM,
+                    layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
             android.widget.Switch keepKeyboardZoomSwitch = addStreamBentoSwitch(keyboardCard,
                     R.string.stream_keep_keyboard_zoom,
-                    layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
+                    keepKeyboardZoom);
             keepKeyboardZoomSwitch.setOnCheckedChangeListener((button, enabled) -> {
-                layoutPrefs.edit().putBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, enabled).apply();
+                com.limelight.preferences.HostStreamPreferences.putBoolean(
+                        this, currentHostUuid(), StreamLayout.KEEP_KEYBOARD_ZOOM, enabled);
                 viewport.setKeepKeyboardZoom(enabled);
                 applyViewport();
             });
@@ -5447,11 +5465,12 @@ PerformanceOverlayView performanceOverlayView;
                 "竖屏模式",
                 "跟随电脑画面比例（默认）"
         };
-        int current = StreamLayout.orientationMode(layoutPrefs);
+        int current = currentOrientationMode();
         new android.app.AlertDialog.Builder(this)
                 .setTitle("屏幕方向")
                 .setSingleChoiceItems(labels, Math.max(0, Math.min(3, current)), (dialog, which) -> {
-                    layoutPrefs.edit().putInt(StreamLayout.ORIENTATION_MODE, which).apply();
+                    com.limelight.preferences.HostStreamPreferences.putInt(
+                            this, currentHostUuid(), StreamLayout.ORIENTATION_MODE, which);
                     setPreferredOrientationForCurrentDisplay();
                     refreshOrientationMenuLabel();
                     showStreamToast("屏幕方向：" + labels[which]);
@@ -5464,7 +5483,7 @@ PerformanceOverlayView performanceOverlayView;
     private void refreshOrientationMenuLabel() {
         if (orientationMenuButton == null || layoutPrefs == null) return;
         String suffix;
-        switch (StreamLayout.orientationMode(layoutPrefs)) {
+        switch (currentOrientationMode()) {
             case StreamLayout.ORIENTATION_SYSTEM_AUTO: suffix = "自动旋转"; break;
             case StreamLayout.ORIENTATION_LANDSCAPE: suffix = "横屏"; break;
             case StreamLayout.ORIENTATION_PORTRAIT: suffix = "竖屏"; break;
@@ -5642,10 +5661,8 @@ PerformanceOverlayView performanceOverlayView;
             com.limelight.utils.FluidMotion.installPressSpring(pill, 0.96f);
             pill.setOnClickListener(v -> {
                 prefConfig.videoFormat = options[idx];
-                android.preference.PreferenceManager.getDefaultSharedPreferences(this)
-                        .edit()
-                        .putString("video_format", prefValues[idx])
-                        .apply();
+                com.limelight.preferences.HostStreamPreferences.putString(
+                        this, currentHostUuid(), "video_format", prefValues[idx]);
                 syncCodecPickerSelection();
                 showStreamToast("解码方式已设为 " + labels[idx] + "，下次重连生效");
             });
@@ -5818,7 +5835,8 @@ PerformanceOverlayView performanceOverlayView;
 
     void setTouchMode(boolean trackpad) {
         if (prefConfig.touchscreenTrackpad == trackpad) return;
-        layoutPrefs.edit().putBoolean("checkbox_touchscreen_trackpad", trackpad).apply();
+        com.limelight.preferences.HostStreamPreferences.putBoolean(
+                this, currentHostUuid(), "checkbox_touchscreen_trackpad", trackpad);
         applyTouchMode(trackpad);
         showStreamToast(getString(trackpad ? R.string.stream_toast_touch_trackpad : R.string.stream_toast_touch_direct));
     }
@@ -6265,16 +6283,16 @@ PerformanceOverlayView performanceOverlayView;
         int ack = (connected && conn != null) ? conn.getHostScreenOffState() : -1;
         if (ack == 2) {
             hostScreenOffEnabled = true;
-            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                    .putBoolean(PREF_HOST_SCREEN_OFF, true).apply();
+            com.limelight.preferences.HostStreamPreferences.putBoolean(
+                    this, currentHostUuid(), PREF_HOST_SCREEN_OFF, true);
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_host_screen_off));
             return;
         }
         if (ack == 1) {
             hostScreenOffEnabled = false;
-            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                    .putBoolean(PREF_HOST_SCREEN_OFF, false).apply();
+            com.limelight.preferences.HostStreamPreferences.putBoolean(
+                    this, currentHostUuid(), PREF_HOST_SCREEN_OFF, false);
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_host_screen_on));
             return;
@@ -6306,16 +6324,16 @@ PerformanceOverlayView performanceOverlayView;
         int ack = (connected && conn != null) ? conn.getLockOnDisconnectState() : -1;
         if (ack == 2) {
             lockOnDisconnectEnabled = true;
-            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                    .putBoolean(PREF_LOCK_ON_DISCONNECT, true).apply();
+            com.limelight.preferences.HostStreamPreferences.putBoolean(
+                    this, currentHostUuid(), PREF_LOCK_ON_DISCONNECT, true);
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_on));
             return;
         }
         if (ack == 1) {
             lockOnDisconnectEnabled = false;
-            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                    .putBoolean(PREF_LOCK_ON_DISCONNECT, false).apply();
+            com.limelight.preferences.HostStreamPreferences.putBoolean(
+                    this, currentHostUuid(), PREF_LOCK_ON_DISCONNECT, false);
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_off));
             return;
@@ -6349,8 +6367,8 @@ PerformanceOverlayView performanceOverlayView;
 
     private void setLocalCursorEnabled(boolean enabled) {
         prefConfig.localCursor = enabled;
-        android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                .putBoolean("checkbox_local_cursor", enabled).apply();
+        com.limelight.preferences.HostStreamPreferences.putBoolean(
+                this, currentHostUuid(), "checkbox_local_cursor", enabled);
         updateLocalCursor(enabled);
         updateStreamMenuSettingStates();
         showStreamToast(getString(enabled ? R.string.stream_toast_cursor_on : R.string.stream_toast_cursor_off));
@@ -6410,8 +6428,8 @@ private String hudModeKey(int mode) {
 
     private void setPipEnabled(boolean enabled) {
         prefConfig.enablePip = enabled;
-        android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                .putBoolean("checkbox_enable_pip", enabled).apply();
+        com.limelight.preferences.HostStreamPreferences.putBoolean(
+                this, currentHostUuid(), "checkbox_enable_pip", enabled);
         if (!enabled) {
             stopBackgroundStreamService();
         }
@@ -6652,8 +6670,8 @@ private String hudModeKey(int mode) {
                 .setTitle(R.string.touchpad_pointer_speed)
                 .setSingleChoiceItems(R.array.touchpad_pointer_speed_labels, current, (dialog, which) -> {
                     prefConfig.touchpadSpeedPercent = Integer.parseInt(values[which]);
-                    android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
-                            .putString(PreferenceConfiguration.TOUCHPAD_SPEED_PREF, values[which]).apply();
+                    com.limelight.preferences.HostStreamPreferences.putString(
+                            this, currentHostUuid(), PreferenceConfiguration.TOUCHPAD_SPEED_PREF, values[which]);
                     dialog.dismiss();
                 }).show(), this);
     }

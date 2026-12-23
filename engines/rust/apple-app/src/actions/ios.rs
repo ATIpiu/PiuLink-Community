@@ -68,6 +68,8 @@ impl AppleAppController {
                     .as_deref()
                     .is_some_and(|sel| sel.eq_ignore_ascii_case(&id));
                 self.state.devices.retain(|d| !d.id.eq_ignore_ascii_case(&id));
+                let host_pref_prefix = format!("host:{}:", id.trim().to_ascii_lowercase());
+                self.state.prefs.retain(|k, _| !k.starts_with(&host_pref_prefix));
                 if removing_selected {
                     self.state.selected_device_id = self.state.devices.first().map(|d| d.id.clone());
                     self.state.connecting = false;
@@ -186,6 +188,18 @@ impl AppleAppController {
             "setPref" => {
                 if let Some(key) = payload.get("key").and_then(Value::as_str) {
                     let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    let bool_val = || {
+                        val.as_bool().or_else(|| match val.as_str() {
+                            Some("true") | Some("1") => Some(true),
+                            Some("false") | Some("0") => Some(false),
+                            _ => None,
+                        })
+                    };
+                    let u64_val = || {
+                        val.as_u64()
+                            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    };
+                    let mut is_host_scoped = false;
                     match key {
                         "matte_theme" => {
                             if let Some(t) = val.as_str() {
@@ -195,48 +209,214 @@ impl AppleAppController {
                             }
                         }
                         "matte_transparent" => {
-                            if let Some(v) = val.as_bool() {
+                            if let Some(v) = bool_val() {
                                 self.state.user_transparent = v;
                             }
                         }
                         "matte_reduced_motion" => {
-                            if let Some(v) = val.as_bool() {
+                            if let Some(v) = bool_val() {
                                 self.state.user_reduced_motion = v;
                             }
                         }
                         "list_resolution" => {
+                            is_host_scoped = true;
                             if let Some(v) = val.as_str() {
                                 self.state.stream.resolution = v.to_owned();
                             }
                         }
                         "list_fps" => {
-                            if let Some(v) = val.as_str() {
-                                self.state.stream.fps = v.to_owned();
-                            } else if let Some(n) = val.as_u64() {
-                                self.state.stream.fps = n.to_string();
+                            is_host_scoped = true;
+                            if let Some(n) = u64_val() {
+                                if (24..=240).contains(&n) {
+                                    self.state.stream.fps = n.to_string();
+                                }
                             }
                         }
                         "seekbar_bitrate_kbps" => {
-                            if let Some(n) = val.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                            is_host_scoped = true;
+                            if let Some(n) = u64_val().and_then(|n| u32::try_from(n).ok()) {
                                 self.state.stream.bitrate = n.clamp(500, 150_000);
                             }
                         }
+                        "checkbox_auto_bitrate" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                if v {
+                                    if self.state.stream.bitrate_mode == "off" {
+                                        self.state.stream.bitrate_mode = "balanced".into();
+                                    }
+                                } else {
+                                    self.state.stream.bitrate_mode = "off".into();
+                                }
+                            }
+                        }
+                        "list_auto_bitrate_mode" => {
+                            is_host_scoped = true;
+                            if let Some(v) = val.as_str() {
+                                if matches!(v, "smooth" | "balanced" | "quality" | "off") {
+                                    self.state.stream.bitrate_mode = v.to_owned();
+                                }
+                            }
+                        }
                         "video_format" => {
+                            is_host_scoped = true;
                             if let Some(v) = val.as_str() {
                                 self.state.stream.codec = v.to_owned();
                             }
                         }
                         "checkbox_enable_hdr" => {
-                            if let Some(v) = val.as_bool() {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
                                 self.state.stream.hdr = v;
                             }
                         }
+                        "checkbox_enable_yuv444" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.yuv444 = v;
+                            }
+                        }
                         "list_color_range" => {
+                            is_host_scoped = true;
                             if let Some(v) = val.as_str() {
-                                self.state.stream.color_range = v.to_owned();
+                                if matches!(v, "auto" | "limited" | "full") {
+                                    self.state.stream.color_range = v.to_owned();
+                                }
+                            }
+                        }
+                        "checkbox_smart_display" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.smart_display = v;
+                            }
+                        }
+                        "checkbox_portrait_super_screen" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.portrait_super_screen = v;
+                            }
+                        }
+                        "checkbox_hold_loss_quality" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.hold_quality_on_loss = v;
+                            }
+                        }
+                        "checkbox_frame_pacing" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.frame_pacing = v;
+                            }
+                        }
+                        "list_audio_channel" => {
+                            is_host_scoped = true;
+                            if let Some(v) = val.as_str() {
+                                self.state.stream.audio_mode = match v {
+                                    "2.0" | "stereo" => "stereo".into(),
+                                    "5.1" => "5.1".into(),
+                                    "7.1" => "7.1".into(),
+                                    _ => self.state.stream.audio_mode.clone(),
+                                };
+                            }
+                        }
+                        "checkbox_host_audio" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.audio_on_host = v;
+                            }
+                        }
+                        "checkbox_touchscreen_trackpad" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.desktop_mouse = v;
+                            }
+                        }
+                        "checkbox_absolute_mouse_mode" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.desktop_mouse = !v;
+                            }
+                        }
+                        "checkbox_multi_controller" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.multiple_gamepads = v;
+                            }
+                        }
+                        "checkbox_swap_gamepad_face_buttons" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.swap_gamepad_face_buttons = v;
+                            }
+                        }
+                        "list_onscreen_controls" => {
+                            is_host_scoped = true;
+                            if let Some(level) = u64_val() {
+                                if level <= 3 {
+                                    self.state.stream.show_virtual_gamepad = level > 0;
+                                }
+                            }
+                        }
+                        "host_gamepad_mode" => {
+                            is_host_scoped = true;
+                            if let Some(v) = val.as_str() {
+                                self.state.stream.host_gamepad = match v {
+                                    "host" | "default" => "default".into(),
+                                    "xbox" | "x360" => "x360".into(),
+                                    "ps" | "ds5" => "ds5".into(),
+                                    "ds4" => "ds4".into(),
+                                    _ => self.state.stream.host_gamepad.clone(),
+                                };
+                            }
+                        }
+                        "host_microphone_backend" => {
+                            is_host_scoped = true;
+                            if let Some(v) = val.as_str() {
+                                self.state.stream.host_microphone = match v {
+                                    "host" | "auto" => "auto".into(),
+                                    "wasapi" => "wasapi".into(),
+                                    "usbip" => "usbip".into(),
+                                    _ => self.state.stream.host_microphone.clone(),
+                                };
+                            }
+                        }
+                        "checkbox_privacy_screen" => {
+                            is_host_scoped = true;
+                            if let Some(v) = bool_val() {
+                                self.state.stream.privacy_screen = v;
+                            }
+                        }
+                        "checkbox_enable_perf_overlay" => {
+                            if let Some(v) = bool_val() {
+                                self.state.stream.show_perf_overlay = v;
+                            }
+                        }
+                        "list_hud_mode" => {
+                            if let Some(v) = val.as_str() {
+                                if matches!(v, "off" | "simple" | "detailed") {
+                                    self.state.stream.show_perf_overlay = v != "off";
+                                }
                             }
                         }
                         _ => {}
+                    }
+                    let explicit_host = payload
+                        .get("hostUuid")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().to_ascii_lowercase());
+                    if is_host_scoped {
+                        if let Some(host_id) = explicit_host.or_else(|| {
+                            self.state
+                                .selected_device_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.trim().to_ascii_lowercase())
+                        }) {
+                            self.state
+                                .prefs
+                                .insert(format!("host:{host_id}:{key}"), val.clone());
+                        }
                     }
                     self.state.prefs.insert(key.to_owned(), val);
                 }
@@ -265,5 +445,72 @@ impl AppleAppController {
             }
             _ => DispatchResult::err(command, format!("未知 iOS 命令: {command}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ios_set_pref_wires_stream_settings_and_isolates_per_host() {
+        let mut ctrl = AppleAppController::new(true);
+        ctrl.state.selected_device_id = Some("Host-A".into());
+
+        let r1 = ctrl.dispatch_ios_command_inner(
+            "setPref",
+            &json!({ "key": "checkbox_smart_display", "value": false }),
+        );
+        assert!(r1.ok);
+        assert!(!ctrl.state.stream.smart_display);
+        assert_eq!(
+            ctrl.state.prefs.get("host:host-a:checkbox_smart_display"),
+            Some(&json!(false))
+        );
+
+        let r2 = ctrl.dispatch_ios_command_inner(
+            "setPref",
+            &json!({ "key": "checkbox_hold_loss_quality", "value": true }),
+        );
+        assert!(r2.ok);
+        assert!(ctrl.state.stream.hold_quality_on_loss);
+
+        let r3 = ctrl.dispatch_ios_command_inner(
+            "setPref",
+            &json!({ "key": "host_gamepad_mode", "value": "ps" }),
+        );
+        assert!(r3.ok);
+        assert_eq!(ctrl.state.stream.host_gamepad, "ds5");
+
+        let r4 = ctrl.dispatch_ios_command_inner(
+            "setPref",
+            &json!({ "key": "host_microphone_backend", "value": "usbip" }),
+        );
+        assert!(r4.ok);
+        assert_eq!(ctrl.state.stream.host_microphone, "usbip");
+
+        let r5 = ctrl.dispatch_ios_command_inner(
+            "setPref",
+            &json!({ "key": "list_fps", "value": "120" }),
+        );
+        assert!(r5.ok);
+        assert_eq!(ctrl.state.stream.fps, "120");
+
+        let r6 = ctrl.dispatch_ios_command_inner(
+            "setPref",
+            &json!({ "key": "list_hud_mode", "value": "detailed" }),
+        );
+        assert!(r6.ok);
+        assert!(ctrl.state.stream.show_perf_overlay);
+
+        // Removing the host purges its scoped preference entries.
+        let rm = ctrl.dispatch_ios_command_inner("removeComputer", &json!({ "id": "Host-A" }));
+        assert!(rm.ok);
+        assert!(ctrl
+            .state
+            .prefs
+            .get("host:host-a:checkbox_smart_display")
+            .is_none());
     }
 }

@@ -2,6 +2,7 @@ import connection from '@ohos.net.connection';
 import socket from '@ohos.net.socket';
 import { fileIo } from '@kit.CoreFileKit';
 import { huks } from '@kit.UniversalKeystoreKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { UI } from '../common/UI';
@@ -148,7 +149,132 @@ async function firstContact(host: string, port: number): Promise<string> {
 }
 
 const alias = 'PiuLinkDeviceAccessV1';
+const PIN_AES_ALIAS = 'PiuLinkAccessPinAesV1';
+const PIN_ENC_PREFIX = 'huks-aesgcm-v1:';
+const PIN_GCM_NONCE_BYTES = 12;
+const PIN_GCM_TAG_BYTES = 16;
 const HUKS_ITEM_NOT_EXIST = 12000011;
+
+async function ensurePinAesKey(): Promise<void> {
+  let keyExists = false;
+  try {
+    keyExists = await huks.isKeyItemExist(PIN_AES_ALIAS, { properties: [] });
+  } catch (error) {
+    const keyError = error as BusinessError;
+    if (keyError.code !== HUKS_ITEM_NOT_EXIST) {
+      throw new Error(`检查访问密钥失败 (${keyError.code}): ${keyError.message}`);
+    }
+  }
+  if (!keyExists) {
+    const props: huks.HuksParam[] = [
+      { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
+      { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
+      {
+        tag: huks.HuksTag.HUKS_TAG_PURPOSE,
+        value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT | huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT
+      },
+      { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
+      { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE }
+    ];
+    await huks.generateKeyItem(PIN_AES_ALIAS, { properties: props });
+  }
+}
+
+async function encryptAccessPin(lowerUuid: string, pin: string): Promise<string> {
+  await ensurePinAesKey();
+  const nonce = (await cryptoFramework.createRandom().generateRandom(PIN_GCM_NONCE_BYTES)).data;
+  const aad = StringUtil.stringToUint8Array('access-pin:' + lowerUuid);
+  const props: huks.HuksParam[] = [
+    { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
+    { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
+    { tag: huks.HuksTag.HUKS_TAG_PURPOSE, value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT },
+    { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
+    { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE },
+    { tag: huks.HuksTag.HUKS_TAG_NONCE, value: nonce },
+    { tag: huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, value: aad }
+  ];
+  const session = await huks.initSession(PIN_AES_ALIAS, { properties: props });
+  try {
+    const out = (await huks.finishSession(session.handle, {
+      properties: props,
+      inData: StringUtil.stringToUint8Array(pin)
+    })).outData;
+    if (!out || out.length <= PIN_GCM_TAG_BYTES) throw new Error('加密访问凭据失败。');
+    return PIN_ENC_PREFIX + CryptoUtil.base64Encode(nonce) + ':' + CryptoUtil.base64Encode(out);
+  } catch (error) {
+    await huks.abortSession(session.handle, { properties: [] }).catch(() => {});
+    throw error as Error;
+  }
+}
+
+async function decryptAccessPin(lowerUuid: string, encoded: string): Promise<string> {
+  const body = encoded.substring(PIN_ENC_PREFIX.length);
+  const sep = body.indexOf(':');
+  if (sep <= 0) return '';
+  const nonce = CryptoUtil.base64Decode(body.substring(0, sep));
+  const combined = CryptoUtil.base64Decode(body.substring(sep + 1));
+  if (nonce.length !== PIN_GCM_NONCE_BYTES || combined.length <= PIN_GCM_TAG_BYTES) return '';
+  const cipherBytes = combined.slice(0, combined.length - PIN_GCM_TAG_BYTES);
+  const aeTag = combined.slice(combined.length - PIN_GCM_TAG_BYTES);
+  const aad = StringUtil.stringToUint8Array('access-pin:' + lowerUuid);
+  const props: huks.HuksParam[] = [
+    { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
+    { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
+    { tag: huks.HuksTag.HUKS_TAG_PURPOSE, value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT },
+    { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
+    { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE },
+    { tag: huks.HuksTag.HUKS_TAG_NONCE, value: nonce },
+    { tag: huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, value: aad },
+    { tag: huks.HuksTag.HUKS_TAG_AE_TAG, value: aeTag }
+  ];
+  const session = await huks.initSession(PIN_AES_ALIAS, { properties: props });
+  try {
+    const out = (await huks.finishSession(session.handle, {
+      properties: props,
+      inData: cipherBytes
+    })).outData;
+    return out ? StringUtil.uint8ArrayToString(out) : '';
+  } catch (error) {
+    await huks.abortSession(session.handle, { properties: [] }).catch(() => {});
+    Logger.warn('DeviceAccess', `decryptAccessPin failed: ${(error as Error).message}`);
+    return '';
+  }
+}
+
+async function loadSavedAccessPin(uuid: string): Promise<string> {
+  const lower = uuid.toLowerCase();
+  const pinKey = 'PiuLink.AccessPin.' + lower;
+  let raw = await PreferencesUtil.get<string>(pinKey, '');
+  let fromMixedCase = false;
+  if (!raw && lower !== uuid) {
+    raw = await PreferencesUtil.get<string>('PiuLink.AccessPin.' + uuid, '');
+    fromMixedCase = raw.length > 0;
+  }
+  if (!raw) return '';
+  if (raw.startsWith(PIN_ENC_PREFIX)) {
+    return await decryptAccessPin(lower, raw);
+  }
+  // Seamless migration from legacy plaintext AccessPin to HUKS AES-256-GCM.
+  try {
+    const encrypted = await encryptAccessPin(lower, raw);
+    await PreferencesUtil.put(pinKey, encrypted);
+    if (fromMixedCase) {
+      await PreferencesUtil.put('PiuLink.AccessPin.' + uuid, '').catch(() => {});
+    }
+  } catch (error) {
+    Logger.warn('DeviceAccess', `AccessPin HUKS migration deferred: ${(error as Error).message}`);
+  }
+  return raw;
+}
+
+async function saveEncryptedAccessPin(uuid: string, pin: string): Promise<void> {
+  const lower = uuid.toLowerCase();
+  const encrypted = await encryptAccessPin(lower, pin);
+  await PreferencesUtil.put('PiuLink.AccessPin.' + lower, encrypted);
+  if (lower !== uuid) {
+    await PreferencesUtil.put('PiuLink.AccessPin.' + uuid, '').catch(() => {});
+  }
+}
 async function signProof(hostKey: string, nonce: string, streamPin: string): Promise<Proof> {
   const props: huks.HuksParam[] = [
     { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_ECC },
@@ -300,22 +426,13 @@ export class DeviceAccess {
   static async enabled(uuid: string): Promise<boolean> {
     const lower = uuid.toLowerCase();
     if (DeviceAccess.invites.has(lower)) return true;
-    const saved = await PreferencesUtil.get<string>('PiuLink.AccessPin.' + lower, '');
-    if (saved) return true;
-    if (lower !== uuid) {
-      return !!(await PreferencesUtil.get<string>('PiuLink.AccessPin.' + uuid, ''));
-    }
-    return false;
+    const saved = await loadSavedAccessPin(uuid);
+    return saved.length > 0;
   }
   static async authorize(host: string, uuid: string, knownCert: string, context: common.UIAbilityContext,
     companionPort: number = 48011): Promise<Grant> {
     if (!Number.isInteger(companionPort) || companionPort < 1 || companionPort > 65535) throw new Error('主机辅助服务端口无效。');
-    const lowerUuid = uuid.toLowerCase();
-    const pinKey = 'PiuLink.AccessPin.' + lowerUuid;
-    let saved = await PreferencesUtil.get<string>(pinKey, '');
-    if (!saved && lowerUuid !== uuid) {
-      saved = await PreferencesUtil.get<string>('PiuLink.AccessPin.' + uuid, '');
-    }
+    const saved = await loadSavedAccessPin(uuid);
     const pinned = knownCert ? await certPin(CryptoUtil.base64Decode(knownCert)) : '';
     if (saved && pinned && saved !== pinned) throw new Error('主机身份已改变。');
     const invite = DeviceAccess.invites.get(uuid.toLowerCase());
@@ -375,7 +492,7 @@ export class DeviceAccess {
           reply = { status: Date.now() - waitStart >= 60000 ? 'ApprovalTimedOut' : 'ApprovalInterrupted' };
         }
         if (reply.status === 'Authorized' && reply.launchPermit && isPin(reply.launchPermit)) {
-          await PreferencesUtil.put(pinKey, pin);
+          await saveEncryptedAccessPin(uuid, pin);
           DeviceAccess.invites.delete(uuid.toLowerCase());
           DeviceAccess.lastPromptStatus = null;
           return new Grant(reply.launchPermit, encodedCert, reply.method || '', companionPort);

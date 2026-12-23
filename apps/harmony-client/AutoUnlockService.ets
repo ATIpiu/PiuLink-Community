@@ -4,14 +4,24 @@
 
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { huks } from '@kit.UniversalKeystoreKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { HttpClient, HttpClientConfig, HttpResponse } from '../utils/HttpClient';
 import { formatAddressForUrl } from '../utils/NetHelper';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
+import { CryptoUtil } from '../utils/CryptoUtil';
+import { StringUtil } from '../utils/StringUtil';
 import { Logger } from '../common/Logger';
 
 const TAG = 'AutoUnlockService';
 const PREFS_NAME = 'piulink_auto_unlock';
 const KEY_PREFIX = 'cred_';
+const HUKS_AES_ALIAS = 'PiuLinkAutoUnlockAesV1';
+const HUKS_ITEM_NOT_EXIST = 12000011;
+const ENC_PREFIX = 'huks-aesgcm-v1:';
+const GCM_NONCE_BYTES = 12;
+const GCM_TAG_BYTES = 16;
 
 export interface AutoUnlockResult {
   ok: boolean;
@@ -65,14 +75,125 @@ export class AutoUnlockService {
     };
   }
 
+  private static async ensureHuksAesKey(): Promise<void> {
+    let keyExists = false;
+    try {
+      keyExists = await huks.isKeyItemExist(HUKS_AES_ALIAS, { properties: [] });
+    } catch (error) {
+      const keyError = error as BusinessError;
+      if (keyError.code !== HUKS_ITEM_NOT_EXIST) {
+        throw new Error(`HUKS key check failed (${keyError.code}): ${keyError.message}`);
+      }
+    }
+    if (!keyExists) {
+      const genProps: huks.HuksParam[] = [
+        { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
+        { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
+        {
+          tag: huks.HuksTag.HUKS_TAG_PURPOSE,
+          value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT | huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT
+        },
+        { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
+        { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE }
+      ];
+      await huks.generateKeyItem(HUKS_AES_ALIAS, { properties: genProps });
+    }
+  }
+
+  private static async encryptCredential(hostUuid: string, plaintext: string): Promise<string> {
+    await AutoUnlockService.ensureHuksAesKey();
+    const random = cryptoFramework.createRandom();
+    const nonceBlob = await random.generateRandom(GCM_NONCE_BYTES);
+    const nonce = nonceBlob.data;
+    const aad = StringUtil.stringToUint8Array(`auto-unlock:${hostUuid.trim().toLowerCase()}`);
+    const encProps: huks.HuksParam[] = [
+      { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
+      { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
+      { tag: huks.HuksTag.HUKS_TAG_PURPOSE, value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT },
+      { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
+      { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE },
+      { tag: huks.HuksTag.HUKS_TAG_NONCE, value: nonce },
+      { tag: huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, value: aad }
+    ];
+    const session = await huks.initSession(HUKS_AES_ALIAS, { properties: encProps });
+    try {
+      const result = await huks.finishSession(session.handle, {
+        properties: encProps,
+        inData: StringUtil.stringToUint8Array(plaintext)
+      });
+      if (!result.outData || result.outData.length <= GCM_TAG_BYTES) {
+        throw new Error('HUKS encrypt returned empty ciphertext');
+      }
+      return `${ENC_PREFIX}${CryptoUtil.base64Encode(nonce)}:${CryptoUtil.base64Encode(result.outData)}`;
+    } catch (error) {
+      await huks.abortSession(session.handle, { properties: [] }).catch(() => {});
+      throw error as Error;
+    }
+  }
+
+  private static async decryptCredential(hostUuid: string, encoded: string): Promise<string> {
+    const body = encoded.substring(ENC_PREFIX.length);
+    const sep = body.indexOf(':');
+    if (sep <= 0) {
+      return '';
+    }
+    const nonce = CryptoUtil.base64Decode(body.substring(0, sep));
+    const combined = CryptoUtil.base64Decode(body.substring(sep + 1));
+    if (nonce.length !== GCM_NONCE_BYTES || combined.length <= GCM_TAG_BYTES) {
+      return '';
+    }
+    const cipherBytes = combined.slice(0, combined.length - GCM_TAG_BYTES);
+    const aeTag = combined.slice(combined.length - GCM_TAG_BYTES);
+    const aad = StringUtil.stringToUint8Array(`auto-unlock:${hostUuid.trim().toLowerCase()}`);
+    const decProps: huks.HuksParam[] = [
+      { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
+      { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
+      { tag: huks.HuksTag.HUKS_TAG_PURPOSE, value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT },
+      { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
+      { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE },
+      { tag: huks.HuksTag.HUKS_TAG_NONCE, value: nonce },
+      { tag: huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, value: aad },
+      { tag: huks.HuksTag.HUKS_TAG_AE_TAG, value: aeTag }
+    ];
+    const session = await huks.initSession(HUKS_AES_ALIAS, { properties: decProps });
+    try {
+      const result = await huks.finishSession(session.handle, {
+        properties: decProps,
+        inData: cipherBytes
+      });
+      if (!result.outData) {
+        return '';
+      }
+      return StringUtil.uint8ArrayToString(result.outData);
+    } catch (error) {
+      await huks.abortSession(session.handle, { properties: [] }).catch(() => {});
+      throw error as Error;
+    }
+  }
+
   static async getCredential(context: common.Context, hostUuid: string): Promise<string> {
     if (!hostUuid || !hostUuid.trim()) {
       return '';
     }
     try {
       const prefs = await preferences.getPreferences(context, PREFS_NAME);
-      const val = await prefs.get(AutoUnlockService.keyFor(hostUuid), '');
-      return typeof val === 'string' ? val : '';
+      const key = AutoUnlockService.keyFor(hostUuid);
+      const val = await prefs.get(key, '');
+      if (typeof val !== 'string' || val.length === 0) {
+        return '';
+      }
+      if (val.startsWith(ENC_PREFIX)) {
+        return await AutoUnlockService.decryptCredential(hostUuid, val);
+      }
+      // Seamless migration of legacy plaintext entry to HUKS AES-256-GCM.
+      try {
+        const encrypted = await AutoUnlockService.encryptCredential(hostUuid, val);
+        await prefs.put(key, encrypted);
+        await prefs.flush();
+      } catch (migrateErr) {
+        Logger.warn(TAG, `legacy credential HUKS migration deferred: ${(migrateErr as Error).message}`);
+      }
+      return val;
     } catch (err) {
       Logger.warn(TAG, `getCredential failed: ${(err as Error).message}`);
       return '';
@@ -88,7 +209,8 @@ export class AutoUnlockService {
     if (!credential) {
       await prefs.delete(key);
     } else {
-      await prefs.put(key, credential);
+      const encrypted = await AutoUnlockService.encryptCredential(hostUuid, credential);
+      await prefs.put(key, encrypted);
     }
     await prefs.flush();
   }
