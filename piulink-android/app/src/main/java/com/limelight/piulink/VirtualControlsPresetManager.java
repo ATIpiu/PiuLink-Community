@@ -352,6 +352,14 @@ public final class VirtualControlsPresetManager {
         card.addView(preview, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, previewHeight));
 
+        LinearLayout nameRow = new LinearLayout(activity);
+        nameRow.setOrientation(LinearLayout.HORIZONTAL);
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams nameRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nameRowLp.topMargin = dp(8);
+        card.addView(nameRow, nameRowLp);
+
         TextView name = new TextView(activity);
         name.setText(preset.name);
         name.setTextColor(color(R.color.plan_b_stream_text_primary));
@@ -359,42 +367,22 @@ public final class VirtualControlsPresetManager {
         name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nameLp.topMargin = dp(8);
-        card.addView(name, nameLp);
-
-        LinearLayout footer = new LinearLayout(activity);
-        footer.setOrientation(LinearLayout.HORIZONTAL);
-        footer.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        footerLp.topMargin = dp(6);
-        card.addView(footer, footerLp);
-
-        TextView state = new TextView(activity);
-        state.setText(selected ? "✓ 使用中" : "点击切换");
-        state.setTextColor(selected ? color(R.color.plan_b_stream_accent)
-                : color(R.color.plan_b_stream_text_secondary));
-        state.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        state.setSingleLine(true);
-        state.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        footer.addView(state, new LinearLayout.LayoutParams(0,
+        nameRow.addView(name, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView rename = makeCardActionButton("重命名", false);
         rename.setOnClickListener(v -> showRenameDialog(preset));
         LinearLayout.LayoutParams renameLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        renameLp.leftMargin = dp(4);
-        footer.addView(rename, renameLp);
+        renameLp.leftMargin = dp(3);
+        nameRow.addView(rename, renameLp);
 
         TextView edit = makeCardActionButton("编辑布局", true);
         edit.setOnClickListener(v -> requestEditLayout(preset));
         LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        editLp.leftMargin = dp(4);
-        footer.addView(edit, editLp);
+        editLp.leftMargin = dp(3);
+        nameRow.addView(edit, editLp);
 
         card.setOnClickListener(v -> {
             boolean applied = host.onPresetSelected(kind, preset);
@@ -409,7 +397,7 @@ public final class VirtualControlsPresetManager {
     private TextView makeCardActionButton(String text, boolean accent) {
         TextView button = makeButton(text, accent, false);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        button.setPadding(dp(6), dp(5), dp(6), dp(5));
+        button.setPadding(dp(4), dp(5), dp(4), dp(5));
         button.setMinWidth(0);
         button.setMinimumWidth(0);
         button.setIncludeFontPadding(false);
