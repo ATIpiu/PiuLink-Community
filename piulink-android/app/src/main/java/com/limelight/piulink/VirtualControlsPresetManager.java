@@ -65,8 +65,6 @@ public final class VirtualControlsPresetManager {
     private GridLayout grid;
     private ScrollView scrollView;
     private TextView currentNameView;
-    private TextView renameButton;
-    private TextView editButton;
     private TextView deleteButton;
     private TextView exportButton;
     private View activeCard;
@@ -104,8 +102,6 @@ public final class VirtualControlsPresetManager {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         root.addView(buildHeader(), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(buildCurrentRow(), new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         scrollView = new ScrollView(activity);
@@ -172,8 +168,18 @@ public final class VirtualControlsPresetManager {
         title.setTextColor(color(R.color.plan_b_stream_text_primary));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        row.addView(title, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        currentNameView = new TextView(activity);
+        currentNameView.setTextColor(color(R.color.plan_b_stream_text_secondary));
+        currentNameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        currentNameView.setSingleLine(true);
+        currentNameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nameLp.leftMargin = dp(10);
+        row.addView(currentNameView, nameLp);
 
         TextView close = new TextView(activity);
         close.setText("✕");
@@ -185,41 +191,6 @@ public final class VirtualControlsPresetManager {
         close.setOnClickListener(v -> dismiss());
         row.addView(close, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        return row;
-    }
-
-    private View buildCurrentRow() {
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(4), 0, dp(2));
-
-        currentNameView = new TextView(activity);
-        currentNameView.setTextColor(color(R.color.plan_b_stream_text_primary));
-        currentNameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        currentNameView.setSingleLine(true);
-        currentNameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        row.addView(currentNameView, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        renameButton = makeButton("重命名", false, false);
-        renameButton.setOnClickListener(v -> showRenameDialog());
-        LinearLayout.LayoutParams renameLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        renameLp.leftMargin = dp(8);
-        row.addView(renameButton, renameLp);
-
-        editButton = makeButton("编辑布局", true, false);
-        editButton.setOnClickListener(v -> {
-            VirtualControlPresetStore.Preset active = VirtualControlPresetStore.getActivePreset(activity, kind);
-            if (active == null) return;
-            dismiss();
-            host.onEditLayoutRequested(kind, active);
-        });
-        LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        editLp.leftMargin = dp(8);
-        row.addView(editButton, editLp);
         return row;
     }
 
@@ -304,12 +275,8 @@ public final class VirtualControlsPresetManager {
                 break;
             }
         }
-        currentNameView.setText(active == null ? "未选择预设" : active.name);
+        currentNameView.setText(active == null ? "未选择预设" : "· " + active.name);
         boolean hasActive = active != null;
-        renameButton.setEnabled(hasActive);
-        renameButton.setAlpha(hasActive ? 1f : 0.4f);
-        editButton.setEnabled(hasActive);
-        editButton.setAlpha(hasActive ? 1f : 0.4f);
         exportButton.setEnabled(hasActive);
         exportButton.setAlpha(hasActive ? 1f : 0.4f);
         deleteButton.setEnabled(presets.size() > 1);
@@ -397,16 +364,37 @@ public final class VirtualControlsPresetManager {
         nameLp.topMargin = dp(8);
         card.addView(name, nameLp);
 
+        LinearLayout footer = new LinearLayout(activity);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        footerLp.topMargin = dp(6);
+        card.addView(footer, footerLp);
+
         TextView state = new TextView(activity);
         state.setText(selected ? "✓ 使用中" : "点击切换");
         state.setTextColor(selected ? color(R.color.plan_b_stream_accent)
                 : color(R.color.plan_b_stream_text_secondary));
-        state.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        state.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         state.setSingleLine(true);
-        LinearLayout.LayoutParams stateLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stateLp.topMargin = dp(2);
-        card.addView(state, stateLp);
+        state.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        footer.addView(state, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView rename = makeCardActionButton("重命名", false);
+        rename.setOnClickListener(v -> showRenameDialog(preset));
+        LinearLayout.LayoutParams renameLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        renameLp.leftMargin = dp(4);
+        footer.addView(rename, renameLp);
+
+        TextView edit = makeCardActionButton("编辑布局", true);
+        edit.setOnClickListener(v -> requestEditLayout(preset));
+        LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        editLp.leftMargin = dp(4);
+        footer.addView(edit, editLp);
 
         card.setOnClickListener(v -> {
             boolean applied = host.onPresetSelected(kind, preset);
@@ -416,6 +404,29 @@ public final class VirtualControlsPresetManager {
             }
         });
         return card;
+    }
+
+    private TextView makeCardActionButton(String text, boolean accent) {
+        TextView button = makeButton(text, accent, false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        button.setPadding(dp(6), dp(5), dp(6), dp(5));
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setIncludeFontPadding(false);
+        return button;
+    }
+
+    private void requestEditLayout(VirtualControlPresetStore.Preset preset) {
+        if (preset == null) return;
+        String activeId = VirtualControlPresetStore.getActivePresetId(activity, kind);
+        if (!preset.id.equals(activeId)) {
+            if (!host.onPresetSelected(kind, preset)) {
+                Toast.makeText(activity, "无法切换预设", Toast.LENGTH_SHORT).show();
+                return;
+            }
+        }
+        dismiss();
+        host.onEditLayoutRequested(kind, preset);
     }
 
     private void showAddDialog() {
@@ -457,13 +468,12 @@ public final class VirtualControlsPresetManager {
         });
     }
 
-    private void showRenameDialog() {
-        final VirtualControlPresetStore.Preset active =
-                VirtualControlPresetStore.getActivePreset(activity, kind);
-        if (active == null) return;
+    private void showRenameDialog(VirtualControlPresetStore.Preset preset) {
+        if (preset == null) return;
+        final String presetId = preset.id;
         final EditText input = new EditText(activity);
         input.setSingleLine(true);
-        input.setText(active.name);
+        input.setText(preset.name);
         input.setSelection(input.getText().length());
         input.setFilters(new InputFilter[]{
                 new InputFilter.LengthFilter(VirtualControlPresetStore.MAX_NAME_LENGTH)});
@@ -475,13 +485,13 @@ public final class VirtualControlsPresetManager {
                 .show();
         dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String error = VirtualControlPresetStore.validateName(activity, kind,
-                    input.getText().toString(), active.id);
+                    input.getText().toString(), presetId);
             if (error != null) {
                 input.setError(error);
                 return;
             }
             try {
-                if (VirtualControlPresetStore.renamePreset(activity, kind, active.id,
+                if (VirtualControlPresetStore.renamePreset(activity, kind, presetId,
                         input.getText().toString())) {
                     host.onPresetChanged(kind);
                     dialog.dismiss();
