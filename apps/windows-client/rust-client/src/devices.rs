@@ -178,7 +178,52 @@ pub(crate) fn sync_player_display_mode(profile_id: Uuid) -> Option<String> {
     sync_player_display_mode_in(&repo, &modes_path, profile_id)
 }
 
+struct HudModesLock(PathBuf);
+
+impl HudModesLock {
+    fn acquire(target: &std::path::Path) -> Option<Self> {
+        let lock_path = target.with_extension("json.lock");
+        if let Some(parent) = lock_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Some(Self(lock_path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default()
+                                > std::time::Duration::from_secs(5)
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for HudModesLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn take_player_hud_mode_at(path: &std::path::Path, profile_id: Uuid) -> Option<String> {
+    let _lock = HudModesLock::acquire(path);
     let text = fs::read_to_string(path).ok()?;
     let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).ok()?;
     let key = profile_id.to_string().to_ascii_lowercase();
@@ -196,6 +241,7 @@ fn take_player_hud_mode_at(path: &std::path::Path, profile_id: Uuid) -> Option<S
 }
 
 fn clear_player_hud_mode_at(path: &std::path::Path, profile_id: Uuid) {
+    let _lock = HudModesLock::acquire(path);
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
@@ -225,6 +271,7 @@ fn restore_player_hud_mode_at(
     profile_id: Uuid,
     mode: &str,
 ) {
+    let _lock = HudModesLock::acquire(path);
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };

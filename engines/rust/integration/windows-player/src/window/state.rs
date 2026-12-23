@@ -98,6 +98,50 @@ pub(super) fn save_hud_mode_preference(mode: piulink_client_app::HudMode) {
     }
 }
 
+struct JsonFileLock(std::path::PathBuf);
+
+impl JsonFileLock {
+    fn acquire(target: &std::path::Path) -> Option<Self> {
+        let lock_path = target.with_extension("json.lock");
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Some(Self(lock_path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = std::fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default()
+                                > std::time::Duration::from_secs(5)
+                            {
+                                let _ = std::fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for JsonFileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn save_profile_hud_mode_to_path(
     path: &std::path::Path,
     profile_id: &str,
@@ -112,6 +156,7 @@ fn save_profile_hud_mode_to_path(
             return;
         }
     }
+    let _lock = JsonFileLock::acquire(path);
     let mut value = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -143,6 +188,7 @@ fn save_default_hud_mode_to_path(path: &std::path::Path, mode: piulink_client_ap
             return;
         }
     }
+    let _lock = JsonFileLock::acquire(path);
     let mut value = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())

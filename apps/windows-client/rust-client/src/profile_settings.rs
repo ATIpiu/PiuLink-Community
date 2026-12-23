@@ -66,7 +66,6 @@ impl Default for StreamExtras {
 impl StreamExtras {
     pub const KEY_MODES: [&str; 3] = ["never", "fullscreen", "always"];
     pub const COLOR_RANGES: [&str; 3] = ["auto", "limited", "full"];
-    pub const HUD_MODES: [&str; 3] = ["off", "simple", "detailed"];
     pub const SCALES: [u16; 13] = [
         0, 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
     ];

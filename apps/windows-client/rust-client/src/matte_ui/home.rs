@@ -237,8 +237,7 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                             for item in announcements.iter().take(3).cloned() {
                                 {
                                     let ann_key = item.id.clone();
-                                    let ann_id = item.id.clone();
-                                    let ann_id_for_click = ann_id.clone();
+                                    let ann_id_for_click = item.id.clone();
                                     rsx! {
                                         div { key: "{ann_key}", class: "p-announcement-card", role: "note",
                                             div { class: "p-notice-copy",
