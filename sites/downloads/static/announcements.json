@@ -2,16 +2,16 @@
   "version": 1,
   "items": [
     {
-      "title": "PiuLink v0.7.1 已发布",
-      "body": "全 6 端同步升级至 0.7.1：Windows 升级事件驱动单时钟 WASAPI 音频采集，Android 优化自适应 AAudio 抖动缓冲与微重采样；修复 Windows 输入标签 Hook 崩溃、诊断页光标跳动与 STUN DNS 超时隔离；全平台统一串流面板与移动端 V2 抽屉。可前往官网或 GitHub Releases 下载更新。",
+      "title": "PiuLink v0.7.2 已发布",
+      "body": "Windows、Android、Linux、HarmonyOS（x86_64 模拟器构建）及远程协助助手已率先升级至 0.7.2：汇总 Wave 1–5 审计修复，加固 Windows 身份初始化、显卡编码探测缓存、管理接口 CSRF 重试、MttVDD 分辨率上限与 UDP 防火墙规则；Android 合入 PR #56 统一虚拟控制面板与预设管理，路由探测改为 10 并发；HarmonyOS 接入 mTLS 文件上传。macOS 与 iOS 因 GitHub Actions macos-15 队列拥塞暂保持 0.7.1，将在队列恢复后补发。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.1 Released",
-          "body": "All 6 platforms are updated to 0.7.1: event-driven single-clock WASAPI audio capture on Windows, adaptive AAudio jitter buffer with micro-resampling on Android, fixes for Windows Input tab hook crash, diagnostics caret jump, and STUN DNS timeout isolation, plus unified stream HUD panels and redesigned mobile V2 drawer."
+          "title": "PiuLink v0.7.2 Released",
+          "body": "Windows, Android, Linux, HarmonyOS (x86_64 simulator build), and Remote Assist are updated to 0.7.2: Wave 1–5 audit fixes including Windows identity bootstrap, GPU codec probe caching, CSRF retries, MttVDD resolution cap, and UDP firewall rules; Android PR #56 unifies the virtual control panel and presets with 10-way parallel route probing; HarmonyOS adds mTLS file upload. macOS and iOS remain on 0.7.1 temporarily while GitHub Actions macos-15 runners clear backlog."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.1 已發布",
-          "body": "全 6 端同步升級至 0.7.1：Windows 升級事件驅動單時鐘 WASAPI 音訊擷取，Android 最佳化自適應 AAudio 抖動緩衝與微重採樣；修復 Windows 輸入分頁 Hook 崩潰、診斷頁游標跳動與 STUN DNS 逾時隔離；全平台統一串流面板與行動端 V2 抽屜。可前往官網或 GitHub Releases 下載更新。"
+          "title": "PiuLink v0.7.2 已發布",
+          "body": "Windows、Android、Linux、HarmonyOS（x86_64 模擬器建置）及遠端協助助手已率先升級至 0.7.2：彙整 Wave 1–5 稽核修復，強化 Windows 身分初始化、顯示卡編碼探測快取、管理介面 CSRF 重試、MttVDD 解析度上限與 UDP 防火牆規則；Android 合入 PR #56 統一虛擬控制面板與預設管理，路由探測改為 10 並發；HarmonyOS 接入 mTLS 檔案上傳。macOS 與 iOS 因 GitHub Actions macos-15 佇列擁塞暫保持 0.7.1，將於佇列恢復後補發。"
         }
       }
     }
