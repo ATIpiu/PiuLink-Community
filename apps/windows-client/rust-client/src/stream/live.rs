@@ -90,6 +90,51 @@ impl<'a> Coordinator<'a> {
         handle_with(&mut ops, request, menu)
     }
 
+    /// Forwards a debounced viewport / fullscreen adaptive resize request to the
+    /// Companion `auto-fit-stream` endpoint without aborting the live session if
+    /// the host declines (e.g. `multi_client_locked` or physical EDID limit).
+    pub fn handle_auto_fit(
+        &mut self,
+        pipe: &mut EnginePipe,
+        width: u32,
+        height: u32,
+        client_dpi_percent: u16,
+        fullscreen: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        cancelled(cancel)?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let payload = json!({
+            "action": "auto-fit-stream",
+            "width": width,
+            "height": height,
+            "clientDpiPercent": client_dpi_percent,
+            "fullscreen": fullscreen,
+        });
+        match self.request(payload, deadline, cancel) {
+            Ok(state) => {
+                if let Some(enc) = state.encoded_video.filter(|m| m.encoded()) {
+                    if let Some(profile_id) = self.profile_id {
+                        crate::devices::persist_live_stream_mode(
+                            profile_id,
+                            enc.width,
+                            enc.height,
+                            Some(enc.fps),
+                            None,
+                        );
+                    }
+                    let _ = acknowledge(pipe, i32::from(enc.fps), cancel);
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "[piulink-client] WARN: auto-fit-stream ({width}x{height} @{client_dpi_percent}% fullscreen={fullscreen}) declined: {err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self, pipe: &mut EnginePipe, cancel: &AtomicBool) -> Result<bool, String> {
         cancelled(cancel)?;
         let deadline = Instant::now() + Duration::from_secs(8);

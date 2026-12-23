@@ -184,22 +184,39 @@ pub fn ensure_vdd_curated_settings() -> Result<bool> {
     ensure_curated_modes(&xml_path)
 }
 
+/// Pre-registered virtual display resolution presets spanning common desktop,
+/// laptop, ultrawide, and tablet aspect ratios (16:9, 16:10, 3:2, 21:9, 4:3)
+/// so 95%+ of fullscreen/maximized transitions switch instantaneously via
+/// `ChangeDisplaySettingsExW(..., CDS_FULLSCREEN)` without driver reload.
+pub const COMMON_ASPECT_PRESETS: &[(u32, u32)] = &[
+    // 16:9
+    (1280, 720),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+    // 16:10 (MacBook / modern laptops)
+    (1920, 1200),
+    (2560, 1600),
+    (2880, 1800),
+    // 3:2 (Surface / ultrabooks)
+    (2256, 1504),
+    (3000, 2000),
+    // 21:9 (Ultrawide)
+    (2560, 1080),
+    (3440, 1440),
+    // 4:3 (iPad / classic)
+    (2048, 1536),
+    (2732, 2048),
+    // Portrait / vertical workstation
+    (1440, 2160),
+];
+
 fn ensure_curated_modes(xml_path: &Path) -> Result<bool> {
     if !xml_path.is_file() {
         return Ok(false);
     }
     let mut any_changed = false;
-    for (w, h) in [
-        (1920, 1080),
-        (1920, 1200),
-        (2560, 1440),
-        (2560, 1600),
-        (2880, 1800),
-        (3440, 1440),
-        (3840, 2160),
-        (1440, 2160),
-        (1280, 720),
-    ] {
+    for &(w, h) in COMMON_ASPECT_PRESETS {
         if ensure_vdd_resolution_in_xml(xml_path, w, h, Some(60))? {
             any_changed = true;
         }

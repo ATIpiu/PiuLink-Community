@@ -370,6 +370,8 @@ pub(super) struct State {
     pub(super) enable_vsync: bool,
     pub(super) key_policy: Cell<SystemKeyPolicy>,
     pub(super) system_keys: RefCell<Option<SystemKeys>>,
+    pub(super) codec_alignment: piulink_client_app::CodecAlignment,
+    pub(super) auto_fit_debouncer: RefCell<piulink_client_app::AdaptiveResizeDebouncer>,
 }
 
 pub(super) struct Controls {
@@ -398,6 +400,7 @@ pub(super) struct Controls {
     pub(super) microphone: Option<Mutex<MicrophoneStatus>>,
     pub(super) microphone_intent: AtomicI32,
     pub(super) file_transfer_intent: AtomicBool,
+    pub(super) auto_fit_intent: Mutex<Option<piulink_client_app::AutoFitTarget>>,
     pub(super) foundation_microphone: bool,
     pub(super) microphone_port: AtomicU16,
 }
@@ -505,6 +508,7 @@ pub(super) fn new_state(
         .then(Mutex::default),
         microphone_intent: AtomicI32::new(0),
         file_transfer_intent: AtomicBool::new(false),
+        auto_fit_intent: Mutex::new(None),
         foundation_microphone: std::env::var_os("PIULINK_SESSION_MICROPHONE")
             .is_some_and(|value| value == "foundation"),
         microphone_port: AtomicU16::new(0),
@@ -557,6 +561,8 @@ pub(super) fn new_state(
         enable_vsync: config.enable_vsync.unwrap_or(true),
         key_policy: Cell::new(SystemKeyPolicy::from_setting(&config.capture_system_keys)),
         system_keys: RefCell::new(None),
+        codec_alignment: piulink_client_app::CodecAlignment::from_codec_name(&config.codec),
+        auto_fit_debouncer: RefCell::new(piulink_client_app::AdaptiveResizeDebouncer::default()),
         fullscreen_on_ready: Cell::new(matches!(
             config.display_mode.as_str(),
             "fullscreen" | "borderless"

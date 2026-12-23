@@ -208,13 +208,18 @@ static void pl_layout_hud(PLPlayerView *view) {
     (void)notification;
     if (!self.owner || !self.owner->view) return;
     NSRect bounds = self.owner->view.bounds;
-    self.owner->width = (int32_t)bounds.size.width;
-    self.owner->height = (int32_t)bounds.size.height;
+    NSRect backing = [self.owner->view convertRectToBacking:bounds];
+    int32_t phys_w = (int32_t)llround(backing.size.width);
+    int32_t phys_h = (int32_t)llround(backing.size.height);
+    if (phys_w <= 0) phys_w = (int32_t)bounds.size.width;
+    if (phys_h <= 0) phys_h = (int32_t)bounds.size.height;
+    self.owner->width = phys_w;
+    self.owner->height = phys_h;
     pl_layout_hud(self.owner->view);
     if (self.owner->view.barController) {
         [self.owner->view.barController layoutInBounds:bounds];
     }
-    PLWindowEvent ev = { PL_EV_RESIZED, self.owner->width, self.owner->height, 0, 0 };
+    PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, 0, 0 };
     pl_push_event(self.owner, ev);
 }
 
@@ -222,10 +227,22 @@ static void pl_layout_hud(PLPlayerView *view) {
     (void)notification;
     if (!self.owner) return;
     self.owner->fullscreen = true;
-    if (self.owner->view.barController) {
-        [self.owner->view.barController syncLabels];
-        [self.owner->view.barController showEntryGuide:YES duration:6.0];
-        [self.owner->view.barController layoutInBounds:self.owner->view.bounds];
+    if (self.owner->view) {
+        NSRect bounds = self.owner->view.bounds;
+        NSRect backing = [self.owner->view convertRectToBacking:bounds];
+        int32_t phys_w = (int32_t)llround(backing.size.width);
+        int32_t phys_h = (int32_t)llround(backing.size.height);
+        if (phys_w > 0 && phys_h > 0) {
+            self.owner->width = phys_w;
+            self.owner->height = phys_h;
+            PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, 0, 0 };
+            pl_push_event(self.owner, ev);
+        }
+        if (self.owner->view.barController) {
+            [self.owner->view.barController syncLabels];
+            [self.owner->view.barController showEntryGuide:YES duration:6.0];
+            [self.owner->view.barController layoutInBounds:bounds];
+        }
     }
 }
 
@@ -233,10 +250,22 @@ static void pl_layout_hud(PLPlayerView *view) {
     (void)notification;
     if (!self.owner) return;
     self.owner->fullscreen = false;
-    if (self.owner->view.barController) {
-        [self.owner->view.barController dismissGuide];
-        [self.owner->view.barController syncLabels];
-        [self.owner->view.barController layoutInBounds:self.owner->view.bounds];
+    if (self.owner->view) {
+        NSRect bounds = self.owner->view.bounds;
+        NSRect backing = [self.owner->view convertRectToBacking:bounds];
+        int32_t phys_w = (int32_t)llround(backing.size.width);
+        int32_t phys_h = (int32_t)llround(backing.size.height);
+        if (phys_w > 0 && phys_h > 0) {
+            self.owner->width = phys_w;
+            self.owner->height = phys_h;
+            PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, 0, 0 };
+            pl_push_event(self.owner, ev);
+        }
+        if (self.owner->view.barController) {
+            [self.owner->view.barController dismissGuide];
+            [self.owner->view.barController syncLabels];
+            [self.owner->view.barController layoutInBounds:bounds];
+        }
     }
 }
 

@@ -115,6 +115,24 @@ impl Bridge {
         self.send(serde_json::json!({ "protocolVersion": 1, "openFileTransfer": true }))
     }
 
+    pub fn request_auto_fit_stream(
+        &mut self,
+        width: u32,
+        height: u32,
+        client_dpi_percent: u16,
+        fullscreen: bool,
+    ) -> io::Result<()> {
+        self.send(serde_json::json!({
+            "protocolVersion": 1,
+            "autoFitStream": {
+                "width": width,
+                "height": height,
+                "clientDpiPercent": client_dpi_percent,
+                "fullscreen": fullscreen,
+            }
+        }))
+    }
+
     pub fn poll(
         &mut self,
         fps: f64,

@@ -451,7 +451,9 @@ impl Decoder {
     }
 
     unsafe fn collect<Pixel>(&mut self, frames: &mut Vec<DecodedFrame<Pixel>>) -> Result<()> {
-        for _ in 0..MAX_OUTPUT_FRAMES {
+        let mut produced = 0usize;
+        let mut stream_changes = 0usize;
+        while produced < MAX_OUTPUT_FRAMES && stream_changes < 4 {
             let size = (self.stride * self.pixel.rows(self.height)).max(self.output.cbSize);
             let sample = if self.output.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0
                 || (self.gpu.is_some()
@@ -472,11 +474,13 @@ impl Decoder {
             drop(ManuallyDrop::take(&mut buffers[0].pEvents));
             match result {
                 Ok(()) => {
-                    frames.push(self.copy_frame(&sample.ok_or_else(|| Error::from(E_UNEXPECTED))?)?)
+                    frames.push(self.copy_frame(&sample.ok_or_else(|| Error::from(E_UNEXPECTED))?)?);
+                    produced += 1;
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    self.configure_output()?
+                    stream_changes += 1;
+                    self.configure_output()?;
                 }
                 Err(error) => return Err(error),
             }
@@ -715,6 +719,29 @@ mod tests {
     fn windows_decoder_produces_nv12_from_an_annex_b_access_unit() {
         let mut decoder = Decoder::open_software(Codec::H264, 64, 32, 30).unwrap();
         decode_white_frame(&mut decoder);
+    }
+
+    #[test]
+    fn windows_decoder_handles_dynamic_stream_resolution_change_without_stalling() {
+        let mut decoder = Decoder::open_software(Codec::H264, 64, 32, 30).unwrap();
+        let small = [
+            0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x5b, 0x01,
+            0x10, 0, 0, 0x03, 0, 0x10, 0, 0, 0x03, 0x03, 0xc8, 0xf1, 0x22, 0x64, 0x80, 0, 0, 0, 1,
+            0x68, 0xcb, 0x83, 0xcb, 0x20, 0, 0, 1, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x98, 0xa0, 0,
+            0x37, 0x85, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x80,
+        ];
+        let large = include_bytes!("../test-data/white-640x360.h264");
+        let mut frames = decoder.push(&small, 10_000).unwrap();
+        frames.extend(decoder.push(large, 20_000).unwrap());
+        frames.extend(decoder.finish().unwrap());
+        assert!(
+            frames.iter().any(|f| (f.width, f.height) == (64, 32)),
+            "expected initial 64x32 frame before stream change"
+        );
+        assert!(
+            frames.iter().any(|f| (f.width, f.height) == (640, 360)),
+            "expected resized 640x360 frame after MF_E_TRANSFORM_STREAM_CHANGE"
+        );
     }
 
     #[test]

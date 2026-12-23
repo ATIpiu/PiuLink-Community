@@ -77,12 +77,15 @@ pub struct Capture {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     item: GraphicsCaptureItem,
+    winrt_device: IDirect3DDevice,
+    pixel_format: DirectXPixelFormat,
     arrived: Option<i64>,
     closed: Option<i64>,
     ended: Arc<AtomicBool>,
     ready: Arc<OwnedHandle>,
     deadline: Timer,
     size: SizeInt32,
+    pending_encoder_resize: Option<(u32, u32)>,
 }
 
 impl Capture {
@@ -184,12 +187,15 @@ impl Capture {
             session,
             pool,
             item,
+            winrt_device: winrt,
+            pixel_format: format,
             arrived: None,
             closed: None,
             ended: ended.clone(),
             ready,
             deadline: Timer::open().context("creating WGC deadline timer")?,
             size,
+            pending_encoder_resize: None,
         };
         let wake_frame = capture.ready.clone();
         capture.arrived = Some(capture.pool.FrameArrived(&TypedEventHandler::<
@@ -221,7 +227,16 @@ impl Capture {
         Ok(capture)
     }
 
-    pub fn next_before(&self, deadline: Instant) -> Result<Option<Frame>> {
+    pub fn take_pending_resize(&mut self) -> Option<(u32, u32)> {
+        self.pending_encoder_resize.take()
+    }
+
+    #[allow(dead_code)]
+    pub fn content_size(&self) -> (u32, u32) {
+        (self.size.Width.max(0) as u32, self.size.Height.max(0) as u32)
+    }
+
+    pub fn next_before(&mut self, deadline: Instant) -> Result<Option<Frame>> {
         loop {
             ensure!(!self.ended.load(Ordering::Acquire), "WGC output closed");
             let mut latest = None;
@@ -234,7 +249,22 @@ impl Capture {
                 }
             }
             if let Some(frame) = latest {
-                ensure!(frame.0.ContentSize()? == self.size, "WGC output resized");
+                let content_size = frame.0.ContentSize()?;
+                if content_size.Width <= 0 || content_size.Height <= 0 {
+                    continue;
+                }
+                if content_size != self.size {
+                    self.size = content_size;
+                    self.pool.Recreate(
+                        &self.winrt_device,
+                        self.pixel_format,
+                        BUFFERS,
+                        content_size,
+                    )?;
+                    self.pending_encoder_resize =
+                        Some((content_size.Width as u32, content_size.Height as u32));
+                    continue;
+                }
                 return Ok(Some(frame));
             }
             if !self.deadline.event_before(&self.ready, deadline)? {

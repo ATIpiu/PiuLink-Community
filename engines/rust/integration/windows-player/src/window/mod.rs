@@ -63,6 +63,8 @@ const STARTUP_PHASE: u32 = WM_APP + 3;
 const SPINNER: usize = 1;
 const FINISH_FOR_RECONNECT: usize = 2;
 const GUIDE_HIDE: usize = 3;
+const AUTO_FIT_DEBOUNCE: usize = 4;
+const AUTO_FIT_DEBOUNCE_MS: u32 = 300;
 const GUIDE_DURATION_MS: u32 = 6000;
 const MOUSE_LEAVE: u32 = 0x02a3;
 
