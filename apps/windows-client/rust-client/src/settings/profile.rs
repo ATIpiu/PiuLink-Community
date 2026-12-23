@@ -293,7 +293,7 @@ unsafe fn initialize(dialog: HWND, profile: &StreamExtras) {
     );
     for (id, value) in [
         (GATHER, profile.gather_windows),
-        (PERFORMANCE, profile.show_performance_overlay),
+        (PERFORMANCE, profile.effective_hud_mode() != "off"),
         (FRAME_PACING, profile.frame_pacing),
         (QUALITY, profile.hold_quality_on_loss),
         (MUTE, profile.mute_on_focus_loss),
@@ -337,7 +337,7 @@ unsafe fn apply(dialog: HWND, profile: &mut StreamExtras) {
     }
     profile.gamepad_deadzone_percent = selected(DEADZONE).min(20) as u8;
     profile.gather_windows = checked(GATHER);
-    profile.show_performance_overlay = checked(PERFORMANCE);
+    profile.set_performance_overlay_enabled(checked(PERFORMANCE));
     profile.frame_pacing = checked(FRAME_PACING);
     profile.hold_quality_on_loss = checked(QUALITY);
     profile.mute_on_focus_loss = checked(MUTE);

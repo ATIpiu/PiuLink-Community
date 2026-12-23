@@ -36,6 +36,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.limelight.HudPreferences;
 import com.limelight.LimeLog;
 import com.limelight.PcView;
 import com.limelight.R;
@@ -634,6 +635,16 @@ public class StreamSettings extends ThemedActivity {
             super.onCreate(savedInstanceState);
 
             addPreferencesFromResource(R.xml.preferences);
+            CheckBoxPreference perfOverlayPref =
+                    (CheckBoxPreference) findPreference(HudPreferences.KEY_ENABLE_PERF_OVERLAY);
+            if (perfOverlayPref != null) {
+                SharedPreferences perfStore = PreferenceManager.getDefaultSharedPreferences(getActivity());
+                perfOverlayPref.setChecked(HudPreferences.isEnabled(perfStore));
+                perfOverlayPref.setOnPreferenceChangeListener((preference, newValue) -> {
+                    HudPreferences.setEnabled(perfStore, Boolean.TRUE.equals(newValue));
+                    return true;
+                });
+            }
             findPreference("display_theme").setOnPreferenceChangeListener((pref, value) -> {
                 android.app.Activity activity = getActivity();
                 new android.os.Handler(android.os.Looper.getMainLooper()).post(activity::recreate);

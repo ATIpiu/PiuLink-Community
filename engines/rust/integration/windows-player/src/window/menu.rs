@@ -90,7 +90,7 @@ impl State {
         let state = stream_bar::MenuState {
             chinese: true,
             fullscreen: self.windowed.get().is_some(),
-            stats: controls.stats.load(Ordering::Relaxed),
+            stats: controls.hud_visible(),
             muted: controls.muted.load(Ordering::Relaxed),
             local_cursor_available: self.absolute.get(),
             live_display: controls.live_display,

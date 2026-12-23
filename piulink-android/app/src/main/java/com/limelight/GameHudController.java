@@ -34,9 +34,7 @@ final class GameHudController {
     }
 
     static String modeKey(int mode) {
-        if (mode == Game.HUD_MODE_DETAILED) return "detailed";
-        if (mode == Game.HUD_MODE_SIMPLE) return "simple";
-        return "off";
+        return HudPreferences.modeKey(mode);
     }
 
     static String modeLabel(int mode) {
@@ -58,10 +56,7 @@ final class GameHudController {
         game.hudMode = newMode;
         boolean visible = game.hudMode != Game.HUD_MODE_OFF;
         game.prefConfig.enablePerfOverlay = visible;
-        PreferenceManager.getDefaultSharedPreferences(game).edit()
-                .putBoolean("checkbox_enable_perf_overlay", visible)
-                .putString("hud_mode", modeKey(game.hudMode))
-                .apply();
+        HudPreferences.setMode(PreferenceManager.getDefaultSharedPreferences(game), game.hudMode);
         if (!visible) {
             game.performanceOverlayView.setVisibility(View.GONE);
         }
@@ -83,6 +78,7 @@ final class GameHudController {
             stopTicker();
         }
         game.updateStreamMenuSettingStates();
+        game.refreshRightDock();
         game.showStreamToast("性能浮层 · " + modeLabel(game.hudMode));
     }
 

@@ -77,6 +77,100 @@ pub(super) fn save_display_mode_preference(fullscreen: bool) {
     }
 }
 
+pub(super) fn save_hud_mode_preference(mode: piulink_client_app::HudMode) {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let client_dir = std::path::PathBuf::from(local_app_data)
+        .join("PiuLink")
+        .join("Client");
+    let profile_id = std::env::var("PIULINK_PROFILE_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(profile_id) = profile_id {
+        let path = client_dir.join("player-hud-modes.json");
+        save_profile_hud_mode_to_path(&path, &profile_id, mode);
+    } else {
+        let path = client_dir.join("default-stream-settings.json");
+        save_default_hud_mode_to_path(&path, mode);
+    }
+}
+
+fn save_profile_hud_mode_to_path(
+    path: &std::path::Path,
+    profile_id: &str,
+    mode: piulink_client_app::HudMode,
+) {
+    let key = profile_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            key,
+            serde_json::Value::String(mode.as_str().to_string()),
+        );
+        let Ok(updated) = serde_json::to_string_pretty(&value) else {
+            return;
+        };
+        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp_path, &updated).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::write(path, &updated);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::write(path, &updated);
+        }
+    }
+}
+
+fn save_default_hud_mode_to_path(path: &std::path::Path, mode: piulink_client_app::HudMode) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "hudMode".to_string(),
+            serde_json::Value::String(mode.as_str().to_string()),
+        );
+        obj.insert(
+            "showPerformanceOverlay".to_string(),
+            serde_json::Value::Bool(mode.is_visible()),
+        );
+        let Ok(updated) = serde_json::to_string_pretty(&value) else {
+            return;
+        };
+        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp_path, &updated).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::write(path, &updated);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::write(path, &updated);
+        }
+    }
+}
+
 fn save_profile_display_mode_to_path(
     path: &std::path::Path,
     profile_id: &str,
@@ -388,8 +482,8 @@ pub(super) struct Controls {
     pub(super) performance: Mutex<Performance>,
     pub(super) muted: AtomicBool,
     pub(super) view_only: AtomicBool,
-    pub(super) stats: AtomicBool,
     pub(super) hud_mode: AtomicU8,
+    pub(super) persist_hud_mode: AtomicBool,
     pub(super) last_hud_log_ms: AtomicU64,
     pub(super) cursor_hidden: AtomicBool,
     pub(super) remote_cursor_shape: AtomicU32,
@@ -411,6 +505,10 @@ impl Controls {
         }
     }
 
+    pub(super) fn hud_visible(&self) -> bool {
+        self.hud_mode_value().is_visible()
+    }
+
     pub(super) fn cycle_hud_mode(&self) -> piulink_client_app::HudMode {
         let next = self.hud_mode_value().next();
         let code = match next {
@@ -425,8 +523,9 @@ impl Controls {
         let clamped = code.min(2);
         self.hud_mode.store(clamped, std::sync::atomic::Ordering::Relaxed);
         let next = self.hud_mode_value();
-        self.stats
-            .store(next.is_visible(), std::sync::atomic::Ordering::Relaxed);
+        if self.persist_hud_mode.load(std::sync::atomic::Ordering::Relaxed) {
+            save_hud_mode_preference(next);
+        }
         next
     }
 
@@ -471,6 +570,12 @@ pub(super) fn new_state(
     mapping: KeyMap,
     has_bridge: bool,
 ) -> Box<State> {
+    let initial_hud_mode = config.initial_hud_mode();
+    let initial_hud_code = match initial_hud_mode {
+        piulink_client_app::HudMode::Off => 0,
+        piulink_client_app::HudMode::Simple => 1,
+        piulink_client_app::HudMode::Detailed => 2,
+    };
     let ceiling = config
         .bitrate_ceiling_kbps
         .unwrap_or(config.bitrate_kbps)
@@ -492,8 +597,8 @@ pub(super) fn new_state(
         performance: Mutex::default(),
         muted: AtomicBool::new(false),
         view_only: AtomicBool::new(false),
-        stats: AtomicBool::new(config.show_performance_overlay),
-        hud_mode: AtomicU8::new(if config.show_performance_overlay { 1 } else { 0 }),
+        hud_mode: AtomicU8::new(initial_hud_code),
+        persist_hud_mode: AtomicBool::new(true),
         last_hud_log_ms: AtomicU64::new(0),
         cursor_hidden: AtomicBool::new(false),
         remote_cursor_shape: AtomicU32::new(0),
@@ -567,9 +672,11 @@ pub(super) fn new_state(
 #[cfg(test)]
 mod tests {
     use super::{
-        load_bool_setting_at, save_bool_setting_at, save_display_mode_preference_to_path,
-        save_profile_display_mode_to_path, HOST_SCREEN_OFF_VALUE, LOCK_ON_DISCONNECT_VALUE,
+        load_bool_setting_at, save_bool_setting_at, save_default_hud_mode_to_path,
+        save_display_mode_preference_to_path, save_profile_display_mode_to_path,
+        save_profile_hud_mode_to_path, HOST_SCREEN_OFF_VALUE, LOCK_ON_DISCONNECT_VALUE,
     };
+    use piulink_client_app::HudMode;
     use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
 
     #[test]
@@ -626,6 +733,68 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed["11111111-1111-1111-1111-111111111111"], "windowed");
         assert_eq!(parsed["22222222-2222-2222-2222-222222222222"], "fullscreen");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_hud_mode_preference_writes_tri_state_and_syncs_legacy_bool() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-player-hud-default-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("Client").join("default-stream-settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "resolution": "2560x1440",
+                "displayMode": "windowed",
+                "showPerformanceOverlay": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        save_default_hud_mode_to_path(&path, HudMode::Detailed);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["resolution"], "2560x1440");
+        assert_eq!(parsed["hudMode"], "detailed");
+        assert_eq!(parsed["showPerformanceOverlay"], true);
+
+        save_default_hud_mode_to_path(&path, HudMode::Off);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["hudMode"], "off");
+        assert_eq!(parsed["showPerformanceOverlay"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_profile_hud_mode_isolates_profiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-player-hud-prof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("Client").join("player-hud-modes.json");
+
+        save_profile_hud_mode_to_path(&path, "11111111-1111-1111-1111-111111111111", HudMode::Detailed);
+        save_profile_hud_mode_to_path(&path, "22222222-2222-2222-2222-222222222222", HudMode::Off);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["11111111-1111-1111-1111-111111111111"], "detailed");
+        assert_eq!(parsed["22222222-2222-2222-2222-222222222222"], "off");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

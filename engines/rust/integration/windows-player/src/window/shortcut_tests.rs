@@ -10,6 +10,38 @@ fn physical_key_distinguishes_modifier_sides_and_preserves_synthetic_codes() {
 }
 
 #[test]
+fn config_initial_hud_mode_prefers_tri_state_and_falls_back_to_legacy_bool() {
+    let parse = |extra: serde_json::Value| {
+        let mut base = serde_json::json!({
+            "endpoint": "127.0.0.1",
+            "rtspUrl": "rtspenc://127.0.0.1:48010",
+            "riKey": ([0u8; 16]),
+            "riKeyId": 0,
+            "width": 16,
+            "height": 8,
+            "fps": 30,
+            "codec": "H.264",
+            "bitrateKbps": 6500,
+            "audioChannels": 2,
+            "displayMode": "windowed",
+            "desktopMouseMode": true,
+            "hdr": false,
+        });
+        if let (Some(base_obj), Some(extra_obj)) = (base.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra_obj {
+                base_obj.insert(key.clone(), value.clone());
+            }
+        }
+        serde_json::from_value::<Config>(base).unwrap().initial_hud_mode()
+    };
+    use piulink_client_app::HudMode;
+    assert_eq!(parse(serde_json::json!({"hudMode": "detailed"})), HudMode::Detailed);
+    assert_eq!(parse(serde_json::json!({"hudMode": "off", "showPerformanceOverlay": true})), HudMode::Off);
+    assert_eq!(parse(serde_json::json!({"showPerformanceOverlay": true})), HudMode::Simple);
+    assert_eq!(parse(serde_json::json!({"showPerformanceOverlay": false})), HudMode::Off);
+}
+
+#[test]
 fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
     let config: Config = serde_json::from_value(serde_json::json!({
         "endpoint": "127.0.0.1",
@@ -29,6 +61,7 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
     .unwrap();
     let (sender, received) = mpsc::channel();
     let state = new_state(&config, sender, KeyMap::default(), false);
+    state.controls.persist_hud_mode.store(false, Ordering::Relaxed);
     let window = TestWindow::new(&state);
     let mouse_move = || event(window.0, WM_MOUSEMOVE, 0, 70 << 16 | 100);
 
@@ -113,15 +146,15 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
             Ok(Input::Key { code: b'M', released: actual, .. }) if actual == released));
     }
     assert!(state.absolute.get());
-    assert!(!state.controls.stats.load(Ordering::Relaxed));
+    assert!(!state.controls.hud_visible());
     chord(window.0, b'S');
-    assert!(state.controls.stats.load(Ordering::Relaxed));
+    assert!(state.controls.hud_visible());
     assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Simple);
     chord(window.0, b'S');
-    assert!(state.controls.stats.load(Ordering::Relaxed));
+    assert!(state.controls.hud_visible());
     assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Detailed);
     chord(window.0, b'S');
-    assert!(!state.controls.stats.load(Ordering::Relaxed));
+    assert!(!state.controls.hud_visible());
     assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Off);
 
     received.try_iter().for_each(drop);

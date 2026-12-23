@@ -26,6 +26,7 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 import com.limelight.BuildConfig;
+import com.limelight.HudPreferences;
 import com.limelight.R;
 import com.limelight.preferences.AutoUnlockDialog;
 import com.limelight.preferences.LogActivity;
@@ -402,7 +403,7 @@ public final class MobileSettingsOverview extends LinearLayout {
         codecValue = addSectionRow(displayCard, R.string.settings_row_codec_advanced, 7, true, open, sections);
         View[] perfRowOut = new View[1];
         perfSwitch = addSwitchRow(displayCard, R.string.settings_row_perf_overlay,
-                "checkbox_enable_perf_overlay", false, false, perfRowOut);
+                HudPreferences.KEY_ENABLE_PERF_OVERLAY, false, false, perfRowOut);
         perfRow = perfRowOut[0];
 
         // 2. 操控与手柄 (Controls & Gamepad)
@@ -699,7 +700,7 @@ public final class MobileSettingsOverview extends LinearLayout {
         int themeIdx = Arrays.asList(themeValues).indexOf(rawTheme);
         themeValue.setText(themeIdx >= 0 && themeIdx < themeNames.length ? themeNames[themeIdx] : rawTheme);
 
-        boolean perfOn = store.getBoolean("checkbox_enable_perf_overlay", false);
+        boolean perfOn = HudPreferences.isEnabled(store);
         perfSwitch.setChecked(perfOn);
         perfRow.setContentDescription(activity.getString(R.string.settings_row_perf_overlay) + " · "
                 + activity.getString(perfOn ? R.string.settings_on_state : R.string.settings_off_state));
@@ -948,6 +949,9 @@ public final class MobileSettingsOverview extends LinearLayout {
         if (StreamLayout.HANDLE_AUTO_DIM.equals(prefKey)) {
             return StreamLayout.handleAutoDim(store);
         }
+        if (HudPreferences.KEY_ENABLE_PERF_OVERLAY.equals(prefKey)) {
+            return HudPreferences.isEnabled(store);
+        }
         return store.getBoolean(prefKey, defaultVal);
     }
 
@@ -988,6 +992,8 @@ public final class MobileSettingsOverview extends LinearLayout {
             boolean next = !current;
             if (MonitorSelection.PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN.equals(prefKey)) {
                 MonitorSelection.setGlobalDefaultVirtualScreen(activity, next);
+            } else if (HudPreferences.KEY_ENABLE_PERF_OVERLAY.equals(prefKey)) {
+                HudPreferences.setEnabled(store, next);
             } else {
                 store.edit().putBoolean(prefKey, next).apply();
             }
