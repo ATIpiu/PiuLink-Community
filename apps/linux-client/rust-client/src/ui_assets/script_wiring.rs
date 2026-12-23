@@ -314,15 +314,14 @@ pub(super) fn render_script_wiring() -> String {
     document.getElementById('btn-remote-up').addEventListener('click', () => {{
       if (REMOTE_PARENT_PATH) loadRemoteDir(REMOTE_PARENT_PATH);
     }});
-    document.getElementById('btn-file-enqueue').addEventListener('click', async () => {{
-      try {{
-        await api('files/enqueue', {{
-          hostUuid: document.getElementById('file-target-host').value,
-          localPath: document.getElementById('file-local-path').value.trim()
-        }});
-        toast('File queued');
-        await refreshFiles();
-      }} catch (e) {{ toast(e.message, true); }}
+    document.getElementById('btn-file-enqueue').addEventListener('click', () => {{
+      const isZh = CURRENT_LANG.startsWith('zh');
+      toast(
+        isZh
+          ? '后台队列发送器暂未实现，请点击「立即上传」直接通过 mTLS 传输文件'
+          : 'Background queued transfer is not yet backed by a worker; use Upload Now instead',
+        true
+      );
     }});
     document.getElementById('btn-files-clear').addEventListener('click', async () => {{
       await api('files/clear', {{}});
@@ -422,7 +421,10 @@ pub(super) fn render_script_wiring() -> String {
             const savedUi = await api('ui-prefs', {{ [key]: !!el.checked }});
             syncInStreamControlsFromPrefs(null, savedUi);
             toast(isZh ? '偏好已保存' : 'Preference saved');
-          }} catch (e) {{ toast(e.message, true); }}
+          }} catch (e) {{
+            el.checked = !el.checked;
+            toast(e.message, true);
+          }}
         }});
       }}
     }});
@@ -885,7 +887,6 @@ pub(super) fn render_script_wiring() -> String {
         }}, 120);
       }}
     }}
-  }})();
   (function initPiuLinkNotices() {{
     const stack = document.getElementById('pl-notices-stack');
     if (!stack || typeof api !== 'function') return;
@@ -947,7 +948,7 @@ pub(super) fn render_script_wiring() -> String {
             render();
           }} catch (e) {{
             btn.disabled = false;
-            if (typeof showToast === 'function') showToast('关闭公告失败: ' + (e && e.message ? e.message : String(e)), true);
+            toast('关闭公告失败: ' + (e && e.message ? e.message : String(e)), true);
           }}
         }});
       }});
@@ -961,7 +962,7 @@ pub(super) fn render_script_wiring() -> String {
             render();
           }} catch (e) {{
             btn.disabled = false;
-            if (typeof showToast === 'function') showToast('跳过版本失败: ' + (e && e.message ? e.message : String(e)), true);
+            toast('跳过版本失败: ' + (e && e.message ? e.message : String(e)), true);
           }}
         }});
       }});
@@ -975,6 +976,7 @@ pub(super) fn render_script_wiring() -> String {
         }}
       }})
       .catch(() => {{}});
+  }})();
   }})();
   </script>
 </body>

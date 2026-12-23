@@ -91,21 +91,30 @@ pub fn resolve_linux_host_binary() -> Option<PathBuf> {
     None
 }
 
+fn format_host_cli_args_redacted(args: &[&str]) -> String {
+    let mut redacted: Vec<&str> = args.to_vec();
+    if redacted.len() >= 3 && redacted[0] == "access-password" && redacted[1] == "set" {
+        redacted[2] = "<redacted>";
+    }
+    format!("{redacted:?}")
+}
+
 fn run_host_cli(args: &[&str]) -> Result<serde_json::Value> {
     let Some(bin) = resolve_linux_host_binary() else {
         bail!("piulink-linux-host binary not found");
     };
+    let safe_args = format_host_cli_args_redacted(args);
     let out = Command::new(&bin)
         .arg("--json")
         .args(args)
         .output()
-        .with_context(|| format!("execute {} {:?}", bin.display(), args))?;
+        .with_context(|| format!("execute {} {}", bin.display(), safe_args))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         bail!(
-            "piulink-linux-host {:?} failed ({}): {}",
-            args,
+            "piulink-linux-host {} failed ({}): {}",
+            safe_args,
             out.status,
             if !stderr.is_empty() { stderr } else { stdout }
         );

@@ -305,6 +305,12 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     if cfg.desktop_mouse_mode {
         let _ = session::send_piulink_control(4, 1);
     }
+    if cfg.privacy_screen {
+        let _ = session::send_piulink_control(6, 1);
+    }
+    if cfg.lock_on_disconnect {
+        let _ = session::send_piulink_control(7, 1);
+    }
 
     loop {
         // Check remote/engine termination

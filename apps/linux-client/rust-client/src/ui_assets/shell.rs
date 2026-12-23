@@ -205,7 +205,7 @@ pub(super) fn render_shell_html(
               <select id="file-target-host" class="pl-input" style="max-width:260px;"></select>
               <input id="file-local-path" class="pl-input" placeholder="/home/user/example.zip" />
               <button id="btn-file-upload" class="p-btn p-primary" type="button" data-i18n="uploadFileNow">立即上传</button>
-              <button id="btn-file-enqueue" class="p-btn" type="button" data-i18n="enqueueFile">加入队列</button>
+              <button id="btn-file-enqueue" class="p-btn" type="button" disabled title="后台队列发送器暂未实现，请使用「立即上传」" data-i18n="enqueueFile">加入队列（暂不可用）</button>
             </div>
           </div>
 

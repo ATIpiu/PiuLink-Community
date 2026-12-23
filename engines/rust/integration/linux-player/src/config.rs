@@ -50,6 +50,16 @@ pub struct PlayerConfig {
     pub audio_channels: u8,
     #[serde(default = "default_display_mode")]
     pub display_mode: String,
+    #[serde(default = "default_frame_pacing")]
+    pub frame_pacing: String,
+    #[serde(default = "default_true")]
+    pub smart_super_screen: bool,
+    #[serde(default)]
+    pub privacy_screen: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub capture_system_keys: bool,
     #[serde(default = "default_true")]
     pub desktop_mouse_mode: bool,
     #[serde(default = "default_app_version")]
@@ -98,6 +108,9 @@ fn default_bitrate_kbps() -> u32 {
 fn default_audio_channels() -> u8 {
     2
 }
+fn default_frame_pacing() -> String {
+    "balanced".to_string()
+}
 fn default_display_mode() -> String {
     "windowed".to_string()
 }
@@ -131,6 +144,11 @@ impl Default for PlayerConfig {
             bitrate_kbps: default_bitrate_kbps(),
             audio_channels: default_audio_channels(),
             display_mode: default_display_mode(),
+            frame_pacing: default_frame_pacing(),
+            smart_super_screen: true,
+            privacy_screen: false,
+            lock_on_disconnect: false,
+            capture_system_keys: true,
             desktop_mouse_mode: true,
             app_version: default_app_version(),
             hdr: false,
@@ -666,5 +684,31 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.normalize_and_validate().is_err());
+    }
+
+    #[test]
+    fn preserves_session_preference_fields_in_json() {
+        let raw = br#"{
+            "endpoint": "192.168.1.30:47989",
+            "framePacing": "lowest_latency",
+            "smartSuperScreen": false,
+            "privacyScreen": true,
+            "lockOnDisconnect": true,
+            "captureSystemKeys": false
+        }"#;
+        let cfg = PlayerConfig::from_json_slice(raw).expect("json");
+        assert_eq!(cfg.frame_pacing, "lowest_latency");
+        assert!(!cfg.smart_super_screen);
+        assert!(cfg.privacy_screen);
+        assert!(cfg.lock_on_disconnect);
+        assert!(!cfg.capture_system_keys);
+
+        let defaults = PlayerConfig::from_json_slice(br#"{"endpoint":"192.168.1.30:47989"}"#)
+            .expect("defaults");
+        assert_eq!(defaults.frame_pacing, "balanced");
+        assert!(defaults.smart_super_screen);
+        assert!(!defaults.privacy_screen);
+        assert!(!defaults.lock_on_disconnect);
+        assert!(defaults.capture_system_keys);
     }
 }
