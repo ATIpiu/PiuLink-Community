@@ -117,6 +117,7 @@ fn staged_capture_subprocesses_rollback_and_share_one_udp_and_rtp_stream() {
             SwitchRequest {
                 target: mode.session_display(20),
                 desktop: None,
+                in_place: false,
                 deadline: Instant::now() + Duration::from_secs(1),
                 reply,
                 reservation: SwitchReservation(busy.clone()),

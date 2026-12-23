@@ -172,10 +172,150 @@ pub fn ensure_vdd_resolution_in_xml(
     Ok(true)
 }
 
+/// Maximum number of dynamically injected free-window custom modes retained in
+/// `vdd_settings.xml` at any time so the driver mode table never grows unbounded.
+pub const MAX_DYNAMIC_CUSTOM_MODES: usize = 8;
+
+/// XML marker identifying dynamically injected free-window custom modes so they
+/// can be bounded and evicted FIFO without disturbing curated or user-configured presets.
+const DYNAMIC_CUSTOM_MODE_MARKER: &str = "<!-- piulink-dynamic-custom -->";
+
 /// Ensures a custom `(width, height, fps)` mode is registered in the host's `vdd_settings.xml`.
 pub fn ensure_vdd_custom_mode(width: u32, height: u32, fps: Option<u32>) -> Result<bool> {
     let xml_path = get_vdd_settings_dir().join("vdd_settings.xml");
     ensure_vdd_resolution_in_xml(&xml_path, width, height, fps)
+}
+
+/// Injects an aligned non-standard `(width, height, fps)` free-window mode into
+/// `xml_path` using an atomic write and a bounded FIFO custom-mode pool
+/// (`max_custom_modes`).
+///
+/// - Deduplicates against all existing `<resolution>` entries (curated or dynamic).
+/// - Evicts the oldest `<!-- piulink-dynamic-custom -->` entries when the pool
+///   would exceed `max_custom_modes`, never touching curated or user presets.
+/// - Respects `<CustomEdid>true</CustomEdid>`.
+/// - Returns `Ok(true)` if the XML file was modified.
+pub fn inject_vdd_dynamic_custom_mode_in_xml(
+    xml_path: &Path,
+    width: u32,
+    height: u32,
+    fps: Option<u32>,
+    max_custom_modes: usize,
+) -> Result<bool> {
+    if !xml_path.is_file() || max_custom_modes == 0 {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(xml_path)?;
+    let mut xml = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+    if xml.to_ascii_lowercase().contains("<customedid>true</customedid>") {
+        return Ok(false);
+    }
+
+    let aligned_w = (width & !1).clamp(640, 8192);
+    let aligned_h = (height & !1).clamp(360, 8192);
+    let target_fps = fps.unwrap_or(60).clamp(15, 480);
+
+    let mut changed = raw.starts_with('\u{feff}');
+
+    if let Some(global_end) = xml.find("</global>") {
+        let global_start = xml[..global_end].rfind("<global>").unwrap_or(0);
+        let global_slice = &xml[global_start..global_end];
+        let tag = format!("<g_refresh_rate>{target_fps}</g_refresh_rate>");
+        if !global_slice.contains(&tag) {
+            xml.insert_str(global_end, &format!("  {tag}\n  "));
+            changed = true;
+        }
+    }
+
+    let Some(res_end) = xml.find("</resolutions>") else {
+        if changed {
+            atomic_write(xml_path, xml.as_bytes())?;
+        }
+        return Ok(changed);
+    };
+    let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
+    let res_slice = &xml[res_start..res_end];
+
+    let w_tag = format!("<width>{aligned_w}</width>");
+    let h_tag = format!("<height>{aligned_h}</height>");
+    let fps_tag = format!("<refresh_rate>{target_fps}</refresh_rate>");
+    let already_present = res_slice
+        .split("</resolution>")
+        .any(|block| block.contains(&w_tag) && block.contains(&h_tag) && block.contains(&fps_tag));
+    if already_present {
+        if changed {
+            atomic_write(xml_path, xml.as_bytes())?;
+        }
+        return Ok(changed);
+    }
+
+    // Collect byte spans (relative to `xml`) of all dynamic custom `<resolution>...</resolution>` blocks.
+    let mut dynamic_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = res_start;
+    while let Some(rel_open) = xml[cursor..res_end].find("<resolution>") {
+        let open_idx = cursor + rel_open;
+        let Some(rel_close) = xml[open_idx..res_end].find("</resolution>") else {
+            break;
+        };
+        let close_idx = open_idx + rel_close + "</resolution>".len();
+        if xml[open_idx..close_idx].contains(DYNAMIC_CUSTOM_MODE_MARKER) {
+            // Also trim leading spaces/newlines belonging to this block so the XML stays tidy.
+            let mut trim_start = open_idx;
+            while trim_start > res_start && matches!(xml.as_bytes()[trim_start - 1], b' ' | b'\t') {
+                trim_start -= 1;
+            }
+            let mut trim_end = close_idx;
+            if xml[trim_end..].starts_with("\r\n") {
+                trim_end += 2;
+            } else if xml[trim_end..].starts_with('\n') {
+                trim_end += 1;
+            }
+            dynamic_spans.push((trim_start, trim_end));
+        }
+        cursor = close_idx;
+    }
+
+    // Evict oldest dynamic custom modes FIFO so inserting the new entry stays <= max_custom_modes.
+    let to_evict = dynamic_spans
+        .len()
+        .saturating_add(1)
+        .saturating_sub(max_custom_modes);
+    if to_evict > 0 {
+        for &(start, end) in dynamic_spans.iter().take(to_evict).rev() {
+            xml.replace_range(start..end, "");
+        }
+    }
+
+    let insert_at = xml.find("</resolutions>").unwrap_or(xml.len());
+    let entry = format!(
+        "  <resolution>\n      {DYNAMIC_CUSTOM_MODE_MARKER}\n      <width>{aligned_w}</width>\n      <height>{aligned_h}</height>\n      <refresh_rate>{target_fps}</refresh_rate>\n    </resolution>\n  "
+    );
+    xml.insert_str(insert_at, &entry);
+    atomic_write(xml_path, xml.as_bytes())?;
+    Ok(true)
+}
+
+/// Injects a bounded dynamic custom `(width, height, fps)` mode into the host's
+/// `vdd_settings.xml` using `MAX_DYNAMIC_CUSTOM_MODES`.
+pub fn inject_vdd_dynamic_custom_mode(width: u32, height: u32, fps: Option<u32>) -> Result<bool> {
+    let xml_path = get_vdd_settings_dir().join("vdd_settings.xml");
+    inject_vdd_dynamic_custom_mode_in_xml(
+        &xml_path,
+        width,
+        height,
+        fps,
+        MAX_DYNAMIC_CUSTOM_MODES,
+    )
+}
+
+/// Triggers an MttVDD driver mode table refresh by re-sending the active
+/// `SETDISPLAYCOUNT` over `MTTVirtualDisplayPipe`.
+pub fn refresh_vdd_display_modes() -> Result<bool> {
+    if let Some(count) = get_vdd_monitor_count().filter(|&c| c > 0) {
+        set_vdd_monitor_count(count)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Ensures curated streaming resolutions and refresh rates (60/90/120/144 Hz) exist in `vdd_settings.xml`.

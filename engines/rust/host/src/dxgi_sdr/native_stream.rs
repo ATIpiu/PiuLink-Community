@@ -677,7 +677,7 @@ impl NativeEncoder {
     ) -> Result<()> {
         match self {
             Self::Nvenc(e) => e.reconfigure_resolution(new_w, new_h, Some(new_texture)),
-            Self::Amf(_) => anyhow::bail!("AMF live resolution reconfigure not supported"),
+            Self::Amf(e) => e.reconfigure_resolution_with_texture(new_w, new_h, new_texture),
         }
     }
 }

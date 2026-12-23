@@ -204,6 +204,20 @@ impl CaptureWorker {
         }
     }
 
+    /// Requests an in-place `SCStream.updateConfiguration` + VideoToolbox
+    /// encoder reconfigure on the live `PiuLinkCapture` helper without tearing
+    /// down `SCStream`.
+    pub(super) fn reconfigure(&mut self, width: u32, height: u32, fps: u32) -> bool {
+        let Some(stdin) = &mut self.stdin else {
+            return false;
+        };
+        let cmd = format!("resize {width} {height} {fps}\n");
+        stdin
+            .write_all(cmd.as_bytes())
+            .and_then(|()| stdin.flush())
+            .is_ok()
+    }
+
     pub(super) fn request_keyframe(&self) {
         // The helper catches SIGUSR1 and requests a random-access picture.
         // The child is not reaped until this worker is dropped.

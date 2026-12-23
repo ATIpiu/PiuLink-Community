@@ -107,6 +107,7 @@ impl Host {
                     .is_some_and(|current| Arc::ptr_eq(&session, &current)))
         };
         let mut used_desktop_mode = false;
+        let mut auto_fit_kind: Option<&'static str> = None;
         let (target, changing_mode, update) = match action {
             SessionAction::List => {
                 let desktop = describe(&inventory, current);
@@ -405,6 +406,49 @@ impl Host {
                     )
                 }
             }
+            SessionAction::AutoFitStream {
+                width,
+                height,
+                fps,
+                client_dpi_percent,
+                fullscreen: _,
+            } => {
+                if !inventory.contains(current.display) {
+                    return Ok(error(409, "outputs_changed"));
+                }
+                let aligned_w = (width & !1).clamp(320, 8192);
+                let aligned_h = (height & !1).clamp(240, 8192);
+                let target_fps = fps.unwrap_or(current.fps).clamp(15, 240);
+                let hidpi = client_dpi_percent.is_some_and(|pct| pct >= 150);
+                let target = SessionDisplay {
+                    display: current.display,
+                    width: aligned_w,
+                    height: aligned_h,
+                    fps: target_fps,
+                };
+                if desktop_kind(&inventory, current.display) == Some(DisplayKind::Virtual) {
+                    let resized_virtual = self
+                        .virtual_displays
+                        .lock()
+                        .unwrap()
+                        .resize_in_place(current.display, aligned_w, aligned_h, target_fps, hidpi)
+                        .is_ok();
+                    auto_fit_kind = Some(if resized_virtual {
+                        "virtual-exact"
+                    } else {
+                        "stream-in-place"
+                    });
+                } else {
+                    // Never mutate the user's physical Mac monitor; reconfigure SCStream in-place.
+                    auto_fit_kind = Some("physical-stream-in-place");
+                }
+                (
+                    target,
+                    true,
+                    self.sessions
+                        .reconfigure_in_place(certificate, channel, id, target),
+                )
+            }
             SessionAction::Unsupported(code) => return Ok(error(409, code)),
         };
         let conflict = |failure: DisplaySwitchError| {
@@ -470,7 +514,11 @@ impl Host {
                         Some(target.fps),
                     );
                 }
-                Ok(render(&inventory, current, desktop))
+                let (status, mut response) = render(&inventory, current, desktop);
+                if let Some(kind) = auto_fit_kind {
+                    response["resizeKind"] = json!(kind);
+                }
+                Ok((status, response))
             }
             _ => Ok(error(409, "outputs_changed")),
         }

@@ -263,6 +263,7 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
             switches.send(SwitchRequest {
                 target,
                 desktop: None,
+                in_place: false,
                 deadline: Instant::now() + DISPLAY_SWITCH_TIMEOUT,
                 reply,
                 reservation: SwitchReservation(Arc::new(AtomicBool::new(true))),

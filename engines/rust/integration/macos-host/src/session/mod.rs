@@ -399,6 +399,21 @@ impl Sessions {
         )
     }
 
+    pub(crate) fn reconfigure_in_place(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+        target: SessionDisplay,
+    ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
+        self.prepared_capture_update(
+            owner,
+            channel,
+            request,
+            Some(CaptureChange::InPlaceResize(target)),
+        )
+    }
+
     pub(crate) fn desktop_mode(
         &self,
         owner: &[u8],

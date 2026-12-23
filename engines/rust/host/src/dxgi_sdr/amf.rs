@@ -213,6 +213,7 @@ const AMF_VARIANT_EMPTY: i32 = 0;
 
 const AMF_VARIANT_BOOL: i32 = 1;
 const AMF_VARIANT_INT64: i32 = 2;
+const AMF_VARIANT_SIZE: i32 = 5;
 const AMF_VARIANT_RATE: i32 = 7;
 
 #[repr(C)]
@@ -233,6 +234,13 @@ const IID_AMF_BUFFER: AmfGuid = AmfGuid {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct AmfSize {
+    width: i32,
+    height: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct AmfRate {
     num: u32,
     den: u32,
@@ -243,6 +251,7 @@ struct AmfRate {
 union AmfVariantUnion {
     bool_value: u8,
     int64_value: i64,
+    size_value: AmfSize,
     rate_value: AmfRate,
     raw: [u8; 16],
 }
@@ -279,6 +288,19 @@ impl AmfVariant {
         value.int64_value = v;
         Self {
             variant_type: AMF_VARIANT_INT64,
+            _pad: 0,
+            value,
+        }
+    }
+
+    fn size(width: u32, height: u32) -> Self {
+        let mut value = AmfVariantUnion { raw: [0; 16] };
+        value.size_value = AmfSize {
+            width: width as i32,
+            height: height as i32,
+        };
+        Self {
+            variant_type: AMF_VARIANT_SIZE,
             _pad: 0,
             value,
         }
@@ -337,6 +359,73 @@ impl Drop for ComPtr {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReconfigureParams {
+    frame_size_key: &'static str,
+    target_bitrate_key: &'static str,
+    peak_bitrate_key: &'static str,
+    vbv_key: &'static str,
+    bps: i64,
+    vbv: i64,
+    hevc_level: Option<i64>,
+}
+
+fn validate_reconfigure_dimensions(codec: u32, width: u32, height: u32) -> Result<()> {
+    ensure!(codec <= 2, "unsupported AMF codec {codec}");
+    let alignment = if codec == 2 { 8 } else { 2 };
+    ensure!(
+        (64..=8192).contains(&width)
+            && (64..=8192).contains(&height)
+            && width % alignment == 0
+            && height % alignment == 0,
+        "invalid AMF reconfigure dimensions {width}x{height} for codec {codec} (alignment {alignment}, bounds 64..=8192)"
+    );
+    Ok(())
+}
+
+fn reconfigure_params(
+    codec: u32,
+    width: u32,
+    height: u32,
+    kbps: u32,
+    numerator: u32,
+    denominator: u32,
+) -> Result<ReconfigureParams> {
+    validate_reconfigure_dimensions(codec, width, height)?;
+    let (frame_size_key, target_bitrate_key, peak_bitrate_key, vbv_key) = match codec {
+        0 => ("FrameSize", "TargetBitrate", "PeakBitrate", "VBVBufferSize"),
+        1 => (
+            "HevcFrameSize",
+            "HevcTargetBitrate",
+            "HevcPeakBitrate",
+            "HevcVBVBufferSize",
+        ),
+        2 => (
+            "Av1FrameSize",
+            "Av1TargetBitrate",
+            "Av1PeakBitrate",
+            "Av1VBVBufferSize",
+        ),
+        other => bail!("unsupported AMF codec {other}"),
+    };
+    let bps = i64::from(kbps) * 1000;
+    let vbv = vbv_buffer_size(kbps, numerator, denominator);
+    let hevc_level = if codec == 1 {
+        hevc_profile_level(width, height, numerator, denominator)
+    } else {
+        None
+    };
+    Ok(ReconfigureParams {
+        frame_size_key,
+        target_bitrate_key,
+        peak_bitrate_key,
+        vbv_key,
+        bps,
+        vbv,
+        hevc_level,
+    })
+}
+
 pub struct Encoder {
     library: HMODULE,
     context: *mut AmfObject,
@@ -344,11 +433,14 @@ pub struct Encoder {
     texture: ID3D11Texture2D,
     context_d3d: ID3D11DeviceContext,
     codec: u32,
+    width: u32,
+    height: u32,
     kbps: u32,
     numerator: u32,
     denominator: u32,
     last_idr_frame: u64,
     has_idr: bool,
+    force_next_idr: bool,
     wait_timer: super::windows_timer::Timer,
 }
 
@@ -406,11 +498,14 @@ impl Encoder {
             texture: texture.clone(),
             context_d3d,
             codec: settings.codec,
+            width: settings.width,
+            height: settings.height,
             kbps: settings.kbps,
             numerator: settings.numerator.max(1),
             denominator: settings.denominator.max(1),
             last_idr_frame: 0,
             has_idr: false,
+            force_next_idr: false,
             wait_timer: super::windows_timer::Timer::open()
                 .context("creating AMF retry timer")?,
         };
@@ -772,6 +867,104 @@ impl Encoder {
         ok
     }
 
+    pub fn reconfigure_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+        let params = reconfigure_params(
+            self.codec,
+            width,
+            height,
+            self.kbps,
+            self.numerator,
+            self.denominator,
+        )?;
+        ensure!(!self.component.is_null(), "AMF component is not initialized");
+        if (width, height) == (self.width, self.height) {
+            self.force_next_idr = true;
+            return Ok(());
+        }
+        unsafe {
+            // AMFComponentVtbl: Init=17, ReInit=18, Terminate=19, Drain=20, Flush=21.
+            let flush: unsafe extern "system" fn(*mut AmfObject) -> AmfResult =
+                slot(self.component, 21);
+            let _ = flush(self.component);
+
+            let _ = set_prop(
+                self.component,
+                &wide(params.frame_size_key),
+                AmfVariant::size(width, height),
+            );
+            let _ = set_prop(
+                self.component,
+                &wide(params.target_bitrate_key),
+                AmfVariant::int64(params.bps),
+            );
+            let _ = set_prop(
+                self.component,
+                &wide(params.peak_bitrate_key),
+                AmfVariant::int64(params.bps),
+            );
+            let _ = set_prop(
+                self.component,
+                &wide(params.vbv_key),
+                AmfVariant::int64(params.vbv),
+            );
+            if let Some(level) = params.hevc_level {
+                let _ = set_prop(
+                    self.component,
+                    &wide("HevcProfileLevel"),
+                    AmfVariant::int64(level),
+                );
+            }
+
+            let reinit: unsafe extern "system" fn(*mut AmfObject, i32, i32) -> AmfResult =
+                slot(self.component, 18);
+            let res = reinit(self.component, width as i32, height as i32);
+            ensure!(
+                res == AMF_OK,
+                "AMF encoder ReInit({width}x{height}) failed: {res}"
+            );
+        }
+        self.width = width;
+        self.height = height;
+        self.force_next_idr = true;
+        eprintln!(
+            "AMF: hot-reconfigured codec={} to {}x{} ({}kbps)",
+            self.codec, width, height, self.kbps
+        );
+        Ok(())
+    }
+
+    pub fn reconfigure_resolution_with_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        new_texture: &ID3D11Texture2D,
+    ) -> Result<()> {
+        validate_reconfigure_dimensions(self.codec, width, height)?;
+        let mut cur_desc = Default::default();
+        let mut new_desc = Default::default();
+        unsafe {
+            self.texture.GetDesc(&mut cur_desc);
+            new_texture.GetDesc(&mut new_desc);
+        }
+        ensure!(
+            new_desc.Format == cur_desc.Format,
+            "AMF resized surface format mismatch: got {}, expected {}",
+            new_desc.Format.0,
+            cur_desc.Format.0
+        );
+        ensure!(
+            (new_desc.Width, new_desc.Height) == (width, height),
+            "AMF resized surface dimensions mismatch: got {}x{}, expected {}x{}",
+            new_desc.Width,
+            new_desc.Height,
+            width,
+            height
+        );
+        self.reconfigure_resolution(width, height)?;
+        self.texture = new_texture.clone();
+        Ok(())
+    }
+
     pub fn target_kbps(&self) -> u32 {
         self.kbps
     }
@@ -832,7 +1025,7 @@ impl Encoder {
             }
         };
 
-        if idr {
+        if idr || self.force_next_idr {
             force_idr_props(surface, self.codec);
         }
 
@@ -922,6 +1115,7 @@ impl Encoder {
         if is_key {
             self.last_idr_frame = frame;
             self.has_idr = true;
+            self.force_next_idr = false;
         }
         Ok((bytes, is_key, 0))
     }
@@ -970,5 +1164,68 @@ mod tests {
         assert_eq!(vbv_buffer_size(120_000, 120, 1), 4_000_000);
         // 8 Mbps @ 160 fps: 1 frame = 50 kb, 4 frames = 200 kb (<= 50 ms = 400 kb).
         assert_eq!(vbv_buffer_size(8_000, 160, 1), 200_000);
+    }
+
+    #[test]
+    fn amf_reconfigure_dimension_validation_enforces_bounds_and_codec_alignment() {
+        // Valid H.264 / HEVC even dimensions.
+        assert!(validate_reconfigure_dimensions(0, 1920, 1080).is_ok());
+        assert!(validate_reconfigure_dimensions(1, 2560, 1440).is_ok());
+        assert!(validate_reconfigure_dimensions(0, 1366, 768).is_ok());
+        assert!(validate_reconfigure_dimensions(1, 64, 64).is_ok());
+        assert!(validate_reconfigure_dimensions(1, 8192, 4320).is_ok());
+
+        // Odd dimensions rejected for H.264 / HEVC.
+        assert!(validate_reconfigure_dimensions(0, 1921, 1080).is_err());
+        assert!(validate_reconfigure_dimensions(1, 1920, 1079).is_err());
+
+        // AV1 requires 8-pixel alignment.
+        assert!(validate_reconfigure_dimensions(2, 1920, 1080).is_ok());
+        assert!(validate_reconfigure_dimensions(2, 2560, 1440).is_ok());
+        assert!(validate_reconfigure_dimensions(2, 1366, 768).is_err());
+        assert!(validate_reconfigure_dimensions(2, 1920, 1082).is_err());
+
+        // Out-of-bounds dimensions and unsupported codecs rejected.
+        assert!(validate_reconfigure_dimensions(0, 62, 1080).is_err());
+        assert!(validate_reconfigure_dimensions(0, 1920, 62).is_err());
+        assert!(validate_reconfigure_dimensions(1, 8194, 1080).is_err());
+        assert!(validate_reconfigure_dimensions(3, 1920, 1080).is_err());
+    }
+
+    #[test]
+    fn amf_reconfigure_params_calculates_keys_bitrate_vbv_and_hevc_level() {
+        let avc = reconfigure_params(0, 1920, 1080, 20_000, 60, 1).unwrap();
+        assert_eq!(avc.frame_size_key, "FrameSize");
+        assert_eq!(avc.target_bitrate_key, "TargetBitrate");
+        assert_eq!(avc.peak_bitrate_key, "PeakBitrate");
+        assert_eq!(avc.vbv_key, "VBVBufferSize");
+        assert_eq!(avc.bps, 20_000_000);
+        assert_eq!(avc.vbv, vbv_buffer_size(20_000, 60, 1));
+        assert_eq!(avc.hevc_level, None);
+
+        let hevc_4k120 = reconfigure_params(1, 3840, 2160, 80_000, 120, 1).unwrap();
+        assert_eq!(hevc_4k120.frame_size_key, "HevcFrameSize");
+        assert_eq!(hevc_4k120.target_bitrate_key, "HevcTargetBitrate");
+        assert_eq!(hevc_4k120.peak_bitrate_key, "HevcPeakBitrate");
+        assert_eq!(hevc_4k120.vbv_key, "HevcVBVBufferSize");
+        assert_eq!(hevc_4k120.bps, 80_000_000);
+        assert_eq!(hevc_4k120.vbv, vbv_buffer_size(80_000, 120, 1));
+        assert_eq!(hevc_4k120.hevc_level, Some(AMF_HEVC_LEVEL_5_2));
+
+        let av1 = reconfigure_params(2, 2560, 1440, 40_000, 60, 1).unwrap();
+        assert_eq!(av1.frame_size_key, "Av1FrameSize");
+        assert_eq!(av1.target_bitrate_key, "Av1TargetBitrate");
+        assert_eq!(av1.peak_bitrate_key, "Av1PeakBitrate");
+        assert_eq!(av1.vbv_key, "Av1VBVBufferSize");
+        assert_eq!(av1.bps, 40_000_000);
+        assert_eq!(av1.hevc_level, None);
+
+        // Verify AmfVariant::size encodes AMF_VARIANT_SIZE = 5 and width/height.
+        let size_var = AmfVariant::size(2560, 1440);
+        assert_eq!(size_var.variant_type, AMF_VARIANT_SIZE);
+        unsafe {
+            assert_eq!(size_var.value.size_value.width, 2560);
+            assert_eq!(size_var.value.size_value.height, 1440);
+        }
     }
 }

@@ -7,7 +7,7 @@ use crate::display_topology::{
     resize_display_mode_ephemeral, set_display_scale,
     snapshot_physical_recovery_if_missing_checked, DPI_SCALE_PERCENTS,
 };
-use crate::virtual_devices::{ensure_vdd_custom_mode, get_vdd_monitor_count, set_vdd_monitor_count};
+use crate::virtual_devices::{inject_vdd_dynamic_custom_mode, refresh_vdd_display_modes};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,89 @@ pub fn select_closest_display_mode(
         .map(|m| (m.width, m.height, m.fps.max(60)))
 }
 
+/// Aspect-ratio delta threshold beyond which a free-window resolution on a
+/// virtual display triggers dynamic custom mode injection into `vdd_settings.xml`.
+pub const DYNAMIC_MODE_ASPECT_THRESHOLD: f64 = 0.04;
+
+/// Relative width/height dimension delta threshold beyond which a free-window
+/// resolution on a virtual display triggers dynamic custom mode injection.
+pub const DYNAMIC_MODE_DIM_THRESHOLD: f64 = 0.08;
+
+/// Returns `true` when `(aligned_w, aligned_h)` differs beyond threshold in
+/// aspect ratio or dimensions from all currently available modes on `target`,
+/// indicating a non-standard free-window size that warrants dynamic injection
+/// into `vdd_settings.xml` (on virtual displays).
+pub fn needs_dynamic_custom_mode(target: &CompanionDisplay, aligned_w: u32, aligned_h: u32) -> bool {
+    if target
+        .modes
+        .iter()
+        .any(|m| m.width == aligned_w && m.height == aligned_h)
+    {
+        return false;
+    }
+    let Some((cw, ch, _)) = select_closest_display_mode(target, aligned_w, aligned_h) else {
+        return true;
+    };
+    let req_aspect = aligned_w.max(1) as f64 / aligned_h.max(1) as f64;
+    let closest_aspect = cw.max(1) as f64 / ch.max(1) as f64;
+    let aspect_diff = (closest_aspect - req_aspect).abs();
+    let width_diff = (cw as f64 - aligned_w as f64).abs() / aligned_w.max(1) as f64;
+    let height_diff = (ch as f64 - aligned_h as f64).abs() / aligned_h.max(1) as f64;
+    aspect_diff > DYNAMIC_MODE_ASPECT_THRESHOLD
+        || width_diff > DYNAMIC_MODE_DIM_THRESHOLD
+        || height_diff > DYNAMIC_MODE_DIM_THRESHOLD
+}
+
+/// Core display-resize dispatch for `auto-fit-stream`, parameterized by
+/// side-effecting hooks so dynamic custom mode injection, driver refresh, and
+/// physical fallback can be exhaustively unit tested.
+fn apply_auto_fit_display_resize<FResize, FInject, FRefresh>(
+    target: &CompanionDisplay,
+    aligned_w: u32,
+    aligned_h: u32,
+    req_fps: Option<u32>,
+    mut resize_ephemeral: FResize,
+    mut inject_custom: FInject,
+    mut refresh_vdd: FRefresh,
+) -> (&'static str, (u32, u32, u32))
+where
+    FResize: FnMut(&str, u32, u32, Option<u32>) -> anyhow::Result<(u32, u32, u32)>,
+    FInject: FnMut(u32, u32, Option<u32>) -> anyhow::Result<bool>,
+    FRefresh: FnMut() -> anyhow::Result<bool>,
+{
+    if target.is_virtual {
+        if let Ok(applied) = resize_ephemeral(&target.windows_name, aligned_w, aligned_h, req_fps) {
+            return ("virtual-exact", applied);
+        }
+        if needs_dynamic_custom_mode(target, aligned_w, aligned_h) {
+            if matches!(inject_custom(aligned_w, aligned_h, req_fps), Ok(true)) {
+                let _ = refresh_vdd();
+            }
+            if let Ok(applied) =
+                resize_ephemeral(&target.windows_name, aligned_w, aligned_h, req_fps)
+            {
+                return ("virtual-custom", applied);
+            }
+        }
+        let fallback = select_closest_display_mode(target, aligned_w, aligned_h)
+            .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
+        let applied = resize_ephemeral(&target.windows_name, fallback.0, fallback.1, req_fps)
+            .unwrap_or(fallback);
+        ("virtual-closest", applied)
+    } else {
+        match resize_ephemeral(&target.windows_name, aligned_w, aligned_h, None) {
+            Ok(applied) => ("physical-exact", applied),
+            Err(_) => {
+                let fallback = select_closest_display_mode(target, aligned_w, aligned_h)
+                    .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
+                let applied = resize_ephemeral(&target.windows_name, fallback.0, fallback.1, None)
+                    .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
+                ("physical-closest", applied)
+            }
+        }
+    }
+}
+
 /// Outcome of `handle_auto_fit_stream`.
 pub(super) struct AutoFitOutcome {
     pub resize_kind: &'static str,
@@ -172,55 +255,15 @@ pub(super) fn handle_auto_fit_stream(
         let _ = snapshot_physical_recovery_if_missing_checked(ctx.recovery.as_ref());
     }
 
-    let (resize_kind, applied_mode) = if target.is_virtual {
-        match resize_display_mode_ephemeral(&target.windows_name, aligned_w, aligned_h, req_fps) {
-            Ok(applied) => ("virtual-exact", applied),
-            Err(_) => {
-                // Inject the custom mode into vdd_settings.xml and refresh MttVDD once.
-                if matches!(ensure_vdd_custom_mode(aligned_w, aligned_h, req_fps), Ok(true)) {
-                    if let Some(count) = get_vdd_monitor_count().filter(|&c| c > 0) {
-                        let _ = set_vdd_monitor_count(count);
-                    }
-                }
-                match resize_display_mode_ephemeral(
-                    &target.windows_name,
-                    aligned_w,
-                    aligned_h,
-                    req_fps,
-                ) {
-                    Ok(applied) => ("virtual-custom", applied),
-                    Err(_) => {
-                        let fallback = select_closest_display_mode(target, aligned_w, aligned_h)
-                            .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
-                        let applied = resize_display_mode_ephemeral(
-                            &target.windows_name,
-                            fallback.0,
-                            fallback.1,
-                            req_fps,
-                        )
-                        .unwrap_or(fallback);
-                        ("virtual-closest", applied)
-                    }
-                }
-            }
-        }
-    } else {
-        match resize_display_mode_ephemeral(&target.windows_name, aligned_w, aligned_h, None) {
-            Ok(applied) => ("physical-exact", applied),
-            Err(_) => {
-                let fallback = select_closest_display_mode(target, aligned_w, aligned_h)
-                    .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
-                let applied = resize_display_mode_ephemeral(
-                    &target.windows_name,
-                    fallback.0,
-                    fallback.1,
-                    None,
-                )
-                .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
-                ("physical-closest", applied)
-            }
-        }
-    };
+    let (resize_kind, applied_mode) = apply_auto_fit_display_resize(
+        target,
+        aligned_w,
+        aligned_h,
+        req_fps,
+        resize_display_mode_ephemeral,
+        inject_vdd_dynamic_custom_mode,
+        refresh_vdd_display_modes,
+    );
 
     let applied_dpi_percent = client_dpi_percent.and_then(|pct| {
         let normalized = normalize_dpi_percent(pct);
@@ -361,5 +404,154 @@ mod tests {
             select_closest_display_mode(&disp, 3200, 1340),
             Some((3440, 1440, 120))
         );
+    }
+
+    #[test]
+    fn dynamic_custom_mode_threshold_detects_non_standard_free_windows() {
+        let mut disp = sample_display(vec![
+            (1920, 1080, 60),
+            (2560, 1440, 60),
+            (2560, 1600, 60),
+        ]);
+        disp.is_virtual = true;
+
+        // Exact preset needs no dynamic injection.
+        assert!(!needs_dynamic_custom_mode(&disp, 1920, 1080));
+        // Within 4% aspect and 8% dimensions of 1920x1080 -> no injection needed.
+        assert!(!needs_dynamic_custom_mode(&disp, 1880, 1060));
+        // Non-standard tall/square free window (1420x1180, aspect ~1.20) -> needs injection.
+        assert!(needs_dynamic_custom_mode(&disp, 1420, 1180));
+        // Non-standard ultra-narrow side-by-side window (1200x1360) -> needs injection.
+        assert!(needs_dynamic_custom_mode(&disp, 1200, 1360));
+    }
+
+    #[test]
+    fn virtual_display_injects_custom_mode_refreshes_and_switches_ephemeral() {
+        let mut disp = sample_display(vec![(1920, 1080, 60), (2560, 1440, 60)]);
+        disp.is_virtual = true;
+
+        let mut injected = Vec::new();
+        let mut refreshed = 0usize;
+        let mut resize_calls = 0usize;
+
+        let (kind, applied) = apply_auto_fit_display_resize(
+            &disp,
+            1420,
+            1180,
+            Some(90),
+            |_name, w, h, fps| {
+                resize_calls += 1;
+                if resize_calls == 1 {
+                    // First attempt fails because driver does not yet expose 1420x1180.
+                    anyhow::bail!("mode not found")
+                } else {
+                    Ok((w, h, fps.unwrap_or(60)))
+                }
+            },
+            |w, h, fps| {
+                injected.push((w, h, fps));
+                Ok(true)
+            },
+            || {
+                refreshed += 1;
+                Ok(true)
+            },
+        );
+
+        assert_eq!(kind, "virtual-custom");
+        assert_eq!(applied, (1420, 1180, 90));
+        assert_eq!(injected, vec![(1420, 1180, Some(90))]);
+        assert_eq!(refreshed, 1);
+        assert_eq!(resize_calls, 2);
+    }
+
+    #[test]
+    fn physical_display_never_injects_vdd_and_falls_back_to_physical_closest() {
+        let disp = sample_display(vec![
+            (1920, 1080, 60),
+            (2560, 1600, 60),
+            (3440, 1440, 120),
+        ]);
+        let mut injected = false;
+        let mut refreshed = false;
+
+        let (kind, applied) = apply_auto_fit_display_resize(
+            &disp,
+            2480,
+            1550,
+            Some(60),
+            |_name, w, h, _fps| {
+                if (w, h) == (2560, 1600) {
+                    Ok((2560, 1600, 60))
+                } else {
+                    anyhow::bail!("unsupported physical mode")
+                }
+            },
+            |_w, _h, _fps| {
+                injected = true;
+                Ok(true)
+            },
+            || {
+                refreshed = true;
+                Ok(true)
+            },
+        );
+
+        assert_eq!(kind, "physical-closest");
+        assert_eq!(applied, (2560, 1600, 60));
+        assert!(!injected);
+        assert!(!refreshed);
+    }
+
+    #[test]
+    fn vdd_dynamic_custom_mode_injection_deduplicates_and_caps_pool() {
+        use crate::virtual_devices::inject_vdd_dynamic_custom_mode_in_xml;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "piulink_vdd_dynamic_pool_test_{}.xml",
+            std::process::id()
+        ));
+        let seed_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<vdd_settings>
+  <monitors><count>1</count></monitors>
+  <global>
+    <g_refresh_rate>60</g_refresh_rate>
+  </global>
+  <resolutions>
+    <resolution>
+      <width>1920</width>
+      <height>1080</height>
+      <refresh_rate>60</refresh_rate>
+    </resolution>
+  </resolutions>
+</vdd_settings>
+"#;
+        std::fs::write(&tmp, seed_xml).unwrap();
+
+        // Injecting an already-present curated mode is a no-op (deduplicated).
+        assert!(!inject_vdd_dynamic_custom_mode_in_xml(&tmp, 1920, 1080, Some(60), 3).unwrap());
+
+        // Inject 3 distinct custom modes (cap = 3).
+        assert!(inject_vdd_dynamic_custom_mode_in_xml(&tmp, 1421, 1181, Some(60), 3).unwrap());
+        // Duplicate of aligned 1420x1180@60 is deduplicated.
+        assert!(!inject_vdd_dynamic_custom_mode_in_xml(&tmp, 1420, 1180, Some(60), 3).unwrap());
+        assert!(inject_vdd_dynamic_custom_mode_in_xml(&tmp, 1500, 1100, Some(90), 3).unwrap());
+        assert!(inject_vdd_dynamic_custom_mode_in_xml(&tmp, 1600, 1050, Some(120), 3).unwrap());
+
+        // Injecting a 4th custom mode must evict the oldest (1420x1180) while keeping
+        // the curated 1920x1080 preset intact.
+        assert!(inject_vdd_dynamic_custom_mode_in_xml(&tmp, 1700, 1020, Some(60), 3).unwrap());
+
+        let content = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(content.contains("<width>1920</width>"));
+        assert!(!content.contains("<width>1420</width>"));
+        assert!(content.contains("<width>1500</width>"));
+        assert!(content.contains("<width>1600</width>"));
+        assert!(content.contains("<width>1700</width>"));
+        assert!(content.contains("<g_refresh_rate>90</g_refresh_rate>"));
+        assert!(content.contains("<g_refresh_rate>120</g_refresh_rate>"));
+        assert_eq!(content.matches("<!-- piulink-dynamic-custom -->").count(), 3);
     }
 }

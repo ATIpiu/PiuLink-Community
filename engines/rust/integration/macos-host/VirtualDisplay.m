@@ -1,5 +1,6 @@
 // Local-preview bridge for CoreGraphics' undocumented virtual display API.
 // The display exists only while this helper keeps its one native object alive.
+#import "VirtualDisplay.h"
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
@@ -203,6 +204,10 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
         if (geometries[i].width > maximum.width) maximum.width = geometries[i].width;
         if (geometries[i].height > maximum.height) maximum.height = geometries[i].height;
     }
+    // Pre-allocate a 4K-capable descriptor envelope so in-place applySettings:
+    // resizes can grow or shrink dynamically without recreating the display.
+    if (maximum.width < 3840) maximum.width = 3840;
+    if (maximum.height < 3840) maximum.height = 3840;
     [descriptor setMaxPixelsWide:maximum.width];
     [descriptor setMaxPixelsHigh:maximum.height];
     [descriptor setSizeInMillimeters:CGSizeMake(geometries[0].width * 25.4 / 110.0,
@@ -322,8 +327,85 @@ static BOOL check_from_observer(CGDirectDisplayID display, Geometry initial, uns
     return NO;
 }
 
-static int hold_display(CGDirectDisplayID display, BOOL multi) {
+bool piulink_virtual_display_update_mode(
+    void *display_handle,
+    uint32_t width,
+    uint32_t height,
+    double refresh_rate,
+    uint32_t hidpi
+) {
+    if (display_handle == NULL) return false;
+    if (width < 240 || width > 3840 || height < 240 || height > 3840 || (width % 2) != 0 || (height % 2) != 0) {
+        return false;
+    }
+    if (!isfinite(refresh_rate) || refresh_rate < 15.0 || refresh_rate > 240.0) {
+        return false;
+    }
+    @autoreleasepool {
+        PreviewClasses classes;
+        if (!load_classes(&classes)) return false;
+        id<PreviewDisplay> display = (__bridge id<PreviewDisplay>)display_handle;
+        id<PreviewSettings> settings = [[classes.settings alloc] init];
+        if (settings == nil) return false;
+        id<PreviewMode> primary = [(id<PreviewMode>)[classes.mode alloc]
+            initWithWidth:width height:height refreshRate:refresh_rate];
+        if (primary == nil) return false;
+        [settings setHiDPI:(hidpi ? 1u : 0u)];
+        [settings setModes:@[primary]];
+        return [display applySettings:settings] ? true : false;
+    }
+}
+
+static void handle_resize_command(id<PreviewDisplay> display, CGDirectDisplayID display_id, const char *line) {
+    unsigned width = 0, height = 0, fps = 0, hidpi = 0;
+    int parsed = sscanf(line, "RESIZE %u %u %u %u", &width, &height, &fps, &hidpi);
+    if (parsed < 3) {
+        printf("ERROR invalid_command\n");
+        fflush(stdout);
+        return;
+    }
+    if (parsed == 3) {
+        hidpi = 0;
+    }
+    if (width % 2 != 0 || height % 2 != 0 ||
+        !((width >= 320 && width <= 3840 && height >= 240 && height <= 2160) ||
+          (width >= 240 && width <= 2160 && height >= 320 && height <= 3840)) ||
+        fps < 24 || fps > 240) {
+        printf("ERROR invalid_display_mode\n");
+        fflush(stdout);
+        return;
+    }
+    if (!desktop_available()) {
+        printf("ERROR desktop_unavailable\n");
+        fflush(stdout);
+        return;
+    }
+    if (!piulink_virtual_display_update_mode((__bridge void *)display, width, height, (double)fps, hidpi)) {
+        printf("ERROR apply_settings_failed\n");
+        fflush(stdout);
+        return;
+    }
+    // Wait briefly for WindowServer to activate the updated mode.
+    for (unsigned attempt = 0; attempt < 40; ++attempt) {
+        if (CGDisplayIsActive(display_id) == 1) {
+            size_t pw = CGDisplayPixelsWide(display_id);
+            size_t ph = CGDisplayPixelsHigh(display_id);
+            if ((pw == width && ph == height) ||
+                (hidpi && pw == (size_t)width * 2 && ph == (size_t)height * 2)) {
+                break;
+            }
+        }
+        const struct timespec delay = {.tv_sec = 0, .tv_nsec = 15000000};
+        nanosleep(&delay, NULL);
+    }
+    printf("RESIZED %u %u %u %u\n", width, height, fps, hidpi ? 1u : 0u);
+    fflush(stdout);
+}
+
+static int hold_display(id<PreviewDisplay> display_obj, CGDirectDisplayID display, BOOL multi) {
     uint64_t inactive_since = 0;
+    char cmd_buf[256];
+    size_t cmd_len = 0;
     for (;;) {
         @autoreleasepool {
             struct pollfd pipe = {.fd = STDIN_FILENO, .events = POLLIN};
@@ -335,6 +417,20 @@ static int hold_display(CGDirectDisplayID display, BOOL multi) {
                 ssize_t count = read(STDIN_FILENO, bytes, sizeof(bytes));
                 if (count == 0) return 0;
                 if (count < 0 && errno != EINTR) return fail("Host pipe failed.");
+                for (ssize_t i = 0; i < count; ++i) {
+                    char ch = bytes[i];
+                    if (ch == '\n' || ch == '\r') {
+                        if (cmd_len > 0) {
+                            cmd_buf[cmd_len] = '\0';
+                            if (strncmp(cmd_buf, "RESIZE ", 7) == 0) {
+                                handle_resize_command(display_obj, display, cmd_buf);
+                            }
+                            cmd_len = 0;
+                        }
+                    } else if (cmd_len + 1 < sizeof(cmd_buf)) {
+                        cmd_buf[cmd_len++] = ch;
+                    }
+                }
             }
             if (!desktop_available() || (multi && CGDisplayIsInMirrorSet(display))) {
                 return fail("The interactive desktop is no longer available.");
@@ -417,7 +513,7 @@ static int run(int argc, const char **argv) {
                 if (printf("READY %u\n", id) < 0 || fflush(stdout) != 0) {
                     return fail("The Host closed its status pipe.");
                 }
-                return hold_display(id, multi);
+                return hold_display(display, id, multi);
             }
             struct timespec delay = {.tv_sec = 0, .tv_nsec = 25000000};
             nanosleep(&delay, NULL);

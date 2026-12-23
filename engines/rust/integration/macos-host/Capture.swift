@@ -280,8 +280,9 @@ private func writeAccessUnit(_ accessUnit: Data, framed: Bool) throws {
 
 @available(macOS 13.0, *)
 private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private let chromaInput: FullChromaInput?
-    private let dimensions: CGSize
+    private var chromaInput: FullChromaInput?
+    private var dimensions: CGSize
+    private var currentFps: Int
     private let frameLimit: Int?
     private let framed: Bool
     private let codec: Codec
@@ -309,6 +310,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         completion: AsyncStream<Void>.Continuation
     ) throws {
         dimensions = CGSize(width: width, height: height)
+        currentFps = fps
         self.frameLimit = frameLimit
         self.framed = framed
         self.codec = codec
@@ -316,6 +318,10 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         chromaInput = codec.fullChroma ? try FullChromaInput(codec, width: width, height: height) : nil
         super.init()
 
+        try createEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
+    }
+
+    private func createEncoder(width: Int, height: Int, fps: Int, bitrate: Int) throws {
         if codec == .av1 {
             #if PIULINK_AV1
             av1Encoder = try Av1Encoder(width: width, height: height, fps: fps, bitrate: bitrate)
@@ -363,6 +369,32 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             throw error
         }
         session = encoder
+    }
+
+    /// Reconfigures the encoder and color converter in-place for new capture
+    /// dimensions/FPS without tearing down the parent `SCStream`.
+    /// Must be invoked on `captureQueue`.
+    func reconfigure(width: Int, height: Int, fps: Int, bitrate: Int) throws {
+        try Options.validateSize(width: width, height: height)
+        if let oldSession = session {
+            _ = VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(oldSession)
+            session = nil
+        }
+        #if PIULINK_AV1
+        if let oldAv1 = av1Encoder {
+            av1Encoder = nil
+            try? oldAv1.finish { try writeAccessUnit($0, framed: framed) }
+        }
+        #endif
+        lastImage = nil
+        dimensions = CGSize(width: width, height: height)
+        currentFps = fps
+        chromaInput = codec.fullChroma ? try FullChromaInput(codec, width: width, height: height) : nil
+        try createEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
+        lock.lock()
+        needsKeyframe = true
+        lock.unlock()
     }
 
     private func hasPendingKeyframeRequest() -> Bool {
@@ -427,6 +459,11 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     func submitSource(_ image: CVPixelBuffer, pts: CMTime, duration: CMTime) {
+        // Drop transient frames delivered at old dimensions while SCStream.updateConfiguration applies.
+        guard CVPixelBufferGetWidth(image) == Int(dimensions.width),
+              CVPixelBufferGetHeight(image) == Int(dimensions.height) else {
+            return
+        }
         lastImage = image
         sourceArrival = DispatchTime.now().uptimeNanoseconds
         lastSourceTime = pts
@@ -1152,6 +1189,52 @@ private struct Capture {
                         }
                     } else if command == "keyframe" {
                         output.requestKeyframe(on: captureQueue)
+                    } else if command.hasPrefix("resize ") {
+                        let parts = command.split(separator: " ")
+                        if parts.count >= 3,
+                           let rawW = Int(parts[1]),
+                           let rawH = Int(parts[2]) {
+                            let newW = rawW & ~1
+                            let newH = rawH & ~1
+                            let newFps = (parts.count >= 4 ? Int(parts[3]) : nil) ?? options.fps
+                            if (2...8192).contains(newW), (2...8192).contains(newH), (1...240).contains(newFps) {
+                                captureQueue.async {
+                                    let newBitrate = captureBitrateBps(
+                                        width: newW, height: newH, fps: newFps, kilobits: options.bitrateKbps
+                                    )
+                                    do {
+                                        try output.reconfigure(
+                                            width: newW, height: newH, fps: newFps, bitrate: newBitrate
+                                        )
+                                        let newConfig = SCStreamConfiguration()
+                                        newConfig.width = newW
+                                        newConfig.height = newH
+                                        newConfig.minimumFrameInterval = CMTime(value: 1, timescale: Int32(newFps))
+                                        newConfig.queueDepth = configuration.queueDepth
+                                        newConfig.pixelFormat = configuration.pixelFormat
+                                        newConfig.showsCursor = configuration.showsCursor
+                                        newConfig.colorSpaceName = configuration.colorSpaceName
+                                        if !options.codec.fullChroma {
+                                            newConfig.colorMatrix = configuration.colorMatrix
+                                        }
+                                        configuration.width = newW
+                                        configuration.height = newH
+                                        configuration.minimumFrameInterval = newConfig.minimumFrameInterval
+                                        stream.updateConfiguration(newConfig) { error in
+                                            if let error {
+                                                FileHandle.standardError.write(
+                                                    Data("PiuLink capture: in-place SCStream updateConfiguration failed: \(error.localizedDescription)\n".utf8)
+                                                )
+                                            }
+                                        }
+                                    } catch {
+                                        FileHandle.standardError.write(
+                                            Data("PiuLink capture: in-place encoder reconfigure failed: \(error.localizedDescription)\n".utf8)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 // Host closed stdin pipe: exit cleanly instead of leaking an orphaned SCStream.

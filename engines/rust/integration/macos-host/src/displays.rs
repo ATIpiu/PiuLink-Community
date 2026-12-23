@@ -59,6 +59,13 @@ pub(crate) enum SessionAction {
         height: u32,
         fps: Option<u32>,
     },
+    AutoFitStream {
+        width: u32,
+        height: u32,
+        fps: Option<u32>,
+        client_dpi_percent: Option<u16>,
+        fullscreen: bool,
+    },
     EnterSuperScreen {
         width: Option<u32>,
         height: Option<u32>,
@@ -87,6 +94,8 @@ struct SessionCommand {
     height: Option<i32>,
     fps: Option<i32>,
     exclusive: Option<bool>,
+    client_dpi_percent: Option<u16>,
+    fullscreen: Option<bool>,
 }
 
 pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), SelectionError> {
@@ -102,6 +111,7 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
         "stream-mode"
             | "resize-stream"
             | "resize-display-stream"
+            | "auto-fit-stream"
             | "enter-super-screen"
             | "exit-super-screen"
     ) && command.fps.is_some())
@@ -111,6 +121,7 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
                 | "resize"
                 | "resize-stream"
                 | "resize-display-stream"
+                | "auto-fit-stream"
                 | "enter-super-screen"
                 | "exit-super-screen"
         ) && (command.width.is_some() || command.height.is_some()))
@@ -184,6 +195,32 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
             if has_output && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
         {
             SessionAction::Unsupported("display_mode_unavailable")
+        }
+        "auto-fit-stream" => {
+            let (width, height) = dimensions
+                .filter(|&(w, h)| (320..=8192).contains(&w) && (240..=8192).contains(&h))
+                .ok_or(INVALID)?;
+            let fps = command
+                .fps
+                .map(|value| {
+                    u32::try_from(value)
+                        .ok()
+                        .filter(|rate| (15..=480).contains(rate))
+                        .ok_or(INVALID)
+                })
+                .transpose()?;
+            if let Some(dpi) = command.client_dpi_percent {
+                if !(50..=500).contains(&dpi) {
+                    return Err(INVALID);
+                }
+            }
+            SessionAction::AutoFitStream {
+                width: width as u32,
+                height: height as u32,
+                fps,
+                client_dpi_percent: command.client_dpi_percent,
+                fullscreen: command.fullscreen.unwrap_or(false),
+            }
         }
         "stream-mode" => {
             let (width, height) = dimensions

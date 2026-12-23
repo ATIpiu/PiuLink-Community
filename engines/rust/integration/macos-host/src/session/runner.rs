@@ -364,6 +364,29 @@ impl Session {
         while !self.stop.load(Ordering::Acquire) {
             if candidate.is_none() {
                 if let Ok(request) = self.switch_requests.try_recv() {
+                    if request.in_place
+                        && request.desktop.is_none()
+                        && request.target.display == current_display
+                        && !(offer.codec == Codec::Av1 && request.target.fps > 120)
+                        && display_active(request.target.display)
+                        && capture.reconfigure(
+                            request.target.width,
+                            request.target.height,
+                            request.target.fps,
+                        )
+                    {
+                        let target_display = request.target;
+                        let published = self.control.publish_capture(
+                            target_display.display,
+                            [target_display.width, target_display.height],
+                            || Ok(true),
+                        );
+                        if published.is_ok() {
+                            self.capture_state.lock().unwrap().output = target_display;
+                            request.finish(Ok(target_display));
+                            continue;
+                        }
+                    }
                     let had_desktop = request.desktop.is_some();
                     candidate = self.stage_capture(
                         request,

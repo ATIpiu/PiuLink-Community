@@ -109,6 +109,7 @@ impl CaptureState {
 pub(super) enum CaptureChange {
     Display(u32),
     StreamMode(SessionDisplay),
+    InPlaceResize(SessionDisplay),
     DesktopMode {
         change: DesktopChange,
         width: u32,
@@ -172,6 +173,7 @@ impl Drop for SwitchReservation {
 pub(super) struct SwitchRequest {
     pub(super) target: SessionDisplay,
     pub(super) desktop: Option<DesktopChange>,
+    pub(super) in_place: bool,
     pub(super) deadline: Instant,
     pub(super) reply: mpsc::SyncSender<DisplayResult>,
     pub(super) reservation: SwitchReservation,
@@ -221,14 +223,22 @@ impl Active {
             return None;
         }
         let current = capture.output;
-        let (target, desktop) = match change {
+        let (target, desktop, in_place) = match change {
             None => return Some(Ok(DisplayUpdate::Immediate(current))),
-            Some(CaptureChange::Display(display)) => (SessionDisplay { display, ..current }, None),
+            Some(CaptureChange::Display(display)) => {
+                (SessionDisplay { display, ..current }, None, false)
+            }
             Some(CaptureChange::StreamMode(target)) => {
                 if target.display != current.display {
                     return Some(Err(DisplaySwitchError::OutputsChanged));
                 }
-                (target, None)
+                (target, None, false)
+            }
+            Some(CaptureChange::InPlaceResize(target)) => {
+                if target.display != current.display {
+                    return Some(Err(DisplaySwitchError::OutputsChanged));
+                }
+                (target, None, true)
             }
             Some(CaptureChange::DesktopMode {
                 change,
@@ -245,7 +255,7 @@ impl Active {
                     fps: fps.unwrap_or(current.fps),
                     ..current
                 };
-                (target, change.changes_display().then_some(change))
+                (target, change.changes_display().then_some(change), false)
             }
         };
         if !Mode::from(target).supported() {
@@ -278,6 +288,7 @@ impl Active {
         let request = SwitchRequest {
             target,
             desktop,
+            in_place,
             deadline: Instant::now() + DISPLAY_SWITCH_TIMEOUT,
             reply: send,
             reservation: SwitchReservation(self.switching.clone()),
