@@ -433,6 +433,8 @@ pub(super) const DEFAULT_RESOLUTIONS: &[&str] = &[
     "2560x1600",
     "3440x1440",
     "3840x2160",
+    "5120x2880",
+    "7680x4320",
 ];
 pub(super) const DEFAULT_FPS_OPTIONS: &[u16] = &[30, 60, 90, 120, 144, 165];
 

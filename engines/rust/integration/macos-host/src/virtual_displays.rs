@@ -360,8 +360,8 @@ impl VirtualDisplays {
 fn supported_dimensions(width: u32, height: u32) -> bool {
     width % 2 == 0
         && height % 2 == 0
-        && (((320..=3840).contains(&width) && (240..=2160).contains(&height))
-            || ((240..=2160).contains(&width) && (320..=3840).contains(&height)))
+        && (((320..=7680).contains(&width) && (240..=4320).contains(&height))
+            || ((240..=4320).contains(&width) && (320..=7680).contains(&height)))
 }
 
 struct Helper {

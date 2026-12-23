@@ -65,11 +65,18 @@ static DISPLAY_STATE: Mutex<DisplayState> = Mutex::new(DisplayState {
 pub(super) static DISPLAY_ITEMS: Mutex<Vec<DisplayItem>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct DisplayItem {
+pub(crate) struct DisplayItem {
     pub token: i32,
     pub desktop: bool,
     pub current: bool,
     pub title: String,
+}
+
+pub(crate) fn display_items_snapshot() -> Vec<DisplayItem> {
+    DISPLAY_ITEMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
 }
 
 pub(super) fn parse_display_items(payload: &[u8]) -> Option<Vec<DisplayItem>> {

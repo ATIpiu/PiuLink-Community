@@ -822,15 +822,12 @@ mod imp {
                     set_ct(builder, AAUDIO_CONTENT_TYPE_MOVIE);
                 }
 
-                // AND-6: Tiered target latency & performance mode.
-                // Prefer LOW_LATENCY on wired/speaker unless XRun fallback triggered; use NONE on Bluetooth.
-                let use_low_latency = !is_bluetooth && !force_perf_mode_none;
-                let perf_mode = if use_low_latency {
-                    AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
-                } else {
-                    AAUDIO_PERFORMANCE_MODE_NONE
-                };
-                let base_cushion_ms = if is_bluetooth { 80 } else { 35 };
+                // Default to NONE (shared mixer) on all output routes to avoid crackling/popping
+                // caused by tiny MMAP/FastMixer bursts on Android phones and tablets.
+                // (Restores the fix from bafd3a05 / e841987f that ce5842ed regressed.)
+                let _ = force_perf_mode_none;
+                let perf_mode = AAUDIO_PERFORMANCE_MODE_NONE;
+                let base_cushion_ms = if is_bluetooth { 85 } else { 60 };
                 (api.set_performance_mode)(builder, perf_mode);
 
                 let mut callback_ctx: Option<Box<CallbackContext>> = None;
@@ -911,7 +908,7 @@ mod imp {
                     };
                     let _ = (api.set_buffer_size_in_frames)(stream, target_buffer_frames);
                 } else if burst > 0 {
-                    let mult = if use_low_latency { 2 } else { 4 };
+                    let mult = if perf_mode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY { 2 } else { 4 };
                     let _ = (api.set_buffer_size_in_frames)(stream, burst.saturating_mul(mult));
                 }
 

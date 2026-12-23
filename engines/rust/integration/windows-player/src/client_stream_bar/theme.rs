@@ -61,9 +61,9 @@ pub const PLAN_B_COCKPIT_TABS: [(&str, &str, &str); 4] = [
     ("session", "会话", "Session"),
 ];
 
-pub(super) const SIZE_EDGES: [i32; 4] = [1280, 1920, 2560, 3840];
-pub(super) const FRAME_RATES: [i32; 8] = [24, 30, 45, 60, 90, 120, 144, 165];
-pub(super) const BITRATES: [i32; 10] = [
+pub(crate) const SIZE_EDGES: [i32; 6] = [1280, 1920, 2560, 3840, 5120, 7680];
+pub(crate) const FRAME_RATES: [i32; 8] = [24, 30, 45, 60, 90, 120, 144, 165];
+pub(crate) const BITRATES: [i32; 10] = [
     2000, 5000, 8000, 10000, 15000, 20000, 35000, 50000, 80000, 100000,
 ];
 
@@ -77,8 +77,8 @@ pub(super) const TOGGLE_MUTE: i32 = 3;
 pub(super) const MINIMIZE: i32 = 4;
 #[allow(dead_code)]
 pub(super) const TOGGLE_CURSOR: i32 = 5;
-pub(super) const DISPLAY_MODE: i32 = 6;
-pub(super) const BITRATE: i32 = 7;
+pub(crate) const DISPLAY_MODE: i32 = 6;
+pub(crate) const BITRATE: i32 = 7;
 pub(super) const DISCONNECT: i32 = 8;
 pub(super) const TOGGLE_MICROPHONE: i32 = 9;
 pub(crate) const TOGGLE_COMPACT: i32 = 10;
@@ -162,6 +162,45 @@ pub(crate) const BUILTIN_SHORTCUTS: [BuiltinShortcut; 6] = [
     },
 ];
 
+pub(crate) const MACOS_BUILTIN_SHORTCUTS: [BuiltinShortcut; 6] = [
+    BuiltinShortcut {
+        en: "Cmd+Space (Spotlight)",
+        zh: "Cmd+Space（聚焦）",
+        vk: 0x20,
+        modifiers: MOD_META,
+    },
+    BuiltinShortcut {
+        en: "Ctrl+Cmd+Q (Lock screen)",
+        zh: "Ctrl+Cmd+Q（锁屏）",
+        vk: 0x51,
+        modifiers: MOD_CTRL | MOD_META,
+    },
+    BuiltinShortcut {
+        en: "Cmd+Tab (Switch app)",
+        zh: "Cmd+Tab（切换应用）",
+        vk: 0x09,
+        modifiers: MOD_META,
+    },
+    BuiltinShortcut {
+        en: "Cmd+Opt+Esc (Force Quit)",
+        zh: "Cmd+Opt+Esc（强退）",
+        vk: 0x1B,
+        modifiers: MOD_META | MOD_ALT,
+    },
+    BuiltinShortcut {
+        en: "F11 (Show desktop)",
+        zh: "F11（显示桌面）",
+        vk: 0x7A,
+        modifiers: 0,
+    },
+    BuiltinShortcut {
+        en: "Cmd+Q (Quit app)",
+        zh: "Cmd+Q（退出应用）",
+        vk: 0x51,
+        modifiers: MOD_META,
+    },
+];
+
 pub(crate) fn load_custom_shortcuts() -> Vec<CustomShortcut> {
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
         return Vec::new();
@@ -181,10 +220,10 @@ pub(crate) fn load_custom_shortcuts() -> Vec<CustomShortcut> {
         .collect()
 }
 
-pub(super) const DISPLAY_PENDING: i32 = 1;
-pub(super) const DISPLAY_APPLIED: i32 = 2;
-pub(super) const DISPLAY_FAILED: i32 = 3;
-pub(super) const REFRESH_DISPLAY_MENU: i32 = -1;
+pub(crate) const DISPLAY_PENDING: i32 = 1;
+pub(crate) const DISPLAY_APPLIED: i32 = 2;
+pub(crate) const DISPLAY_FAILED: i32 = 3;
+pub(crate) const REFRESH_DISPLAY_MENU: i32 = -1;
 pub(super) const FIRST_DISPLAY_TOKEN: i32 = 1000;
 pub(super) const MAX_DISPLAY_ITEMS: usize = 128;
 pub(super) const MAX_DISPLAY_TITLE_BYTES: usize = 160;

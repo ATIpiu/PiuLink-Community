@@ -36,6 +36,7 @@ use windows_sys::Win32::{
 };
 
 pub const SET_HUD_MODE: i32 = 19;
+#[allow(dead_code)]
 pub const OPEN_LEGACY_QUALITY_MENU: i32 = 20;
 pub const SET_MOUSE_MODE: i32 = 21;
 
@@ -70,8 +71,21 @@ pub struct PanelSnapshot {
     pub mic_available: bool,
     pub mic_enabled: bool,
     pub has_quality_submenu: bool,
+    pub is_macos_host: bool,
+    pub live_display: bool,
+    pub ceiling_kbps: i32,
+    pub requested_kbps: i32,
+    pub auto_active: bool,
+    pub display_status: i32,
+    pub display_items: Vec<stream_bar::DisplayItem>,
     pub status_summary: String,
     pub custom_shortcuts: Vec<stream_bar::CustomShortcut>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelView {
+    Main,
+    Quality,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +107,12 @@ pub enum PanelItem {
     Microphone,
     FileTransfer,
     QualityMenu,
+    BackToMain,
+    DisplayToken(i32),
+    SizeEdge(i32),
+    FrameRate(i32),
+    BitrateChoice(i32),
+    RefreshDisplays,
     Minimize,
     Disconnect,
 }
@@ -159,6 +179,27 @@ impl PanelItem {
                 kind: OPEN_LEGACY_QUALITY_MENU,
                 value: 0,
             },
+            Self::BackToMain => MenuAction::default(),
+            Self::DisplayToken(token) => MenuAction {
+                kind: stream_bar::DISPLAY_MODE,
+                value: token,
+            },
+            Self::SizeEdge(edge) => MenuAction {
+                kind: stream_bar::DISPLAY_MODE,
+                value: -edge,
+            },
+            Self::FrameRate(fps) => MenuAction {
+                kind: stream_bar::DISPLAY_MODE,
+                value: fps,
+            },
+            Self::BitrateChoice(kbps) => MenuAction {
+                kind: stream_bar::BITRATE,
+                value: kbps,
+            },
+            Self::RefreshDisplays => MenuAction {
+                kind: stream_bar::DISPLAY_MODE,
+                value: stream_bar::REFRESH_DISPLAY_MENU,
+            },
             Self::Minimize => MenuAction { kind: 4, value: 0 },
             Self::Disconnect => MenuAction { kind: 8, value: 0 },
         }
@@ -172,6 +213,7 @@ struct HitSlot {
 }
 
 pub struct PanelLayout {
+    pub view: PanelView,
     pub width: i32,
     pub height: i32,
     header_rect: RECT,
@@ -180,11 +222,19 @@ pub struct PanelLayout {
     mouse_track_rect: RECT,
     mouse_hint_rect: RECT,
     shortcut_label_rect: RECT,
+    section_labels: Vec<(RECT, String)>,
     slots: Vec<HitSlot>,
 }
 
 impl PanelLayout {
     pub fn build(dpi: i32, snap: &PanelSnapshot) -> Self {
+        Self::build_for_view(dpi, snap, PanelView::Main)
+    }
+
+    pub fn build_for_view(dpi: i32, snap: &PanelSnapshot, view: PanelView) -> Self {
+        if view == PanelView::Quality {
+            return Self::build_quality(dpi, snap);
+        }
         let s = |v: i32| scale(dpi, v);
         let pad = s(14);
         let width = s(388);
@@ -331,6 +381,7 @@ impl PanelLayout {
         y += f_h + s(14);
 
         Self {
+            view: PanelView::Main,
             width,
             height: y,
             header_rect,
@@ -339,6 +390,183 @@ impl PanelLayout {
             mouse_track_rect,
             mouse_hint_rect,
             shortcut_label_rect,
+            section_labels: Vec::new(),
+            slots,
+        }
+    }
+
+    fn build_quality(dpi: i32, snap: &PanelSnapshot) -> Self {
+        let s = |v: i32| scale(dpi, v);
+        let pad = s(14);
+        let width = s(388);
+        let inner_w = width - pad * 2;
+        let mut y = s(12);
+        let mut slots = Vec::with_capacity(32);
+        let mut section_labels = Vec::new();
+
+        // Header: Back pill + Title + Status
+        let back_w = s(68);
+        let header_rect = rect(pad + back_w + s(10), y, inner_w - back_w - s(10), s(28));
+        slots.push(HitSlot {
+            item: PanelItem::BackToMain,
+            bounds: rect(pad, y, back_w, s(28)),
+        });
+        y += s(38);
+
+        let gap = s(6);
+        let row_h = s(28);
+
+        if snap.live_display {
+            // Section 1: Resolution
+            section_labels.push((rect(pad, y, inner_w, s(18)), "分辨率".to_string()));
+            y += s(22);
+            let desktop_items: Vec<&stream_bar::DisplayItem> = snap
+                .display_items
+                .iter()
+                .filter(|item| item.desktop)
+                .take(12)
+                .collect();
+            if !desktop_items.is_empty() {
+                let cols = 3i32;
+                let cell_w = (inner_w - gap * (cols - 1)) / cols;
+                for (idx, item) in desktop_items.iter().enumerate() {
+                    let row = (idx as i32) / cols;
+                    let col = (idx as i32) % cols;
+                    slots.push(HitSlot {
+                        item: PanelItem::DisplayToken(item.token),
+                        bounds: rect(
+                            pad + col * (cell_w + gap),
+                            y + row * (row_h + gap),
+                            cell_w,
+                            row_h,
+                        ),
+                    });
+                }
+                let rows = (desktop_items.len() as i32 + cols - 1) / cols;
+                y += rows * row_h + (rows - 1) * gap + s(12);
+            } else {
+                let cols = 3i32;
+                let cell_w = (inner_w - gap * (cols - 1)) / cols;
+                for (idx, edge) in stream_bar::SIZE_EDGES.iter().enumerate() {
+                    let row = (idx as i32) / cols;
+                    let col = (idx as i32) % cols;
+                    slots.push(HitSlot {
+                        item: PanelItem::SizeEdge(*edge),
+                        bounds: rect(
+                            pad + col * (cell_w + gap),
+                            y + row * (row_h + gap),
+                            cell_w,
+                            row_h,
+                        ),
+                    });
+                }
+                let rows = (stream_bar::SIZE_EDGES.len() as i32 + cols - 1) / cols;
+                y += rows * row_h + (rows - 1) * gap + s(12);
+            }
+
+            // Section 2: Frame rate
+            section_labels.push((rect(pad, y, inner_w, s(18)), "帧率 (FPS)".to_string()));
+            y += s(22);
+            let cols = 4i32;
+            let cell_w = (inner_w - gap * (cols - 1)) / cols;
+            for (idx, rate) in stream_bar::FRAME_RATES.iter().enumerate() {
+                let row = (idx as i32) / cols;
+                let col = (idx as i32) % cols;
+                slots.push(HitSlot {
+                    item: PanelItem::FrameRate(*rate),
+                    bounds: rect(
+                        pad + col * (cell_w + gap),
+                        y + row * (row_h + gap),
+                        cell_w,
+                        row_h,
+                    ),
+                });
+            }
+            let rows = (stream_bar::FRAME_RATES.len() as i32 + cols - 1) / cols;
+            y += rows * row_h + (rows - 1) * gap + s(12);
+
+            // Section 3: Capture display (if any)
+            let capture_items: Vec<&stream_bar::DisplayItem> = snap
+                .display_items
+                .iter()
+                .filter(|item| !item.desktop)
+                .take(6)
+                .collect();
+            if !capture_items.is_empty() {
+                section_labels.push((rect(pad, y, inner_w, s(18)), "切换显示器".to_string()));
+                y += s(22);
+                for item in capture_items {
+                    slots.push(HitSlot {
+                        item: PanelItem::DisplayToken(item.token),
+                        bounds: rect(pad, y, inner_w, row_h),
+                    });
+                    y += row_h + gap;
+                }
+                y += s(6);
+            }
+        }
+
+        // Section 4: Bitrate
+        if snap.ceiling_kbps > 0 {
+            section_labels.push((rect(pad, y, inner_w, s(18)), "码率上限".to_string()));
+            y += s(22);
+            let mut choices: Vec<i32> = vec![0]; // 0 = auto
+            for &b in &stream_bar::BITRATES {
+                if b <= snap.ceiling_kbps && b >= 5000 {
+                    choices.push(b);
+                }
+            }
+            choices.push(-1); // -1 = max ceiling
+            let cols = 4i32;
+            let cell_w = (inner_w - gap * (cols - 1)) / cols;
+            for (idx, kbps) in choices.iter().enumerate() {
+                let row = (idx as i32) / cols;
+                let col = (idx as i32) % cols;
+                slots.push(HitSlot {
+                    item: PanelItem::BitrateChoice(*kbps),
+                    bounds: rect(
+                        pad + col * (cell_w + gap),
+                        y + row * (row_h + gap),
+                        cell_w,
+                        row_h,
+                    ),
+                });
+            }
+            let rows = (choices.len() as i32 + cols - 1) / cols;
+            y += rows * row_h + (rows - 1) * gap + s(12);
+        }
+
+        // Footer: Refresh + Status
+        if snap.live_display {
+            let status_note = match snap.display_status {
+                stream_bar::DISPLAY_PENDING => "正在应用显示设置…",
+                stream_bar::DISPLAY_APPLIED => "主机已确认显示设置",
+                stream_bar::DISPLAY_FAILED => "主机未确认显示设置变更",
+                _ => "",
+            };
+            if !status_note.is_empty() {
+                section_labels.push((rect(pad, y, inner_w, s(18)), status_note.to_string()));
+                y += s(22);
+            }
+            slots.push(HitSlot {
+                item: PanelItem::RefreshDisplays,
+                bounds: rect(pad, y, inner_w, s(32)),
+            });
+            y += s(32) + s(12);
+        }
+
+        let empty = rect(0, 0, 0, 0);
+        Self {
+            view: PanelView::Quality,
+            width,
+            height: y.max(s(120)),
+            header_rect,
+            hud_label_rect: empty,
+            hud_hint_rect: empty,
+            mouse_track_rect: empty,
+            mouse_hint_rect: empty,
+            shortcut_label_rect: empty,
+            section_labels,
             slots,
         }
     }
@@ -355,7 +583,7 @@ impl PanelLayout {
 struct PanelState {
     dpi: i32,
     snap: PanelSnapshot,
-    layout: PanelLayout,
+    layout: std::cell::RefCell<PanelLayout>,
     hovered: Cell<Option<PanelItem>>,
     selected: Cell<Option<PanelItem>>,
     done: Cell<bool>,
@@ -435,10 +663,12 @@ pub unsafe fn show_stream_panel(
     };
     let _ = RegisterClassW(&wc);
 
+    let panel_w = layout.width;
+    let panel_h = layout.height;
     let panel_state = Box::new(PanelState {
         dpi,
         snap,
-        layout,
+        layout: std::cell::RefCell::new(layout),
         hovered: Cell::new(None),
         selected: Cell::new(None),
         done: Cell::new(false),
@@ -454,8 +684,8 @@ pub unsafe fn show_stream_panel(
         WS_POPUP,
         x,
         y,
-        panel_state.layout.width,
-        panel_state.layout.height,
+        panel_w,
+        panel_h,
         owner,
         null_mut(),
         instance,
@@ -527,7 +757,7 @@ unsafe extern "system" fn panel_wndproc(
         WM_MOUSEMOVE => {
             let x = i32::from(lparam as i16);
             let y = i32::from((lparam >> 16) as i16);
-            let next = state.layout.hit(x, y);
+            let next = state.layout.borrow().hit(x, y);
             if state.hovered.replace(next) != next {
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -536,9 +766,48 @@ unsafe extern "system" fn panel_wndproc(
         WM_LBUTTONUP => {
             let x = i32::from(lparam as i16);
             let y = i32::from((lparam >> 16) as i16);
-            if let Some(item) = state.layout.hit(x, y) {
-                state.selected.set(Some(item));
-                state.done.set(true);
+            let hit = state.layout.borrow().hit(x, y);
+            if let Some(item) = hit {
+                match item {
+                    PanelItem::QualityMenu => {
+                        let next_layout =
+                            PanelLayout::build_for_view(state.dpi, &state.snap, PanelView::Quality);
+                        let (w, h) = (next_layout.width, next_layout.height);
+                        *state.layout.borrow_mut() = next_layout;
+                        state.hovered.set(None);
+                        SetWindowPos(
+                            hwnd,
+                            null_mut(),
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    PanelItem::BackToMain => {
+                        let next_layout =
+                            PanelLayout::build_for_view(state.dpi, &state.snap, PanelView::Main);
+                        let (w, h) = (next_layout.width, next_layout.height);
+                        *state.layout.borrow_mut() = next_layout;
+                        state.hovered.set(None);
+                        SetWindowPos(
+                            hwnd,
+                            null_mut(),
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    _ => {
+                        state.selected.set(Some(item));
+                        state.done.set(true);
+                    }
+                }
             }
             return 0;
         }
@@ -546,8 +815,10 @@ unsafe extern "system" fn panel_wndproc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
-                let w = state.layout.width;
-                let h = state.layout.height;
+                let (w, h) = {
+                    let layout = state.layout.borrow();
+                    (layout.width, layout.height)
+                };
                 let mem_dc = CreateCompatibleDC(hdc);
                 let bmp = CreateCompatibleBitmap(hdc, w, h);
                 if !mem_dc.is_null() && !bmp.is_null() {
@@ -574,10 +845,103 @@ unsafe extern "system" fn panel_wndproc(
 unsafe fn paint_panel(dc: HDC, state: &PanelState) {
     let s = |v: i32| scale(state.dpi, v);
     let snap = &state.snap;
-    let layout = &state.layout;
+    let layout = state.layout.borrow();
     let hovered = state.hovered.get();
 
     fill(dc, rect(0, 0, layout.width, layout.height), BG_PANEL);
+
+    if layout.view == PanelView::Quality {
+        let hr = layout.header_rect;
+        text(dc, hr, state.title_font, "画质与切屏", FG, DT_LEFT);
+        text(dc, hr, state.small_font, &snap.status_summary, MUTED, DT_RIGHT);
+
+        for (label_r, label_text) in &layout.section_labels {
+            text(dc, *label_r, state.small_font, label_text, MUTED, DT_LEFT);
+        }
+
+        for slot in &layout.slots {
+            let is_hover = hovered == Some(slot.item);
+            let r = slot.bounds;
+            match slot.item {
+                PanelItem::BackToMain => {
+                    paint_action_pill(dc, state, r, "← 返回", is_hover);
+                }
+                PanelItem::DisplayToken(token) => {
+                    if let Some(item) = snap.display_items.iter().find(|d| d.token == token) {
+                        let bg = if item.current {
+                            rgb(24, 44, 54)
+                        } else if is_hover {
+                            BG_CARD_HOVER
+                        } else {
+                            BG_CARD
+                        };
+                        let rim = if item.current || is_hover { ACCENT } else { BORDER };
+                        rounded(dc, r, s(8), bg, Some(rim));
+                        let fg = if item.current { ACCENT } else { FG };
+                        let label = if item.current {
+                            format!("● {}", item.title)
+                        } else {
+                            item.title.clone()
+                        };
+                        text(
+                            dc,
+                            r,
+                            state.small_font,
+                            &label,
+                            fg,
+                            if item.desktop { DT_CENTER } else { DT_LEFT },
+                        );
+                    }
+                }
+                PanelItem::SizeEdge(edge) => {
+                    let label = match edge {
+                        1280 => "720p (1280)",
+                        1920 => "1080p (1920)",
+                        2560 => "2K (2560)",
+                        3840 => "4K (3840)",
+                        5120 => "5K (5120)",
+                        7680 => "8K (7680)",
+                        _ => "自定义",
+                    };
+                    paint_action_pill(dc, state, r, label, is_hover);
+                }
+                PanelItem::FrameRate(fps) => {
+                    let bg = if is_hover { BG_CARD_HOVER } else { BG_CARD };
+                    let rim = if is_hover { ACCENT } else { BORDER };
+                    rounded(dc, r, s(8), bg, Some(rim));
+                    let label = format!("{fps} FPS");
+                    text(dc, r, state.small_font, &label, FG, DT_CENTER);
+                }
+                PanelItem::BitrateChoice(kbps) => {
+                    let active = match kbps {
+                        0 => snap.auto_active,
+                        -1 => !snap.auto_active && snap.requested_kbps == snap.ceiling_kbps,
+                        val => !snap.auto_active && snap.requested_kbps == val,
+                    };
+                    let bg = if active {
+                        rgb(24, 44, 54)
+                    } else if is_hover {
+                        BG_CARD_HOVER
+                    } else {
+                        BG_CARD
+                    };
+                    let rim = if active || is_hover { ACCENT } else { BORDER };
+                    rounded(dc, r, s(8), bg, Some(rim));
+                    let label = match kbps {
+                        0 => "自动".to_string(),
+                        -1 => format!("{}M 上限", snap.ceiling_kbps / 1000),
+                        val => format!("{}M", val / 1000),
+                    };
+                    text(dc, r, state.small_font, &label, if active { ACCENT } else { FG }, DT_CENTER);
+                }
+                PanelItem::RefreshDisplays => {
+                    paint_action_pill(dc, state, r, "刷新显示器列表", is_hover);
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
 
     // Header
     let hr = layout.header_rect;
@@ -615,16 +979,21 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
     text(dc, layout.mouse_hint_rect, state.small_font, mouse_hint, MUTED, DT_LEFT);
 
     // Shortcut label
+    let shortcut_heading = if snap.is_macos_host {
+        "快捷组合键（macOS 专属 · 点按发送）"
+    } else {
+        "快捷组合键（点按即发送到远端）"
+    };
     text(
         dc,
         layout.shortcut_label_rect,
         state.small_font,
-        "快捷组合键（点按即发送到远端）",
+        shortcut_heading,
         MUTED,
         DT_LEFT,
     );
 
-    const SHORTCUT_LABELS: [&str; 6] = [
+    const WIN_SHORTCUT_LABELS: [&str; 6] = [
         "Ctrl+Alt+Del",
         "Win+L 锁屏",
         "Alt+Tab",
@@ -632,6 +1001,19 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
         "Win+D 桌面",
         "Alt+F4",
     ];
+    const MAC_SHORTCUT_LABELS: [&str; 6] = [
+        "Cmd+Space",
+        "Ctrl+Cmd+Q 锁屏",
+        "Cmd+Tab",
+        "强退应用",
+        "F11 桌面",
+        "Cmd+Q 退出",
+    ];
+    let shortcut_labels = if snap.is_macos_host {
+        &MAC_SHORTCUT_LABELS
+    } else {
+        &WIN_SHORTCUT_LABELS
+    };
 
     for slot in &layout.slots {
         let is_hover = hovered == Some(slot.item);
@@ -682,7 +1064,7 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                 let bg = if is_hover { BG_CARD_HOVER } else { BG_CARD };
                 let rim = if is_hover { ACCENT } else { BORDER };
                 rounded(dc, r, s(8), bg, Some(rim));
-                let label = SHORTCUT_LABELS.get(idx).copied().unwrap_or("");
+                let label = shortcut_labels.get(idx).copied().unwrap_or("");
                 text(dc, r, state.small_font, label, FG, DT_CENTER);
             }
             PanelItem::CustomShortcut(idx) => {
@@ -726,6 +1108,12 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                 rounded(dc, r, s(14), bg, rim);
                 text(dc, r, state.title_font, "断开串流", fg, DT_CENTER);
             }
+            PanelItem::BackToMain
+            | PanelItem::DisplayToken(_)
+            | PanelItem::SizeEdge(_)
+            | PanelItem::FrameRate(_)
+            | PanelItem::BitrateChoice(_)
+            | PanelItem::RefreshDisplays => {}
         }
     }
 }
@@ -902,6 +1290,13 @@ mod tests {
             mic_available: true,
             mic_enabled: false,
             has_quality_submenu: true,
+            is_macos_host: true,
+            live_display: true,
+            ceiling_kbps: 100_000,
+            requested_kbps: 0,
+            auto_active: true,
+            display_status: 0,
+            display_items: vec![],
             status_summary: "2560x1440 · 120Hz".into(),
             custom_shortcuts: vec![stream_bar::CustomShortcut {
                 id: "sc-1".into(),
