@@ -110,6 +110,8 @@ struct TransferPage {
   @State textInput: string = '';
   @State isSendingText: boolean = false;
   @State isPickingFiles: boolean = false;
+  @State isUploadingFiles: boolean = false;
+  @State uploadProgressLabel: string = '';
   @State selectedFiles: SelectedFileInfo[] = [];
   @State transferLogs: TransferLogItem[] = [];
   @State private isDarkMode: boolean = false;
@@ -437,7 +439,11 @@ struct TransferPage {
   }
 
   private async pickAndSendFiles(): Promise<void> {
-    if (this.isPickingFiles) {
+    if (this.isPickingFiles || this.isUploadingFiles) {
+      return;
+    }
+    if (!this.host) {
+      ToastQueue.show({ message: '未找到有效主机地址', duration: 1800 });
       return;
     }
     this.isPickingFiles = true;
@@ -454,7 +460,6 @@ struct TransferPage {
         const uri = uris[i];
         const name = extractFileNameFromUri(uri);
         let size = 0;
-        let statusText = '未发送：当前版本暂未实现文件上传传输';
         try {
           const opened = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
           try {
@@ -465,37 +470,76 @@ struct TransferPage {
           }
         } catch (readErr) {
           Logger.warn(TAG, `读取文件元数据失败: ${(readErr as Error).message}`);
-          statusText = '未发送：文件元数据读取受限，且暂未实现文件上传传输';
         }
-
-        const item: SelectedFileInfo = {
+        picked.push({
           uri: uri,
           name: name,
           size: size,
           sizeText: formatByteSize(size),
-          status: statusText
-        };
-        picked.push(item);
+          status: '等待上传...'
+        });
+      }
+      this.selectedFiles = picked.slice(0);
+      this.isUploadingFiles = true;
 
-        this.appendLog(
-          'file',
-          `上传未发送: ${name}`,
-          `${item.sizeText} · ${statusText}`,
-          'error'
+      let succeeded = 0;
+      let failed = 0;
+      for (let i = 0; i < picked.length; i++) {
+        const item = picked[i];
+        item.status = '上传中...';
+        this.selectedFiles = picked.slice(0);
+        this.uploadProgressLabel = `正在上传 ${item.name} (${i + 1}/${picked.length})...`;
+
+        const result = await HostCompanionService.uploadTransferFile(
+          this.host,
+          this.companionPort,
+          item.uri,
+          item.name,
+          this.serverCert,
+          (sent: number, total: number) => {
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((sent / total) * 100));
+              this.uploadProgressLabel = `正在上传 ${item.name} (${pct}%)`;
+            } else {
+              this.uploadProgressLabel = `正在上传 ${item.name} (${formatByteSize(sent)})`;
+            }
+          }
         );
+
+        if (result.ok) {
+          succeeded++;
+          const finalSize = result.size ?? item.size;
+          item.size = finalSize;
+          item.sizeText = formatByteSize(finalSize);
+          item.status = result.savedPath ? `已上传到 ${result.savedPath}` : '已上传';
+          const detailText = result.savedPath
+            ? `${item.sizeText} · 已保存到 ${result.savedPath}`
+            : item.sizeText;
+          this.appendLog('file', `上传: ${result.fileName || item.name}`, detailText, 'success');
+        } else {
+          failed++;
+          const errText = result.error || '未知错误';
+          item.status = `上传失败: ${errText}`;
+          this.appendLog('file', `上传失败: ${item.name}`, errText, 'error');
+        }
+        this.selectedFiles = picked.slice(0);
       }
 
-      this.selectedFiles = picked;
-      ToastQueue.show({
-        message: `未发送 ${picked.length} 个文件：需完成文件上传传输通道后方可使用`,
-        duration: 3000
-      });
+      if (succeeded > 0 && failed === 0) {
+        ToastQueue.show({ message: `已成功上传 ${succeeded} 个文件`, duration: 2200 });
+      } else if (succeeded > 0 && failed > 0) {
+        ToastQueue.show({ message: `上传完成：成功 ${succeeded} 个，失败 ${failed} 个`, duration: 2600 });
+      } else if (failed > 0) {
+        ToastQueue.show({ message: `${failed} 个文件上传失败`, duration: 2600 });
+      }
     } catch (err) {
-      const msg = (err as Error).message || '文件选择取消或失败';
-      Logger.warn(TAG, `DocumentViewPicker 异常: ${msg}`);
-      ToastQueue.show({ message: `选择文件失败: ${msg}`, duration: 2000 });
+      const msg = (err as Error).message || '文件选择或上传失败';
+      Logger.warn(TAG, `选择/上传文件异常: ${msg}`);
+      ToastQueue.show({ message: `上传失败: ${msg}`, duration: 2200 });
     } finally {
       this.isPickingFiles = false;
+      this.isUploadingFiles = false;
+      this.uploadProgressLabel = '';
     }
   }
 
@@ -949,30 +993,47 @@ struct TransferPage {
       }
       .width('100%')
 
-      Text('当前版本暂不支持上传文件到主机，仅支持浏览下载和发送剪贴板文本')
+      Text('选择本机文件上传到主机（通过加密 mTLS 通道传输，最多同时选择 5 个文件）')
         .fontSize(12.5)
         .fontColor(this.cSub())
         .width('100%')
 
+      if (this.uploadProgressLabel) {
+        Text(this.uploadProgressLabel)
+          .fontSize(12)
+          .fontColor(this.cLive())
+          .width('100%')
+      }
+
       Button({ type: ButtonType.Normal }) {
         Row({ space: 8 }) {
-          Image($r('app.media.ic_add'))
-            .width(18)
-            .height(18)
-            .fillColor(this.cSub())
-          Text('暂不支持上传')
+          if (this.isUploadingFiles) {
+            LoadingProgress()
+              .width(16)
+              .height(16)
+              .color('#FFFFFF')
+          } else {
+            Image($r('app.media.ic_add'))
+              .width(18)
+              .height(18)
+              .fillColor('#FFFFFF')
+          }
+          Text(this.isUploadingFiles ? '正在上传...' : '选择并上传文件')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.cSub())
+            .fontColor('#FFFFFF')
         }
         .justifyContent(FlexAlign.Center)
       }
       .width('100%')
       .height(42)
       .borderRadius(10)
-      .backgroundColor(this.cSoft())
-      .opacity(0.6)
-      .enabled(false)
+      .backgroundColor('#3261E7')
+      .opacity(!this.isPickingFiles && !this.isUploadingFiles && this.host.length > 0 ? 1.0 : 0.43)
+      .enabled(!this.isPickingFiles && !this.isUploadingFiles && this.host.length > 0)
+      .onClick(() => {
+        this.pickAndSendFiles().catch(() => {});
+      })
 
       if (this.selectedFiles.length > 0) {
         Column({ space: 8 }) {
@@ -987,8 +1048,12 @@ struct TransferPage {
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                 Text(`${file.sizeText} · ${file.status}`)
                   .fontSize(11.5)
-                  .fontColor(this.cSub())
-                  .maxLines(1)
+                  .fontColor(
+                    file.status.startsWith('已上传')
+                      ? this.cLive()
+                      : (file.status.startsWith('上传失败') ? this.cRed() : this.cSub())
+                  )
+                  .maxLines(2)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
               .alignItems(HorizontalAlign.Start)
@@ -999,7 +1064,7 @@ struct TransferPage {
             .backgroundColor(this.cSoft())
             .borderRadius(10)
             .border({ width: 1, color: this.cLine() })
-          }, (file: SelectedFileInfo) => file.uri)
+          }, (file: SelectedFileInfo) => `${file.uri}_${file.status}`)
         }
         .width('100%')
       }

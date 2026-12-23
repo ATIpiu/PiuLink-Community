@@ -58,6 +58,8 @@ export struct InStreamTransferDialog {
   @State private textToSend: string = '';
   @State private isSendingText: boolean = false;
   @State private isPickingFiles: boolean = false;
+  @State private isUploadingFiles: boolean = false;
+  @State private uploadProgressText: string = '';
   @State private recentResults: string[] = [];
 
   private sessionId: string = StringUtil.generateUUID();
@@ -209,36 +211,64 @@ export struct InStreamTransferDialog {
   }
 
   private async pickFilesToSend(): Promise<void> {
-    if (this.isPickingFiles) return;
+    if (this.isPickingFiles || this.isUploadingFiles) return;
+    if (!this.host) {
+      ToastQueue.show({ message: '当前会话缺少有效主机地址', duration: 2000 });
+      return;
+    }
     this.isPickingFiles = true;
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris: string[] = await docPicker.select({ maxSelectNumber: 5 });
       if (!uris || uris.length === 0) return;
+
+      this.isUploadingFiles = true;
+      let succeeded = 0;
+      let failed = 0;
       for (let i = 0; i < uris.length; i++) {
-        const name = extractNameFromUri(uris[i]);
-        let sizeText = '';
-        try {
-          const opened = fileIo.openSync(uris[i], fileIo.OpenMode.READ_ONLY);
-          try {
-            sizeText = formatBytes(fileIo.statSync(opened.fd).size);
-          } finally {
-            fileIo.closeSync(opened);
+        const uri = uris[i];
+        const name = extractNameFromUri(uri);
+        this.uploadProgressText = `正在上传 ${name} (${i + 1}/${uris.length})...`;
+        const res = await HostCompanionService.uploadTransferFile(
+          this.host,
+          this.companionPort,
+          uri,
+          name,
+          this.serverCert,
+          (sent: number, total: number) => {
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((sent / total) * 100));
+              this.uploadProgressText = `上传中 ${name} (${pct}%)`;
+            } else {
+              this.uploadProgressText = `上传中 ${name} (${formatBytes(sent)})`;
+            }
           }
-        } catch (_e) {
-          sizeText = '未知大小';
+        );
+        if (res.ok) {
+          succeeded++;
+          const sizeStr = formatBytes(res.size ?? 0);
+          this.pushResult(`已上传: ${res.fileName || name} (${sizeStr})`);
+        } else {
+          failed++;
+          const errText = res.error || '未知错误';
+          this.pushResult(`上传失败: ${name} (${errText})`);
+          ToastQueue.show({ message: `上传失败: ${name} - ${errText}`, duration: 2600 });
         }
-        this.pushResult(`上传未发送: ${name} (${sizeText}) · 暂未实现上传通道`);
       }
-      ToastQueue.show({
-        message: `未发送 ${uris.length} 个文件：需完成文件上传传输通道后方可使用`,
-        duration: 3000
-      });
+      if (succeeded > 0 && failed === 0) {
+        ToastQueue.show({ message: `已成功上传 ${succeeded} 个文件`, duration: 2200 });
+      } else if (succeeded > 0 && failed > 0) {
+        ToastQueue.show({ message: `上传完成：成功 ${succeeded} 个，失败 ${failed} 个`, duration: 2600 });
+      } else if (failed > 0) {
+        ToastQueue.show({ message: `${failed} 个文件上传失败`, duration: 2600 });
+      }
     } catch (err) {
-      ToastQueue.show({ message: `选择文件失败: ${(err as Error).message}`, duration: 2000 });
+      ToastQueue.show({ message: `选择或上传文件失败: ${(err as Error).message}`, duration: 2200 });
     } finally {
       this.isPickingFiles = false;
+      this.isUploadingFiles = false;
+      this.uploadProgressText = '';
     }
   }
 
@@ -441,6 +471,13 @@ export struct InStreamTransferDialog {
               this.textToSend = val;
             })
 
+          if (this.uploadProgressText) {
+            Text(this.uploadProgressText)
+              .fontSize(12)
+              .fontColor('#63DFB6')
+              .width('100%')
+          }
+
           Row({ space: 8 }) {
             Button(this.isSendingText ? '发送中...' : '发送文本到电脑')
               .layoutWeight(1)
@@ -453,14 +490,17 @@ export struct InStreamTransferDialog {
               .onClick(() => {
                 this.sendText().catch(() => {});
               })
-            Button('暂不支持上传')
+            Button(this.isUploadingFiles ? '上传中...' : '选择文件上传')
               .layoutWeight(1)
               .height(38)
               .fontSize(13)
-              .fontColor('#6E7F99')
-              .backgroundColor('#1B2333')
+              .fontColor('#FFFFFF')
+              .backgroundColor('#138A68')
               .borderRadius(9)
-              .enabled(false)
+              .enabled(!this.isPickingFiles && !this.isUploadingFiles && this.host.length > 0)
+              .onClick(() => {
+                this.pickFilesToSend().catch(() => {});
+              })
           }
           .width('100%')
         }
