@@ -162,8 +162,7 @@ public final class VirtualControlPresetStore {
                 }
                 if (activeId.isEmpty() && !records.isEmpty()) activeId = records.get(0).id;
 
-                saveRecordsAndActive(context, kind, records, activeId);
-                preferences.edit().putBoolean(seededKey(kind), true).apply();
+                saveRecordsAndActive(context, kind, records, activeId, true);
             } catch (JSONException e) {
                 throw new IllegalStateException("无法初始化虚拟控件预设", e);
             }
@@ -422,7 +421,10 @@ public final class VirtualControlPresetStore {
             added.add(preset);
         }
         if (added.isEmpty()) throw new JSONException("预设文件中没有可导入的预设");
-        saveRecordsAndActive(context, kind, presets, added.get(added.size() - 1).id);
+        // Keep the previously active preset until the caller has successfully
+        // applied the imported layout. Otherwise a failed apply would leave the
+        // active id pointing at a layout that was never shown.
+        saveRecordsAndActive(context, kind, presets, getActivePresetId(context, kind));
         return added;
     }
 
@@ -534,6 +536,11 @@ public final class VirtualControlPresetStore {
 
     private static void saveRecordsAndActive(Context context, Kind kind, List<Preset> presets,
                                              String activeId) {
+        saveRecordsAndActive(context, kind, presets, activeId, false);
+    }
+
+    private static void saveRecordsAndActive(Context context, Kind kind, List<Preset> presets,
+                                             String activeId, boolean seeded) {
         JSONArray array = new JSONArray();
         for (Preset preset : presets) {
             try {
@@ -548,6 +555,7 @@ public final class VirtualControlPresetStore {
         } else {
             editor.putString(activeKey(kind), activeId);
         }
+        if (seeded) editor.putBoolean(seededKey(kind), true);
         editor.apply();
     }
 

@@ -18,7 +18,6 @@ import com.limelight.binding.input.evdev.EvdevListener;
 import com.limelight.binding.input.touch.TouchContext;
 import com.limelight.binding.input.virtual_controller.VirtualController;
 import com.limelight.binding.input.virtual_controller.VirtualControllerConfigurationLoader;
-import com.limelight.binding.input.virtual_controller.VirtualControllerLayoutPresets;
 import com.limelight.binding.input.virtual_controller.VirtualControllerLayoutSnapshot;
 import com.limelight.binding.video.CrashListener;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
@@ -7060,34 +7059,6 @@ private String hudModeKey(int mode) {
         }
     }
 
-    private void applyBuiltInVirtualPreset(VirtualControlPresetStore.Kind kind, int index) {
-        boolean applied = false;
-        String name;
-        if (kind == VirtualControlPresetStore.Kind.GAMEPAD) {
-            name = VirtualControllerLayoutPresets.name(index);
-            setVirtualGamepadEnabled(true, false);
-            if (virtualController != null) {
-                virtualController.applyLayoutPreset(index);
-                VirtualControlPresetStore.clearActivePresetId(this, kind);
-                applied = true;
-            }
-        } else {
-            name = VirtualKeyLayoutStore.getLayoutPresetNames()[index];
-            if (virtualKeyOverlay != null) {
-                setVirtualKeysEnabled(true, false);
-                virtualKeyOverlay.applyLayoutPreset(index);
-                VirtualControlPresetStore.clearActivePresetId(this, kind);
-                applied = true;
-            }
-        }
-        if (applied) {
-            updateStreamMenuSettingStates();
-            showStreamToast("已应用预设「" + name + "」");
-        } else {
-            showStreamToast("应用预设失败");
-        }
-    }
-
     private boolean applyUserVirtualPreset(VirtualControlPresetStore.Kind kind,
                                            VirtualControlPresetStore.Preset preset) {
         try {
@@ -7178,11 +7149,16 @@ private String hudModeKey(int mode) {
             List<VirtualControlPresetStore.Preset> added =
                     VirtualControlPresetStore.importPresets(this, kind, text);
             VirtualControlPresetStore.Preset last = added.get(added.size() - 1);
-            if (applyUserVirtualPreset(kind, last)) {
+            boolean applied = applyUserVirtualPreset(kind, last);
+            if (virtualControlsPresetManager != null) {
+                virtualControlsPresetManager.refreshAfterImport();
+            }
+            if (applied) {
                 showVirtualPresetMessage("已导入 " + added.size() + " 个预设");
-                if (virtualControlsPresetManager != null) {
-                    virtualControlsPresetManager.refreshAfterImport();
-                }
+            } else {
+                // The import itself succeeded, so keep the new records visible
+                // even though applying the last one failed.
+                showVirtualPresetMessage("已导入 " + added.size() + " 个预设，但应用失败");
             }
         } catch (JSONException | IOException | SecurityException e) {
             String message = e.getMessage();

@@ -13,7 +13,6 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
@@ -32,7 +31,6 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.List;
-import java.util.Locale;
 
 /**
  * Full-screen manager for virtual gamepad and virtual keys presets.
@@ -129,7 +127,16 @@ public final class VirtualControlsPresetManager {
         content.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         showing = true;
-        refresh(true);
+        try {
+            refresh(true);
+        } catch (RuntimeException e) {
+            // Never leave a half-built overlay covering the stream if preset data
+            // cannot be read. The caller reports the failure.
+            showing = false;
+            content.removeView(overlay);
+            overlay = null;
+            throw e;
+        }
         overlay.setAlpha(0f);
         overlay.animate().alpha(1f).setDuration(160).start();
     }
@@ -524,10 +531,6 @@ public final class VirtualControlsPresetManager {
 
     private int color(int resourceId) {
         return activity.getColor(resourceId);
-    }
-
-    private static String colorHex(int color) {
-        return String.format(Locale.ROOT, "#%08X", color);
     }
 
     /**
