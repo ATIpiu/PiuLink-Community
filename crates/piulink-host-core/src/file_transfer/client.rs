@@ -1,5 +1,6 @@
+use super::drop_target::{DropExtensionV2, TransferAckMetaV2};
 use super::manager::{open_regular_source_file, FileTransferManager};
-use super::TRANSFER_MAGIC_FILE;
+use super::{TRANSFER_MAGIC_FILE, TRANSFER_MAGIC_FILE_V2};
 use crate::tls_identity::{compute_cert_sha256_upper, HostTlsIdentity};
 use anyhow::{bail, Result};
 use std::io::{Read, Write};
@@ -188,6 +189,106 @@ impl FileTransferTlsClient {
             bail!("Remote receiver rejected file transfer.");
         }
         Ok(())
+    }
+
+    /// Sends bytes using the backward-compatible `PIULINK2` protocol extension carrying
+    /// normalized drop coordinates and returns the Host-resolved destination metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_bytes_v2(
+        addr: SocketAddr,
+        expected_server_fp: &str,
+        client_identity: &HostTlsIdentity,
+        device_id: &str,
+        token: &str,
+        file_name: &str,
+        payload: &[u8],
+        ext: &DropExtensionV2,
+    ) -> Result<TransferAckMetaV2> {
+        let mut tls = Self::connect_tls(addr, expected_server_fp, client_identity)?;
+        let size = payload.len() as i64;
+        tls.write_all(TRANSFER_MAGIC_FILE_V2)?;
+        tls.write_all(&(device_id.len() as u16).to_be_bytes())?;
+        tls.write_all(&(token.len() as u16).to_be_bytes())?;
+        tls.write_all(&(file_name.len() as u16).to_be_bytes())?;
+        tls.write_all(&size.to_be_bytes())?;
+        tls.write_all(device_id.as_bytes())?;
+        tls.write_all(token.as_bytes())?;
+        tls.write_all(file_name.as_bytes())?;
+        tls.write_all(&ext.encode())?;
+        tls.write_all(payload)?;
+        tls.flush()?;
+
+        Self::read_v2_ack(&mut tls)
+    }
+
+    /// Sends a local file using the `PIULINK2` protocol extension and returns the Host-resolved
+    /// destination metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_file_v2(
+        addr: SocketAddr,
+        expected_server_fp: &str,
+        client_identity: &HostTlsIdentity,
+        device_id: &str,
+        token: &str,
+        source_path: &Path,
+        ext: &DropExtensionV2,
+    ) -> Result<TransferAckMetaV2> {
+        let mut src = open_regular_source_file(source_path)?;
+        let raw_size = src.metadata()?.len();
+        const MAX_SINGLE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        if raw_size > MAX_SINGLE_FILE_BYTES {
+            bail!("File exceeds maximum single-file transfer limit (2 GiB).");
+        }
+        let size = raw_size as i64;
+        let name = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?;
+
+        let mut tls = Self::connect_tls(addr, expected_server_fp, client_identity)?;
+        tls.write_all(TRANSFER_MAGIC_FILE_V2)?;
+        tls.write_all(&(device_id.len() as u16).to_be_bytes())?;
+        tls.write_all(&(token.len() as u16).to_be_bytes())?;
+        tls.write_all(&(name.len() as u16).to_be_bytes())?;
+        tls.write_all(&size.to_be_bytes())?;
+        tls.write_all(device_id.as_bytes())?;
+        tls.write_all(token.as_bytes())?;
+        tls.write_all(name.as_bytes())?;
+        tls.write_all(&ext.encode())?;
+
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            tls.write_all(&buf[..n])?;
+        }
+        tls.flush()?;
+
+        Self::read_v2_ack(&mut tls)
+    }
+
+    fn read_v2_ack(tls: &mut impl Read) -> Result<TransferAckMetaV2> {
+        let mut ack = [0u8; 1];
+        tls.read_exact(&mut ack)?;
+        if ack[0] != 1 {
+            bail!("Remote receiver rejected file transfer.");
+        }
+        let mut len_buf = [0u8; 2];
+        tls.read_exact(&mut len_buf)?;
+        let meta_len = u16::from_be_bytes(len_buf) as usize;
+        if meta_len == 0 {
+            return Ok(TransferAckMetaV2 {
+                resolved_dir: String::new(),
+                target_kind: "inbox".into(),
+                file_name: String::new(),
+            });
+        }
+        let mut meta_buf = vec![0u8; meta_len];
+        tls.read_exact(&mut meta_buf)?;
+        let meta: TransferAckMetaV2 = serde_json::from_slice(&meta_buf)?;
+        Ok(meta)
     }
 }
 

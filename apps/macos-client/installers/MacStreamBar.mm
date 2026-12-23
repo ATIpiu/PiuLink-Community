@@ -791,10 +791,11 @@ static void plRevealCursorForChrome();
 // ============================================================================
 // Pass-Through Root Chrome Overlay View (sits inside SDL NSWindow.contentView)
 // ============================================================================
-@interface PiuLinkChromeRootView : NSView
+@interface PiuLinkChromeRootView : NSView <NSDraggingDestination>
 @property(nonatomic, retain) PiuLinkHeaderBarView* headerBar;
 @property(nonatomic, retain) NSView* floatingCapsule;
 @property(nonatomic, retain) PiuLinkLoadingCardView* loadingCard;
+@property(nonatomic, assign) BOOL dropHoverActive;
 @end
 
 @implementation PiuLinkChromeRootView
@@ -803,6 +804,70 @@ static void plRevealCursorForChrome();
     [_floatingCapsule release];
     [_loadingCard release];
     [super dealloc];
+}
+
+- (NSArray<NSString*>*)extractDroppedFilePaths:(id<NSDraggingInfo>)sender {
+    NSPasteboard* pb = [sender draggingPasteboard];
+    if (!pb) return @[];
+    NSDictionary* opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
+    NSArray<NSURL*>* urls = [pb readObjectsForClasses:@[ [NSURL class] ] options:opts];
+    if (!urls || urls.count == 0) return @[];
+    NSMutableArray<NSString*>* paths = [NSMutableArray arrayWithCapacity:urls.count];
+    for (NSURL* url in urls) {
+        if (url.isFileURL && url.path.length > 0) {
+            [paths addObject:url.path];
+        }
+    }
+    return paths;
+}
+
+- (void)normalizedDropCoords:(id<NSDraggingInfo>)sender outNx:(double*)outNx outNy:(double*)outNy {
+    NSPoint local = [self convertPoint:[sender draggingLocation] fromView:nil];
+    NSRect bounds = self.bounds;
+    CGFloat topInset = (_headerBar && !_headerBar.isHidden) ? _headerBar.frame.size.height : 0.0;
+    CGFloat videoWidth = std::max<CGFloat>(1.0, bounds.size.width);
+    CGFloat videoHeight = std::max<CGFloat>(1.0, bounds.size.height - topInset);
+    double nx = static_cast<double>(local.x / videoWidth);
+    // AppKit view coordinates have origin at bottom-left; normalize Y with top=0.0, bottom=1.0.
+    double ny = 1.0 - static_cast<double>(local.y / videoHeight);
+    *outNx = std::clamp(nx, 0.0, 1.0);
+    *outNy = std::clamp(ny, 0.0, 1.0);
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSArray<NSString*>* paths = [self extractDroppedFilePaths:sender];
+    if (paths.count == 0) return NSDragOperationNone;
+    self.dropHoverActive = YES;
+    return NSDragOperationCopy;
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    return self.dropHoverActive ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    self.dropHoverActive = NO;
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    return [self extractDroppedFilePaths:sender].count > 0;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    self.dropHoverActive = NO;
+    NSArray<NSString*>* paths = [self extractDroppedFilePaths:sender];
+    if (paths.count == 0) return NO;
+    double nx = 0.5;
+    double ny = 0.5;
+    [self normalizedDropCoords:sender outNx:&nx outNy:&ny];
+    NSDictionary* payload = @{
+        @"paths" : paths,
+        @"dropNx" : @(nx),
+        @"dropNy" : @(ny),
+    };
+    sendActionJson("send-dropped-files", payload);
+    return YES;
 }
 
 - (NSView*)hitTest:(NSPoint)point {
@@ -1723,6 +1788,7 @@ void ipcLoop() {
     NSView* contentView = nsWin.contentView;
     contentView.wantsLayer = YES;
     [self buildChromeViewsWithSize:contentView.bounds.size];
+    [self.chromeRoot registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
     [contentView addSubview:self.chromeRoot positioned:NSWindowAbove relativeTo:nil];
 
     self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 5.0;

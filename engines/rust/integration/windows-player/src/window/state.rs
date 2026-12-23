@@ -1,5 +1,6 @@
 use super::{
     config::Config,
+    drop_target::{DropHoverState, DropSignal, DroppedFilesEvent},
     render::{Bitmap, ChromeLayout, GpuPresentKey, PaintBuffer, SurfaceRetryState},
 };
 use crate::{
@@ -19,7 +20,7 @@ use piulink_windows_player::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8},
@@ -370,6 +371,8 @@ pub(super) struct State {
     pub(super) enable_vsync: bool,
     pub(super) key_policy: Cell<SystemKeyPolicy>,
     pub(super) system_keys: RefCell<Option<SystemKeys>>,
+    pub(super) drop_hover: Cell<Option<DropHoverState>>,
+    pub(super) drop_receiver: RefCell<Option<mpsc::Receiver<DropSignal>>>,
 }
 
 pub(super) struct Controls {
@@ -398,6 +401,8 @@ pub(super) struct Controls {
     pub(super) microphone: Option<Mutex<MicrophoneStatus>>,
     pub(super) microphone_intent: AtomicI32,
     pub(super) file_transfer_intent: AtomicBool,
+    pub(super) pending_drops: Mutex<VecDeque<DroppedFilesEvent>>,
+    pub(super) virtual_file_drag: bool,
     pub(super) foundation_microphone: bool,
     pub(super) microphone_port: AtomicU16,
 }
@@ -505,6 +510,9 @@ pub(super) fn new_state(
         .then(Mutex::default),
         microphone_intent: AtomicI32::new(0),
         file_transfer_intent: AtomicBool::new(false),
+        pending_drops: Mutex::new(VecDeque::new()),
+        virtual_file_drag: !std::env::var_os("PIULINK_VIRTUAL_FILE_DRAG")
+            .is_some_and(|value| value == "0"),
         foundation_microphone: std::env::var_os("PIULINK_SESSION_MICROPHONE")
             .is_some_and(|value| value == "foundation"),
         microphone_port: AtomicU16::new(0),
@@ -557,6 +565,8 @@ pub(super) fn new_state(
         enable_vsync: config.enable_vsync.unwrap_or(true),
         key_policy: Cell::new(SystemKeyPolicy::from_setting(&config.capture_system_keys)),
         system_keys: RefCell::new(None),
+        drop_hover: Cell::new(None),
+        drop_receiver: RefCell::new(None),
         fullscreen_on_ready: Cell::new(matches!(
             config.display_mode.as_str(),
             "fullscreen" | "borderless"

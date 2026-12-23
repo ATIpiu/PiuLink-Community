@@ -25,11 +25,82 @@ use std::os::windows::{
 };
 
 const MAGIC: &[u8; 8] = b"PIULINK1";
+pub const MAGIC_V2_FILE: &[u8; 8] = b"PIULINK2";
+pub const MAGIC_V2_DIR: &[u8; 8] = b"PIUDIR02";
 pub const HEADER_BYTES: usize = 22;
+pub const V2_EXTENSION_BYTES: usize = 28;
+pub const DROP_FLAG_RESOLVE_CURSOR_DIR: u32 = 1 << 0;
+pub const DROP_FLAG_AUTO_RENAME: u32 = 1 << 1;
+pub const DROP_FLAG_CLIPBOARD_FALLBACK: u32 = 1 << 2;
 pub const MAXIMUM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAXIMUM_CHUNK: usize = 65536;
 const MAXIMUM_SAVED_NAME: usize = 1024;
 type Continue = unsafe extern "C" fn() -> i32;
+
+/// 28-byte V2 protocol extension carrying normalized drop coordinates, behavior flags,
+/// and a 16-byte transfer identifier (placed immediately after the UTF-8 filename).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropExtensionV2 {
+    pub drop_nx: f32,
+    pub drop_ny: f32,
+    pub flags: u32,
+    pub transfer_id: [u8; 16],
+}
+
+impl DropExtensionV2 {
+    pub fn inbox_default(transfer_id: [u8; 16]) -> Self {
+        Self {
+            drop_nx: -1.0,
+            drop_ny: -1.0,
+            flags: DROP_FLAG_AUTO_RENAME,
+            transfer_id,
+        }
+    }
+
+    pub fn for_drop(drop_nx: f32, drop_ny: f32, transfer_id: [u8; 16]) -> Self {
+        Self {
+            drop_nx: drop_nx.clamp(0.0, 1.0),
+            drop_ny: drop_ny.clamp(0.0, 1.0),
+            flags: DROP_FLAG_RESOLVE_CURSOR_DIR
+                | DROP_FLAG_AUTO_RENAME
+                | DROP_FLAG_CLIPBOARD_FALLBACK,
+            transfer_id,
+        }
+    }
+
+    pub fn has_drop_coords(&self) -> bool {
+        self.drop_nx.is_finite()
+            && self.drop_ny.is_finite()
+            && (0.0..=1.0).contains(&self.drop_nx)
+            && (0.0..=1.0).contains(&self.drop_ny)
+    }
+
+    pub fn encode(&self) -> [u8; V2_EXTENSION_BYTES] {
+        let mut out = [0u8; V2_EXTENSION_BYTES];
+        out[0..4].copy_from_slice(&self.drop_nx.to_be_bytes());
+        out[4..8].copy_from_slice(&self.drop_ny.to_be_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_be_bytes());
+        out[12..28].copy_from_slice(&self.transfer_id);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != V2_EXTENSION_BYTES {
+            return None;
+        }
+        let drop_nx = f32::from_be_bytes(bytes[0..4].try_into().ok()?);
+        let drop_ny = f32::from_be_bytes(bytes[4..8].try_into().ok()?);
+        let flags = u32::from_be_bytes(bytes[8..12].try_into().ok()?);
+        let mut transfer_id = [0u8; 16];
+        transfer_id.copy_from_slice(&bytes[12..28]);
+        Some(Self {
+            drop_nx,
+            drop_ny,
+            flags,
+            transfer_id,
+        })
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Header {
@@ -61,10 +132,34 @@ impl Header {
     }
 
     pub fn encode(&self, bytes: &mut [u8; HEADER_BYTES]) -> bool {
+        self.encode_with_magic(MAGIC, bytes)
+    }
+
+    pub fn encode_v2(&self, is_dir: bool, bytes: &mut [u8; HEADER_BYTES]) -> bool {
+        let magic = if is_dir { MAGIC_V2_DIR } else { MAGIC_V2_FILE };
+        if is_dir {
+            if !(8..=128).contains(&self.device)
+                || !(32..=128).contains(&self.token)
+                || !(1..=512).contains(&self.name)
+                || !(1..=MAX_DIRECTORY_BYTES).contains(&self.size)
+            {
+                return false;
+            }
+            bytes[..8].copy_from_slice(magic);
+            bytes[8..10].copy_from_slice(&self.device.to_be_bytes());
+            bytes[10..12].copy_from_slice(&self.token.to_be_bytes());
+            bytes[12..14].copy_from_slice(&self.name.to_be_bytes());
+            bytes[14..22].copy_from_slice(&self.size.to_be_bytes());
+            return true;
+        }
+        self.encode_with_magic(magic, bytes)
+    }
+
+    fn encode_with_magic(&self, magic: &[u8; 8], bytes: &mut [u8; HEADER_BYTES]) -> bool {
         if !self.valid() {
             return false;
         }
-        bytes[..8].copy_from_slice(MAGIC);
+        bytes[..8].copy_from_slice(magic);
         bytes[8..10].copy_from_slice(&self.device.to_be_bytes());
         bytes[10..12].copy_from_slice(&self.token.to_be_bytes());
         bytes[12..14].copy_from_slice(&self.name.to_be_bytes());
@@ -434,6 +529,36 @@ mod tests {
         assert_eq!(Header::decode(&bytes), Some(expected));
         bytes[14] = 0x80;
         assert_eq!(Header::decode(&bytes), None);
+    }
+
+    #[test]
+    fn v2_header_and_drop_extension_round_trip() {
+        let header = Header {
+            device: 16,
+            token: 40,
+            name: 12,
+            size: 4096,
+        };
+        let mut file_buf = [0u8; HEADER_BYTES];
+        assert!(header.encode_v2(false, &mut file_buf));
+        assert_eq!(&file_buf[..8], MAGIC_V2_FILE);
+
+        let mut dir_buf = [0u8; HEADER_BYTES];
+        assert!(header.encode_v2(true, &mut dir_buf));
+        assert_eq!(&dir_buf[..8], MAGIC_V2_DIR);
+
+        let id = [0xAB; 16];
+        let ext = DropExtensionV2::for_drop(0.42, 0.73, id);
+        assert!(ext.has_drop_coords());
+        let encoded = ext.encode();
+        assert_eq!(encoded.len(), V2_EXTENSION_BYTES);
+        let decoded = DropExtensionV2::decode(&encoded).unwrap();
+        assert_eq!(decoded, ext);
+        assert_ne!(decoded.flags & DROP_FLAG_RESOLVE_CURSOR_DIR, 0);
+        assert_ne!(decoded.flags & DROP_FLAG_CLIPBOARD_FALLBACK, 0);
+
+        let inbox = DropExtensionV2::inbox_default(id);
+        assert!(!inbox.has_drop_coords());
     }
 
     #[test]

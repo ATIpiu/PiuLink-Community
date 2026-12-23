@@ -25,6 +25,7 @@ use windows_sys::Win32::{
 };
 
 mod config;
+mod drop_target;
 mod hooks;
 mod input;
 mod layout;
@@ -60,6 +61,7 @@ use wndproc::wndproc;
 const NEW_FRAME: u32 = WM_APP + 1;
 const SESSION_ENDED: u32 = WM_APP + 2;
 const STARTUP_PHASE: u32 = WM_APP + 3;
+const DROP_EVENT: u32 = WM_APP + 5;
 const SPINNER: usize = 1;
 const FINISH_FOR_RECONNECT: usize = 2;
 const GUIDE_HIDE: usize = 3;
@@ -122,6 +124,7 @@ pub fn run() -> io::Result<()> {
     );
     let controls = state.controls.clone();
     let ceiling = controls.bitrate_ceiling as u32;
+    let _ole_guard = drop_target::OleGuard::initialize();
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
@@ -183,6 +186,11 @@ pub fn run() -> io::Result<()> {
         };
         state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
         SetWindowLongPtrW(window, GWLP_USERDATA, (&*state as *const state::State) as isize);
+        if let Some(drop_rx) =
+            drop_target::register_drop_target(window, DROP_EVENT, state.controls.virtual_file_drag)
+        {
+            state.drop_receiver.replace(Some(drop_rx));
+        }
         Chrome::apply(window);
         start_wait_animation(window);
         ShowWindow(window, SW_SHOWNORMAL);

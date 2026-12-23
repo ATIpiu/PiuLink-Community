@@ -1,12 +1,14 @@
 use super::directory::{Kind, TemporaryArchive};
 use super::protocol::{
-    encode_payload_header, Authorization, BindRequest, RemoteDirectoryListing, RemotePathRequest,
-    RemoteRootEntry, RemoteRootsReply,
+    encode_payload_header, encode_payload_header_v2, Authorization, BindRequest,
+    DropTransferAckV2, RemoteDirectoryListing, RemotePathRequest, RemoteRootEntry,
+    RemoteRootsReply,
 };
 use super::receiver::{FileReceiver, ReceiverWorker};
 use super::transport::{
     check_cancelled, configure_socket, listen_receiver, open_selected_file, send_file_detailed,
-    SendItemError, TransferTiming, ACK_CANCELLED_MESSAGE, CANCELLED_MESSAGE,
+    send_file_detailed_v2, SendItemError, TransferTiming, ACK_CANCELLED_MESSAGE,
+    CANCELLED_MESSAGE,
 };
 use super::{
     AUTHORIZATION_TIMEOUT, DESKTOP_PORT, GAMESTREAM_PORT, HANDSHAKE_TIMEOUT, STANDARD_PORT,
@@ -356,6 +358,213 @@ impl FileSession {
             progress,
         )
     }
+}
+
+pub(crate) fn send_dropped_files_on(
+    host: &PairedHost,
+    companion_port: u16,
+    paths: &[PathBuf],
+    drop_nx: f32,
+    drop_ny: f32,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(FileSendProgress),
+) -> Result<Vec<DropTransferAckV2>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    check_cancelled(cancelled)?;
+    let fingerprint = Sha256::digest(host.client_cert());
+    let mut device_id = String::with_capacity(72);
+    device_id.push_str("windows-");
+    for byte in fingerprint {
+        write!(device_id, "{byte:02X}").expect("writing to String cannot fail");
+    }
+    let machine_name = env::var("COMPUTERNAME").unwrap_or_else(|_| "PiuLink Windows".into());
+    let payload = serde_json::to_vec(&BindRequest {
+        device_id: &device_id,
+        device_name: &machine_name,
+        refresh_only: true,
+        transport: TRANSFER_MODE,
+        receiver_port: None,
+        directory_v1: None,
+    })
+    .map_err(|error| error.to_string())?;
+    let response = host.request_cancellable(
+        companion_port,
+        "POST",
+        "/v1/transfer/pair",
+        &[("Content-Type", "application/json")],
+        &payload,
+        8192,
+        Instant::now() + AUTHORIZATION_TIMEOUT,
+        Some(cancelled),
+    )?;
+    check_cancelled(cancelled)?;
+    let body = Zeroizing::new(response.body);
+    let peer = match response.status {
+        200..=299 => Authorization::from_reply(&body)?,
+        403 => return Err("主机拒绝文件传输，请确认此电脑的串流配对仍有效。".into()),
+        status => return Err(format!("主机文件传输服务不可用（HTTP {status}）。")),
+    };
+
+    let kinds = paths
+        .iter()
+        .map(|path| Kind::selected(path).map_err(|error| format!("无法读取所选项目（{error}）。")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !peer.directory_v1 && kinds.contains(&Kind::Directory) {
+        return Err("此主机尚不支持整目录传输。可更新主机，或将文件夹压缩后再发送。".into());
+    }
+
+    let total = paths.len();
+    let mut acks = Vec::with_capacity(total);
+    let mut confirmed: Vec<String> = Vec::new();
+    for (index, (path, kind)) in paths.iter().zip(kinds).enumerate() {
+        if check_cancelled(cancelled).is_err() {
+            return Err(format_batch_cancel(&confirmed, total, None));
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("文件名无效。")?;
+        let is_directory = kind == Kind::Directory;
+        let archive = if is_directory {
+            progress(FileSendProgress {
+                number: index + 1,
+                total_files: total,
+                name: name.to_owned(),
+                is_directory,
+                bytes_sent: 0,
+                size: 0,
+                saved: false,
+            });
+            match TemporaryArchive::pack(path, cancelled) {
+                Ok(archive) => Some(archive),
+                Err(err) => {
+                    return Err(if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        format_batch_cancel(&confirmed, total, Some(name))
+                    } else {
+                        format_batch_error(&confirmed, total, name, err)
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        let payload_path = archive
+            .as_ref()
+            .map_or(path.as_path(), |archive| &archive.path);
+        let (mut input, size) = open_selected_file(payload_path).map_err(|error| {
+            format_batch_error(&confirmed, total, name, format!("无法读取 {name}（{error}）。"))
+        })?;
+        let transfer_id = *uuid::Uuid::new_v4().as_bytes();
+        let ext = piulink_file_transfer::DropExtensionV2::for_drop(drop_nx, drop_ny, transfer_id);
+        let header_v2 =
+            encode_payload_header_v2(&device_id, &peer.token, name, size, kind, &ext)
+                .map_err(|error| format_batch_error(&confirmed, total, name, error))?;
+        let tls = host
+            .connect_tls(
+                peer.port,
+                Instant::now() + HANDSHAKE_TIMEOUT,
+                Some(cancelled),
+            )
+            .map_err(|error| format_batch_error(&confirmed, total, name, error))?;
+        let socket = tls.sock.into_inner();
+        configure_socket(&socket)
+            .map_err(|error| format_batch_error(&confirmed, total, name, error.to_string()))?;
+        let timing = TransferTiming::new(cancelled, TRANSFER_IDLE, Some(TRANSFER_LIMIT));
+        let tls = StreamOwned::new(tls.conn, timing.wrap(socket));
+        match send_file_detailed_v2(
+            tls,
+            &mut input,
+            &header_v2,
+            size,
+            &timing,
+            |bytes_sent, saved| {
+                progress(FileSendProgress {
+                    number: index + 1,
+                    total_files: total,
+                    name: name.to_owned(),
+                    is_directory,
+                    bytes_sent,
+                    size,
+                    saved,
+                });
+            },
+        ) {
+            Ok(ack) => {
+                confirmed.push(name.to_owned());
+                acks.push(ack);
+            }
+            Err(SendItemError::CancelledBeforeComplete) => {
+                return Err(format_batch_cancel(&confirmed, total, Some(name)));
+            }
+            Err(SendItemError::CancelledAwaitingAck) => {
+                return Err(format_batch_ack_cancel(&confirmed, total, name));
+            }
+            Err(SendItemError::Other(_v2_err)) => {
+                // Backward-compatible fallback to PIULINK1/PIUDIR01 for older hosts.
+                let (mut input_v1, size_v1) =
+                    open_selected_file(payload_path).map_err(|error| {
+                        format_batch_error(
+                            &confirmed,
+                            total,
+                            name,
+                            format!("无法读取 {name}（{error}）。"),
+                        )
+                    })?;
+                let header_v1 = encode_payload_header(&device_id, &peer.token, name, size_v1, kind)
+                    .map_err(|error| format_batch_error(&confirmed, total, name, error))?;
+                let tls_v1 = host
+                    .connect_tls(
+                        peer.port,
+                        Instant::now() + HANDSHAKE_TIMEOUT,
+                        Some(cancelled),
+                    )
+                    .map_err(|error| format_batch_error(&confirmed, total, name, error))?;
+                let socket_v1 = tls_v1.sock.into_inner();
+                configure_socket(&socket_v1).map_err(|error| {
+                    format_batch_error(&confirmed, total, name, error.to_string())
+                })?;
+                let timing_v1 =
+                    TransferTiming::new(cancelled, TRANSFER_IDLE, Some(TRANSFER_LIMIT));
+                let tls_v1 = StreamOwned::new(tls_v1.conn, timing_v1.wrap(socket_v1));
+                send_file_detailed(
+                    tls_v1,
+                    &mut input_v1,
+                    &header_v1,
+                    size_v1,
+                    &timing_v1,
+                    |bytes_sent, saved| {
+                        progress(FileSendProgress {
+                            number: index + 1,
+                            total_files: total,
+                            name: name.to_owned(),
+                            is_directory,
+                            bytes_sent,
+                            size: size_v1,
+                            saved,
+                        });
+                    },
+                )
+                .map_err(|err| match err {
+                    SendItemError::CancelledBeforeComplete => {
+                        format_batch_cancel(&confirmed, total, Some(name))
+                    }
+                    SendItemError::CancelledAwaitingAck => {
+                        format_batch_ack_cancel(&confirmed, total, name)
+                    }
+                    SendItemError::Other(msg) => format_batch_error(&confirmed, total, name, msg),
+                })?;
+                confirmed.push(name.to_owned());
+                acks.push(DropTransferAckV2 {
+                    resolved_dir: String::new(),
+                    target_kind: "inbox".into(),
+                    file_name: name.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(acks)
 }
 
 pub(crate) fn list_remote_roots_on(

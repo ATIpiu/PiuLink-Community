@@ -576,6 +576,23 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::send_high_res_hscroll(delta);
                         }
                     }
+                    WindowEvent::FilesDropped {
+                        paths,
+                        drop_nx,
+                        drop_ny,
+                    } => {
+                        if !view_only && !paths.is_empty() {
+                            let event = serde_json::json!({
+                                "protocolVersion": 1,
+                                "sendDroppedFiles": {
+                                    "paths": paths,
+                                    "dropNx": drop_nx,
+                                    "dropNy": drop_ny,
+                                }
+                            });
+                            println!("{event}");
+                        }
+                    }
                 }
             }
             if quit {

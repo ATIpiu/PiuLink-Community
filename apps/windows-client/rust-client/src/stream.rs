@@ -568,6 +568,7 @@ fn playback(
         &pipe,
         live,
         request.auto_reconnect,
+        settings.extras.virtual_file_drag,
         request.unlock_profile,
     )?;
     let foundation = (lease.id.is_empty() && lease.port == 0)
@@ -907,6 +908,33 @@ fn control(
                     if message.open_file_transfer {
                         prompts.notify("open_file_transfer", lease.host.host_id());
                     }
+                    if let Some(dropped) = message.send_dropped_files {
+                        let paths: Vec<std::path::PathBuf> = dropped
+                            .paths
+                            .into_iter()
+                            .filter(|p| !p.trim().is_empty())
+                            .map(std::path::PathBuf::from)
+                            .collect();
+                        if !paths.is_empty() && lease.port != 0 {
+                            let drop_nx = dropped.drop_nx;
+                            let drop_ny = dropped.drop_ny;
+                            scope.spawn(move || {
+                                if let Err(err) = crate::native_files::send_dropped_files_on(
+                                    lease.host,
+                                    lease.port,
+                                    &paths,
+                                    drop_nx,
+                                    drop_ny,
+                                    cancel,
+                                    |_progress| {},
+                                ) {
+                                    eprintln!(
+                                        "[piulink-client] WARN: direct drop file transfer failed: {err}"
+                                    );
+                                }
+                            });
+                        }
+                    }
                     if let Some(coordinator) = &mut coordinator {
                         coordinator.handle(
                             &mut pipe,
@@ -945,6 +973,20 @@ fn send_microphone_status(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DroppedFilesTelemetry {
+    paths: Vec<String>,
+    #[serde(default = "default_drop_coord")]
+    drop_nx: f32,
+    #[serde(default = "default_drop_coord")]
+    drop_ny: f32,
+}
+
+fn default_drop_coord() -> f32 {
+    -1.0
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Telemetry {
     protocol_version: u8,
     #[serde(default)]
@@ -955,6 +997,8 @@ struct Telemetry {
     microphone_port: Option<u16>,
     #[serde(default)]
     open_file_transfer: bool,
+    #[serde(default)]
+    send_dropped_files: Option<DroppedFilesTelemetry>,
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {

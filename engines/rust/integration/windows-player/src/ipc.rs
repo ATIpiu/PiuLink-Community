@@ -115,6 +115,22 @@ impl Bridge {
         self.send(serde_json::json!({ "protocolVersion": 1, "openFileTransfer": true }))
     }
 
+    pub fn send_dropped_files(
+        &mut self,
+        paths: &[String],
+        drop_nx: f32,
+        drop_ny: f32,
+    ) -> io::Result<()> {
+        self.send(serde_json::json!({
+            "protocolVersion": 1,
+            "sendDroppedFiles": {
+                "paths": paths,
+                "dropNx": drop_nx.clamp(0.0, 1.0),
+                "dropNy": drop_ny.clamp(0.0, 1.0),
+            }
+        }))
+    }
+
     pub fn poll(
         &mut self,
         fps: f64,
