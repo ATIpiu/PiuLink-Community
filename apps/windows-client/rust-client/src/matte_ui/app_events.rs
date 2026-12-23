@@ -37,6 +37,14 @@ pub(super) fn handle_ui_event(
                                 spawn_load_host_languages(state);
                             }
                         }
+                        UiEvent::RefreshSelectedDraft => {
+                            let mut s = state.write();
+                            if s.selected_device()
+                                .is_some_and(|device| device.stream_settings.is_none())
+                            {
+                                s.sync_draft_from_selected();
+                            }
+                        }
                         UiEvent::DevicesLoaded(res) => match res {
                             Ok(devices) => {
                                 let first_target = devices

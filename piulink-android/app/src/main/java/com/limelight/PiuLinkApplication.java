@@ -27,6 +27,8 @@ public final class PiuLinkApplication extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        HudPreferences.migrate(
+                android.preference.PreferenceManager.getDefaultSharedPreferences(this));
         DiagnosticReport.install(this);
         LimeLog.initialize(this);
         final Application appContext = this;

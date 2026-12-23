@@ -238,6 +238,7 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                 {
                                     let ann_key = item.id.clone();
                                     let ann_id = item.id.clone();
+                                    let ann_id_for_click = ann_id.clone();
                                     rsx! {
                                         div { key: "{ann_key}", class: "p-announcement-card", role: "note",
                                             div { class: "p-notice-copy",
@@ -250,10 +251,10 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                 "aria-label": "关闭公告",
                                                 onclick: move |_| {
                                                     let mut st = state.write();
-                                                    if !st.dismissed_announcement_ids.contains(&ann_id) {
-                                                        st.dismissed_announcement_ids.push(ann_id.clone());
+                                                    if !st.dismissed_announcement_ids.contains(&ann_id_for_click) {
+                                                        st.dismissed_announcement_ids.push(ann_id_for_click.clone());
                                                     }
-                                                    st.announcements.retain(|a| a.id != ann_id);
+                                                    st.announcements.retain(|a| a.id != ann_id_for_click);
                                                     let prefs = NoticesPrefs {
                                                         skipped_update_version: st.skipped_update_version.clone(),
                                                         dismissed_announcement_ids: st.dismissed_announcement_ids.clone(),

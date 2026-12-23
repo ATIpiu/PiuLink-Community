@@ -22,6 +22,7 @@ import androidx.core.view.WindowInsetsCompat;
 import com.journeyapps.barcodescanner.ScanOptions;
 import com.limelight.BuildConfig;
 import com.limelight.AppView;
+import com.limelight.HudPreferences;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
@@ -904,7 +905,7 @@ public final class MatteHomeController {
                 obj.put("hostAudio", prefs.getBoolean("checkbox_host_audio", false));
                 obj.put("videoFormat", prefs.getString("video_format", "auto"));
                 obj.put("hdr", prefs.getBoolean("checkbox_enable_hdr", false));
-                obj.put("perfOverlay", prefs.getBoolean("checkbox_enable_perf_overlay", false));
+                obj.put("perfOverlay", HudPreferences.isEnabled(prefs));
                 obj.put("theme", prefs.getString(PREF_DISPLAY_THEME, "dark"));
                 obj.put("transparent", prefs.getBoolean(PREF_TRANSPARENT, true));
                 obj.put("reducedMotion", prefs.getBoolean(PREF_REDUCED_MOTION, false));
@@ -972,7 +973,11 @@ public final class MatteHomeController {
                 case "checkbox_local_cursor":
                 case "checkbox_host_audio":
                 case "checkbox_enable_hdr":
-                case "checkbox_enable_perf_overlay":
+                    editor.putBoolean(key, Boolean.parseBoolean(val));
+                    break;
+                case HudPreferences.KEY_ENABLE_PERF_OVERLAY:
+                    HudPreferences.setEnabled(prefs, Boolean.parseBoolean(val));
+                    break;
                 case PREF_TRANSPARENT:
                 case PREF_REDUCED_MOTION:
                     editor.putBoolean(key, Boolean.parseBoolean(val));

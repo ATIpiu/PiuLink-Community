@@ -38,6 +38,8 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) show_performance_overlay: bool,
     #[serde(default)]
+    pub(super) hud_mode: String,
+    #[serde(default)]
     pub(super) show_virtual_gamepad: bool,
     #[serde(default)]
     pub(super) capture_system_keys: String,
@@ -71,6 +73,19 @@ impl Config {
             ));
         }
         serde_json::from_slice(&line).map_err(io::Error::other)
+    }
+
+    pub(super) fn initial_hud_mode(&self) -> piulink_client_app::HudMode {
+        use piulink_client_app::HudMode;
+        if self.hud_mode.trim().is_empty() {
+            if self.show_performance_overlay {
+                HudMode::Simple
+            } else {
+                HudMode::Off
+            }
+        } else {
+            HudMode::from_str_loose(&self.hud_mode)
+        }
     }
 
     fn target(&self) -> io::Result<SocketAddr> {

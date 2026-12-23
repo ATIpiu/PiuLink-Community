@@ -11,6 +11,8 @@ pub struct StreamExtras {
     pub gather_windows: bool,
     pub content_adaptive: bool,
     pub show_performance_overlay: bool,
+    #[serde(default)]
+    pub hud_mode: String,
     pub frame_pacing: bool,
     pub multi_controller: bool,
     pub mute_on_focus_loss: bool,
@@ -39,6 +41,7 @@ impl Default for StreamExtras {
             gather_windows: false,
             content_adaptive: false,
             show_performance_overlay: true,
+            hud_mode: String::new(),
             frame_pacing: false,
             multi_controller: true,
             mute_on_focus_loss: false,
@@ -63,9 +66,49 @@ impl Default for StreamExtras {
 impl StreamExtras {
     pub const KEY_MODES: [&str; 3] = ["never", "fullscreen", "always"];
     pub const COLOR_RANGES: [&str; 3] = ["auto", "limited", "full"];
+    pub const HUD_MODES: [&str; 3] = ["off", "simple", "detailed"];
     pub const SCALES: [u16; 13] = [
         0, 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
     ];
+
+    fn normalize_hud_mode(mode: &str) -> Option<&'static str> {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "off" => Some("off"),
+            "simple" => Some("simple"),
+            "detailed" => Some("detailed"),
+            _ => None,
+        }
+    }
+
+    /// Resolves the persisted tri-state HUD mode, falling back to the legacy
+    /// boolean for profiles written before `hudMode` existed.
+    pub fn effective_hud_mode(&self) -> &'static str {
+        Self::normalize_hud_mode(&self.hud_mode)
+            .unwrap_or(if self.show_performance_overlay { "simple" } else { "off" })
+    }
+
+    pub fn set_hud_mode(&mut self, mode: &str) -> bool {
+        let Some(canonical) = Self::normalize_hud_mode(mode) else {
+            return false;
+        };
+        self.hud_mode = canonical.to_string();
+        self.show_performance_overlay = canonical != "off";
+        true
+    }
+
+    /// Keeps the settings-page switch and the tri-state mode in one source of truth.
+    pub fn set_performance_overlay_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.hud_mode = if self.effective_hud_mode() == "detailed" {
+                "detailed".into()
+            } else {
+                "simple".into()
+            };
+        } else {
+            self.hud_mode = "off".into();
+        }
+        self.show_performance_overlay = enabled;
+    }
 
     pub fn validate(&self) -> Result<(), String> {
         if !Self::KEY_MODES.contains(&self.capture_system_keys.as_str())
@@ -74,8 +117,10 @@ impl StreamExtras {
             || !matches!(self.host_gamepad.as_str(), "" | "auto" | "x360" | "ds4" | "ds5")
             || self.gamepad_deadzone_percent > 20
             || !Self::SCALES.contains(&self.display_scale_percent)
+            || (!self.hud_mode.trim().is_empty()
+                && Self::normalize_hud_mode(&self.hud_mode).is_none())
         {
-            return Err("请检查高级连接设置中的快捷键、色彩范围、摇杆死区和显示缩放。".into());
+            return Err("请检查高级连接设置中的快捷键、色彩范围、HUD 模式、摇杆死区和显示缩放。".into());
         }
         Ok(())
     }
@@ -92,6 +137,7 @@ mod tests {
         ).unwrap();
         assert!(extras.enable_yuv444);
         assert!(extras.show_performance_overlay);
+        assert_eq!(extras.effective_hud_mode(), "simple");
         assert!(!extras.auto_microphone_on_demand);
         assert!(extras.hold_quality_on_loss);
         assert_eq!(extras.display_scale_percent, 150);
@@ -105,5 +151,31 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn hud_mode_round_trips_and_keeps_legacy_boolean_in_sync() {
+        let legacy_off = serde_json::from_str::<StreamExtras>(
+            r#"{"showPerformanceOverlay":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_off.effective_hud_mode(), "off");
+
+        let mut extras = StreamExtras::default();
+        assert!(extras.set_hud_mode("detailed"));
+        assert!(extras.show_performance_overlay);
+        assert_eq!(extras.effective_hud_mode(), "detailed");
+        let output = serde_json::to_value(&extras).unwrap();
+        assert_eq!(output["hudMode"], "detailed");
+        assert_eq!(output["showPerformanceOverlay"], true);
+
+        extras.set_performance_overlay_enabled(false);
+        assert_eq!(extras.effective_hud_mode(), "off");
+        assert!(!extras.show_performance_overlay);
+        extras.set_performance_overlay_enabled(true);
+        assert_eq!(extras.effective_hud_mode(), "simple");
+        assert!(extras.show_performance_overlay);
+        assert!(!extras.set_hud_mode("invalid"));
+        assert_eq!(extras.effective_hud_mode(), "simple");
     }
 }

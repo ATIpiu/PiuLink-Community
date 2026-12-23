@@ -266,8 +266,7 @@ impl State {
             .map(|skin| skin.fullscreen_panel(viewport));
         let stats_panel = self
             .controls
-            .stats
-            .load(Ordering::Relaxed)
+            .hud_visible()
             .then(|| chrome.as_ref()?.performance_panel(viewport, toolbar))
             .flatten();
         let mic_panel = self
@@ -347,8 +346,7 @@ impl State {
             .map(|skin| skin.fullscreen_panel(viewport));
         let stats = self
             .controls
-            .stats
-            .load(Ordering::Relaxed)
+            .hud_visible()
             .then(|| {
                 let skin = chrome.as_ref()?;
                 let frame = frame.as_ref()?;
