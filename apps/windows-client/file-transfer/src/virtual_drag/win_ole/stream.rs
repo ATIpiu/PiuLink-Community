@@ -12,8 +12,8 @@ use windows_sys::{
     core::{GUID, HRESULT},
     Win32::{
         Foundation::{
-            E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, FILETIME, STG_E_ACCESSDENIED,
-            STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER, S_FALSE, S_OK,
+            E_FAIL, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, FILETIME,
+            STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER, S_FALSE, S_OK,
         },
         System::Com::{
             CoTaskMemAlloc, STATFLAG_NONAME, STATSTG, STGM_READ, STGTY_STREAM, STREAM_SEEK_CUR,
@@ -261,22 +261,36 @@ unsafe extern "system" fn stream_copy_to(
         total_read = total_read.saturating_add(read_len as u64);
         remaining = remaining.saturating_sub(read_len as u64);
 
-        let mut written_chunk = 0u32;
-        let hr = ((*target_vtbl).write)(
-            pstm,
-            buf.as_ptr().cast::<c_void>(),
-            read_len as u32,
-            &mut written_chunk,
-        );
-        total_written = total_written.saturating_add(u64::from(written_chunk));
-        if hr < 0 {
-            if !pcb_read.is_null() {
-                ptr::write(pcb_read, total_read);
+        let mut offset = 0usize;
+        while offset < read_len {
+            let chunk_remaining = read_len - offset;
+            let mut written_chunk = 0u32;
+            let hr = ((*target_vtbl).write)(
+                pstm,
+                buf.as_ptr().add(offset).cast::<c_void>(),
+                chunk_remaining as u32,
+                &mut written_chunk,
+            );
+            total_written = total_written.saturating_add(u64::from(written_chunk));
+            if hr < 0 {
+                if !pcb_read.is_null() {
+                    ptr::write(pcb_read, total_read);
+                }
+                if !pcb_written.is_null() {
+                    ptr::write(pcb_written, total_written);
+                }
+                return hr;
             }
-            if !pcb_written.is_null() {
-                ptr::write(pcb_written, total_written);
+            if written_chunk == 0 {
+                if !pcb_read.is_null() {
+                    ptr::write(pcb_read, total_read);
+                }
+                if !pcb_written.is_null() {
+                    ptr::write(pcb_written, total_written);
+                }
+                return E_FAIL;
             }
-            return hr;
+            offset = offset.saturating_add(written_chunk as usize);
         }
     }
 

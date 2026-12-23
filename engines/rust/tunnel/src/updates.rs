@@ -426,10 +426,11 @@ fn channel_tag_allowed(channel: &str, tag: &str, version: &str) -> bool {
     } else if channel == "linux-suite" {
         tag == format!("linux-suite-{ver}")
             || tag == format!("linux-{ver}")
-            || tag
-                .strip_prefix("linux-client-")
-                .and_then(parse_version)
-                .is_some()
+            || parse_version(ver).is_some_and(|expected| {
+                tag.strip_prefix("linux-client-")
+                    .and_then(parse_version)
+                    == Some(expected)
+            })
     } else if channel.starts_with("linux-") {
         tag == format!("linux-client-{ver}") || tag == format!("linux-{ver}")
     } else {
@@ -1093,7 +1094,8 @@ mod tests {
         assert!(channel_extension_allowed("mac-arm64", "PiuLink-Mac-0.1.33-osx-arm64.dmg"));
         assert!(!channel_extension_allowed("mac-arm64", "PiuLink-Mac-0.1.33.exe"));
 
-        assert!(channel_tag_allowed("linux-suite", "linux-client-0.1.19", "0.1.8"));
+        assert!(channel_tag_allowed("linux-suite", "linux-client-0.1.8", "0.1.8"));
+        assert!(!channel_tag_allowed("linux-suite", "linux-client-0.1.19", "0.1.8"));
         assert!(!channel_tag_allowed("linux-suite", "linux-client-notaversion", "0.1.8"));
         assert!(channel_tag_allowed("harmony-client", "harmony-0.1.22", "0.1.22"));
         assert!(channel_extension_allowed("harmony-client", "PiuLink-HarmonyOS-0.1.22-unsigned.hap"));

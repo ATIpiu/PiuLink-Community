@@ -99,8 +99,12 @@ pub extern "system" fn Java_com_limelight_nvstream_http_HostXml_nativeParse<'loc
             field_bytes.len(),
         )
     };
-    let slice = unsafe { std::slice::from_raw_parts(res.bytes, res.len) };
-    let out = env.byte_array_from_slice(slice).unwrap_or_default();
+    let out = if res.bytes.is_null() || res.len == 0 {
+        env.byte_array_from_slice(&[]).unwrap_or_default()
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(res.bytes, res.len) };
+        env.byte_array_from_slice(slice).unwrap_or_default()
+    };
     unsafe {
         piulink_wire::android_host_xml::pl_android_free_host_xml(res);
     }

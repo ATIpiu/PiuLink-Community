@@ -4,13 +4,29 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    path::Path,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_HEADER_BYTES: usize = 8192;
 const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
+static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_part_path(dest_path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ext = dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("dl");
+    dest_path.with_extension(format!("{ext}.part.{pid}-{nanos}-{seq}"))
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -282,13 +298,7 @@ pub fn download_remote_file(
         }
     }
 
-    let part_path = dest_path.with_extension(format!(
-        "{}.part",
-        dest_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("dl")
-    ));
+    let part_path = unique_part_path(dest_path);
     let mut out = File::create(&part_path)
         .map_err(|e| format!("Could not create local download file: {e}"))?;
 
@@ -361,5 +371,23 @@ pub fn download_remote_file(
             let _ = fs::remove_file(&part_path);
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_part_path_avoids_collisions_in_same_dir() {
+        let dest = Path::new("downloads/archive.tar.gz");
+        let first = unique_part_path(dest);
+        let second = unique_part_path(dest);
+
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), dest.parent());
+        assert_eq!(second.parent(), dest.parent());
+        assert!(first.to_string_lossy().contains(".part."));
+        assert!(second.to_string_lossy().contains(".part."));
     }
 }

@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+const STDERR_TAIL_CAP: usize = 64;
+
 #[cfg(unix)]
 static IPC_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -152,13 +154,22 @@ impl PlayerManager {
         let Some(player_bin) = resolve_linux_player_binary() else {
             bail!("piulink-linux-player binary not found (install piulink-suite or set PIULINK_LINUX_PLAYER_BIN)");
         };
-        let payload = serde_json::to_vec(config).context("serialize PlayerLaunchConfig")?;
+        let session_id = Uuid::new_v4().to_string();
+        let mut payload_val = serde_json::to_value(config).context("serialize PlayerLaunchConfig")?;
+        if let Some(obj) = payload_val.as_object_mut() {
+            obj.insert(
+                "sessionId".to_string(),
+                serde_json::Value::String(session_id.clone()),
+            );
+        }
+        let payload = serde_json::to_vec(&payload_val).context("encode PlayerLaunchConfig JSON")?;
         if payload.len() >= 16 * 1024 {
             bail!("PlayerLaunchConfig exceeds 16 KiB stdin limit");
         }
 
         let mut cmd = Command::new(&player_bin);
-        cmd.arg("--stdin-config");
+        cmd.arg("--stdin-config")
+            .env("PIULINK_SESSION_ID", &session_id);
 
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let telemetry_slot: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
@@ -182,6 +193,7 @@ impl PlayerManager {
                     let slot_ref = Arc::clone(&stream_slot);
                     let tel_ref = Arc::clone(&telemetry_slot);
                     let err_ref = Arc::clone(&stderr_tail);
+                    let sid_ipc = session_id.clone();
                     std::thread::spawn(move || {
                         if let Ok((stream, _)) = listener.accept() {
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -196,8 +208,11 @@ impl PlayerManager {
                                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
                                             if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                                                 let sanitized: String = err_msg.chars().take(240).collect();
+                                                crate::append_client_log(&format!(
+                                                    "player-ipc[{sid_ipc}] error={sanitized}"
+                                                ));
                                                 let mut buf = err_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                                if buf.len() >= 12 {
+                                                if buf.len() >= STDERR_TAIL_CAP {
                                                     buf.remove(0);
                                                 }
                                                 buf.push(sanitized);
@@ -238,21 +253,25 @@ impl PlayerManager {
 
         if let Some(stderr) = child.stderr.take() {
             let tail_ref = Arc::clone(&stderr_tail);
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
+            let sid_err = session_id.clone();
+            let _ = std::thread::Builder::new()
+                .name("pl-player-stderr".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let sanitized: String = trimmed.chars().take(512).collect();
+                        crate::append_client_log(&format!("player[{sid_err}] {sanitized}"));
+                        let mut buf = tail_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if buf.len() >= STDERR_TAIL_CAP {
+                            buf.remove(0);
+                        }
+                        buf.push(sanitized);
                     }
-                    let sanitized: String = trimmed.chars().take(240).collect();
-                    let mut buf = tail_ref.lock().unwrap_or_else(|e| e.into_inner());
-                    if buf.len() >= 12 {
-                        buf.remove(0);
-                    }
-                    buf.push(sanitized);
-                }
-            });
+                });
         }
 
         if let Some(mut stdin) = child.stdin.take() {
@@ -261,7 +280,6 @@ impl PlayerManager {
             stdin.flush()?;
         }
 
-        let session_id = Uuid::new_v4().to_string();
         let meta = ActiveStreamSession {
             session_id: session_id.clone(),
             host_uuid,
@@ -367,7 +385,8 @@ impl PlayerManager {
                     entry.meta.should_reconnect = status.code() == Some(10);
                     let tail = entry.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
                     if !tail.is_empty() {
-                        entry.meta.last_error = Some(tail.join(" | "));
+                        let start = tail.len().saturating_sub(12);
+                        entry.meta.last_error = Some(tail[start..].join(" | "));
                     } else if !status.success() {
                         entry.meta.last_error = Some(format!(
                             "player exited with status {}",

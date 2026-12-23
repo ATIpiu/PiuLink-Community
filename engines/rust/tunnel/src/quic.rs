@@ -23,9 +23,12 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
@@ -81,6 +84,10 @@ pub struct Socket {
     peer: SocketAddr,
     tx: mpsc::Sender<Vec<u8>>,
     rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    tx_drop_full: AtomicU64,
+    rx_drop_oversized: AtomicU64,
+    rx_drop_empty: AtomicU64,
+    last_drop_log_ms: AtomicU64,
 }
 
 impl Socket {
@@ -95,7 +102,37 @@ impl Socket {
             peer,
             tx,
             rx: Mutex::new(rx),
+            tx_drop_full: AtomicU64::new(0),
+            rx_drop_oversized: AtomicU64::new(0),
+            rx_drop_empty: AtomicU64::new(0),
+            last_drop_log_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn tx_drop_full(&self) -> u64 {
+        self.tx_drop_full.load(Ordering::Relaxed)
+    }
+
+    pub fn rx_drop_oversized(&self) -> u64 {
+        self.rx_drop_oversized.load(Ordering::Relaxed)
+    }
+
+    pub fn rx_drop_empty(&self) -> u64 {
+        self.rx_drop_empty.load(Ordering::Relaxed)
+    }
+
+    fn should_log_drop(&self) -> bool {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = self.last_drop_log_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 1000 {
+            return false;
+        }
+        self.last_drop_log_ms
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 }
 
@@ -119,7 +156,13 @@ impl AsyncUdpSocket for Socket {
         }
         match self.tx.try_send(transmit.contents.to_vec()) {
             Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let total = self.tx_drop_full.fetch_add(1, Ordering::Relaxed) + 1;
+                if self.should_log_drop() {
+                    eprintln!("[piulink-quic] tx queue full (would_block), total={total}");
+                }
+                Err(io::ErrorKind::WouldBlock.into())
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -138,7 +181,19 @@ impl AsyncUdpSocket for Socket {
         while idx < bufs.len() && idx < meta.len() {
             match rx.poll_recv(cx) {
                 Poll::Ready(Some(packet)) => {
-                    if packet.len() > bufs[idx].len() || packet.is_empty() {
+                    if packet.is_empty() {
+                        self.rx_drop_empty.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if packet.len() > bufs[idx].len() {
+                        let total = self.rx_drop_oversized.fetch_add(1, Ordering::Relaxed) + 1;
+                        if self.should_log_drop() {
+                            eprintln!(
+                                "[piulink-quic] rx packet oversized ({} > {}), total={total}",
+                                packet.len(),
+                                bufs[idx].len()
+                            );
+                        }
                         continue;
                     }
                     bufs[idx][..packet.len()].copy_from_slice(&packet);

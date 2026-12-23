@@ -20,12 +20,22 @@ public final class AutoBitrateManager {
         StreamPath path = streamPath(context, hostAddress);
         long selectedBudget = MoonBridge.rustAutoBitrateStartup(routeCode(path.route), width, height, fps,
                 path.downstreamKbps, saveDataOnMeteredNetwork, tuningCode(tuningMode), path.vpnInvite);
-        int budgetKbps = (int) (selectedBudget >>> 32);
-        int selectedKbps = (int) selectedBudget;
+        int budgetKbps = unpackCeilingKbps(selectedBudget);
+        int selectedKbps = unpackSelectedKbps(selectedBudget);
         boolean holdQuality = android.preference.PreferenceManager.getDefaultSharedPreferences(context)
                 .getBoolean("checkbox_hold_loss_quality", true);
         return new Session(path, budgetKbps, selectedKbps, holdQuality, width, height, fps,
                 saveDataOnMeteredNetwork, tuningMode);
+    }
+
+    // Rust packs the handshake-selected bitrate in the low 32 bits and the bandwidth
+    // ceiling in the high 32 bits.
+    static int unpackSelectedKbps(long selectedBudget) {
+        return (int) selectedBudget;
+    }
+
+    static int unpackCeilingKbps(long selectedBudget) {
+        return (int) (selectedBudget >>> 32);
     }
 
     static final int ROUTE_LOCAL = 0;
@@ -102,7 +112,6 @@ public final class AutoBitrateManager {
         private final int downstreamEstimateKbps;
         private final ThroughputHistory throughputHistory = new ThroughputHistory();
         private final byte[] feedbackState;
-        private CongestionGuard congestionGuard;
         private final boolean holdQuality;
         private final boolean vpnTransport;
         private final boolean localLan;
@@ -148,13 +157,15 @@ public final class AutoBitrateManager {
             if (width == modeWidth && height == modeHeight && fps == modeFps) return 0;
             long selectedBudget = MoonBridge.rustAutoBitrateStartup(routeCode(route), width, height, fps,
                     downstreamEstimateKbps, saveDataOnMeteredNetwork, tuningCode(tuningMode), vpnInvite);
-            int newCeiling = (int) (selectedBudget >>> 32);
-            if (newCeiling <= 0) return 0;
+            int newCeiling = unpackCeilingKbps(selectedBudget);
+            int newStartup = unpackSelectedKbps(selectedBudget);
+            if (newCeiling <= 0 || newStartup <= 0 || newStartup > newCeiling) return 0;
+            int prevSelected = selectedKbps;
             modeWidth = width;
             modeHeight = height;
             modeFps = fps;
             ceilingKbps = newCeiling;
-            selectedKbps = newCeiling;
+            selectedKbps = prevSelected > 0 ? Math.min(newCeiling, prevSelected) : newStartup;
             if (!MoonBridge.rustAutoBitrateFeedbackInit(feedbackState, vpnTransport,
                     selectedKbps, ceilingKbps, holdQuality)) {
                 return 0;
@@ -162,8 +173,7 @@ public final class AutoBitrateManager {
             if (!MoonBridge.rustAutoBitrateFeedbackSetLocalLan(feedbackState, localLan)) {
                 return 0;
             }
-            congestionGuard = new CongestionGuard(holdQuality, !vpnTransport, localLan, ceilingKbps);
-            return ceilingKbps;
+            return selectedKbps;
         }
 
         public int getSelectedKbps() { return selectedKbps; }

@@ -62,10 +62,14 @@ impl State {
             match code {
                 b'M' => self.toggle_mouse_mode(window),
                 b'X' => {
+                    self.release_keys();
                     self.toggle_fullscreen(window);
                     super::state::save_display_mode_preference(self.windowed.get().is_some());
                 }
-                b'P' => self.toggle_compact(window),
+                b'P' => {
+                    self.release_keys();
+                    self.toggle_compact(window);
+                }
                 b'W' => self.toggle_view_only(window),
                 b'S' => {
                     self.controls.cycle_hud_mode();
@@ -83,9 +87,11 @@ impl State {
                     }
                 }
                 b'D' => {
+                    self.release_keys();
                     ShowWindow(window, SW_MINIMIZE);
                 }
                 b'Q' => {
+                    self.release_keys();
                     PostMessageW(window, WM_CLOSE, 0, 0);
                 }
                 _ => {}

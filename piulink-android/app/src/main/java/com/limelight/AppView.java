@@ -699,6 +699,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
         Intent transfer = new Intent(this, TransferActivity.class).setAction(Intent.ACTION_SEND_MULTIPLE)
                 .putExtra(TransferActivity.EXTRA_LIBRARY_HOST, uuidString);
         transfer.setClipData(files);
+        transfer.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         startActivityForResult(transfer, SEND_FILES);
         com.limelight.piulink.PiuLinkTransitions.applyModalEnter(this);
     }

@@ -193,6 +193,17 @@ public class DigitalButton extends VirtualControllerElement {
     }
 
     @Override
+    protected void cancelActiveInput() {
+        virtualController.getHandler().removeCallbacks(longClickRunnable);
+        movingButton = null;
+        if (isPressed()) {
+            setPressed(false);
+            onReleaseCallback();
+        }
+        super.cancelActiveInput();
+    }
+
+    @Override
     public boolean onElementTouchEvent(MotionEvent event) {
         // get masked (not specific to a pointer) action
         float x = getX() + event.getX();

@@ -1,6 +1,4 @@
-use std::sync::atomic::Ordering::Relaxed;
-
-use super::display::{display_menu_payload, parse_display_items, DisplayItem, DISPLAY_STATUS};
+use super::display::{display_menu_payload, parse_display_items, DisplayItem};
 use super::menu::menu_action;
 use super::theme::{
     BITRATES, BITRATE, BUTTONS, COMPACT_MENU_ITEM, DISPLAY_APPLIED, DISPLAY_FAILED, DISPLAY_MODE,
@@ -218,11 +216,11 @@ fn waits_for_host_before_accepting_another_display_request() {
     assert_eq!(pl_client_stream_display_take(), -1920);
     assert_eq!(pl_client_stream_display_take(), 0);
     pl_client_stream_display_finish(true);
-    assert_eq!(DISPLAY_STATUS.load(Relaxed), DISPLAY_APPLIED);
+    assert_eq!(pl_client_stream_display_status(), DISPLAY_APPLIED);
     pl_client_stream_display_queue(60);
     assert_eq!(pl_client_stream_display_take(), 60);
     pl_client_stream_display_finish(false);
-    assert_eq!(DISPLAY_STATUS.load(Relaxed), DISPLAY_FAILED);
+    assert_eq!(pl_client_stream_display_status(), DISPLAY_FAILED);
 }
 
 #[test]

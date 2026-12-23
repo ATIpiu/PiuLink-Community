@@ -115,6 +115,20 @@ fn spawn_output_pump<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec
     });
 }
 
+fn prune_exited_sessions(mgr: &mut TerminalManager) {
+    mgr.sessions.retain(|_, entry| {
+        if entry.exit_code.is_some() {
+            return false;
+        }
+        if let Ok(Some(status)) = entry.child.try_wait() {
+            entry.exit_code = status.code().or(Some(-1));
+            entry.stdin = None;
+            return false;
+        }
+        true
+    });
+}
+
 fn refresh_entry(entry: &mut SessionEntry) -> TerminalSessionInfo {
     if entry.exit_code.is_none() {
         if let Ok(Some(status)) = entry.child.try_wait() {
@@ -137,12 +151,55 @@ fn refresh_entry(entry: &mut SessionEntry) -> TerminalSessionInfo {
     }
 }
 
+const ALLOWED_SHELLS: &[&str] = &[
+    "/bin/sh",
+    "/bin/bash",
+    "/bin/dash",
+    "/bin/zsh",
+    "/bin/ash",
+    "/bin/fish",
+    "/usr/bin/sh",
+    "/usr/bin/bash",
+    "/usr/bin/dash",
+    "/usr/bin/zsh",
+    "/usr/bin/fish",
+    "/usr/local/bin/bash",
+    "/usr/local/bin/zsh",
+    "/usr/local/bin/fish",
+];
+
+fn is_allowed_shell(shell: &str) -> bool {
+    let trimmed = shell.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if ALLOWED_SHELLS.contains(&trimmed) {
+        return true;
+    }
+    if !trimmed.starts_with('/') {
+        return false;
+    }
+    if let Ok(contents) = std::fs::read_to_string("/etc/shells") {
+        for line in contents.lines() {
+            let entry = line.trim();
+            if entry.is_empty() || entry.starts_with('#') {
+                continue;
+            }
+            if entry == trimmed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn default_shell() -> String {
     #[cfg(unix)]
     {
         std::env::var("SHELL")
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_allowed_shell(s))
             .unwrap_or_else(|| "/bin/sh".to_string())
     }
     #[cfg(not(unix))]
@@ -186,6 +243,7 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
         };
 
         let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+        prune_exited_sessions(&mut mgr);
         if mgr.sessions.len() >= MAX_SESSIONS {
             return write_json(
                 stream,
@@ -195,17 +253,42 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
             );
         }
 
-        let shell = req
-            .shell
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(default_shell);
+        let shell = match req.shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(requested) => {
+                if !is_allowed_shell(requested) {
+                    return write_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({ "error": "shell_not_allowed" }),
+                    );
+                }
+                requested.to_string()
+            }
+            None => default_shell(),
+        };
 
         let mut cmd = Command::new(&shell);
         if let Some(cwd) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.current_dir(cwd);
+            if cwd.contains('\0') {
+                return write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({ "error": "invalid_cwd" }),
+                );
+            }
+            let cwd_path = std::path::Path::new(cwd);
+            if !cwd_path.is_dir() {
+                return write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({ "error": "invalid_cwd" }),
+                );
+            }
+            let canonical_cwd = std::fs::canonicalize(cwd_path).unwrap_or_else(|_| cwd_path.to_path_buf());
+            cmd.current_dir(canonical_cwd);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -379,4 +462,60 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
         "Not Found",
         &serde_json::json!({ "error": "not_found" }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_known_shells_and_rejects_arbitrary_binaries() {
+        assert!(is_allowed_shell("/bin/sh"));
+        assert!(is_allowed_shell("/bin/bash"));
+        assert!(is_allowed_shell("/usr/bin/zsh"));
+        assert!(is_allowed_shell("/usr/bin/fish"));
+        assert!(!is_allowed_shell(""));
+        assert!(!is_allowed_shell("sh"));
+        assert!(!is_allowed_shell("/usr/bin/python3"));
+        assert!(!is_allowed_shell("/bin/rm"));
+        assert!(!is_allowed_shell("/bin/sh\0--evil"));
+    }
+
+    #[test]
+    fn prune_exited_sessions_reaps_completed_children() {
+        let mut mgr = TerminalManager::default();
+        for i in 0..MAX_SESSIONS {
+            let mut cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/C", "exit", "0"]);
+                c
+            } else {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", "exit 0"]);
+                c
+            };
+            let mut child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn short-lived shell");
+            let _ = child.wait();
+            mgr.sessions.insert(
+                format!("session_{i:08}"),
+                SessionEntry {
+                    id: format!("session_{i:08}"),
+                    shell: default_shell(),
+                    created_at_ms: now_ms(),
+                    child,
+                    stdin: None,
+                    output: Arc::new(Mutex::new(Vec::new())),
+                    exit_code: None,
+                },
+            );
+        }
+        assert_eq!(mgr.sessions.len(), MAX_SESSIONS);
+        prune_exited_sessions(&mut mgr);
+        assert!(mgr.sessions.is_empty(), "all exited sessions must be pruned");
+    }
 }

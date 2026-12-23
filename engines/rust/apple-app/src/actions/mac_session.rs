@@ -159,7 +159,26 @@ impl AppleAppController {
                         }
                         return Some(DispatchResult::err(action, "请输入主机连接密码。"));
                     }
-                    let Some(dev_clone) = self.selected_device_mut().cloned() else {
+                    let dev_clone = if let Some(target_id) = self.pending_connect_device_id.as_deref() {
+                        let Some(dev) = self.state.devices.iter().find(|d| d.id == target_id).cloned() else {
+                            if let Some(ref mut rt) = self.mac_rt {
+                                rt.cancel_background_approval();
+                            }
+                            self.pending_connect_app = None;
+                            self.pending_connect_device_id = None;
+                            self.state.awaiting_access = false;
+                            self.state.connecting = false;
+                            self.state.modal = None;
+                            self.state.prompt = None;
+                            let msg = "原目标设备已变更，已取消连接。";
+                            self.state.form_error = Some(msg.into());
+                            self.state.status = msg.into();
+                            return Some(DispatchResult::err(action, msg));
+                        };
+                        dev
+                    } else if let Some(dev) = self.selected_device_mut().cloned() {
+                        dev
+                    } else {
                         return Some(DispatchResult::err(action, "请先选择要连接的设备。"));
                     };
                     let app_name = self
@@ -343,14 +362,34 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已完成局域网扫描。")
             }
             "refresh-apps" => {
+                #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+                let Some(dev) = self.selected_device().cloned() else {
+                    let msg = "请先选择要查询的主机。".to_owned();
+                    self.state.form_error = Some(msg.clone());
+                    self.state.status = msg.clone();
+                    return Some(DispatchResult::err(action, msg));
+                };
                 #[cfg(target_os = "macos")]
-                {
-                    let selected = self.selected_device_mut().cloned();
-                    if let (Some(ref rt), Some(dev)) = (self.mac_rt.as_ref(), selected) {
-                        if let Ok(apps) = rt.refresh_apps(&dev) {
+                if let Some(ref rt) = self.mac_rt {
+                    match rt.refresh_apps(&dev) {
+                        Ok(apps) => {
                             if let Some(d) = self.selected_device_mut() {
                                 d.apps = apps;
                             }
+                            self.state.form_error = None;
+                            let msg = "已刷新应用列表。".to_owned();
+                            self.state.status = msg.clone();
+                            return Some(DispatchResult::ok(action, msg));
+                        }
+                        Err(err) => {
+                            let msg = if dev.apps.is_empty() {
+                                format!("刷新应用列表失败：{err}")
+                            } else {
+                                format!("刷新应用列表失败（已保留旧列表，可能已过期）：{err}")
+                            };
+                            self.state.form_error = Some(msg.clone());
+                            self.state.status = msg.clone();
+                            return Some(DispatchResult::err(action, msg));
                         }
                     }
                 }

@@ -340,52 +340,70 @@ impl State {
     }
 
     fn send_key_chord(&self, vk: u8, modifiers: u8, label: &str) {
-        const VK_SHIFT_U8: u8 = 0x10;
-        const VK_CONTROL_U8: u8 = 0x11;
-        const VK_MENU_U8: u8 = 0x12;
+        const VK_LSHIFT_U8: u8 = 0xA0;
+        const VK_LCONTROL_U8: u8 = 0xA2;
+        const VK_LMENU_U8: u8 = 0xA4;
         const VK_LWIN_U8: u8 = 0x5B;
         let mod_keys: [(u8, u8); 4] = [
-            (stream_bar::MOD_CTRL, VK_CONTROL_U8),
-            (stream_bar::MOD_ALT, VK_MENU_U8),
-            (stream_bar::MOD_SHIFT, VK_SHIFT_U8),
+            (stream_bar::MOD_CTRL, VK_LCONTROL_U8),
+            (stream_bar::MOD_ALT, VK_LMENU_U8),
+            (stream_bar::MOD_SHIFT, VK_LSHIFT_U8),
             (stream_bar::MOD_META, VK_LWIN_U8),
         ];
         let mut active_mods = 0u8;
         let mut pressed_mods = Vec::with_capacity(4);
+        let mut ok = true;
         for (bit, mod_vk) in mod_keys {
             if modifiers & bit != 0 {
-                active_mods |= bit;
-                pressed_mods.push((bit, mod_vk));
-                self.enqueue(Input::Key {
+                let next_mods = active_mods | bit;
+                if !self.try_enqueue(Input::Key {
                     code: mod_vk,
                     released: false,
-                    modifiers: active_mods,
+                    modifiers: next_mods,
                     flags: 0,
-                });
+                }) {
+                    ok = false;
+                    break;
+                }
+                active_mods = next_mods;
+                pressed_mods.push((bit, mod_vk));
             }
         }
-        self.enqueue(Input::Key {
-            code: vk,
-            released: false,
-            modifiers: active_mods,
-            flags: 0,
-        });
-        self.enqueue(Input::Key {
-            code: vk,
-            released: true,
-            modifiers: active_mods,
-            flags: 0,
-        });
+        if ok {
+            if self.try_enqueue(Input::Key {
+                code: vk,
+                released: false,
+                modifiers: active_mods,
+                flags: 0,
+            }) {
+                if !self.try_enqueue(Input::Key {
+                    code: vk,
+                    released: true,
+                    modifiers: active_mods,
+                    flags: 0,
+                }) {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+        }
         for (bit, mod_vk) in pressed_mods.into_iter().rev() {
             active_mods &= !bit;
-            self.enqueue(Input::Key {
+            if !self.try_enqueue(Input::Key {
                 code: mod_vk,
                 released: true,
                 modifiers: active_mods,
                 flags: 0,
-            });
+            }) {
+                ok = false;
+            }
         }
-        stream_bar::push_hot_apply_toast(format!("已发送 {label}"));
+        if ok {
+            stream_bar::push_hot_apply_toast(format!("已发送 {label}"));
+        } else {
+            stream_bar::push_hot_apply_toast(format!("{label} · 发送失败"));
+        }
     }
 
     pub(super) fn change_microphone(&self, enable: bool) {

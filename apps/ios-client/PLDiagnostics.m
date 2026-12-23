@@ -138,7 +138,7 @@ static void PLUncaughtExceptionHandler(NSException *exception) {
             }
         }
         appendEvents(rows);
-        [NSUserDefaults.standardUserDefaults synchronize];
+        // Avoid [NSUserDefaults synchronize] inside the crash handler to prevent deadlocks.
     } @catch (__unused NSException *ignored) { }
     if (previousExceptionHandler) previousExceptionHandler(exception);
 }
@@ -273,7 +273,8 @@ static NSString *sanitizeDiagnosticDescription(NSString *input) {
     NSArray<NSArray<NSString *> *> *rules = @[
         @[@"(?i)(?:https?|piulink|rtsp|ws|wss)://[^\\s\"'<>]+", @"[url]"],
         @[@"(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{8,}", @"Bearer [redacted]"],
-        @[@"(?i)\\b(password|passwd|pwd|secret|token|permit|pin|authorization|invite|apikey|api_key)\\s*([:=])\\s*[^\\s,;\"'&]+", @"$1$2[redacted]"],
+        @[@"(?i)(\"(?:password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)\"\\s*:\\s*\")(?:[^\"\\\\]|\\\\.)*\"", @"$1[redacted]\""],
+        @[@"(?i)\\b(password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)\\s*([:=])\\s*[^\\s,;\"'&]+", @"$1$2[redacted]"],
         @[@"\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?\\b", @"[ip]"],
         @[@"(?i)\\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\\b", @"[ip]"],
         @[@"(?:/Users/|/var/mobile/|/private/var/)[^\\s\"']+", @"[path]"],
@@ -328,11 +329,12 @@ static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
         if (!code.length || !timeNum || !isValidTimestamp(timeNum.longLongValue)) continue;
 
         BOOL isConnect = isAllowedConnectCode(code);
+        BOOL isStreamOrNet = [code hasPrefix:@"stream."] || [code hasPrefix:@"p2p."] || [code hasPrefix:@"pair."];
         BOOL isCrash = [code isEqualToString:@"crash.exception"] || [code isEqualToString:@"crash.frame"];
         BOOL isNativeFrame = [code isEqualToString:@"crash.native_frame"];
         BOOL isOtherAllowed = [code isEqualToString:@"app.start"] || [code isEqualToString:@"crash.signal"]
             || [code isEqualToString:@"diag.snapshot"] || [code isEqualToString:@"app.error"];
-        if (!isConnect && !isCrash && !isNativeFrame && !isOtherAllowed) continue;
+        if (!isConnect && !isStreamOrNet && !isCrash && !isNativeFrame && !isOtherAllowed) continue;
 
         // Collapse consecutive app.start events so they don't drown out real failures.
         if ([code isEqualToString:@"app.start"] && clean.count > 0) {
@@ -363,6 +365,17 @@ static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
             if (elapsed && elapsed.intValue >= 0 && elapsed.intValue <= 86400000) entry[@"elapsedMs"] = @(elapsed.intValue);
             NSNumber *val = [dict[@"value"] isKindOfClass:NSNumber.class] ? dict[@"value"] : nil;
             if (val && val.longLongValue >= INT32_MIN && val.longLongValue <= INT32_MAX) entry[@"value"] = @(val.intValue);
+        } else if (isStreamOrNet) {
+            NSString *reason = [dict[@"reason"] isKindOfClass:NSString.class] ? dict[@"reason"] : nil;
+            if (reason.length) entry[@"reason"] = validatedReason(reason);
+            NSString *sym = [dict[@"symbol"] isKindOfClass:NSString.class] ? sanitizeSymbol(dict[@"symbol"], nil) : nil;
+            if (sym.length > 0) entry[@"symbol"] = sym;
+            NSNumber *port = [dict[@"port"] isKindOfClass:NSNumber.class] ? dict[@"port"] : nil;
+            if (port && port.intValue > 0 && port.intValue <= 65535) entry[@"port"] = @(port.intValue);
+            NSNumber *elapsed = [dict[@"elapsedMs"] isKindOfClass:NSNumber.class] ? dict[@"elapsedMs"] : nil;
+            if (elapsed && elapsed.intValue >= 0 && elapsed.intValue <= 86400000) entry[@"elapsedMs"] = @(elapsed.intValue);
+            NSNumber *val = [dict[@"value"] isKindOfClass:NSNumber.class] ? dict[@"value"] : nil;
+            if (val && val.longLongValue >= 0 && val.longLongValue <= 1000000) entry[@"value"] = @(val.intValue);
         } else if (isNativeFrame) {
             NSString *sym = [dict[@"symbol"] isKindOfClass:NSString.class] ? dict[@"symbol"] : nil;
             if (![sym isEqualToString:@"ios_app"]) continue;

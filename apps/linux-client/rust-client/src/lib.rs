@@ -188,20 +188,30 @@ pub fn resolve_client_log_path() -> Option<PathBuf> {
     Some(base.join("piulink").join("logs").join("client.log"))
 }
 
-/// Appends a timestamped log line to `~/.local/share/piulink/logs/client.log`.
+const CLIENT_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+static CLIENT_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Appends a timestamped log line to `~/.local/share/piulink/logs/client.log` with rotation.
 pub fn append_client_log(line: &str) {
     let Some(path) = resolve_client_log_path() else {
         return;
     };
+    let _guard = CLIENT_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= CLIENT_LOG_MAX_BYTES {
+            let backup = path.with_file_name("client.log.1");
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&path, &backup);
+        }
+    }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let ts = SystemTime::now()
+        let dur = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(f, "[{ts}] {line}");
+            .unwrap_or_default();
+        let _ = writeln!(f, "[{}.{:06}] {line}", dur.as_secs(), dur.subsec_micros());
     }
 }
 
@@ -354,27 +364,38 @@ pub fn save_host_record(
     mac: Option<String>,
 ) -> Result<ComputerRecord> {
     let mut reg = load_registry(paths)?;
-    let existing = reg
-        .get_by_uuid(uuid)
-        .cloned()
-        .or_else(|| reg.get_by_address(address).cloned());
+    let uuid_trimmed = uuid.trim();
+    let addr_trimmed = address.trim();
+    let existing = reg.get_by_uuid(uuid_trimmed).cloned().or_else(|| {
+        if addr_trimmed.is_empty() {
+            return None;
+        }
+        reg.get_by_address(addr_trimmed).cloned().filter(|prev| {
+            let prev_uuid = prev.uuid.trim();
+            prev_uuid.is_empty()
+                || uuid_trimmed.is_empty()
+                || prev_uuid.eq_ignore_ascii_case(uuid_trimmed)
+        })
+    });
 
     let rec = if let Some(mut prev) = existing {
         let old_uuid = prev.uuid.clone();
-        prev.uuid = uuid.to_string();
+        prev.uuid = uuid_trimmed.to_string();
         if !name.trim().is_empty()
             && (prev.name.trim().is_empty() || !name.starts_with("Host-"))
         {
             prev.name = name.to_string();
         }
-        if prev
-            .local_address
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-        {
-            prev.local_address = Some(address.to_string());
-        } else if !prev.matches_address(address) {
-            prev.remote_address = Some(address.to_string());
+        if !addr_trimmed.is_empty() {
+            if prev
+                .local_address
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                prev.local_address = Some(addr_trimmed.to_string());
+            } else if !prev.matches_address(addr_trimmed) {
+                prev.remote_address = Some(addr_trimmed.to_string());
+            }
         }
         if let Some(p) = port {
             prev.http_port = p;
@@ -383,12 +404,15 @@ pub fn save_host_record(
         if let Some(m) = mac {
             prev.mac_address = Some(m);
         }
-        if !old_uuid.eq_ignore_ascii_case(uuid) {
+        if !old_uuid.eq_ignore_ascii_case(uuid_trimmed) {
             reg.remove(&old_uuid);
         }
         prev
     } else {
-        let mut created = ComputerRecord::new(uuid, name, address);
+        let mut created = ComputerRecord::new(uuid_trimmed, name, addr_trimmed);
+        if addr_trimmed.is_empty() {
+            created.local_address = None;
+        }
         if let Some(p) = port {
             created.http_port = p;
             created.https_port = p.saturating_sub(5);
@@ -781,6 +805,24 @@ mod tests {
         assert_eq!(merged.local_address.as_deref(), Some("192.168.1.20"));
         assert_eq!(merged.remote_address.as_deref(), Some("100.64.0.10"));
         assert_eq!(load_registry(&paths).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn save_host_record_keeps_distinct_uuids_separate_when_sharing_address() {
+        let paths = test_paths("distinct-uuids-shared-addr");
+        let uuid_a = "11111111-1111-1111-1111-111111111111";
+        let uuid_b = "22222222-2222-2222-2222-222222222222";
+        let shared = "https://47.93.41.226:8443/piulink/";
+
+        save_host_record(&paths, uuid_a, "HostA", shared, None, None).unwrap();
+        save_host_record(&paths, uuid_b, "HostB", shared, None, None).unwrap();
+
+        let reg = load_registry(&paths).unwrap();
+        assert_eq!(reg.len(), 2);
+        assert_eq!(reg.get_by_uuid(uuid_a).unwrap().name, "HostA");
+        assert_eq!(reg.get_by_uuid(uuid_b).unwrap().name, "HostB");
 
         let _ = fs::remove_dir_all(&paths.data_dir);
     }

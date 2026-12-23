@@ -290,16 +290,20 @@ pub(super) fn run_control_loop(
         } else {
             idle_streak = idle_streak.saturating_add(1);
         }
-        match cmd_rx
-            .receiver
-            .recv_timeout(adaptive_idle_poll(idle_streak))
-        {
-            Ok(cmd) => {
-                idle_streak = 0;
-                pending_cmd = Some(cmd);
+        if pending_cmd.is_some() {
+            std::thread::sleep(adaptive_idle_poll(idle_streak));
+        } else {
+            match cmd_rx
+                .receiver
+                .recv_timeout(adaptive_idle_poll(idle_streak))
+            {
+                Ok(cmd) => {
+                    idle_streak = 0;
+                    pending_cmd = Some(cmd);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }

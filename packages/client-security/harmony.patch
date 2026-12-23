@@ -8,12 +8,15 @@
    /** 客户端 PEM 证书路径（已配对的 PC 必填） */
    clientCertPath?: string;
    /** 客户端 PEM 私钥路径 */
-@@ -92,6 +93,16 @@
+@@ -92,6 +93,19 @@
      const securityConfig: rcp.SecurityConfiguration = {
        remoteValidation: options.skipServerValidation ? 'skip' : 'system'
      };
 +    if (options.clientCertPath && !options.pinnedCert) throw new Error('Missing paired host certificate');
-+    const pinnedCert = options.pinnedCert;
++    const pinnedCert = options.pinnedCert
++      ? options.pinnedCert.replace('-----BEGIN CERTIFICATE-----', '')
++          .replace('-----END CERTIFICATE-----', '').replace(/\s/g, '')
++      : undefined;
 +    if (pinnedCert) {
 +      securityConfig.remoteValidation = (context: rcp.ValidationContext): boolean => {
 +        if (!context.pemCerts.length) return false;
@@ -25,7 +28,7 @@
      if (options.clientCertPath && options.clientKeyPath) {
        securityConfig.certificate = {
          type: 'PEM',
-@@ -146,7 +157,7 @@
+@@ -146,7 +160,7 @@
        if (idle !== undefined) {
          RcpSessionPool.entries.delete(idle.cacheKey);
          RcpSessionPool.closeEntry(idle);
@@ -34,7 +37,7 @@
        } else {
          overflow = true;
        }
-@@ -165,7 +176,7 @@
+@@ -165,7 +179,7 @@
        RcpSessionPool.entries.set(cacheKey, entry);
      }
      RcpSessionPool.live.set(session, entry);
@@ -43,7 +46,7 @@
      return session;
    }
  
-@@ -246,9 +257,9 @@
+@@ -246,9 +260,9 @@
      entry.retired = true;
      if (entry.inFlight <= 0) {
        RcpSessionPool.closeEntry(entry);

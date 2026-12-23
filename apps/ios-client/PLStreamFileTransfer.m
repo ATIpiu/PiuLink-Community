@@ -160,13 +160,37 @@ extern void PLPresentSendFile(UIViewController *owner, TemporaryHost *host, UIVi
     });
 }
 
-- (NSURL *)uniqueDownloadURLForFileName:(NSString *)fileName {
+static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
+    if (![rawName isKindOfClass:NSString.class]) return nil;
+    NSString *base = rawName.lastPathComponent ?: @"";
+    base = [[base stringByReplacingOccurrencesOfString:@"/" withString:@"_"]
+            stringByReplacingOccurrencesOfString:@"\\" withString:@"_"];
+    NSMutableString *clean = [NSMutableString stringWithCapacity:base.length];
+    NSCharacterSet *controlChars = NSCharacterSet.controlCharacterSet;
+    for (NSUInteger i = 0; i < base.length; i++) {
+        unichar ch = [base characterAtIndex:i];
+        if ([controlChars characterIsMember:ch]) continue;
+        [clean appendFormat:@"%C", ch];
+    }
+    NSString *trimmed = [clean stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
+        return nil;
+    }
+    return trimmed;
+}
+
+- (nullable NSURL *)uniqueDownloadURLForFileName:(NSString *)fileName {
+    NSString *clean = PLSanitizedDownloadFileName(fileName.length ? fileName : @"download.bin");
+    if (!clean) return nil;
     NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
     NSURL *dir = [docs URLByAppendingPathComponent:@"PiuLink Downloads" isDirectory:YES];
     [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *clean = fileName.lastPathComponent;
-    if (!clean.length) clean = @"download.bin";
+    NSString *dirPrefix = dir.URLByStandardizingPath.path;
+    if (![dirPrefix hasSuffix:@"/"]) {
+        dirPrefix = [dirPrefix stringByAppendingString:@"/"];
+    }
     NSURL *candidate = [dir URLByAppendingPathComponent:clean];
+    if (![candidate.URLByStandardizingPath.path hasPrefix:dirPrefix]) return nil;
     NSString *stem = clean.stringByDeletingPathExtension;
     NSString *ext = clean.pathExtension;
     NSInteger suffix = 1;
@@ -175,6 +199,7 @@ extern void PLPresentSendFile(UIViewController *owner, TemporaryHost *host, UIVi
             ? [NSString stringWithFormat:@"%@ (%ld).%@", stem, (long)suffix, ext]
             : [NSString stringWithFormat:@"%@ (%ld)", stem, (long)suffix];
         candidate = [dir URLByAppendingPathComponent:alt];
+        if (![candidate.URLByStandardizingPath.path hasPrefix:dirPrefix]) return nil;
         suffix++;
     }
     return candidate;
@@ -183,6 +208,14 @@ extern void PLPresentSendFile(UIViewController *owner, TemporaryHost *host, UIVi
 - (void)downloadEntry:(PLRemoteFileEntry *)entry fromRect:(CGRect)rect {
     if (!self.browser || entry.isDirectory) return;
     NSURL *destURL = [self uniqueDownloadURLForFileName:entry.name];
+    if (!destURL) {
+        UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:PLClientText(@"Download Failed", @"下载失败")
+            message:PLClientText(@"Invalid remote file name.", @"无效的远端文件名。")
+            preferredStyle:UIAlertControllerStyleAlert];
+        [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:errAlert animated:YES completion:nil];
+        return;
+    }
     NSProgress *progress = [NSProgress progressWithTotalUnitCount:(int64_t)entry.size];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:PLClientText(@"Downloading", @"正在下载文件")
         message:entry.name preferredStyle:UIAlertControllerStyleAlert];

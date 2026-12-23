@@ -1072,6 +1072,20 @@ pub fn stop_active_p2p_client_tunnel_unless(keep_invite_url: Option<&str>) {
     }
 }
 
+fn drop_active_tunnel_if_same_or_dead(invite_key: &str) {
+    if let Ok(mut guard) = client_invite_state().lock() {
+        let should_drop = guard
+            .active_tunnel
+            .as_mut()
+            .is_some_and(|t| t.invite_key == invite_key || !t.is_live());
+        if should_drop {
+            if let Some(mut old) = guard.active_tunnel.take() {
+                old.shutdown();
+            }
+        }
+    }
+}
+
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
@@ -1517,7 +1531,7 @@ pub fn redeem_invite_endpoint(
     }
     for (host, port) in &direct_candidates {
         if probe_direct_gamestream_host(host, *port, &invite.host_id) {
-            stop_active_p2p_client_tunnel();
+            drop_active_tunnel_if_same_or_dead(&invite_key);
             if let Ok(mut guard) = client_invite_state().lock() {
                 guard.recent_failure = None;
             }
@@ -1649,8 +1663,9 @@ pub fn redeem_invite_endpoint(
     let transport_key = b64url_nopad(&secret);
     secret.fill(0);
 
-    // Tear down any stale tunnel before binding the new loopback forwarders.
-    stop_active_p2p_client_tunnel();
+    // Only tear down an existing tunnel before binding if it is for the same invite or dead;
+    // preserve a live tunnel to a different host until the new tunnel succeeds.
+    drop_active_tunnel_if_same_or_dead(&invite_key);
     let listen_host = pick_non_colliding_loopback_host(&invite.host_id);
     let spawned = match spawn_and_wait_direct_tunnel(
         direct_exe,

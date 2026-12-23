@@ -34,6 +34,9 @@ pub extern "C" fn pl_balanced_frame(
             -1
         }
         1 if index >= 0 => {
+            if q.length > 2 {
+                return -1;
+            }
             let discard = if q.length == 2 { q.pop() } else { -1 };
             q.entries[q.length as usize] = index;
             q.length += 1;
@@ -92,6 +95,14 @@ mod tests {
         pl_balanced_frame(&mut q, 1, 8, 0, 0, 0);
         pl_balanced_frame(&mut q, 0, 0, 0, 0, 0);
         assert_eq!(pl_balanced_frame(&mut q, 2, 0, 100_000_000, 0, 60), -1);
+    }
+    #[test]
+    fn invalid_queue_length_does_not_panic() {
+        let mut q = DisplayQueue {
+            entries: [1, 2],
+            length: 3,
+        };
+        assert_eq!(pl_balanced_frame(&mut q, 1, 9, 0, 0, 0), -1);
     }
     #[test]
     fn draining_renders_only_latest_and_preserves_format_event() {

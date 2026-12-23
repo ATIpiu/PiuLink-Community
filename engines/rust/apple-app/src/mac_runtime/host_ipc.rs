@@ -215,6 +215,7 @@ impl MacRuntime {
 
 const MAX_DISK_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const KEEP_DISK_LOG_BYTES: u64 = MAX_DISK_LOG_BYTES / 2;
+static DISK_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn truncate_disk_log_keep_tail(path: &std::path::Path) {
     use std::io::{Read, Seek, SeekFrom};
@@ -235,15 +236,23 @@ fn truncate_disk_log_keep_tail(path: &std::path::Path) {
     if f.read_to_end(&mut tail).is_err() {
         return;
     }
-    // Start at the next newline boundary so we don't keep a partial line or split UTF-8.
-    let slice = match tail.iter().position(|&b| b == b'\n') {
-        Some(pos) if pos + 1 < tail.len() => &tail[pos + 1..],
-        _ => &tail[..],
+    // Start at the next newline boundary; if none exists, skip any leading UTF-8 continuation bytes.
+    let mut offset = match tail.iter().position(|&b| b == b'\n') {
+        Some(pos) if pos + 1 < tail.len() => pos + 1,
+        _ => 0,
     };
-    let _ = fs::write(path, slice);
+    while offset < tail.len() && (tail[offset] & 0xC0) == 0x80 {
+        offset += 1;
+    }
+    let slice = &tail[offset..];
+    let tmp = path.with_extension("log.tmp");
+    if fs::write(&tmp, slice).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
 }
 
 pub(super) fn append_disk_log(file_name: &str, line: &str) {
+    let _guard = DISK_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = home_dir().join("Library/Logs/PiuLink");
     let _ = fs::create_dir_all(&dir);
     let path = dir.join(file_name);

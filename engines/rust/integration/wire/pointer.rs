@@ -23,11 +23,22 @@ pub extern "C" fn pl_pointer_relative(
 #[no_mangle]
 pub extern "C" fn pl_pointer_absolute(out: &mut [u8; 18], x: i32, y: i32, w: i32, h: i32) {
     header(out, 5);
-    for (bytes, v) in
-        out[8..]
-            .chunks_exact_mut(2)
-            .zip([x, y, 0, w.wrapping_sub(1), h.wrapping_sub(1)])
-    {
+    if w <= 0 || h <= 0 {
+        out[8..].fill(0);
+        return;
+    }
+    let max_dim = i32::from(i16::MAX);
+    let clamped_w = w.min(max_dim);
+    let clamped_h = h.min(max_dim);
+    let clamped_x = x.clamp(0, clamped_w - 1);
+    let clamped_y = y.clamp(0, clamped_h - 1);
+    for (bytes, v) in out[8..].chunks_exact_mut(2).zip([
+        clamped_x,
+        clamped_y,
+        0,
+        clamped_w - 1,
+        clamped_h - 1,
+    ]) {
         bytes.copy_from_slice(&(v as i16).to_be_bytes());
     }
 }
@@ -156,5 +167,20 @@ mod tests {
         assert_eq!(pl_scroll_delta(139, false, &mut rest), 0);
         assert_eq!(pl_scroll_delta(1, false, &mut rest), 120);
         assert_eq!(rest, 0);
+    }
+    #[test]
+    fn absolute_pointer_guards_zero_and_oversized_dimensions() {
+        for (w, h) in [(0, 0), (0, 1080), (1920, 0), (-10, 1080)] {
+            let mut a = [0xAA; 18];
+            pl_pointer_absolute(&mut a, 100, 200, w, h);
+            let mut p = Pointer::default();
+            assert!(unsafe { pl_pointer_read(a.as_ptr(), 18, &mut p) });
+            assert_eq!((p.x, p.y, p.w, p.h), (0, 0, 0, 0));
+        }
+        let mut a = [0; 18];
+        pl_pointer_absolute(&mut a, 50_000, -5, 40_000, 40_000);
+        let mut p = Pointer::default();
+        assert!(unsafe { pl_pointer_read(a.as_ptr(), 18, &mut p) });
+        assert_eq!((p.x, p.y, p.w, p.h), (i16::MAX - 1, 0, i16::MAX - 1, i16::MAX - 1));
     }
 }

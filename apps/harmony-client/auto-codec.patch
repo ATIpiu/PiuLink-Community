@@ -52,7 +52,7 @@ diff --git a/entry/src/main/ets/service/streaming/StreamingSession.ets b/entry/s
 index 676d8c7..276effd 100644
 --- a/entry/src/main/ets/service/streaming/StreamingSession.ets
 +++ b/entry/src/main/ets/service/streaming/StreamingSession.ets
-@@ -1868,25 +1868,47 @@ export class StreamingSession implements Ds5TouchpadInputSink {
+@@ -1868,25 +1868,57 @@ export class StreamingSession implements Ds5TouchpadInputSink {
        throw new Error('配置未设置');
      }
  
@@ -68,8 +68,14 @@ index 676d8c7..276effd 100644
          `max=${caps.maxWidth}x${caps.maxHeight}@${caps.maxFps}`);
  
 -      if (caps.supportsHEVC) {
-+      const allowHevc = this.config.codec !== 'H.264' && caps.supportsHEVC;
-+      const allowAv1 = (this.config.codec === 'Auto' || this.config.codec === 'AV1') && caps.supportsAV1;
++      const withinDecoderCaps =
++        (caps.maxWidth <= 0 || this.config.width <= caps.maxWidth) &&
++        (caps.maxHeight <= 0 || this.config.height <= caps.maxHeight) &&
++        (caps.maxFps <= 0 || this.config.fps <= caps.maxFps);
++      const allowHevc = this.config.codec !== 'H.264' && caps.supportsHEVC &&
++        (this.config.codec !== 'Auto' || withinDecoderCaps);
++      const allowAv1 = (this.config.codec === 'Auto' || this.config.codec === 'AV1') && caps.supportsAV1 &&
++        (this.config.codec !== 'Auto' || withinDecoderCaps);
 +
 +      if (allowHevc) {
          supportedVideoFormats |= 0x0100;
@@ -101,7 +107,11 @@ index 676d8c7..276effd 100644
 +          actualCodec = 'H.264';
 +        }
 +      } else if (this.config.codec === 'Auto') {
-+        actualCodec = caps.supportsAV1 ? 'AV1' : (caps.supportsHEVC ? 'HEVC' : 'H.264');
++        if (!withinDecoderCaps && (caps.supportsAV1 || caps.supportsHEVC)) {
++          Logger.warn('StreamingSession',
++            `目标规格 ${this.config.width}x${this.config.height}@${this.config.fps} 超出解码器上限 ${caps.maxWidth}x${caps.maxHeight}@${caps.maxFps}，Auto 回退到 H.264`);
++        }
++        actualCodec = allowAv1 ? 'AV1' : (allowHevc ? 'HEVC' : 'H.264');
 +      } else {
          actualCodec = 'H.264';
        }

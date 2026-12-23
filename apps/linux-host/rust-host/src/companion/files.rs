@@ -80,15 +80,61 @@ fn collect_roots() -> Vec<RemoteRootEntry> {
         push_root("用户目录", home, "home");
     }
 
-    #[cfg(not(windows))]
-    {
-        push_root("根目录 (/)", PathBuf::from("/"), "drive");
-    }
-
     roots
 }
 
-fn resolve_validated_path(raw: &str) -> Result<PathBuf, &'static str> {
+fn contains_path_segment_prefix(normalized: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel_idx) = normalized[start..].find(needle) {
+        let end = start + rel_idx + needle.len();
+        if end == normalized.len() || normalized.as_bytes()[end] == b'/' {
+            return true;
+        }
+        start = start + rel_idx + 1;
+    }
+    false
+}
+
+fn is_sensitive_path(path: &Path) -> bool {
+    let mut normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+
+    const SENSITIVE_SEGMENTS: &[&str] = &[
+        "/.ssh",
+        "/.gnupg",
+        "/.aws",
+        "/.config/piulink",
+        "/programdata/piulink",
+        "/windows/system32/config",
+    ];
+    if SENSITIVE_SEGMENTS
+        .iter()
+        .any(|needle| contains_path_segment_prefix(&normalized, needle))
+    {
+        return true;
+    }
+
+    const SENSITIVE_ROOTS: &[&str] = &["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/proc", "/sys"];
+    SENSITIVE_ROOTS.iter().any(|root| {
+        normalized == *root
+            || (normalized.starts_with(root)
+                && normalized.as_bytes().get(root.len()) == Some(&b'/'))
+    })
+}
+
+fn is_path_within_roots(canonical: &Path, allowed_roots: &[PathBuf]) -> bool {
+    allowed_roots.iter().any(|root| canonical.starts_with(root))
+}
+
+fn resolve_validated_path_with_roots(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
         return Err("invalid_path");
@@ -97,7 +143,29 @@ fn resolve_validated_path(raw: &str) -> Result<PathBuf, &'static str> {
     if !candidate.is_absolute() {
         return Err("invalid_path");
     }
-    fs::canonicalize(&candidate).map_err(|_| "not_found")
+    if is_sensitive_path(&candidate) {
+        return Err("access_denied");
+    }
+    let canonical = fs::canonicalize(&candidate).map_err(|_| "not_found")?;
+    if is_sensitive_path(&canonical) {
+        return Err("access_denied");
+    }
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .collect();
+    if !is_path_within_roots(&canonical, &canonical_roots) {
+        return Err("access_denied");
+    }
+    Ok(canonical)
+}
+
+fn resolve_validated_path(raw: &str) -> Result<PathBuf, &'static str> {
+    let allowed_roots: Vec<PathBuf> = collect_roots()
+        .into_iter()
+        .map(|entry| PathBuf::from(entry.path))
+        .collect();
+    resolve_validated_path_with_roots(raw, &allowed_roots)
 }
 
 pub(super) fn write_json<S: CompanionIo>(
@@ -133,10 +201,10 @@ pub(super) fn handle_list<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io::Re
     let canonical = match resolve_validated_path(&req.path) {
         Ok(p) => p,
         Err(code) => {
-            let (status, reason) = if code == "not_found" {
-                (404, "Not Found")
-            } else {
-                (400, "Bad Request")
+            let (status, reason) = match code {
+                "not_found" => (404, "Not Found"),
+                "access_denied" => (403, "Forbidden"),
+                _ => (400, "Bad Request"),
             };
             return write_json(stream, status, reason, &serde_json::json!({ "error": code }));
         }
@@ -223,10 +291,10 @@ pub(super) fn handle_download<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io
     let canonical = match resolve_validated_path(&req.path) {
         Ok(p) => p,
         Err(code) => {
-            let (status, reason) = if code == "not_found" {
-                (404, "Not Found")
-            } else {
-                (400, "Bad Request")
+            let (status, reason) = match code {
+                "not_found" => (404, "Not Found"),
+                "access_denied" => (403, "Forbidden"),
+                _ => (400, "Bad Request"),
             };
             return write_json(stream, status, reason, &serde_json::json!({ "error": code }));
         }
@@ -295,4 +363,102 @@ pub(super) fn handle_download<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io
         }
     }
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink_files_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn allows_file_inside_allowed_root() {
+        let root = make_temp_dir("allow_inside");
+        let file = root.join("hello.txt");
+        fs::write(&file, b"ok").expect("write test file");
+
+        let resolved = resolve_validated_path_with_roots(
+            &file.to_string_lossy(),
+            std::slice::from_ref(&root),
+        )
+        .expect("file inside allowed root should succeed");
+        assert_eq!(resolved, fs::canonicalize(&file).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_sibling_prefix_and_outside_paths() {
+        let root = make_temp_dir("root");
+        let sibling = PathBuf::from(format!("{}2", root.to_string_lossy()));
+        let _ = fs::remove_dir_all(&sibling);
+        fs::create_dir_all(&sibling).expect("create sibling dir");
+        let sibling_file = sibling.join("secret.txt");
+        fs::write(&sibling_file, b"nope").expect("write sibling file");
+
+        let res = resolve_validated_path_with_roots(
+            &sibling_file.to_string_lossy(),
+            std::slice::from_ref(&root),
+        );
+        assert_eq!(res, Err("access_denied"));
+
+        // Explicit Unix-style sensitive paths must be denied even before canonicalization.
+        assert!(is_sensitive_path(Path::new("/etc/shadow")));
+        assert!(is_sensitive_path(Path::new("/home/alice/.ssh/id_ed25519")));
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                resolve_validated_path_with_roots("/etc/shadow", std::slice::from_ref(&root)),
+                Err("access_denied")
+            );
+            assert_eq!(
+                resolve_validated_path_with_roots(
+                    "/home/alice/.ssh/id_ed25519",
+                    std::slice::from_ref(&root)
+                ),
+                Err("access_denied")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sibling);
+    }
+
+    #[test]
+    fn rejects_ssh_key_even_inside_allowed_home_root() {
+        let fake_home = make_temp_dir("fake_home");
+        let ssh_dir = fake_home.join(".ssh");
+        fs::create_dir_all(&ssh_dir).expect("create .ssh");
+        let key_file = ssh_dir.join("id_ed25519");
+        fs::write(&key_file, b"private").expect("write key");
+
+        let res = resolve_validated_path_with_roots(
+            &key_file.to_string_lossy(),
+            std::slice::from_ref(&fake_home),
+        );
+        assert_eq!(res, Err("access_denied"));
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn rejects_system_file_outside_allowed_roots() {
+        let root = make_temp_dir("outside_sys");
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                resolve_validated_path_with_roots("/etc/passwd", std::slice::from_ref(&root)),
+                Err("access_denied")
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

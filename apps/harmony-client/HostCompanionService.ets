@@ -204,22 +204,29 @@ export class HostCompanionService {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json'
     };
-    if (pinnedCert && filesDir) {
-      return {
-        connectTimeout: connectTimeout,
-        transferTimeout: transferTimeout,
-        pinnedCert: pinnedCert,
-        skipServerValidation: false,
-        clientCertPath: `${filesDir}/client_cert.pem`,
-        clientKeyPath: `${filesDir}/client_key.pem`,
-        headers: headers
-      };
+    if (!pinnedCert) {
+      throw new Error('缺少主机钉扎证书，已拒绝不安全的 Companion 连接');
+    }
+    if (!filesDir) {
+      throw new Error('缺少客户端证书目录，无法建立 mTLS Companion 连接');
+    }
+    const clientCertPath = `${filesDir}/client_cert.pem`;
+    const clientKeyPath = `${filesDir}/client_key.pem`;
+    try {
+      if (!fileIo.accessSync(clientCertPath) || !fileIo.accessSync(clientKeyPath)) {
+        throw new Error('缺少客户端证书或私钥，已拒绝 Companion 连接');
+      }
+    } catch (err) {
+      const msg = (err as Error).message || '缺少客户端证书或私钥';
+      throw new Error(msg.includes('客户端证书') ? msg : '缺少客户端证书或私钥，已拒绝 Companion 连接');
     }
     return {
       connectTimeout: connectTimeout,
       transferTimeout: transferTimeout,
       pinnedCert: pinnedCert,
-      skipServerValidation: !pinnedCert,
+      skipServerValidation: false,
+      clientCertPath: clientCertPath,
+      clientKeyPath: clientKeyPath,
       headers: headers
     };
   }
@@ -572,6 +579,16 @@ export class HostCompanionService {
     const certPath = `${filesDir}/client_cert.pem`;
     const keyPath = `${filesDir}/client_key.pem`;
     const pinnedCert = HostCompanionService.normalizePinnedCert(serverCert);
+    if (!pinnedCert) {
+      return { ok: false, error: '缺少主机钉扎证书，已拒绝下载连接' };
+    }
+    try {
+      if (!fileIo.accessSync(certPath) || !fileIo.accessSync(keyPath)) {
+        return { ok: false, error: '缺少客户端证书或私钥，无法建立下载连接' };
+      }
+    } catch (_err) {
+      return { ok: false, error: '缺少客户端证书或私钥，无法建立下载连接' };
+    }
 
     let tcp: socket.TCPSocket | undefined = undefined;
     let tls: socket.TLSSocket | undefined = undefined;

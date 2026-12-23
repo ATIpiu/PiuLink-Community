@@ -30,6 +30,25 @@ extern void pl_tunnel_free_string(char *);
 @implementation PLTransferProgressState
 @end
 
+static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
+    if (![rawName isKindOfClass:NSString.class]) return nil;
+    NSString *base = rawName.lastPathComponent ?: @"";
+    base = [[base stringByReplacingOccurrencesOfString:@"/" withString:@"_"]
+            stringByReplacingOccurrencesOfString:@"\\" withString:@"_"];
+    NSMutableString *clean = [NSMutableString stringWithCapacity:base.length];
+    NSCharacterSet *controlChars = NSCharacterSet.controlCharacterSet;
+    for (NSUInteger i = 0; i < base.length; i++) {
+        unichar ch = [base characterAtIndex:i];
+        if ([controlChars characterIsMember:ch]) continue;
+        [clean appendFormat:@"%C", ch];
+    }
+    NSString *trimmed = [clean stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
+        return nil;
+    }
+    return trimmed;
+}
+
 static int PLTransferActiveCallback(void *opaque) {
     PLTransferProgressState *state = (__bridge PLTransferProgressState *)opaque;
     return !state.progress.isCancelled;
@@ -146,9 +165,11 @@ static void PLTransferProgressCallback(void *opaque, uint64_t done, uint64_t tot
                 hostCert.bytes, hostCert.length, clientCert.bytes, clientCert.length,
                 clientKey.bytes, clientKey.length, &rawErr);
             if (rawJson) {
-                NSString *jsonStr = [NSString stringWithUTF8String:rawJson];
+                NSData *jsonData = rawJson != NULL ? [NSData dataWithBytes:rawJson length:strlen(rawJson)] : nil;
                 pl_tunnel_free_string(rawJson);
-                NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:[jsonStr dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                NSDictionary *obj = jsonData != nil
+                    ? [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil]
+                    : nil;
                 if ([obj isKindOfClass:NSDictionary.class] && [obj[@"roots"] isKindOfClass:NSArray.class]) {
                     roots = obj[@"roots"];
                 } else {
@@ -200,9 +221,11 @@ static void PLTransferProgressCallback(void *opaque, uint64_t done, uint64_t tot
         NSArray<NSDictionary *> *entries = nil;
         NSString *errorText = nil;
         if (rawJson) {
-            NSString *jsonStr = [NSString stringWithUTF8String:rawJson];
+            NSData *jsonData = rawJson != NULL ? [NSData dataWithBytes:rawJson length:strlen(rawJson)] : nil;
             pl_tunnel_free_string(rawJson);
-            NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:[jsonStr dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            NSDictionary *obj = jsonData != nil
+                ? [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil]
+                : nil;
             if ([obj isKindOfClass:NSDictionary.class] && [obj[@"entries"] isKindOfClass:NSArray.class]) {
                 if ([obj[@"path"] isKindOfClass:NSString.class]) resolvedPath = obj[@"path"];
                 if ([obj[@"parent"] isKindOfClass:NSString.class]) parent = obj[@"parent"];
@@ -231,13 +254,26 @@ static void PLTransferProgressCallback(void *opaque, uint64_t done, uint64_t tot
 
 - (void)downloadRemoteFile:(NSDictionary *)entry {
     NSString *remotePath = entry[@"path"];
-    NSString *fileName = entry[@"name"] ?: @"download.bin";
+    NSString *rawName = entry[@"name"];
+    NSString *fileName = PLSanitizedDownloadFileName(rawName.length ? rawName : @"download.bin");
     if (!remotePath.length || !_companionPort) return;
+    if (!fileName) {
+        [self showAlert:@"下载失败" message:@"无效的远端文件名。"];
+        return;
+    }
 
     NSArray<NSURL *> *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
     NSURL *dir = [docs.firstObject URLByAppendingPathComponent:@"PiuLinkDownloads" isDirectory:YES];
     [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSURL *destURL = [dir URLByAppendingPathComponent:fileName];
+    NSString *dirPrefix = dir.URLByStandardizingPath.path;
+    if (![dirPrefix hasSuffix:@"/"]) {
+        dirPrefix = [dirPrefix stringByAppendingString:@"/"];
+    }
+    if (![destURL.URLByStandardizingPath.path hasPrefix:dirPrefix]) {
+        [self showAlert:@"下载失败" message:@"目标路径越界，已拒绝下载。"];
+        return;
+    }
 
     PLTransferProgressState *state = [PLTransferProgressState new];
     state.progress = [NSProgress progressWithTotalUnitCount:0];

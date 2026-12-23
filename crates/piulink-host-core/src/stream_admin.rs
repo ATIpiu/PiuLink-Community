@@ -63,18 +63,21 @@ impl ServerCertVerifier for LoopbackSpkiVerifier {
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if !self.allowed_spkis_upper.is_empty() {
-            let actual = compute_spki_sha256_upper(end_entity)
-                .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-            let matched = self.allowed_spkis_upper.iter().any(|expected| {
-                actual.as_bytes().len() == expected.as_bytes().len()
-                    && actual.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
-            });
-            if !matched {
-                return Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::BadSignature,
-                ));
-            }
+        if self.allowed_spkis_upper.is_empty() {
+            return Err(rustls::Error::General(
+                "stream admin TLS verification requires at least one pinned SPKI".into(),
+            ));
+        }
+        let actual = compute_spki_sha256_upper(end_entity)
+            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let matched = self.allowed_spkis_upper.iter().any(|expected| {
+            actual.as_bytes().len() == expected.as_bytes().len()
+                && actual.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
+        });
+        if !matched {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -206,10 +209,10 @@ fn send_admin_request(
         if !up.is_empty() {
             allowed_spkis_upper.push(up);
         }
-        if let Some(stream_spki) = read_stream_host_cert_spki_upper() {
-            if !allowed_spkis_upper.iter().any(|s| s == &stream_spki) {
-                allowed_spkis_upper.push(stream_spki);
-            }
+    }
+    if let Some(stream_spki) = read_stream_host_cert_spki_upper() {
+        if !allowed_spkis_upper.iter().any(|s| s == &stream_spki) {
+            allowed_spkis_upper.push(stream_spki);
         }
     }
     let verifier = Arc::new(LoopbackSpkiVerifier {
@@ -1002,5 +1005,26 @@ mod tests {
         let (req_line, _) = handle.join().unwrap();
         assert_eq!(req_line, "POST /api/apps/close HTTP/1.1");
         assert!(closed);
+    }
+
+    #[test]
+    fn loopback_spki_verifier_fails_closed_when_allowed_list_is_empty() {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = LoopbackSpkiVerifier {
+            allowed_spkis_upper: Vec::new(),
+            provider,
+        };
+        let id = HostTlsIdentity::generate().unwrap();
+        let mut reader = std::io::BufReader::new(id.cert_pem.as_bytes());
+        let cert = rustls_pemfile::certs(&mut reader).next().unwrap().unwrap();
+        let server_name = ServerName::try_from("127.0.0.1").unwrap();
+        let err = verifier
+            .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
+            .unwrap_err();
+        assert!(
+            matches!(err, rustls::Error::General(_)),
+            "expected rustls::Error::General on empty allowed SPKI list, got {err:?}"
+        );
     }
 }

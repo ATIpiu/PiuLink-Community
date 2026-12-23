@@ -879,6 +879,21 @@ public final class DirectInviteTunnel {
         }
     }
 
+    static void releaseUnverified(Path path) {
+        if (path == null) return;
+        ReentrantLock lock = connectionLock(path.hostId);
+        lock.lock();
+        try {
+            RetainedPath entry = retained.get(path.hostId);
+            if (entry != null && entry.path == path) return;
+            if (stopPath(path.key, path)) {
+                LimeLog.info("PiuLink P2P released unverified tunnel slot for host=" + path.hostId);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
     private static boolean stopPath(String key, Path path) {
         if (sessions.remove(key, path)) {
             preferredPaths.remove(path.hostId, path);

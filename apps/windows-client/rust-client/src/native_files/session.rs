@@ -485,16 +485,29 @@ pub(crate) fn download_remote_file_on(
     }
     let mut content_length: Option<u64> = None;
     let mut header_name: Option<String> = None;
+    let mut is_chunked = false;
     for h in response.headers.iter() {
         if h.name.eq_ignore_ascii_case("Content-Length") {
             if let Ok(text) = std::str::from_utf8(h.value) {
                 content_length = text.trim().parse::<u64>().ok();
+            }
+        } else if h.name.eq_ignore_ascii_case("Transfer-Encoding") {
+            if let Ok(text) = std::str::from_utf8(h.value) {
+                if text
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
             }
         } else if h.name.eq_ignore_ascii_case("X-File-Name") {
             if let Ok(text) = std::str::from_utf8(h.value) {
                 header_name = Some(percent_decode_header(text.trim()));
             }
         }
+    }
+    if is_chunked {
+        return Err("远端使用了暂不支持的分块传输编码（Transfer-Encoding: chunked）。".into());
     }
     let fallback_name = Path::new(remote_path)
         .file_name()
@@ -535,10 +548,14 @@ pub(crate) fn download_remote_file_on(
                 }
                 break;
             }
+            let next_received = received.saturating_add(n as u64);
+            if content_length.is_none() && next_received > MAX_UNKNOWN_LENGTH_DOWNLOAD_BYTES {
+                return Err("未提供文件大小且下载内容超过最大允许上限。".into());
+            }
             out_file
                 .write_all(&buf[..n])
                 .map_err(|error| format!("写入本地文件失败（{error}）。"))?;
-            received += n as u64;
+            received = next_received;
             progress(received, total);
         }
         out_file
@@ -575,6 +592,74 @@ fn percent_decode_header(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
 }
 
+const MAX_UNKNOWN_LENGTH_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_DOWNLOAD_FILENAME_UTF16: usize = 200;
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(|c: char| c.is_whitespace());
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn truncate_utf16_preserve_ext(name: &str, max_units: usize) -> String {
+    if name.encode_utf16().count() <= max_units {
+        return name.to_owned();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(idx) if idx > 0 && idx + 1 < name.len() => (&name[..idx], Some(&name[idx..])),
+        _ => (name, None),
+    };
+    let ext_units = ext.map_or(0, |e| e.encode_utf16().count());
+    let budget = if ext.is_some() && ext_units < max_units {
+        max_units - ext_units
+    } else {
+        max_units
+    };
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in stem.chars() {
+        let len = ch.len_utf16();
+        if used + len > budget {
+            break;
+        }
+        out.push(ch);
+        used += len;
+    }
+    let trimmed_stem = out.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if let Some(ext) = ext.filter(|_| ext_units < max_units) {
+        format!("{trimmed_stem}{ext}")
+    } else {
+        trimmed_stem.to_owned()
+    }
+}
+
 fn sanitize_download_filename(name: &str) -> String {
     let trimmed = name
         .rsplit(['/', '\\'])
@@ -591,11 +676,19 @@ fn sanitize_download_filename(name: &str) -> String {
             }
         })
         .collect();
-    let cleaned = cleaned.trim_matches('.').trim();
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if cleaned.is_empty() {
-        "download.bin".to_owned()
+        return "download.bin".to_owned();
+    }
+    let capped = truncate_utf16_preserve_ext(cleaned, MAX_DOWNLOAD_FILENAME_UTF16);
+    let capped = capped.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if capped.is_empty() {
+        return "download.bin".to_owned();
+    }
+    if is_windows_reserved_name(capped) {
+        format!("_{capped}")
     } else {
-        cleaned.to_owned()
+        capped.to_owned()
     }
 }
 
@@ -682,4 +775,32 @@ fn format_batch_error(confirmed: &[String], total: usize, current: &str, err: St
         "已确认保存 {}/{total} 项（{saved_names}）；“{current}”失败：{err}",
         confirmed.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_download_filename_handles_reserved_trailing_and_utf16_cap() {
+        assert_eq!(sanitize_download_filename("CON"), "_CON");
+        assert_eq!(sanitize_download_filename("con.txt"), "_con.txt");
+        assert_eq!(sanitize_download_filename("NUL.tar.gz"), "_NUL.tar.gz");
+        assert_eq!(sanitize_download_filename("COM1.log"), "_COM1.log");
+        assert_eq!(sanitize_download_filename("lpt9"), "_lpt9");
+        assert_eq!(sanitize_download_filename("report. . ."), "report");
+        assert_eq!(sanitize_download_filename("...  "), "download.bin");
+        assert_eq!(sanitize_download_filename("..\\dir\\evil:name?.txt"), "evil_name_.txt");
+        assert_eq!(sanitize_download_filename("CONSOLE.txt"), "CONSOLE.txt");
+
+        let long_ascii = format!("{}.bin", "a".repeat(300));
+        let sanitized_ascii = sanitize_download_filename(&long_ascii);
+        assert!(sanitized_ascii.encode_utf16().count() <= MAX_DOWNLOAD_FILENAME_UTF16);
+        assert!(sanitized_ascii.ends_with(".bin"));
+
+        let long_emoji = format!("{}.zip", "😀".repeat(150));
+        let sanitized_emoji = sanitize_download_filename(&long_emoji);
+        assert!(sanitized_emoji.encode_utf16().count() <= MAX_DOWNLOAD_FILENAME_UTF16);
+        assert!(sanitized_emoji.ends_with(".zip"));
+    }
 }

@@ -106,6 +106,7 @@ public final class MatteHomeController {
     private boolean pageLoaded;
     private float lastTopDp = 24f;
     private float lastBottomDp = 16f;
+    private float lastImeDp = 0f;
     private String lastComputersJson = "[]";
     private boolean connectingActive;
     private String connectingText = "";
@@ -161,7 +162,7 @@ public final class MatteHomeController {
             @Override
             public void onPageFinished(WebView view, String url) {
                 pageLoaded = true;
-                pushInsets(lastTopDp, lastBottomDp);
+                pushInsets(lastTopDp, lastBottomDp, lastImeDp);
                 pushComputers(lastComputersJson);
                 if (connectingActive) {
                     pushConnectingState(true, connectingText, connectingUuid);
@@ -206,11 +207,13 @@ public final class MatteHomeController {
         ViewCompat.setOnApplyWindowInsetsListener(webView, (v, windowInsets) -> {
             Insets bars = windowInsets.getInsets(
                     WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
             float density = activity.getResources().getDisplayMetrics().density;
             if (density <= 0f) density = 1f;
             lastTopDp = bars.top / density;
             lastBottomDp = bars.bottom / density;
-            pushInsets(lastTopDp, lastBottomDp);
+            lastImeDp = ime.bottom / density;
+            pushInsets(lastTopDp, lastBottomDp, lastImeDp);
             return WindowInsetsCompat.CONSUMED;
         });
         ViewCompat.requestApplyInsets(webView);
@@ -346,10 +349,11 @@ public final class MatteHomeController {
         }
     }
 
-    private void pushInsets(float topDp, float bottomDp) {
+    private void pushInsets(float topDp, float bottomDp, float imeDp) {
         runOnUi(() -> {
             if (pageLoaded) {
-                evalJs("if(window.onInsetsChanged)window.onInsetsChanged(" + topDp + "," + bottomDp + ");");
+                evalJs("if(window.onInsetsChanged)window.onInsetsChanged("
+                        + topDp + "," + bottomDp + "," + imeDp + ");");
             }
         });
     }

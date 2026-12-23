@@ -1,11 +1,23 @@
 @update_catalog {
     method GET HEAD
-    path /updates/channels.json
+    path /updates/channels.json /updates/channels.json.sig
 }
 handle @update_catalog {
     root * /srv/piulink-update-catalog
-    rewrite * /channels.json
+    uri strip_prefix /updates
     header Cache-Control "no-cache"
+    header Access-Control-Allow-Origin "*"
+    file_server
+}
+
+@update_maps {
+    method GET HEAD
+    path /updates/maps/*.gz
+}
+handle @update_maps {
+    root * /srv/piulink-update-catalog
+    uri strip_prefix /updates
+    header Cache-Control "public, max-age=31536000, immutable"
     header Access-Control-Allow-Origin "*"
     file_server
 }

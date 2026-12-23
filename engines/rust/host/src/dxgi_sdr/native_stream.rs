@@ -950,19 +950,36 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         if let Some(target) = encoder.observe(data.len(), qp, key) {
             eprintln!("PLAUTORATE {target}");
         }
-        eprintln!(
-            "PLFRAME {} {} {} 1/1000000 {}",
-            data.len(),
-            if key {
+        // Format PLFRAME into a stack buffer and emit in one write_all call to preserve the
+        // parent-child stderr framing protocol (encoded_frame.rs) without per-piece locking.
+        {
+            let mut line_buf = [0u8; 128];
+            let kind = if key {
                 "K"
             } else if recovered {
                 "R"
             } else {
                 "N"
-            },
-            pts,
-            frame
-        );
+            };
+            let written = {
+                let mut cursor = &mut line_buf[..];
+                if write!(
+                    cursor,
+                    "PLFRAME {} {kind} {pts} 1/1000000 {frame}\n",
+                    data.len()
+                )
+                .is_ok()
+                {
+                    let remaining = cursor.len();
+                    Some(128 - remaining)
+                } else {
+                    None
+                }
+            };
+            if let Some(written) = written {
+                let _ = std::io::stderr().write_all(&line_buf[..written]);
+            }
+        }
         stdout.write_all(&data)?;
         stdout.flush()?;
         recovered = false;

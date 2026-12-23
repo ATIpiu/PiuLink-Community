@@ -171,24 +171,28 @@ static char PLReleaseUpdateAssociationKey;
                 [self message:@"更新清单缺少版本或文件校验值。"];
                 return;
             }
-            UIViewController *owner = self.owner;
-            if (!owner.viewIfLoaded.window || owner.presentedViewController) {
+            UIViewController *presenter = [self topPresenter];
+            if (!presenter) {
                 [self releaseOwnerBinding];
                 return;
             }
             UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"更新到 %@", self.confirmedVersion] message:@"选择以前下载的官方 IPA 可以节省流量。校验完成后，用现有签名工具安装。" preferredStyle:UIAlertControllerStyleAlert];
+            __weak typeof(self) weakSelf = self;
             [a addAction:[UIAlertAction actionWithTitle:@"选择旧 IPA" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                if (!owner.viewIfLoaded.window || owner.presentedViewController) {
-                    [self releaseOwnerBinding];
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                UIViewController *pickerPresenter = [strongSelf topPresenter];
+                if (!pickerPresenter) {
+                    [strongSelf releaseOwnerBinding];
                     return;
                 }
                 UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
-                picker.delegate = self;
-                [owner presentViewController:picker animated:YES completion:nil];
+                picker.delegate = strongSelf;
+                [pickerPresenter presentViewController:picker animated:YES completion:nil];
             }]];
             [a addAction:[UIAlertAction actionWithTitle:@"使用本机缓存下载" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self prepare:nil]; }]];
             [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) { [self releaseOwnerBinding]; }]];
-            [owner presentViewController:a animated:YES completion:nil];
+            [presenter presentViewController:a animated:YES completion:nil];
         });
     });
 }

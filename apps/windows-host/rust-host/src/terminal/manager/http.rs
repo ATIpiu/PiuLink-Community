@@ -226,21 +226,20 @@ pub fn handle_terminal_http(
                 let cols = query.get("cols").and_then(|v| v.parse::<u16>().ok());
                 let rows = query.get("rows").and_then(|v| v.parse::<u16>().ok());
 
-                let switching = format!(
-                    "HTTP/1.1 101 Switching Protocols\r\n\
-                     Connection: Upgrade\r\n\
-                     Upgrade: {UPGRADE_PROTOCOL}\r\n\r\n"
-                );
-                stream.write_all(switching.as_bytes())?;
-                stream.flush()?;
-
-                let _ = manager.attach_remote_stream(
+                let attached = manager.attach_remote_stream(
                     &session_id,
                     stream,
                     req.initial_stream_bytes,
                     cols,
                     rows,
                 )?;
+                if !attached {
+                    return write_http_json(
+                        stream,
+                        404,
+                        &serde_json::json!({ "error": "session_not_found" }),
+                    );
+                }
                 return Ok(());
             }
         }

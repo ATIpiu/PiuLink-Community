@@ -8,12 +8,44 @@ import (
 	"time"
 )
 
+const (
+	maxSTUNPeers         = 8192
+	stunPerIPLimit       = 60
+	stunEvictScanBudget  = 64
+)
+
 func allowSTUNPeer(counts map[string]int, ipKey string) bool {
 	c, seen := counts[ipKey]
-	if !seen && len(counts) >= 2048 {
-		return false
+	if seen {
+		return c < stunPerIPLimit
 	}
-	return c < 60
+	if len(counts) >= maxSTUNPeers {
+		// Evict a single-packet (likely spoofed) entry, or the lowest-count entry
+		// in a bounded random sample, so legitimate new peers are not globally
+		// dropped while keeping memory strictly bounded by maxSTUNPeers.
+		evictKey := ""
+		evictCount := 0
+		scanned := 0
+		for k, v := range counts {
+			if v <= 1 {
+				delete(counts, k)
+				return true
+			}
+			if evictKey == "" || v < evictCount {
+				evictKey = k
+				evictCount = v
+			}
+			scanned++
+			if scanned >= stunEvictScanBudget {
+				break
+			}
+		}
+		if evictKey == "" {
+			return false
+		}
+		delete(counts, evictKey)
+	}
+	return true
 }
 
 // A Binding-only dual-stack STUN responder. No allocations, permissions or TURN channels.

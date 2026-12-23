@@ -6,8 +6,11 @@ import com.limelight.nvstream.NvConnection;
  * Local/host cursor hiding handshake and cursor shape polling extracted from {@link Game}.
  */
 final class GameLocalCursorController {
-    private static final int CURSOR_SEND_MAX_RETRIES = 50;
-    private static final int CURSOR_HANDSHAKE_MAX_RETRIES = 20;
+    // Worst case without confirmation: three handshakes, each with up to 9 sends spaced 100 ms
+    // apart or 2 s of polling, plus two short backoffs — under 10 seconds before host-cursor fallback.
+    private static final int CURSOR_SEND_MAX_RETRIES = 8;
+    private static final int CURSOR_HANDSHAKE_MAX_RETRIES = 2;
+    private static final int CURSOR_POLL_MAX_RETRIES = 20;
 
     private final Game game;
 
@@ -18,10 +21,7 @@ final class GameLocalCursorController {
     void updateLocalCursor(boolean enabled) {
         int generation = ++game.cursorUpdateGeneration;
         game.cursorHandler.removeCallbacksAndMessages(null);
-        game.scrollCursorActive = false;
-        game.scrollAnchorX = Float.NaN;
-        game.scrollAnchorY = Float.NaN;
-        game.touchCursorShape = -1;
+        game.resetScrollCursorState();
         game.touchCursorAck = false;
         game.hideTouchPointer();
         game.updatePointerTracking();
@@ -40,6 +40,10 @@ final class GameLocalCursorController {
         } else if (attempt < CURSOR_SEND_MAX_RETRIES) {
             game.cursorHandler.postDelayed(
                     () -> sendHostCursorMode(session, enabled, generation, attempt + 1, handshakeAttempt), 100);
+        } else {
+            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
+                    "PiuLink local cursor send retries exhausted", enabled ? 1 : 2);
+            onCursorModeFailed(session, enabled);
         }
     }
 
@@ -60,9 +64,7 @@ final class GameLocalCursorController {
             }
             return;
         }
-        if (ack == 0 || poll >= 24) {
-            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
-                    "PiuLink local cursor did not receive confirmation", ack);
+        if (ack == 0 || poll >= CURSOR_POLL_MAX_RETRIES) {
             if (handshakeAttempt < CURSOR_HANDSHAKE_MAX_RETRIES) {
                 // The previous stream session or native control channel may still be settling;
                 // retry instead of silently leaving the saved local-cursor setting disabled.
@@ -71,11 +73,26 @@ final class GameLocalCursorController {
                         () -> sendHostCursorMode(session, enabled, generation, 0, handshakeAttempt + 1), delay);
                 return;
             }
-            if (enabled) session.setHostCursorHidden(false);
+            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
+                    "PiuLink local cursor did not receive confirmation after retries", ack);
+            onCursorModeFailed(session, enabled);
             return;
         }
         game.cursorHandler.postDelayed(
                 () -> requestCursorMode(session, enabled, generation, poll + 1, handshakeAttempt), 100);
+    }
+
+    private void onCursorModeFailed(NvConnection session, boolean enabled) {
+        if (enabled && session != null) {
+            session.setHostCursorHidden(false);
+        }
+        game.touchCursorAck = false;
+        game.touchCursorActive = false;
+        game.hideTouchPointer();
+        game.updatePointerTracking();
+        game.cursorVisible = false;
+        game.applyHostCursorShape(0);
+        game.inputCaptureProvider.hideCursor();
     }
 
     void monitorHostCursor(NvConnection session, int generation) {
@@ -98,10 +115,7 @@ final class GameLocalCursorController {
     void restoreHostCursorCapture() {
         ++game.cursorUpdateGeneration;
         game.cursorHandler.removeCallbacksAndMessages(null);
-        game.scrollCursorActive = false;
-        game.scrollAnchorX = Float.NaN;
-        game.scrollAnchorY = Float.NaN;
-        game.touchCursorShape = -1;
+        game.resetScrollCursorState();
         game.touchCursorAck = false;
         game.hideTouchPointer();
         game.updatePointerTracking();

@@ -529,7 +529,7 @@ pub(super) fn render_script_core(
             <strong>${{escapeHtml(h.name)}}</strong>
             <span class="pl-badge ${{paired ? 'ok' : 'warn'}}">${{paired ? 'Paired' : 'Unpaired'}}</span>
           </div>
-          <div class="pl-muted" style="margin:6px 0 12px;">${{escapeHtml(addr)}}:${{h.httpPort || 48989}}</div>
+          <div class="pl-muted" style="margin:6px 0 12px;">${{escapeHtml(addr)}}:${{Number(h.httpPort) || 48989}}</div>
           <div class="pl-actions">
             ${{paired
               ? `<button class="p-btn p-primary pl-mini-btn" data-open-host="${{escapeHtml(h.uuid)}}">Apps &amp; Stream</button>`
@@ -612,7 +612,7 @@ pub(super) fn render_script_core(
           const row = document.createElement('div');
           row.className = 'pl-row-between pl-list-row';
           const tag = d.isVirtual ? '<span class="pl-badge super">超级屏 · 虚拟屏</span>' : (d.isPrimary ? '<span class="pl-badge ok">主屏</span>' : '');
-          row.innerHTML = `<span>[${{d.captureIndex}}] ${{escapeHtml(d.name)}} · ${{d.width || 0}}×${{d.height || 0}}@${{d.refreshRate || 0}}Hz</span>${{tag}}`;
+          row.innerHTML = `<span>[${{Number(d.captureIndex) || 0}}] ${{escapeHtml(d.name)}} · ${{Number(d.width) || 0}}×${{Number(d.height) || 0}}@${{Number(d.refreshRate) || 0}}Hz</span>${{tag}}`;
           dispEl.appendChild(row);
         }});
       }} catch (e) {{ dispEl.textContent = e.message; }}
@@ -770,7 +770,7 @@ pub(super) fn render_script_core(
         }} else {{
           dispListEl.innerHTML = list.map(d => `
             <div class="pl-display-pill ${{d.isVirtual ? 'is-virtual' : ''}}">
-              <span><strong>${{escapeHtml(d.name || d.connector || 'Display')}}</strong> · ${{d.width || 0}}×${{d.height || 0}} @ ${{d.refreshRate || 60}}Hz</span>
+              <span><strong>${{escapeHtml(d.name || d.connector || 'Display')}}</strong> · ${{Number(d.width) || 0}}×${{Number(d.height) || 0}} @ ${{Number(d.refreshRate) || 60}}Hz</span>
               <span class="pl-badge ${{d.isVirtual ? 'super' : (d.isPrimary ? 'ok' : '')}}">${{d.isVirtual ? '超级屏 · 虚拟屏' : (d.isPrimary ? '主显示器' : '物理屏')}}</span>
             </div>
           `).join('');
@@ -987,7 +987,7 @@ pub(super) fn render_script_core(
         const stateCls = it.state === 'completed' ? 'ok' : (it.state === 'failed' ? 'warn' : '');
         const row = document.createElement('div');
         row.className = 'pl-row-between pl-card';
-        row.innerHTML = `<div><strong>${{escapeHtml(it.remoteName)}}</strong> <span class="pl-badge">${{dirBadge}}</span> <span class="pl-badge ${{stateCls}}">${{escapeHtml(it.state)}}</span><div class="pl-muted">${{formatBytes(it.sizeBytes)}} · ${{escapeHtml(it.localPath || '')}}${{it.sha256 ? ' · SHA256: ' + it.sha256.slice(0,12) + '…' : ''}}${{it.error ? ' · ' + escapeHtml(it.error) : ''}}</div></div><button class="p-btn pl-mini-btn">Cancel</button>`;
+        row.innerHTML = `<div><strong>${{escapeHtml(it.remoteName)}}</strong> <span class="pl-badge">${{dirBadge}}</span> <span class="pl-badge ${{stateCls}}">${{escapeHtml(it.state)}}</span><div class="pl-muted">${{formatBytes(it.sizeBytes)}} · ${{escapeHtml(it.localPath || '')}}${{it.sha256 ? ' · SHA256: ' + escapeHtml(String(it.sha256).slice(0,12)) + '…' : ''}}${{it.error ? ' · ' + escapeHtml(it.error) : ''}}</div></div><button class="p-btn pl-mini-btn">Cancel</button>`;
         row.querySelector('button').addEventListener('click', async () => {{
           await api('files/cancel', {{ id: it.id }});
           await refreshFiles();

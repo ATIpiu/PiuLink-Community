@@ -158,6 +158,15 @@ public class DigitalPad extends VirtualControllerElement {
     }
 
     @Override
+    protected void cancelActiveInput() {
+        if (direction != DIGITAL_PAD_DIRECTION_NO_DIRECTION) {
+            direction = DIGITAL_PAD_DIRECTION_NO_DIRECTION;
+            newDirectionCallback(direction);
+        }
+        super.cancelActiveInput();
+    }
+
+    @Override
     public boolean onElementTouchEvent(MotionEvent event) {
         // get masked (not specific to a pointer) action
         switch (event.getActionMasked()) {

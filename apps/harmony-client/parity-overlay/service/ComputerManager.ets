@@ -45,6 +45,7 @@ import { Logger } from '../common/Logger';
 import { InviteService, P2pTunnelSession } from './InviteService';
 import { MoonBridge } from './streaming/MoonBridge';
 import { DeviceAccess } from './DeviceAccess';
+import { AutoUnlockService } from './AutoUnlockService';
 
 /**
  * 地址解析结果
@@ -133,6 +134,8 @@ export class ComputerManager {
   private mdnsInFlight: Set<string> = new Set();
   /** 已建立的 P2P 隧道句柄（key=computer uuid） */
   private p2pTunnels: Map<string, number> = new Map();
+  /** 正在建立中的 P2P 隧道 Promise（key=computer uuid），避免并发重复建链 */
+  private p2pTunnelInFlight: Map<string, Promise<string | null>> = new Map();
 
   /**
    * ServerInfo 缓存（key=computer uuid）。
@@ -979,6 +982,24 @@ export class ComputerManager {
     if (uuid !== key) {
       await DeviceAccess.forget(uuid);
     }
+    if (this.context) {
+      try {
+        await AutoUnlockService.setCredential(this.context, key, '');
+        if (uuid !== key) {
+          await AutoUnlockService.setCredential(this.context, uuid, '');
+        }
+      } catch (err) {
+        Logger.warn('ComputerManager', `ComputerManager: 清理自动解锁凭据失败 ${key}: ${(err as Error).message}`);
+      }
+    }
+    try {
+      await PreferencesUtil.put(`piulink.remark.${key}`, '');
+      if (uuid !== key) {
+        await PreferencesUtil.put(`piulink.remark.${uuid}`, '');
+      }
+    } catch (err) {
+      Logger.warn('ComputerManager', `ComputerManager: 清理设备备注失败 ${key}: ${(err as Error).message}`);
+    }
     await this.saveComputers();
     this.notifyListChanged();
   }
@@ -1226,44 +1247,61 @@ export class ComputerManager {
     if (!inviteLink) {
       return null;
     }
-    const existing = this.p2pTunnels.get(computer.uuid);
-    if (existing !== undefined && InviteService.isTunnelAlive(existing)) {
-      let peerAddr = '';
-      try {
-        peerAddr = MoonBridge.tunnelPeerAddress(existing) || '';
-      } catch (_e) {
-        peerAddr = '';
-      }
-      if (peerAddr && isLoopbackAddress(peerAddr)) {
-        return peerAddr;
-      }
-      if (computer.address && isLoopbackAddress(computer.address)) {
-        return computer.address;
-      }
-    } else if (existing !== undefined) {
-      this.p2pTunnels.delete(computer.uuid);
-      InviteService.stopP2pTunnel(existing);
+    const key = computer.uuid;
+    const inFlight = this.p2pTunnelInFlight.get(key);
+    if (inFlight) {
+      return await inFlight;
     }
 
-    const session = await this.startInviteTunnel(inviteLink, computer);
-    if (!session) {
-      return null;
-    }
-    if (this.computers.get(computer.uuid) !== computer) {
-      if (session.handle > 0) {
-        InviteService.stopP2pTunnel(session.handle);
+    const flight = (async (): Promise<string | null> => {
+      const existing = this.p2pTunnels.get(key);
+      if (existing !== undefined && InviteService.isTunnelAlive(existing)) {
+        let peerAddr = '';
+        try {
+          peerAddr = MoonBridge.tunnelPeerAddress(existing) || '';
+        } catch (_e) {
+          peerAddr = '';
+        }
+        if (peerAddr && isLoopbackAddress(peerAddr)) {
+          return peerAddr;
+        }
+        if (computer.address && isLoopbackAddress(computer.address)) {
+          return computer.address;
+        }
+      } else if (existing !== undefined) {
+        this.p2pTunnels.delete(key);
+        InviteService.stopP2pTunnel(existing);
       }
-      Logger.info('ComputerManager', `ComputerManager: 丢弃过期轮询的 P2P 隧道 ${computer.uuid}`);
-      return null;
-    }
-    if (!session.localAddress) {
-      if (session.handle > 0) {
-        InviteService.stopP2pTunnel(session.handle);
+
+      const session = await this.startInviteTunnel(inviteLink, computer);
+      if (!session) {
+        return null;
       }
-      return null;
+      if (this.computers.get(key) !== computer) {
+        if (session.handle > 0) {
+          InviteService.stopP2pTunnel(session.handle);
+        }
+        Logger.info('ComputerManager', `ComputerManager: 丢弃过期轮询的 P2P 隧道 ${key}`);
+        return null;
+      }
+      if (!session.localAddress) {
+        if (session.handle > 0) {
+          InviteService.stopP2pTunnel(session.handle);
+        }
+        return null;
+      }
+      this.registerP2pTunnel(key, session.handle);
+      return session.localAddress;
+    })();
+
+    this.p2pTunnelInFlight.set(key, flight);
+    try {
+      return await flight;
+    } finally {
+      if (this.p2pTunnelInFlight.get(key) === flight) {
+        this.p2pTunnelInFlight.delete(key);
+      }
     }
-    this.registerP2pTunnel(computer.uuid, session.handle);
-    return session.localAddress;
   }
 
   async pollComputer(computer: ComputerInfo): Promise<boolean> {
@@ -1663,19 +1701,48 @@ export class ComputerManager {
    * 取消配对
    */
   async unpairComputer(uuid: string): Promise<void> {
-    const computer = this.computers.get(uuid);
+    const computer = this.findComputerByUuid(uuid);
     if (!computer) {
       throw new Error('电脑不存在');
     }
 
-    const nvHttp = NvHttp.fromComputer(computer, this.context || undefined);
-    await nvHttp.unpair();
-    
-    this.stopP2pTunnel(uuid);
+    const key = computer.uuid;
+    try {
+      const nvHttp = NvHttp.fromComputer(computer, this.context || undefined);
+      await nvHttp.unpair();
+    } catch (err) {
+      Logger.warn('ComputerManager', `ComputerManager: 远端取消配对失败（将继续本地清理） ${key}: ${(err as Error).message}`);
+    }
+
+    this.stopP2pTunnel(key);
+    if (uuid !== key) {
+      this.stopP2pTunnel(uuid);
+    }
     computer.pairState = PairState.NOT_PAIRED;
     computer.serverCert = '';
+    computer.pairName = '';
     computer.inviteLink = '';
+    computer.boxArtUrl = '';
+    await DeviceAccess.forget(key);
+    if (uuid !== key) {
+      await DeviceAccess.forget(uuid);
+    }
+    if (this.context) {
+      try {
+        await AutoUnlockService.setCredential(this.context, key, '');
+        if (uuid !== key) {
+          await AutoUnlockService.setCredential(this.context, uuid, '');
+        }
+      } catch (err) {
+        Logger.warn('ComputerManager', `ComputerManager: 清理自动解锁凭据失败 ${key}: ${(err as Error).message}`);
+      }
+    }
+    this.invalidateServerInfoCache(key);
+    if (uuid !== key) {
+      this.invalidateServerInfoCache(uuid);
+    }
     await this.saveComputers();
+    this.notifyListChanged();
   }
 
   /**

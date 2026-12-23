@@ -653,7 +653,9 @@ public class ComputerManagerService extends Service {
             if (found.activeAddress != null && !ComputerDetails.isLoopbackAddress(found.activeAddress.address)) {
                 exact.manualAddress = found.activeAddress;
             }
-            addressProbeBackoff.recordSuccess(exact.manualAddress.toString());
+            if (exact.manualAddress != null) {
+                addressProbeBackoff.recordSuccess(exact.manualAddress.toString());
+            }
             boolean saved = ComputerManagerService.this.addComputerBlocking(exact, true);
             if (saved) selectedRoutes.put(found.uuid.toLowerCase(java.util.Locale.ROOT), found.activeAddress);
             return saved;
@@ -1574,13 +1576,21 @@ public class ComputerManagerService extends Service {
         }
         try {
             DirectInviteTunnel.Path tunnel = DirectInviteTunnel.connect(this, invite, details.serverCert, active, progress);
-            if (progress != null) progress.accept(com.limelight.R.string.connection_verify_tunnel);
-            ComputerDetails reachable = pollAddresses(details, java.util.Collections.singletonList(tunnel.address));
-            if (reachable != null) {
-                LimeLog.info("PiuLink P2P Host UUID verified through tunnel");
-                return reachable;
+            boolean verified = false;
+            try {
+                if (progress != null) progress.accept(com.limelight.R.string.connection_verify_tunnel);
+                ComputerDetails reachable = pollAddresses(details, java.util.Collections.singletonList(tunnel.address));
+                if (reachable != null) {
+                    verified = true;
+                    LimeLog.info("PiuLink P2P Host UUID verified through tunnel");
+                    return reachable;
+                }
+                LimeLog.warning("PiuLink P2P tunnel opened but Host discovery did not verify the expected UUID");
+            } finally {
+                if (!verified && tunnel != active) {
+                    DirectInviteTunnel.releaseUnverified(tunnel);
+                }
             }
-            LimeLog.warning("PiuLink P2P tunnel opened but Host discovery did not verify the expected UUID");
         } catch (IOException failure) {
             if (published.isEmpty() || failure instanceof java.io.FileNotFoundException) throw failure;
             // A UDP negotiation failure says nothing about a slower TCP route. Recheck the

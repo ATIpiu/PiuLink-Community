@@ -386,9 +386,11 @@ mod imp {
                 self.seen_underrun_seq.store(u_seq, Ordering::Relaxed);
                 self.last_underrun_ms.store(now_ms, Ordering::Relaxed);
                 let delta = u_seq.saturating_sub(seen).min(3) as usize;
-                let cur = self.underrun_boost_ms.load(Ordering::Relaxed);
-                let next = cur.saturating_add(25 * delta).min(90);
-                self.underrun_boost_ms.store(next, Ordering::Relaxed);
+                let _ = self.underrun_boost_ms.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_add(25 * delta).min(90)),
+                );
             }
 
             let prev_us = self.last_push_us.swap(now_us, Ordering::Relaxed);
@@ -419,8 +421,11 @@ mod imp {
                     && now_ms.saturating_sub(last_d) >= 10_000
                 {
                     self.last_decay_ms.store(now_ms, Ordering::Relaxed);
-                    let next_boost = boost.saturating_sub(5);
-                    self.underrun_boost_ms.store(next_boost, Ordering::Relaxed);
+                    let _ = self.underrun_boost_ms.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |cur| Some(cur.saturating_sub(5)),
+                    );
                 }
             }
             self.recompute_target();
@@ -1191,6 +1196,9 @@ mod imp {
         api: &'static AAudioApi,
         stream: *mut AAudioStream,
         actual_sample_rate: i32,
+        actual_channels: usize,
+        actual_format: i32,
+        raw_buf: Vec<u8>,
         started: bool,
     }
 
@@ -1236,10 +1244,29 @@ mod imp {
                     Self::open_with_preset(api, sample_rate, channel_count, preset, device_id)
                 {
                     let actual_sample_rate = unsafe { (api.get_sample_rate)(stream) };
+                    let actual_channels_raw = unsafe { (api.get_channel_count)(stream) };
+                    let actual_format = api
+                        .get_format
+                        .map(|f| unsafe { f(stream) })
+                        .unwrap_or(AAUDIO_FORMAT_PCM_I16);
+                    // MMIC-1: Validate actual HAL sample rate, channel count, and format so
+                    // AAudioStream_read can never overflow the caller's mono i16 buffer.
+                    let channels_ok = (1..=8).contains(&actual_channels_raw);
+                    let format_ok = actual_format == AAUDIO_FORMAT_PCM_I16
+                        || actual_format == AAUDIO_FORMAT_PCM_FLOAT;
+                    if actual_sample_rate <= 0 || !channels_ok || !format_ok {
+                        unsafe {
+                            let _ = (api.close)(stream);
+                        }
+                        continue;
+                    }
                     return Ok(Self {
                         api,
                         stream,
                         actual_sample_rate,
+                        actual_channels: actual_channels_raw as usize,
+                        actual_format,
+                        raw_buf: Vec::new(),
                         started: false,
                     });
                 }
@@ -1304,20 +1331,90 @@ mod imp {
             if self.stream.is_null() {
                 return Err(-1);
             }
+            if buf.is_empty() {
+                return Ok(0);
+            }
             let read_fn = self.api.read.ok_or(-1)?;
+            let ch = self.actual_channels.max(1);
+            let req_frames = buf.len().min(i32::MAX as usize);
+            if req_frames == 0 {
+                return Ok(0);
+            }
+            // MMIC-1: Fast path only when the HAL actually granted 1ch PCM_I16.
+            if self.actual_format == AAUDIO_FORMAT_PCM_I16 && ch == 1 {
+                let rc = unsafe {
+                    read_fn(
+                        self.stream,
+                        buf.as_mut_ptr() as *mut c_void,
+                        req_frames as i32,
+                        timeout_ns,
+                    )
+                };
+                return if rc < 0 {
+                    Err(rc)
+                } else {
+                    Ok((rc as usize).min(req_frames))
+                };
+            }
+            let bytes_per_sample = if self.actual_format == AAUDIO_FORMAT_PCM_FLOAT {
+                4usize
+            } else {
+                2usize
+            };
+            let needed_bytes = req_frames
+                .checked_mul(ch)
+                .and_then(|n| n.checked_mul(bytes_per_sample))
+                .ok_or(-1)?;
+            if self.raw_buf.len() < needed_bytes {
+                self.raw_buf.resize(needed_bytes, 0);
+            }
             let rc = unsafe {
                 read_fn(
                     self.stream,
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf.len() as i32,
+                    self.raw_buf.as_mut_ptr() as *mut c_void,
+                    req_frames as i32,
                     timeout_ns,
                 )
             };
             if rc < 0 {
-                Err(rc)
-            } else {
-                Ok(rc as usize)
+                return Err(rc);
             }
+            let frames = (rc as usize).min(req_frames);
+            if self.actual_format == AAUDIO_FORMAT_PCM_FLOAT {
+                let raw_ptr = self.raw_buf.as_ptr();
+                for f in 0..frames {
+                    let mut sum = 0.0f32;
+                    for c in 0..ch {
+                        let off = (f * ch + c) * 4;
+                        let sample = f32::from_ne_bytes([
+                            unsafe { *raw_ptr.add(off) },
+                            unsafe { *raw_ptr.add(off + 1) },
+                            unsafe { *raw_ptr.add(off + 2) },
+                            unsafe { *raw_ptr.add(off + 3) },
+                        ]);
+                        if sample.is_finite() {
+                            sum += sample;
+                        }
+                    }
+                    let avg = (sum / ch as f32).clamp(-1.0, 1.0);
+                    buf[f] = (avg * 32767.0).round() as i16;
+                }
+            } else {
+                let raw_ptr = self.raw_buf.as_ptr();
+                for f in 0..frames {
+                    let mut sum = 0i32;
+                    for c in 0..ch {
+                        let off = (f * ch + c) * 2;
+                        let sample = i16::from_ne_bytes([
+                            unsafe { *raw_ptr.add(off) },
+                            unsafe { *raw_ptr.add(off + 1) },
+                        ]);
+                        sum += i32::from(sample);
+                    }
+                    buf[f] = (sum / ch as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                }
+            }
+            Ok(frames)
         }
 
         pub fn stop(&mut self) {

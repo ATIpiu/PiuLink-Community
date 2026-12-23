@@ -11,7 +11,11 @@ use windows::Win32::{
     Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
     Foundation::{HANDLE, PROPERTYKEY},
     Media::Audio::*,
-    System::{Com::StructuredStorage::PropVariantToStringAlloc, Com::*, Threading::CreateEventW},
+    System::{
+        Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+        Com::*,
+        Threading::CreateEventW,
+    },
 };
 
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
@@ -160,12 +164,20 @@ impl Monitor {
                 }
             }
             if let Ok(store) = unsafe { dev.OpenPropertyStore(STGM_READ) } {
-                if let Ok(prop) = unsafe { store.GetValue(&PKEY_Device_FriendlyName) } {
-                    if let Ok(pw) = unsafe { PropVariantToStringAlloc(&prop) } {
+                if let Ok(mut prop) = unsafe { store.GetValue(&PKEY_Device_FriendlyName) } {
+                    let friendly = if let Ok(pw) = unsafe { PropVariantToStringAlloc(&prop) } {
                         let friendly = unsafe { pw.to_string().unwrap_or_default() };
                         unsafe {
                             CoTaskMemFree(Some(pw.as_ptr().cast()));
                         }
+                        Some(friendly)
+                    } else {
+                        None
+                    };
+                    unsafe {
+                        let _ = PropVariantClear(&mut prop);
+                    }
+                    if let Some(friendly) = friendly {
                         if friendly.eq_ignore_ascii_case(target) {
                             return Ok(Some(dev));
                         }
@@ -1319,7 +1331,12 @@ impl Loopback {
         if desired_exclude == ExcludeState::Muted {
             self.enter_exclude_muted();
             if let Some(ms) = event_timeout_ms {
-                std::thread::sleep(Duration::from_millis(u64::from(ms.min(20))));
+                let sleep_ms = if self.continuous {
+                    (self.samples / 48).clamp(1, 60) as u64
+                } else {
+                    u64::from(ms.min(20))
+                };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             if self.continuous {
                 frame.fill(0.);
@@ -1346,7 +1363,6 @@ impl Loopback {
                 }
             }
         }
-        let mut consumed_changed = false;
         if self.route_restorer.is_some() {
             let outcome = self
                 .route_restorer
@@ -1361,22 +1377,21 @@ impl Loopback {
             {
                 if let Some(restorer) = self.route_restorer.as_ref() {
                     if !restorer.is_busy() {
+                        if let Some(m) = self.monitor.as_ref() {
+                            let _ = m.changed.swap(false, Ordering::AcqRel);
+                        }
                         restorer.request();
-                        consumed_changed = changed;
                     }
                 }
             }
         } else if (changed && !self.route_pending)
             || ((self.capture.is_none() || self.route_pending) && Instant::now() >= self.retry_at)
         {
-            consumed_changed = changed;
+            if let Some(m) = self.monitor.as_ref() {
+                let _ = m.changed.swap(false, Ordering::AcqRel);
+            }
             let outcome = restore_output();
             self.apply_restore_result(outcome, desired_exclude);
-        }
-        if consumed_changed {
-            if let Some(m) = self.monitor.as_ref() {
-                m.changed.store(false, Ordering::Release);
-            }
         }
         if let Some(capture) = self.capture.as_mut() {
             let code = match event_timeout_ms {
@@ -1414,7 +1429,12 @@ impl Loopback {
             }
         }
         if let Some(ms) = event_timeout_ms {
-            std::thread::sleep(Duration::from_millis(u64::from(ms.min(20))));
+            let sleep_ms = if self.continuous {
+                (self.samples / 48).clamp(1, 60) as u64
+            } else {
+                u64::from(ms.min(20))
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
         if self.continuous {
             frame.fill(0.);

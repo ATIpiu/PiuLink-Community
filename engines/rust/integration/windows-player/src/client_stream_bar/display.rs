@@ -1,8 +1,8 @@
 use std::{
     ffi::c_char,
     slice,
-    sync::atomic::{AtomicI32, Ordering, Ordering::Relaxed},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 #[cfg(windows)]
@@ -35,8 +35,33 @@ use super::{
     },
 };
 
-pub(super) static DISPLAY_REQUEST: AtomicI32 = AtomicI32::new(0);
-pub(super) static DISPLAY_STATUS: AtomicI32 = AtomicI32::new(0);
+const DISPLAY_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct DisplayState {
+    request: i32,
+    status: i32,
+    pending_since: Option<Instant>,
+}
+
+impl DisplayState {
+    fn expire_stale_pending(&mut self) {
+        if self.status == DISPLAY_PENDING
+            && self
+                .pending_since
+                .is_some_and(|since| since.elapsed() >= DISPLAY_PENDING_TIMEOUT)
+        {
+            self.status = DISPLAY_FAILED;
+            self.pending_since = None;
+        }
+    }
+}
+
+static DISPLAY_STATE: Mutex<DisplayState> = Mutex::new(DisplayState {
+    request: 0,
+    status: 0,
+    pending_since: None,
+});
 pub(super) static DISPLAY_ITEMS: Mutex<Vec<DisplayItem>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -93,8 +118,13 @@ pub(super) fn parse_display_items(payload: &[u8]) -> Option<Vec<DisplayItem>> {
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_reset() {
-    DISPLAY_REQUEST.store(0, Relaxed);
-    DISPLAY_STATUS.store(0, Relaxed);
+    let mut state = DISPLAY_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.request = 0;
+    state.status = 0;
+    state.pending_since = None;
+    drop(state);
     DISPLAY_ITEMS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -126,37 +156,46 @@ pub extern "C" fn pl_client_stream_display_queue(value: i32) {
         || value == REFRESH_DISPLAY_MENU
         || value >= FIRST_DISPLAY_TOKEN)
     {
-        // Only an in-flight request blocks a new one; IDLE/APPLIED/FAILED all accept.
-        let cur = DISPLAY_STATUS.load(Ordering::Acquire);
-        if cur != DISPLAY_PENDING
-            && DISPLAY_STATUS
-                .compare_exchange(cur, DISPLAY_PENDING, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            DISPLAY_REQUEST.store(value, Ordering::Release);
+        // Hold the state lock across status and request updates so no reader can
+        // observe DISPLAY_PENDING without the corresponding request value.
+        let mut state = DISPLAY_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.expire_stale_pending();
+        if state.status != DISPLAY_PENDING {
+            state.status = DISPLAY_PENDING;
+            state.request = value;
+            state.pending_since = Some(Instant::now());
         }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_take() -> i32 {
-    DISPLAY_REQUEST.swap(0, Ordering::AcqRel)
+    let mut state = DISPLAY_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    std::mem::replace(&mut state.request, 0)
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
-    let changed = DISPLAY_STATUS
-        .compare_exchange(
-            DISPLAY_PENDING,
-            if applied {
+    let changed = {
+        let mut state = DISPLAY_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.status == DISPLAY_PENDING {
+            state.status = if applied {
                 DISPLAY_APPLIED
             } else {
                 DISPLAY_FAILED
-            },
-            Relaxed,
-            Relaxed,
-        )
-        .is_ok();
+            };
+            state.pending_since = None;
+            true
+        } else {
+            false
+        }
+    };
     if changed {
         let chinese = CONTROL_STATE
             .lock()
@@ -174,7 +213,11 @@ pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_status() -> i32 {
-    DISPLAY_STATUS.load(Relaxed)
+    let mut state = DISPLAY_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.expire_stale_pending();
+    state.status
 }
 
 #[no_mangle]

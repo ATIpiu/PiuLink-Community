@@ -272,9 +272,19 @@ impl D3dPresenter {
                 self.applied_hdr_metadata = None;
                 self.configure_color_space()?;
                 self.sync_hdr_metadata();
-                // Presenter was recreated after device loss; return Ok so the render thread
-                // stays alive and renders the next frame cleanly on the new device.
-                Ok(Duration::ZERO)
+                // Retry presenting on the recreated presenter. If the current GPU frame still
+                // belongs to the lost device (DXGI_ERROR_UNSUPPORTED) or hits another transient
+                // device-lost error, return Ok(Duration::ZERO) so the render thread stays alive.
+                match self.present_gpu_inner(frame, target, vsync) {
+                    Ok(blit_duration) => Ok(blit_duration),
+                    Err(retry_err)
+                        if retry_err.code() == DXGI_ERROR_UNSUPPORTED
+                            || is_device_lost(retry_err.code()) =>
+                    {
+                        Ok(Duration::ZERO)
+                    }
+                    Err(retry_err) => Err(retry_err),
+                }
             }
             Err(err) => Err(err),
         }
@@ -301,15 +311,22 @@ impl D3dPresenter {
             unsafe {
                 if target != inner.size {
                     inner.renderer.clear_rtv_cache();
-                    inner.chain.ResizeBuffers(
+                    match inner.chain.ResizeBuffers(
                         0,
                         target.0,
                         target.1,
                         DXGI_FORMAT_UNKNOWN,
                         swap_chain_flags(inner.allow_tearing),
-                    )?;
-                    inner.size = target;
-                    true
+                    ) {
+                        Ok(()) => {
+                            inner.size = target;
+                            true
+                        }
+                        Err(err) if err.code() == DXGI_ERROR_INVALID_CALL => {
+                            return Ok(Duration::ZERO);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     false
                 }
@@ -401,15 +418,22 @@ impl D3dPresenter {
             unsafe {
                 if target != inner.size {
                     inner.renderer.clear_rtv_cache();
-                    inner.chain.ResizeBuffers(
+                    match inner.chain.ResizeBuffers(
                         0,
                         target.0,
                         target.1,
                         DXGI_FORMAT_UNKNOWN,
                         swap_chain_flags(inner.allow_tearing),
-                    )?;
-                    inner.size = target;
-                    true
+                    ) {
+                        Ok(()) => {
+                            inner.size = target;
+                            true
+                        }
+                        Err(err) if err.code() == DXGI_ERROR_INVALID_CALL => {
+                            return Ok(Duration::ZERO);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     false
                 }

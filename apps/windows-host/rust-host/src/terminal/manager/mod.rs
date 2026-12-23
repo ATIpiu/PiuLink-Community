@@ -441,6 +441,15 @@ impl RemoteTerminalManager {
             return Ok(false);
         }
 
+        let switching = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: {}\r\n\r\n",
+            crate::terminal::protocol::UPGRADE_PROTOCOL
+        );
+        stream.write_all(switching.as_bytes())?;
+        stream.flush()?;
+
         if let Some(archived) = archived {
             let replay = std::fs::read(self.transcript_path(id)).unwrap_or_default();
             if let Ok(meta_bytes) = serde_json::to_vec(&archived) {

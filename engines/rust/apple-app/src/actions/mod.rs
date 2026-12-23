@@ -131,8 +131,7 @@ impl AppleAppController {
                                 self.state.form_error = None;
                                 let target_dev = target_dev_id
                                     .as_deref()
-                                    .and_then(|id| self.state.devices.iter().find(|d| d.id == id).cloned())
-                                    .or_else(|| self.selected_device_mut().cloned());
+                                    .and_then(|id| self.state.devices.iter().find(|d| d.id == id).cloned());
                                 if let Some(dev_clone) = target_dev {
                                     if let Some(ref mut rt) = self.mac_rt {
                                         if let Err(err) = rt.launch_stream(
@@ -151,6 +150,9 @@ impl AppleAppController {
                                             self.state.status = "主机已批准，正在连接串流。".into();
                                         }
                                     }
+                                } else {
+                                    self.state.connecting = false;
+                                    self.state.status = "原目标设备已变更，已取消启动".into();
                                 }
                             }
                             Ok(auth) => {

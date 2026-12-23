@@ -56,8 +56,10 @@ impl Settings {
     pub fn read(config: &str) -> Self {
         let flag = |key| {
             option(config, key).is_none_or(|v| {
-                matches!(v.as_str(), "true" | "yes" | "enable" | "enabled" | "on")
-                    || v.contains('1')
+                matches!(
+                    v.trim(),
+                    "true" | "yes" | "enable" | "enabled" | "on" | "1"
+                )
             })
         };
         Self {
@@ -479,7 +481,7 @@ impl Pad {
         }
         let result = match &mut self.device {
             Device::DualSense(target) => {
-                self.gone = !target.update(state);
+                self.gone |= !target.update(state);
                 return;
             }
             Device::Xbox { target, .. } => target.update(&report::x360(state)),

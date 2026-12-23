@@ -32,7 +32,7 @@ public final class StreamViewport {
     private float width, height, left, top, right, bottom;
     private float zoom = 1f, manualX, manualY;
     private float caretX = Float.NaN, caretY = Float.NaN, pointerX = Float.NaN, pointerY = Float.NaN;
-    private boolean keyboard, centerCaret = true, keepKeyboardZoom;
+    private boolean keyboard, centerCaret = true, keepKeyboardZoom, zoomLocked;
     public float scale = 1f, x, y;
 
     public StreamViewport() {
@@ -41,6 +41,8 @@ public final class StreamViewport {
     }
 
     public boolean isZoomed() { return zoom > 1f; }
+
+    public void setZoomLocked(boolean locked) { zoomLocked = locked; }
 
     public void setKeepKeyboardZoom(boolean keep) {
         if (keepKeyboardZoom == keep) return;
@@ -75,6 +77,16 @@ public final class StreamViewport {
     }
 
     public static float approach(float shown, float target, float elapsedMs, float responseMs) {
+        if (!Float.isFinite(target)) {
+            return Float.isFinite(shown) ? shown : 0f;
+        }
+        if (!Float.isFinite(shown) || !Float.isFinite(elapsedMs)
+                || !Float.isFinite(responseMs) || responseMs <= 0f) {
+            return target;
+        }
+        if (elapsedMs <= 0f) {
+            return shown;
+        }
         if (NATIVE_SIZE > 0) {
             return MoonBridge.rustViewportApproach(shown, target, elapsedMs, responseMs);
         }
@@ -90,7 +102,8 @@ public final class StreamViewport {
         }
         if (w <= 0 || h <= 0 || r <= l || b <= t) return;
         if (keyboard != ime) {
-            caretX = pointerX = Float.NaN;
+            caretX = Float.NaN;
+            if (!ime) pointerX = Float.NaN;
             centerCaret = true;
         }
         if (width != w || height != h || bottom != b) centerCaret = true;
@@ -99,6 +112,7 @@ public final class StreamViewport {
     }
 
     public void pinch(float factor, float anchorX, float anchorY) {
+        if (zoomLocked) return;
         if (state != null) {
             step(PINCH, factor, anchorX, anchorY, 0, 0, 0, false);
             return;
@@ -118,8 +132,10 @@ public final class StreamViewport {
             return;
         }
         if (width <= 0 || zoom <= 1f || !Float.isFinite(dx) || !Float.isFinite(dy)) return;
-        manualX += dx;
-        manualY += dy;
+        float baseX = (keyboard && keepKeyboardZoom) ? x : manualX;
+        float baseY = (keyboard && keepKeyboardZoom) ? y : manualY;
+        manualX = bound(baseX + dx, width * zoom, left, right);
+        manualY = bound(baseY + dy, height * zoom, top, bottom);
         updateFallback();
     }
 
@@ -163,8 +179,8 @@ public final class StreamViewport {
             x = bound(manualX, width * scale, left, right);
             y = bound(manualY, height * scale, top, bottom);
         } else if (keyboard && !Float.isFinite(caretX)) {
-            float widthFit = (right - left) / width;
-            scale = Math.max(zoom, Math.min(1f, widthFit));
+            float widthFit = Math.max(1f, Math.min(4f, (right - left) / width));
+            scale = Math.max(zoom, widthFit);
             float focusX = Float.isFinite(pointerX) ? pointerX : 0.5f;
             float focusY = Float.isFinite(pointerY) ? pointerY : 0.5f;
             x = bound(follow(x, focusX * width * scale, left, right, true), width * scale, left, right);

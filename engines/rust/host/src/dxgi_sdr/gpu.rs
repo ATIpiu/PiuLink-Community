@@ -364,7 +364,11 @@ impl Converter {
                 Plane::new(
                     &device,
                     &ctx,
-                    plane_desc(width / div, height / div, fmt),
+                    plane_desc(
+                        width.div_ceil(div).max(1),
+                        height.div_ceil(div).max(1),
+                        fmt,
+                    ),
                     entry,
                     D3D11_VIEWPORT {
                         TopLeftX: (width as f32 - fw) / (2. * d),

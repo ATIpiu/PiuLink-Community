@@ -233,6 +233,7 @@ pub(super) struct TransferItem {
 }
 
 pub(super) struct PendingPrompt {
+    pub(super) serial: u64,
     pub(super) prompt: Prompt,
     pub(super) reply: Option<std_mpsc::Sender<Answer>>,
     pub(super) password_input: Zeroizing<String>,
@@ -422,6 +423,9 @@ pub(super) enum PendingReconfigure {
 
 pub(super) const DEFAULT_RESOLUTIONS: &[&str] = &[
     "1280x720",
+    "1366x768",
+    "1440x900",
+    "1600x900",
     "1920x1080",
     "1920x1200",
     "2560x1440",

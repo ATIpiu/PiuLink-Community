@@ -269,7 +269,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 int width = 0, height = 0, fps = 0;
                 boolean needVirtualPicker = false;
                 if (effectiveVirtualApp && target.virtual) {
-                    DisplayInventoryClient.Mode mode = preferredMode(activity, host, supportedModes(activity, target));
+                    DisplayInventoryClient.Mode mode = preferredConnectVirtualMode(activity, host, target);
                     if (mode == null && !target.managedVirtual) {
                         needVirtualPicker = true;
                     } else if (mode != null) {
@@ -286,7 +286,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                             !isVirtualSelected(activity, host) && usesPhysicalDisplayExclusively(activity, host));
                     int scalePercent = preferredScale(activity, host, target);
                     prepareAndAccept(activity, host, address, selected, target, exclusive,
-                            width, height, fps, scalePercent);
+                            width, height, fps, scalePercent, null, false, false);
                     return;
                 }
             }
@@ -325,7 +325,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 }
                 int width = 0, height = 0, fps = 0;
                 if (effectiveVirtualApp && target.virtual) {
-                    DisplayInventoryClient.Mode mode = preferredMode(activity, host, supportedModes(activity, target));
+                    DisplayInventoryClient.Mode mode = preferredConnectVirtualMode(activity, host, target);
                     if (mode == null && !target.managedVirtual) {
                         loading.dismiss();
                         showVirtualResolution(activity, host, address, selected, target,
@@ -347,7 +347,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                         !isVirtualSelected(activity, host) && usesPhysicalDisplayExclusively(activity, host));
                 int scalePercent = preferredScale(activity, host, target);
                 prepareAndAccept(activity, host, address, selected, target, exclusive,
-                        width, height, fps, scalePercent);
+                        width, height, fps, scalePercent, null, false, false);
             });
         }, "PiuLink saved display").start();
     }
@@ -1077,20 +1077,10 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
             if (chosen != null) return chosen;
         }
         SharedPreferences saved = preferences(activity);
-        String savedRes = saved.getString(key(superProfile) + RESOLUTION_SUFFIX, null);
-        int savedFps = saved.getInt(key(superProfile) + REFRESH_RATE_SUFFIX, 0);
-        if (savedRes != null && savedRes.contains("x")) {
-            String[] parts = savedRes.split("x");
-            if (parts.length == 2) {
-                try {
-                    int w = Integer.parseInt(parts[0].trim());
-                    int h = Integer.parseInt(parts[1].trim());
-                    int fps = savedFps > 0 ? savedFps : PreferenceConfiguration.readPreferences(activity).fps;
-                    if (w >= 640 && h >= 360 && (streamMode == null || streamMode.supports(w, h, fps))) {
-                        return new DisplayInventoryClient.Mode(w, h, fps);
-                    }
-                } catch (NumberFormatException ignored) {}
-            }
+        DisplayInventoryClient.Mode savedMode = parseSavedVirtualMode(saved, superProfile, superProfile,
+                PreferenceConfiguration.readPreferences(activity).fps);
+        if (savedMode != null && (streamMode == null || streamMode.supports(savedMode.width, savedMode.height, savedMode.fps))) {
+            return savedMode;
         }
         // Default to the client panel's native landscape geometry when entering Super Screen for the first time.
         Display defaultDisplay = activity.getWindowManager().getDefaultDisplay();
@@ -1437,6 +1427,88 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 .getBoolean(PORTRAIT_SUPER_SCREEN, false);
     }
 
+    static DisplayInventoryClient.Mode parseVirtualResolutionMode(String savedRes, int savedFps, int fallbackFps) {
+        if (savedRes == null || !savedRes.contains("x")) return null;
+        String[] parts = savedRes.split("x");
+        if (parts.length != 2) return null;
+        try {
+            int w = Integer.parseInt(parts[0].trim());
+            int h = Integer.parseInt(parts[1].trim());
+            int fps = savedFps > 0 ? savedFps : (fallbackFps > 0 ? fallbackFps : 60);
+            if (w >= 640 && h >= 360 && w <= 8192 && h <= 8192 && (w & 1) == 0 && (h & 1) == 0) {
+                return new DisplayInventoryClient.Mode(w, h, fps);
+            }
+        } catch (NumberFormatException ignored) {}
+        return null;
+    }
+
+    private static DisplayInventoryClient.Mode parseSavedVirtualMode(SharedPreferences saved, String host,
+                                                                     String superProfile, int fallbackFps) {
+        String savedRes = saved.getString(key(host) + RESOLUTION_SUFFIX,
+                saved.getString(key(superProfile) + RESOLUTION_SUFFIX, null));
+        int savedFps = saved.getInt(key(host) + REFRESH_RATE_SUFFIX,
+                saved.getInt(key(superProfile) + REFRESH_RATE_SUFFIX, 0));
+        return parseVirtualResolutionMode(savedRes, savedFps, fallbackFps);
+    }
+
+    private static DisplayInventoryClient.Mode preferredConnectVirtualMode(Activity activity, String host,
+                                                                           DisplayInventoryClient.Display target) {
+        String superProfile = displayProfile(baseDisplayProfile(host), true);
+        SharedPreferences saved = preferences(activity);
+        String savedRes = saved.getString(key(host) + RESOLUTION_SUFFIX,
+                saved.getString(key(superProfile) + RESOLUTION_SUFFIX, null));
+        int fallbackFps = PreferenceConfiguration.readPreferences(activity).fps;
+        int savedFps = saved.getInt(key(host) + REFRESH_RATE_SUFFIX,
+                saved.getInt(key(superProfile) + REFRESH_RATE_SUFFIX, fallbackFps));
+        List<DisplayInventoryClient.Mode> modes = supportedModes(activity, target);
+        int maxPanelFps = maximumPanelFps(activity);
+        return resolveConnectVirtualMode(savedRes, savedFps, fallbackFps, maxPanelFps,
+                modes, preferPortrait(activity), target.managedVirtual);
+    }
+
+    /**
+     * Resolves the mode to request on auto-reconnect to a Super Screen virtual display.
+     * Preserves valid saved resolutions even when the adapter is not yet mounted or does not
+     * advertise the saved custom mode in its current list.
+     */
+    static DisplayInventoryClient.Mode resolveConnectVirtualMode(String savedResolution, int savedFps,
+                                                                 int fallbackFps, int maxPanelFps,
+                                                                 List<DisplayInventoryClient.Mode> modes,
+                                                                 boolean preferPortrait,
+                                                                 boolean managedVirtual) {
+        if (preferPortrait && modes != null) {
+            for (DisplayInventoryClient.Mode mode : modes) {
+                if (mode.width == 1440 && mode.height == 2160 && mode.fps == 60) return mode;
+            }
+        }
+        DisplayInventoryClient.Mode savedMode = parseVirtualResolutionMode(savedResolution, savedFps, fallbackFps);
+        if (savedMode != null && modes != null && !modes.isEmpty()) {
+            // Exact or closest-FPS match within advertised supported modes.
+            DisplayInventoryClient.Mode sameResolution = null;
+            int bestDelta = Integer.MAX_VALUE;
+            for (DisplayInventoryClient.Mode mode : modes) {
+                if (mode.width != savedMode.width || mode.height != savedMode.height) continue;
+                if (mode.fps == savedMode.fps) return mode;
+                int delta = Math.abs(mode.fps - savedMode.fps);
+                if (sameResolution == null || delta < bestDelta
+                        || (delta == bestDelta && mode.fps > sameResolution.fps)) {
+                    sameResolution = mode;
+                    bestDelta = delta;
+                }
+            }
+            if (sameResolution != null) return sameResolution;
+        }
+        // If the saved resolution is valid and the target is a managed virtual screen (or has
+        // no advertised modes yet), pass it through directly to the Host instead of dropping it
+        // to 1920x1080@60.
+        if (savedMode != null && (managedVirtual || modes == null || modes.isEmpty())) {
+            int clampedFps = maxPanelFps > 0 ? Math.min(savedMode.fps, maxPanelFps) : savedMode.fps;
+            return new DisplayInventoryClient.Mode(savedMode.width, savedMode.height, Math.max(15, clampedFps));
+        }
+        return selectPreferredVirtualMode(savedResolution != null ? savedResolution : "1920x1080",
+                savedFps > 0 ? savedFps : fallbackFps, modes, preferPortrait);
+    }
+
     private static DisplayInventoryClient.Mode preferredMode(Activity activity, String host, List<DisplayInventoryClient.Mode> modes) {
         String superProfile = displayProfile(baseDisplayProfile(host), true);
         SharedPreferences saved = preferences(activity);
@@ -1692,6 +1764,15 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                                          Selected selected, DisplayInventoryClient.Display display,
                                          boolean exclusive, int width, int height, int fps,
                                          int scalePercent, String accessPassword, boolean askOwner) {
+        prepareAndAccept(activity, hostId, hostAddress, selected, display, exclusive,
+                width, height, fps, scalePercent, accessPassword, askOwner, true);
+    }
+
+    private static void prepareAndAccept(Activity activity, String hostId, String hostAddress,
+                                         Selected selected, DisplayInventoryClient.Display display,
+                                         boolean exclusive, int width, int height, int fps,
+                                         int scalePercent, String accessPassword, boolean askOwner,
+                                         boolean persistVirtualMode) {
         String uuid = baseDisplayProfile(hostId);
         final DisplayPreparationState lease;
         GuardedSelection guarded = (GuardedSelection) selected;
@@ -1830,7 +1911,8 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 if (result == null) {
                     ((GuardedSelection) selected).preparedId = lease.requestId;
                     saveAndAccept(activity, hostId, selected, display, exclusive,
-                            preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent);
+                            preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent,
+                            persistVirtualMode);
                 } else if (result instanceof com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) {
                     String status = ((com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) result).status;
                     if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(status)) {
@@ -2206,6 +2288,14 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                                       DisplayInventoryClient.Display display,
                                       boolean exclusive, int width, int height, int fps,
                                       int scalePercent) {
+        saveAndAccept(activity, host, selected, display, exclusive, width, height, fps,
+                scalePercent, true);
+    }
+
+    private static void saveAndAccept(Activity activity, String host, Selected selected,
+                                      DisplayInventoryClient.Display display,
+                                      boolean exclusive, int width, int height, int fps,
+                                      int scalePercent, boolean persistVirtualMode) {
         if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) return;
         GuardedSelection guarded = (GuardedSelection) selected;
         if (guarded.streamSwitch != null && display != null) {
@@ -2248,8 +2338,9 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
         }
         SharedPreferences.Editor editor = preferences(activity).edit();
         editor.putBoolean(key(host) + ":gather_windows", desiredGather(activity, host, selected));
-        // A temporary portrait preference must not overwrite this PC's remembered desktop mode.
-        if (display != null && display.isSuperScreenTarget() && width > 0 && height > 0 && fps > 0
+        // A temporary portrait preference or automatic reconnect fallback must not overwrite
+        // this PC's remembered Super Screen mode.
+        if (persistVirtualMode && display != null && display.isSuperScreenTarget() && width > 0 && height > 0 && fps > 0
                 && !(width == 1440 && height == 2160 && preferPortrait(activity))) {
             String superProfile = displayProfile(baseDisplayProfile(host), true);
             editor.putString(key(host) + RESOLUTION_SUFFIX, width + "x" + height)

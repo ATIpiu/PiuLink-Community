@@ -52,28 +52,43 @@ final class GameTouchAndPenHelper {
     }
 
     static float[] getStreamViewRelativeNormalizedXY(StreamView streamView, View view, MotionEvent event, int pointerIndex) {
+        int width = streamView.getWidth();
+        int height = streamView.getHeight();
+        if (width <= 0 || height <= 0) {
+            return new float[] { 0.0f, 0.0f };
+        }
+
         float normalizedX = event.getX(pointerIndex);
         float normalizedY = event.getY(pointerIndex);
 
         if (view != streamView) {
-            normalizedX = (normalizedX + view.getX() - streamView.getX()) / streamView.getScaleX();
-            normalizedY = (normalizedY + view.getY() - streamView.getY()) / streamView.getScaleY();
+            float scaleX = streamView.getScaleX();
+            float scaleY = streamView.getScaleY();
+            if (scaleX <= 0.0f || scaleY <= 0.0f) {
+                return new float[] { 0.0f, 0.0f };
+            }
+            normalizedX = (normalizedX + view.getX() - streamView.getX()) / scaleX;
+            normalizedY = (normalizedY + view.getY() - streamView.getY()) / scaleY;
         }
 
         normalizedX = Math.max(normalizedX, 0.0f);
         normalizedY = Math.max(normalizedY, 0.0f);
 
-        normalizedX = Math.min(normalizedX, streamView.getWidth());
-        normalizedY = Math.min(normalizedY, streamView.getHeight());
+        normalizedX = Math.min(normalizedX, width);
+        normalizedY = Math.min(normalizedY, height);
 
-        normalizedX /= streamView.getWidth();
-        normalizedY /= streamView.getHeight();
+        normalizedX /= width;
+        normalizedY /= height;
 
         return new float[] { normalizedX, normalizedY };
     }
 
     private static float normalizeValueInRange(float value, InputDevice.MotionRange range) {
-        return (value - range.getMin()) / range.getRange();
+        float span = range.getRange();
+        if (span <= 0.0f) {
+            return 0.0f;
+        }
+        return (value - range.getMin()) / span;
     }
 
     private static float getPressureOrDistance(MotionEvent event, int pointerIndex) {
@@ -144,10 +159,16 @@ final class GameTouchAndPenHelper {
         float[] contactAreaMajorCartesian = polarToCartesian(contactAreaMajor, orientation);
         float[] contactAreaMinorCartesian = polarToCartesian(contactAreaMinor, (float) (orientation + (Math.PI / 2)));
 
-        contactAreaMajorCartesian[0] = Math.min(Math.abs(contactAreaMajorCartesian[0]), streamView.getWidth()) / streamView.getWidth();
-        contactAreaMinorCartesian[0] = Math.min(Math.abs(contactAreaMinorCartesian[0]), streamView.getWidth()) / streamView.getWidth();
-        contactAreaMajorCartesian[1] = Math.min(Math.abs(contactAreaMajorCartesian[1]), streamView.getHeight()) / streamView.getHeight();
-        contactAreaMinorCartesian[1] = Math.min(Math.abs(contactAreaMinorCartesian[1]), streamView.getHeight()) / streamView.getHeight();
+        int width = streamView.getWidth();
+        int height = streamView.getHeight();
+        if (width <= 0 || height <= 0) {
+            return new float[] { 0.0f, 0.0f };
+        }
+
+        contactAreaMajorCartesian[0] = Math.min(Math.abs(contactAreaMajorCartesian[0]), width) / width;
+        contactAreaMinorCartesian[0] = Math.min(Math.abs(contactAreaMinorCartesian[0]), width) / width;
+        contactAreaMajorCartesian[1] = Math.min(Math.abs(contactAreaMajorCartesian[1]), height) / height;
+        contactAreaMinorCartesian[1] = Math.min(Math.abs(contactAreaMinorCartesian[1]), height) / height;
 
         return new float[] { cartesianToR(contactAreaMajorCartesian), cartesianToR(contactAreaMinorCartesian) };
     }
@@ -166,7 +187,10 @@ final class GameTouchAndPenHelper {
         InputDevice dev = event.getDevice();
         if (dev != null) {
             if (dev.getMotionRange(MotionEvent.AXIS_TILT, event.getSource()) != null) {
-                tiltDegrees = (byte) Math.toDegrees(event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex));
+                double tilt = Math.toDegrees(event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex));
+                if (Double.isFinite(tilt)) {
+                    tiltDegrees = (byte) Math.max(0.0, Math.min(90.0, tilt));
+                }
             }
         }
 

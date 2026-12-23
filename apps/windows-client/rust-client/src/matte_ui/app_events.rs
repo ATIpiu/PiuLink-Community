@@ -172,7 +172,7 @@ pub(super) fn handle_ui_event(
                                     if s.modal == ModalKind::AuthPrompt
                                         && s.pending_prompt
                                             .as_ref()
-                                            .is_some_and(|p| p.prompt.kind == "authorize")
+                                            .is_some_and(|p| p.serial == serial && p.prompt.kind == "authorize")
                                         && msg != "正在等待主机确认…"
                                     {
                                         s.pending_prompt = None;
@@ -250,14 +250,16 @@ pub(super) fn handle_ui_event(
                                     s.active_cancel = None;
                                     s.active_reconfigure = None;
                                     s.active_stream = None;
-                                    s.pending_prompt = None;
-                                    if s.modal == ModalKind::AuthPrompt {
-                                        s.navigate_back_home();
-                                    }
                                     s.busy = false;
                                     s.connecting = false;
                                     s.progress = 0.0;
                                     s.connection_text.clear();
+                                }
+                                if s.pending_prompt.as_ref().is_some_and(|p| p.serial == serial) {
+                                    s.pending_prompt = None;
+                                    if s.modal == ModalKind::AuthPrompt {
+                                        s.navigate_back_home();
+                                    }
                                 }
                                 match result {
                                     Ok(Reply::StreamClosed) => {
@@ -355,9 +357,11 @@ pub(super) fn handle_ui_event(
                             {
                                 let mut s = state.write();
                                 s.active_cancel = None;
-                                s.pending_prompt = None;
-                                if s.modal == ModalKind::AuthPrompt {
-                                    s.navigate_back_home();
+                                if s.pending_prompt.as_ref().is_some_and(|p| p.serial == serial) {
+                                    s.pending_prompt = None;
+                                    if s.modal == ModalKind::AuthPrompt {
+                                        s.navigate_back_home();
+                                    }
                                 }
                                 s.busy = false;
                                 s.apps_loading = false;

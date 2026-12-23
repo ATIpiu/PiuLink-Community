@@ -129,11 +129,26 @@ public final class VirtualKeyInputDispatcher {
 
     public synchronized void releaseAll() {
         if (sink != null) {
-            List<Integer> heldKeys = new ArrayList<>(keyHolds.keySet());
-            keyHolds.clear();
-            for (int vk : heldKeys) {
-                sink.sendKeyboard(withPrefix(vk), KeyboardPacket.KEY_UP, (byte) 0);
+            // Release non-modifier keys first while preserving remaining modifier bits,
+            // then release modifier keys so the host never observes orphaned combos.
+            List<Integer> heldNonModifiers = new ArrayList<>();
+            List<Integer> heldModifiers = new ArrayList<>();
+            for (int vk : keyHolds.keySet()) {
+                if (isModifierVk(vk)) {
+                    heldModifiers.add(vk);
+                } else {
+                    heldNonModifiers.add(vk);
+                }
             }
+            for (int vk : heldNonModifiers) {
+                keyHolds.remove(vk);
+                sink.sendKeyboard(withPrefix(vk), KeyboardPacket.KEY_UP, currentModifiers());
+            }
+            for (int vk : heldModifiers) {
+                keyHolds.remove(vk);
+                sink.sendKeyboard(withPrefix(vk), KeyboardPacket.KEY_UP, currentModifiers());
+            }
+            keyHolds.clear();
 
             List<Byte> heldMouse = new ArrayList<>(mouseHolds.keySet());
             mouseHolds.clear();
@@ -144,6 +159,14 @@ public final class VirtualKeyInputDispatcher {
             keyHolds.clear();
             mouseHolds.clear();
         }
+    }
+
+    private static boolean isModifierVk(int vk) {
+        int normalized = vk & 0xFF;
+        return normalized == 0x10 || normalized == 0xA0 || normalized == 0xA1
+                || normalized == 0x11 || normalized == 0xA2 || normalized == 0xA3
+                || normalized == 0x12 || normalized == 0xA4 || normalized == 0xA5
+                || normalized == 0x5B || normalized == 0x5C;
     }
 
     public synchronized boolean isKeyHeld(int vk) {

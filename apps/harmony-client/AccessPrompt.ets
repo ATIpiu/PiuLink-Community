@@ -59,8 +59,12 @@ function AccessPromptView(fields: PromptFields) {
         fields.password = value;
       })
       .onSubmit(() => {
-        if (fields.password.length > 0) {
+        if (fields.password.trim().length > 0) {
           fields.finish(new AccessDecision(false, fields.password));
+        } else {
+          try {
+            UI.get().getPromptAction().showToast({ message: '请输入连接密码' });
+          } catch (_e) {}
         }
       })
 
@@ -71,8 +75,12 @@ function AccessPromptView(fields: PromptFields) {
       .backgroundColor(AppColors.Primary)
       .fontColor(AppColors.TextOnPrimary)
       .onClick(() => {
-        if (fields.password.length > 0) {
+        if (fields.password.trim().length > 0) {
           fields.finish(new AccessDecision(false, fields.password));
+        } else {
+          try {
+            UI.get().getPromptAction().showToast({ message: '请输入连接密码' });
+          } catch (_e) {}
         }
       })
 

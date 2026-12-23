@@ -109,9 +109,27 @@ fn write_text_file(path: &Path, content: &str, mode: u32) -> Result<(), String> 
             .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
     }
     let normalized = content.replace("\r\n", "\n");
-    fs::write(path, normalized.as_bytes())
-        .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
-    set_mode(path, mode)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(path)
+            .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+        file.write_all(normalized.as_bytes())
+            .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+        set_mode(path, mode)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, normalized.as_bytes())
+            .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+        set_mode(path, mode)?;
+    }
     Ok(())
 }
 

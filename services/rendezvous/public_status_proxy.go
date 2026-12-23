@@ -13,6 +13,11 @@ import (
 	"time"
 )
 
+const (
+	publicStatusHostTTL      = 35 * time.Second
+	maxIdentityResponseBytes = 16 * 1024
+)
+
 type statusRequestKey struct{}
 
 type statusRequest struct {
@@ -61,10 +66,13 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 			if host.publicDirect == "" || !now().Before(host.until) {
 				return nil
 			}
-			body, err := io.ReadAll(response.Body)
+			body, err := io.ReadAll(io.LimitReader(response.Body, maxIdentityResponseBytes+1))
 			response.Body.Close()
 			if err != nil {
 				return err
+			}
+			if len(body) > maxIdentityResponseBytes {
+				return io.ErrUnexpectedEOF
 			}
 			var identity map[string]json.RawMessage
 			var cert string
@@ -108,7 +116,7 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 				status = ""
 			}
 			request.room = roomKey(key, host.HostID)
-			request.host = &hostPoll{cert: host.Cert, until: now().Add(15 * time.Second), publicDirect: status}
+			request.host = &hostPoll{cert: host.Cert, until: now().Add(publicStatusHostTTL), publicDirect: status}
 		}
 		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), statusRequestKey{}, request)))
 	})

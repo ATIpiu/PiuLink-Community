@@ -9,7 +9,7 @@ pub const MAX_OUTPUT_BYTES: usize = 4096;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// 严格校验单行排障命令：拒绝空命令、超长、CR/LF、控制字符与 ANSI 转义序列。
+/// 严格校验单行排障命令：拒绝空命令、超长、CR/LF、控制字符、ANSI 转义与危险 shell 注入语法。
 pub fn validate_single_line_command(command: &str) -> Result<(), &'static str> {
     if command.trim().is_empty() {
         return Err("command must not be empty");
@@ -25,6 +25,28 @@ pub fn validate_single_line_command(command: &str) -> Result<(), &'static str> {
     }
     if command.contains("\u{1b}[") {
         return Err("command must not contain ANSI escape sequences");
+    }
+    if command.contains(';') {
+        return Err("command must not contain command separator ';'");
+    }
+    if command.contains("$(") {
+        return Err("command must not contain subexpression '$('");
+    }
+    if command.contains('`') {
+        return Err("command must not contain backtick escape");
+    }
+    let lower = command.to_ascii_lowercase();
+    for token in lower.split(|c: char| {
+        c.is_ascii_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | '|' | '&')
+    }) {
+        if let Some(flag) = token.strip_prefix('-') {
+            if flag.len() >= 3 && "encodedcommand".starts_with(flag) {
+                return Err("command must not use encoded PowerShell arguments");
+            }
+        }
+        if token == "iex" || token == "invoke-expression" {
+            return Err("command must not invoke dynamic expression evaluation");
+        }
     }
     Ok(())
 }
@@ -363,12 +385,25 @@ mod tests {
     #[test]
     fn rejects_unsafe_single_line_commands() {
         assert!(validate_single_line_command("piulink-host.exe status").is_ok());
+        assert!(validate_single_line_command("Get-Content log.txt -Encoding UTF8").is_ok());
         assert!(validate_single_line_command("").is_err());
         assert!(validate_single_line_command("echo 1\necho 2").is_err());
         assert!(validate_single_line_command("echo 1\r").is_err());
         assert!(validate_single_line_command("whoami\x03").is_err());
         assert!(validate_single_line_command("echo \x1b[31mred").is_err());
         assert!(validate_single_line_command(&"a".repeat(513)).is_err());
+    }
+
+    #[test]
+    fn rejects_shell_injection_and_encoded_powershell_commands() {
+        assert!(validate_single_line_command("Get-Service; calc").is_err());
+        assert!(validate_single_line_command("echo $(whoami)").is_err());
+        assert!(validate_single_line_command("echo `whoami`").is_err());
+        assert!(validate_single_line_command("powershell -enc ZQBjAGgAbwA=").is_err());
+        assert!(validate_single_line_command("powershell -EncodedCommand ZQBjAGgAbwA=").is_err());
+        assert!(validate_single_line_command("iex 'whoami'").is_err());
+        assert!(validate_single_line_command("Get-Content x | IEX").is_err());
+        assert!(validate_single_line_command("Invoke-Expression 'whoami'").is_err());
     }
 
     #[test]

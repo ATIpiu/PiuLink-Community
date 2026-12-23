@@ -173,6 +173,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     boolean streamPageStopped;
     private boolean backgroundTransitionRequested;
     private String backgroundSession;
+    private boolean pipExited;
+    private int displaySwitchGeneration;
     private boolean activityResumed;
     final com.limelight.binding.input.MouseInputStats mouseInputStats =
             new com.limelight.binding.input.MouseInputStats();
@@ -198,10 +200,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private static final int SHAPE_SCROLL_UP = 15;
     private static final int SHAPE_SCROLL_DOWN = 16;
     private int hostCursorShape = 0;
-    int touchCursorShape = -1;
-    boolean scrollCursorActive;
-    float scrollAnchorX = Float.NaN;
-    float scrollAnchorY = Float.NaN;
+    private int touchCursorShape = -1;
+    private boolean scrollCursorActive;
+    private float scrollAnchorX = Float.NaN;
+    private float scrollAnchorY = Float.NaN;
     private android.widget.ImageView touchCursor;
     final Handler cursorHandler = new Handler(Looper.getMainLooper());
     int cursorUpdateGeneration;
@@ -310,6 +312,11 @@ PerformanceOverlayView performanceOverlayView;
     View streamMenuHandle;
     View streamOverlayScrim;
     LinearLayout streamMenuPanel;
+    private int streamMenuWindowWidth;
+    private int streamMenuBaseLeftPx;
+    private int streamMenuDrawerWidthPx;
+    private android.widget.SeekBar streamUiOffsetSlider;
+    private TextView streamUiOffsetValue;
     private View.OnLayoutChangeListener overlayDecorLayoutListener;
     private int lastResponsiveOverlayWidth;
     private int lastResponsiveOverlayHeight;
@@ -365,6 +372,7 @@ PerformanceOverlayView performanceOverlayView;
     private TextView gameLookMenuButton;
     com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
     boolean gameLookMode;
+    boolean zoomLocked;
     private int gameLookPointerId = MotionEvent.INVALID_POINTER_ID;
     private float gameLookLastX;
     private float gameLookLastY;
@@ -430,13 +438,14 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private void updateAutoBitrateForVideoMode(int width, int height, int fps) {
-        if (autoBitrateSession == null || conn == null || !connected || !conn.supportsPiuLinkControl() ||
-                width <= 0 || height <= 0 || fps <= 0 || manualStreamBitrateKbps > 0) return;
+        if (autoBitrateSession == null || width <= 0 || height <= 0 || fps <= 0) return;
         int target = autoBitrateSession.reconfigureVideoMode(width, height, fps);
+        if (conn == null || !connected || !conn.supportsPiuLinkControl() ||
+                manualStreamBitrateKbps > 0 || streamBitrateChangePending) return;
         if (target > 0 && conn.setLiveBitrate(target)) {
             lastRequestedNetworkBitrate = target;
             LimeLog.info("Auto bitrate updated for video mode " + width + "x" + height + "@" + fps +
-                    ": target " + target + " Kbps");
+                    ": target " + target + " Kbps (ceiling " + autoBitrateSession.getCeilingKbps() + " Kbps)");
         }
     }
     private long streamConnectedAtMs;
@@ -1239,7 +1248,8 @@ PerformanceOverlayView performanceOverlayView;
                 notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
                 restoreShortcutRailVisibility();
                 if (streamMenuHandle != null)
-                    streamMenuHandle.setVisibility(streamMenuOpen ? View.GONE : View.VISIBLE);
+                    streamMenuHandle.setVisibility(
+                        (streamMenuOpen || StreamLayout.leftHandleHidden(layoutPrefs)) ? View.GONE : View.VISIBLE);
                 if (streamMenuPanel != null && streamMenuOpen) {
                     streamMenuPanel.setVisibility(View.VISIBLE);
                     attachStreamDisplayControls();
@@ -1700,8 +1710,11 @@ PerformanceOverlayView performanceOverlayView;
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
         updateInputHints();
         if (isInPictureInPictureMode) {
+            pipExited = false;
             stopRemoteMicrophone();
             startBackgroundStreamService();
+        } else {
+            pipExited = true;
         }
     }
 
@@ -1712,6 +1725,7 @@ PerformanceOverlayView performanceOverlayView;
             LimeLog.infoEvent("stream.hud.detailed_log_stopped", "stream-hud",
                     "串流结束，停止记录串流详细日志", null, null);
         }
+        displaySwitchGeneration++;
         dismissTvReconnect();
         cancelActiveTouches();
         gestureHintHandler.removeCallbacksAndMessages(null);
@@ -1807,6 +1821,7 @@ PerformanceOverlayView performanceOverlayView;
         activeInstance = this;
         com.limelight.computers.ComputerManagerService.notifyStreamStateChanged();
         backgroundTransitionRequested = false;
+        pipExited = false;
         streamPageStopped = false;
         stopBackgroundStreamService();
 
@@ -1853,19 +1868,35 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     protected void onStop() {
         stopRemoteMicrophone();
-        if (backgroundSession != null && !leavingStream && !isFinishing()) {
+        if (backgroundSession != null && !leavingStream && !isFinishing() && !pipExited) {
             // Background streaming is active; keep BackgroundStreamService and the remote
             // session alive until the user disconnects or returns to foreground.
             super.onStop();
             return;
         }
+        boolean dismissedFromPip = pipExited && backgroundSession != null && !leavingStream;
+        pipExited = false;
+        displaySwitchGeneration++;
         detachStreamDisplayControls();
         com.limelight.piulink.MonitorSelection.cancel(this);
         com.limelight.piulink.MonitorSelection.release(this, getIntent().getStringExtra(EXTRA_HOST),
                 getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION));
         getIntent().removeExtra(EXTRA_DISPLAY_PREPARATION);
         if (backgroundSession != null) stopBackgroundStreamService();
+        if (dismissedFromPip) {
+            leavingStream = true;
+            displayedFailureDialog = true;
+            reconnectHandler.removeCallbacksAndMessages(null);
+            setInputGrabState(false);
+            if (connecting || connected) {
+                stopConnection(null, !television);
+            }
+            super.onStop();
+            finish();
+            return;
+        }
         streamPageStopped = true;
+        displaySwitchGeneration++;
         dismissTvReconnect();
         displayedFailureDialog = true;
         reconnectHandler.removeCallbacksAndMessages(null);
@@ -3407,6 +3438,10 @@ PerformanceOverlayView performanceOverlayView;
         drawerParams.setMarginStart(drawerMargin);
         drawerParams.setMarginEnd(0);
         streamMenuPanel.setLayoutParams(drawerParams);
+        streamMenuWindowWidth = windowWidth;
+        streamMenuBaseLeftPx = drawerMargin;
+        streamMenuDrawerWidthPx = drawerWidth;
+        applyStreamMenuOffset(false);
 
         FrameLayout.LayoutParams rightParams = (FrameLayout.LayoutParams)
                 shortcutRail.getLayoutParams();
@@ -3506,6 +3541,114 @@ PerformanceOverlayView performanceOverlayView;
         }
     }
 
+    private int resolveStreamMenuOffsetPx() {
+        if (layoutPrefs == null || streamMenuPanel == null) return 0;
+        int requested = dpToPixels(StreamLayout.drawerOffsetDp(layoutPrefs));
+        int baseLeft = streamMenuBaseLeftPx > 0 ? streamMenuBaseLeftPx : dpToPixels(16);
+        int drawerWidth = streamMenuDrawerWidthPx > 0 ? streamMenuDrawerWidthPx
+                : streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(340);
+        int windowWidth = streamMenuWindowWidth > 0 ? streamMenuWindowWidth
+                : getResources().getDisplayMetrics().widthPixels;
+        int minimum = -baseLeft;
+        int maximum = Math.max(minimum, windowWidth - baseLeft - drawerWidth);
+        return Math.max(minimum, Math.min(maximum, requested));
+    }
+
+    private void applyStreamMenuOffset(boolean animate) {
+        if (streamMenuPanel == null) return;
+        int offset = resolveStreamMenuOffsetPx();
+        streamMenuPanel.animate().cancel();
+        if (streamMenuOpen && animate) {
+            streamMenuPanel.animate().translationX(offset).setDuration(140).start();
+        } else {
+            streamMenuPanel.setTranslationX(offset);
+        }
+    }
+
+    private void applyRequestedStreamMenuOffset(int offsetDp) {
+        if (layoutPrefs == null || streamMenuPanel == null) return;
+        StreamLayout.writeDrawerOffsetDp(layoutPrefs, offsetDp);
+        streamMenuPanel.animate().cancel();
+        streamMenuPanel.setTranslationX(resolveStreamMenuOffsetPx());
+    }
+
+    private void updateStreamUiOffsetLabel(int offsetDp) {
+        if (streamUiOffsetValue == null) return;
+        String text = offsetDp > 0
+                ? getString(R.string.stream_ui_offset_right, offsetDp)
+                : offsetDp < 0
+                        ? getString(R.string.stream_ui_offset_left, -offsetDp)
+                        : getString(R.string.stream_ui_offset_center);
+        streamUiOffsetValue.setText(text);
+        if (streamUiOffsetSlider != null) {
+            streamUiOffsetSlider.setContentDescription(getString(R.string.stream_ui_offset_title) + " · " + text);
+        }
+    }
+
+    private void addStreamUiOffsetRow(LinearLayout card) {
+        if (card.getChildCount() > 0) GameStreamBentoUiHelper.addDivider(this, card);
+        final int current = layoutPrefs == null ? 0 : StreamLayout.drawerOffsetDp(layoutPrefs);
+        LinearLayout block = new LinearLayout(this);
+        block.setOrientation(LinearLayout.VERTICAL);
+        block.setPadding(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(8));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText(R.string.stream_ui_offset_title);
+        title.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
+        title.setTextSize(13.5f);
+        title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        streamUiOffsetValue = new TextView(this);
+        streamUiOffsetValue.setTextColor(0xFFAEE3EC);
+        streamUiOffsetValue.setTextSize(12f);
+        streamUiOffsetValue.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        header.addView(streamUiOffsetValue, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        block.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView summary = new TextView(this);
+        summary.setText(R.string.stream_ui_offset_summary);
+        summary.setTextColor(0xFF8EA7AB);
+        summary.setTextSize(11f);
+        summary.setPadding(0, dpToPixels(2), 0, dpToPixels(2));
+        block.addView(summary, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        android.widget.SeekBar seek = new android.widget.SeekBar(this);
+        seek.setMax(StreamLayout.DRAWER_OFFSET_MAX_DP - StreamLayout.DRAWER_OFFSET_MIN_DP);
+        seek.setProgress(current - StreamLayout.DRAWER_OFFSET_MIN_DP);
+        seek.setProgressTintList(android.content.res.ColorStateList.valueOf(0xFF8EC5D0));
+        seek.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x33526B70));
+        seek.setThumbTintList(android.content.res.ColorStateList.valueOf(0xFFAEE3EC));
+        seek.setSplitTrack(false);
+        seek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                int offsetDp = StreamLayout.DRAWER_OFFSET_MIN_DP + progress;
+                updateStreamUiOffsetLabel(offsetDp);
+                applyRequestedStreamMenuOffset(offsetDp);
+            }
+
+            @Override
+            public void onStartTrackingTouch(android.widget.SeekBar bar) { }
+
+            @Override
+            public void onStopTrackingTouch(android.widget.SeekBar bar) { }
+        });
+        block.addView(seek, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        card.addView(block, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        streamUiOffsetSlider = seek;
+        updateStreamUiOffsetLabel(current);
+    }
+
     private static int clampPixels(int value, int minimum, int maximum) {
         return Math.max(minimum, Math.min(maximum, value));
     }
@@ -3570,6 +3713,17 @@ PerformanceOverlayView performanceOverlayView;
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || width <= 0 || height <= 0 ||
                     (prefConfig.width == width && prefConfig.height == height)) return;
+            applyVideoModeOnUi(width, height, prefConfig.fps);
+        });
+    }
+
+    private void applyVideoModeOnUi(int width, int height, int fps) {
+        applyVideoModeOnUi(width, height, fps, lastCaptureWidth, lastCaptureHeight);
+    }
+
+    private void applyVideoModeOnUi(int width, int height, int fps, int captureWidth, int captureHeight) {
+        if (isFinishing() || isDestroyed() || width <= 0 || height <= 0) return;
+        if (prefConfig.width != width || prefConfig.height != height) {
             boolean orientationChanged = PreferenceConfiguration.usePortraitStream(prefConfig.width, prefConfig.height, television)
                     != PreferenceConfiguration.usePortraitStream(width, height, television);
             prefConfig.width = width;
@@ -3580,10 +3734,21 @@ PerformanceOverlayView performanceOverlayView;
                 streamView.getHolder().setSizeFromLayout();
                 streamView.setDesiredAspectRatio(width / (double)height);
             }
-            onLiveCaptureChanged(lastCaptureWidth, lastCaptureHeight);
-            updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
-            scheduleInviteBitrateRestore();
-        });
+        }
+        int effectiveFps = fps > 0 ? fps : prefConfig.fps;
+        if (prefConfig.fps != effectiveFps) applyLiveFrameRate(effectiveFps);
+        onLiveCaptureChanged(captureWidth, captureHeight);
+        updateAutoBitrateForVideoMode(width, height, effectiveFps);
+        scheduleInviteBitrateRestore();
+    }
+
+    private void applyLiveFrameRate(int fps) {
+        prefConfig.fps = fps;
+        if (decoderRenderer != null) decoderRenderer.setLiveFrameRate(fps);
+        Surface surface = (streamView != null && streamView.getHolder() != null)
+                ? streamView.getHolder().getSurface() : null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface != null && surface.isValid())
+            surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
     }
 
     private void animatePointerPan(boolean local) {
@@ -3661,6 +3826,13 @@ PerformanceOverlayView performanceOverlayView;
         if (scrollCursorActive && touchCursor != null && displayedCursorShape() != touchCursorShape) {
             refreshTouchCursorImage();
         }
+    }
+
+    void resetScrollCursorState() {
+        scrollCursorActive = false;
+        scrollAnchorX = Float.NaN;
+        scrollAnchorY = Float.NaN;
+        touchCursorShape = -1;
     }
 
     private void drawTouchPointer() {
@@ -4299,6 +4471,14 @@ PerformanceOverlayView performanceOverlayView;
         updateStreamMenuSettingStates();
     }
 
+    void setZoomLocked(boolean enabled) {
+        if (this.zoomLocked == enabled) return;
+        this.zoomLocked = enabled;
+        viewport.setZoomLocked(enabled);
+        showStreamToast(getString(enabled ? R.string.stream_toast_zoom_lock_on : R.string.stream_toast_zoom_lock_off));
+        refreshRightDock();
+    }
+
     private boolean handleGameLookTouch(MotionEvent event) {
         int action = event.getActionMasked();
         switch (action) {
@@ -4891,6 +5071,7 @@ PerformanceOverlayView performanceOverlayView;
             });
             GameStreamBentoUiHelper.addChipRow(this, screenOptionsCard, "界面浮层",
                     com.limelight.piulink.StreamHelpPopover.OVERLAY_UI, overlayChips);
+            addStreamUiOffsetRow(screenOptionsCard);
         }
         if (television) {
             TextView display = addStreamBentoRow(screenOptionsCard, R.drawable.ic_computer, R.string.quick_switch_screen,
@@ -5157,17 +5338,16 @@ PerformanceOverlayView performanceOverlayView;
             return;
         }
         FrameLayout stage = findViewById(R.id.streamVideoStage);
-        FrameLayout layer = findViewById(R.id.virtualKeysLayer);
-        if (stage == null || layer == null) {
+        View zOrderAnchor = findViewById(R.id.virtualKeysAnchor);
+        if (stage == null || zOrderAnchor == null) {
             return;
         }
-        // Keep the full-screen anchor GONE and mount controls directly in streamVideoStage
-        // so ViewGroup touch splitting lets a second finger swipe StreamView while holding the joystick.
-        layer.setVisibility(View.GONE);
+        // Mount controls directly in streamVideoStage (below a GONE anchor) so ViewGroup touch
+        // splitting lets each finger target either StreamView or a virtual key independently.
         virtualKeyOverlay = new com.limelight.piulink.virtualkeys.VirtualKeyOverlayController(
                 this,
                 stage,
-                layer,
+                zOrderAnchor,
                 new com.limelight.piulink.virtualkeys.VirtualKeyInputDispatcher.Sink() {
                     @Override
                     public void sendKeyboard(short keyWithPrefix, byte direction, byte modifiers) {
@@ -5955,6 +6135,7 @@ PerformanceOverlayView performanceOverlayView;
 
     private void attachStreamDisplayControls() {
         if (!streamMenuOpen || selectedStreamTab != StreamMenuTab.SCREEN || streamDisplayAttachment != null) return;
+        displaySwitchGeneration++;
         streamDisplayAttachment = showCaptureControls(streamDisplayContent, 0, 0);
         if (streamDisplayAttachment != null && usesBottomShortcuts()) {
             streamDisplayAttachment.setDesktopCoverAction(() -> {
@@ -5965,6 +6146,7 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private void detachStreamDisplayControls() {
+        displaySwitchGeneration++;
         if (streamDisplayAttachment == null) return;
         streamDisplayAttachment.close();
         streamDisplayAttachment = null;
@@ -5998,34 +6180,42 @@ PerformanceOverlayView performanceOverlayView;
         };
         MonitorSelection.StreamDisplaySelected ready =
                 (index, w, h, fps, id, superScreen) -> replacePreparedStream(0, w, h, fps, id, superScreen);
+        final int expectedGeneration = displaySwitchGeneration;
         MonitorSelection.StreamMode mode = new MonitorSelection.StreamMode() {
             public boolean supports(int w, int h, int fps) { return decoderRenderer.supportsLiveMode(w, h, fps); }
             public void applied(int fps) {
-                prefConfig.fps = fps;
-                decoderRenderer.setLiveFrameRate(fps);
+                if (expectedGeneration != displaySwitchGeneration || !connected || leavingStream ||
+                        isFinishing() || isDestroyed() || decoderRenderer == null) return;
+                applyLiveFrameRate(fps);
                 updateAutoBitrateForVideoMode(prefConfig.width, prefConfig.height, fps);
                 scheduleInviteBitrateRestore();
-                Surface surface = streamView.getHolder().getSurface();
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
-                    surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                 showStreamToast(getString(R.string.stream_toast_fps_applied, fps));
             }
             @Override
             public void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {
-                if (width <= 0 || height <= 0) return;
-                onVideoSizeRendered(width, height);
-                onLiveCaptureChanged(width, height);
-                updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
+                if (expectedGeneration != displaySwitchGeneration || !connected || leavingStream ||
+                        isFinishing() || isDestroyed() || width <= 0 || height <= 0) return;
+                runOnUiThread(() -> applyVideoModeOnUi(width, height, fps > 0 ? fps : prefConfig.fps));
             }
             @Override
             public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
+                if (expectedGeneration != displaySwitchGeneration || !connected || leavingStream ||
+                        isFinishing() || isDestroyed()) return;
                 getIntent().putExtra(EXTRA_SUPER_SCREEN, superScreen);
                 if (width > 0 && height > 0) {
-                    onVideoSizeRendered(width, height);
-                    onLiveCaptureChanged(width, height);
+                    // A Super Screen switch does not emit a separate captureChanged call;
+                    // refresh touch/cursor mapping with the confirmed new capture size.
+                    applyVideoModeOnUi(width, height, fps, width, height);
                     showStreamToast(getString(R.string.stream_toast_display_applied, width, height));
                 }
-                if (fps > 0) applied(fps);
+                if (fps > 0) {
+                    if (width <= 0 || height <= 0) {
+                        applyLiveFrameRate(fps);
+                        updateAutoBitrateForVideoMode(prefConfig.width, prefConfig.height, fps);
+                        scheduleInviteBitrateRestore();
+                    }
+                    showStreamToast(getString(R.string.stream_toast_fps_applied, fps));
+                }
             }
         };
         String profile = MonitorSelection.displayProfile(host, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false));
@@ -6309,6 +6499,7 @@ private String hudModeKey(int mode) {
         }
         syncKeyboardOwner();
         int travel = -((streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(360)) + dpToPixels(24));
+        int restingOffset = resolveStreamMenuOffsetPx();
         android.view.animation.Interpolator drawerEase = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
                 ? new android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
                 : new DecelerateInterpolator();
@@ -6316,8 +6507,8 @@ private String hudModeKey(int mode) {
             if (shortcutRailOpen) setShortcutRailOpen(false, false);
             streamMenuHandle.setVisibility(View.GONE);
             streamMenuPanel.setVisibility(View.VISIBLE);
-            streamMenuPanel.setTranslationX(animate ? travel : 0);
-            streamMenuPanel.animate().translationX(0).setDuration(animate ? 220 : 0)
+            streamMenuPanel.setTranslationX(animate ? travel : restingOffset);
+            streamMenuPanel.animate().translationX(restingOffset).setDuration(animate ? 220 : 0)
                     .setInterpolator(drawerEase).start();
             attachStreamDisplayControls();
             revealStreamMenuTab(!streamMenuPanel.isInTouchMode());
@@ -6331,7 +6522,7 @@ private String hudModeKey(int mode) {
             streamMenuPanel.animate().translationX(travel).setDuration(180)
                     .setInterpolator(drawerEase).withEndAction(() -> {
                         streamMenuPanel.setVisibility(View.GONE);
-                        streamMenuPanel.setTranslationX(0);
+                        streamMenuPanel.setTranslationX(resolveStreamMenuOffsetPx());
                         if (!isHidingOverlays && !StreamLayout.leftHandleHidden(layoutPrefs)) {
                             streamMenuHandle.setVisibility(View.VISIBLE);
                             scheduleEdgeHandleIdleDim();
@@ -6340,7 +6531,7 @@ private String hudModeKey(int mode) {
         }
         else {
             streamMenuPanel.setVisibility(View.GONE);
-            streamMenuPanel.setTranslationX(0);
+            streamMenuPanel.setTranslationX(restingOffset);
             if (!isHidingOverlays && !StreamLayout.leftHandleHidden(layoutPrefs)) {
                 streamMenuHandle.setVisibility(View.VISIBLE);
                 scheduleEdgeHandleIdleDim();
@@ -7583,14 +7774,16 @@ private String hudModeKey(int mode) {
                 }
                 connected = true; syncKeyboardOwner();
                 attachStreamDisplayControls();
+                final int syncGeneration = displaySwitchGeneration;
                 MonitorSelection.syncSavedSessionDisplay(Game.this,
                         getIntent().getStringExtra(EXTRA_PC_UUID),
                         getIntent().getStringExtra(EXTRA_HOST),
                         getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
                         getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION),
                         (w, h) -> {
+                            if (syncGeneration != displaySwitchGeneration || streamPageStopped ||
+                                    !connected || leavingStream || isFinishing() || isDestroyed()) return;
                             onVideoSizeRendered(w, h);
-                            onLiveCaptureChanged(w, h);
                         });
                 if (com.limelight.piulink.PiuLinkRustBridge.nativeGetNdkDecodedFrames() > 0) {
                     firstVideoFrameRendered = true;
@@ -7801,7 +7994,7 @@ private String hudModeKey(int mode) {
         surfaceCreated = false;
 
         if (attemptedConnection) {
-            if (backgroundSession != null && !leavingStream && !isFinishing()) {
+            if (backgroundSession != null && !leavingStream && !isFinishing() && !pipExited) {
                 // BackgroundStreamService keeps the session alive across Activity stop;
                 // detach the destroyed surface without tearing down NvConnection.
                 com.limelight.piulink.PiuLinkRustBridge.nativeDetachStreamSurface();

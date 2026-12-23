@@ -13,6 +13,7 @@ const PRIMARY_ENDPOINT = 'https://47.93.41.226:8443/piulink/v1/diagnostics';
 const EVENTS_FILE = 'piulink-diagnostic-events.json';
 const MAX_STORED_EVENTS = 64;
 const MAX_PAYLOAD_BYTES = 32768;
+const MAX_READ_BYTES = 262144;
 const MAX_DETAIL_LENGTH = 240;
 const RECEIPT_REGEX = /^[a-f0-9]{20}$/;
 const VERSION_REGEX = /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,5}$/;
@@ -93,14 +94,21 @@ export class DiagnosticUpload {
     try {
       if (!fs.accessSync(path)) return [];
       const stat = fs.statSync(path);
-      if (stat.size <= 0 || stat.size > MAX_PAYLOAD_BYTES) return [];
+      if (stat.size <= 0) return [];
+      const readSize = Math.min(stat.size, MAX_READ_BYTES);
       const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
       try {
-        const buf = new ArrayBuffer(stat.size);
-        const n = fs.readSync(file.fd, buf);
+        const buf = new ArrayBuffer(readSize);
+        const n = stat.size > MAX_READ_BYTES
+          ? fs.readSync(file.fd, buf, { offset: stat.size - readSize })
+          : fs.readSync(file.fd, buf);
         const text = new util.TextDecoder('utf-8').decodeToString(new Uint8Array(buf, 0, n));
         const parsed = JSON.parse(text) as DiagnosticEvent[];
-        return Array.isArray(parsed) ? parsed : [];
+        if (!Array.isArray(parsed)) return [];
+        if (stat.size > MAX_PAYLOAD_BYTES) {
+          Logger.warn(TAG, `Diagnostic events file exceeded ${MAX_PAYLOAD_BYTES} bytes (${stat.size}); trimming oldest events`);
+        }
+        return DiagnosticUpload.trimPriorityFirst(parsed, MAX_STORED_EVENTS);
       } finally {
         fs.closeSync(file);
       }
@@ -134,7 +142,8 @@ export class DiagnosticUpload {
     let s = raw
       .replace(/(?:https?|piulink|rtsp|ws|wss):\/\/[^\s"'<>]+/gi, '[url]')
       .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
-      .replace(/\b(password|passwd|pwd|secret|token|permit|pin|authorization|invite|apikey|api_key)\s*([:=])\s*[^\s,;"'&]+/gi, '$1$2[redacted]')
+      .replace(/("(?:password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)"\s*:\s*")([^"\\]|\\.)*"/gi, '$1[redacted]"')
+      .replace(/\b(password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)\s*([:=])\s*[^\s,;"'&]+/gi, '$1$2[redacted]')
       .replace(/(?:[A-Za-z]:[/\\]Users[/\\]|\/Users\/|\/home\/|\/data\/storage\/)[^\s"'<>]+/gi, '[path]')
       .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, '[ip]')
       .replace(/\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\]?(?::\d{1,5})?/gi, '[ip]')
@@ -210,7 +219,12 @@ export class DiagnosticUpload {
     const path = `${dir}/${EVENTS_FILE}`;
     try {
       const trimmed = DiagnosticUpload.trimPriorityFirst(events, MAX_STORED_EVENTS);
-      const data = JSON.stringify(trimmed);
+      let data = JSON.stringify(trimmed);
+      while (trimmed.length > 1 && DiagnosticUpload.utf8ByteLength(data) > MAX_PAYLOAD_BYTES) {
+        const idx = trimmed.findIndex((e) => !DiagnosticUpload.isPriorityEvent(e));
+        trimmed.splice(idx >= 0 ? idx : 0, 1);
+        data = JSON.stringify(trimmed);
+      }
       const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
       try {
         fs.writeSync(file.fd, data);
@@ -453,9 +467,14 @@ export class DiagnosticUpload {
         connectTimeout: 3000,
         readTimeout: 4000,
       });
-      return resp.responseCode === 200;
+      if (resp.responseCode !== 200) {
+        Logger.warn(TAG, `joint host upload rejected: HTTP ${resp.responseCode} on port ${targetPort} (mTLS client cert required)`);
+        return false;
+      }
+      return true;
     } catch (e) {
-      Logger.info(TAG, `joint host upload skipped: ${e}`);
+      const msg = (e as Error)?.message || String(e);
+      Logger.warn(TAG, `joint host upload failed (paired mTLS cert not configured on http.createHttp): ${msg}`);
       return false;
     } finally {
       req.destroy();

@@ -33,7 +33,7 @@
     <string name="vk_config_not_set">Not set</string>
     <string name="vk_config_key_title">Choose key</string>
     <string name="vk_config_name_title">Display name</string>
-    <string name="vk_config_hold_release">Release on lift</string>
+    <string name="vk_config_hold_release">Trigger on release</string>
     <string-array name="vk_direction_names">
         <item>Up</item>
         <item>Up-right</item>

@@ -1330,7 +1330,7 @@ struct StreamPage {
   /**
    * 隐私屏（隐藏被控端）切换（op=6）：等待主机 0x55A1 ACK 确认后再更新开关状态
    */
-  private async toggleHostScreenOff(off: boolean): Promise<void> {
+  private async toggleHostScreenOff(off: boolean): Promise<boolean> {
     const gen = ++this.hostScreenOffPollGen;
     const previous = this.hostScreenOff;
     const requestValue = off ? 1 : 0;
@@ -1341,24 +1341,24 @@ struct StreamPage {
         this.hostScreenOff = previous;
         ToastQueue.show({ message: '当前主机或协议版本暂不支持隐私屏控制', duration: 2200 });
       }
-      return;
+      return false;
     }
     ToastQueue.show({ message: off ? '已请求开启隐私屏' : '已请求关闭隐私屏', duration: 1200 });
     const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
       if (this.hostScreenOffPollGen !== gen || this.pageDisposed) {
-        return;
+        return false;
       }
       const ack = MoonBridge.getPiuLinkControlAck(6);
       if (ack === expectedAck) {
         this.hostScreenOff = off;
         ToastQueue.show({ message: off ? '隐私屏 · 已开启' : '隐私屏 · 已关闭', duration: 1800 });
-        return;
+        return true;
       }
       if (ack === 0) {
         this.hostScreenOff = previous;
         ToastQueue.show({ message: '当前主机或协议版本暂不支持隐私屏控制', duration: 2200 });
-        return;
+        return false;
       }
       await new Promise<void>(resolve => setTimeout(resolve, 50));
     }
@@ -1366,12 +1366,13 @@ struct StreamPage {
       this.hostScreenOff = previous;
       ToastQueue.show({ message: '主机未确认隐私屏设置，已保留原状态', duration: 2200 });
     }
+    return false;
   }
 
   /**
    * 断开后锁定主机切换（op=7）：等待主机 0x55A1 ACK 确认后再更新开关状态
    */
-  private async toggleLockOnDisconnect(enabled: boolean): Promise<void> {
+  private async toggleLockOnDisconnect(enabled: boolean): Promise<boolean> {
     const gen = ++this.lockOnDisconnectPollGen;
     const previous = this.lockOnDisconnect;
     const requestValue = enabled ? 1 : 0;
@@ -1382,25 +1383,25 @@ struct StreamPage {
         this.lockOnDisconnect = previous;
         ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
       }
-      return;
+      return false;
     }
     ToastQueue.show({ message: '正在等待主机确认断开后锁屏...', duration: 1200 });
     const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
       if (this.lockOnDisconnectPollGen !== gen || this.pageDisposed) {
-        return;
+        return false;
       }
       const ack = MoonBridge.getPiuLinkControlAck(7);
       if (ack === expectedAck) {
         this.lockOnDisconnect = enabled;
         PreferencesUtil.put('PiuLink.LockOnDisconnect', enabled).catch(() => {});
         ToastQueue.show({ message: enabled ? '断开后锁定主机 · 已开启' : '断开后锁定主机 · 已关闭', duration: 1800 });
-        return;
+        return true;
       }
       if (ack === 0) {
         this.lockOnDisconnect = previous;
         ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
-        return;
+        return false;
       }
       await new Promise<void>(resolve => setTimeout(resolve, 50));
     }
@@ -1408,6 +1409,7 @@ struct StreamPage {
       this.lockOnDisconnect = previous;
       ToastQueue.show({ message: '主机未确认断开后锁屏设置，已保留原状态', duration: 2200 });
     }
+    return false;
   }
 
   /**
@@ -1909,11 +1911,18 @@ struct StreamPage {
           }
         }
       },
-      onToggleHostScreenOff: (off: boolean) => {
-        this.toggleHostScreenOff(off);
+      onToggleHostScreenOff: async (off: boolean): Promise<boolean> => {
+        return await this.toggleHostScreenOff(off);
       },
-      onToggleLockOnDisconnect: (enabled: boolean) => {
-        this.toggleLockOnDisconnect(enabled);
+      onToggleLockOnDisconnect: async (enabled: boolean): Promise<boolean> => {
+        return await this.toggleLockOnDisconnect(enabled);
+      },
+      onHudModeChanged: (mode: string) => {
+        if (mode === 'detailed') {
+          this.startDetailedHudLogging();
+        } else {
+          this.stopDetailedHudLogging();
+        }
       },
       onToggleSuperScreen: async (enter: boolean): Promise<boolean> => {
         return await this.toggleSuperScreen(enter);

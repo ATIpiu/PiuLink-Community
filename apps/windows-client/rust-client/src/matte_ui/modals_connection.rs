@@ -770,11 +770,7 @@ pub(super) fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> El
                 onclick: move |_| {
                     let mut st = state.write();
                     if st.busy {
-                        if let Some(cancel) = st.active_cancel.take() {
-                            cancel.store(true, Ordering::SeqCst);
-                        }
-                        st.busy = false;
-                        st.connection_text.clear();
+                        st.cancel_active_work();
                     }
                     st.new_invite_input.clear();
                     st.modal = ModalKind::None;

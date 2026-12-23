@@ -154,7 +154,23 @@ export async function loadRightDockItems(): Promise<RightDockItem[]> {
     if (!raw || raw.trim().length === 0) return defaultRightDockItems();
     const parsed = JSON.parse(raw) as RightDockItem[];
     if (!Array.isArray(parsed) || parsed.length === 0) return defaultRightDockItems();
-    const valid = parsed.filter((it) => it && (it.type === 'function' || it.type === 'shortcut')).slice(0, RIGHT_DOCK_MAX_ITEMS);
+    const valid = parsed
+      .filter((item) => {
+        if (!item || typeof item.id !== 'string') return false;
+        if (item.type === 'function') return typeof item.action === 'string';
+        if (item.type === 'shortcut') return Array.isArray(item.keyCodes);
+        return false;
+      })
+      .map((item): RightDockItem => ({
+        id: item.id,
+        type: item.type,
+        action: typeof item.action === 'string' ? item.action : '',
+        keyCodes: Array.isArray(item.keyCodes) ? item.keyCodes.filter((k) => typeof k === 'number') : [],
+        modifiers: typeof item.modifiers === 'number' ? item.modifiers : 0,
+        icon: typeof item.icon === 'string' ? item.icon : '',
+        label: typeof item.label === 'string' ? item.label : '',
+      }))
+      .slice(0, RIGHT_DOCK_MAX_ITEMS);
     return valid.length > 0 ? valid : defaultRightDockItems();
   } catch {
     return defaultRightDockItems();

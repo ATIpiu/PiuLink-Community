@@ -27,7 +27,7 @@ impl ThroughputHistory {
         while self
             .samples
             .front()
-            .is_some_and(|&(time, _)| now_ms.wrapping_sub(time) >= THROUGHPUT_WINDOW_MS)
+            .is_some_and(|&(time, _)| now_ms.saturating_sub(time) >= THROUGHPUT_WINDOW_MS)
         {
             self.samples.pop_front();
         }
@@ -225,7 +225,7 @@ impl AutoBitrate {
         rtt_ms: u32,
     ) -> u32 {
         if acknowledged < MIN_KBPS
-            || acknowledged > self.ceiling
+            || acknowledged > MAX_KBPS
             || received > MAX_KBPS.saturating_mul(4)
             || !finite_range(received_fps, 0.0, self.fps as f32 * 2.0)
             || !finite_range(rendered_fps, 0.0, self.fps as f32 * 2.0)
@@ -258,7 +258,7 @@ impl AutoBitrate {
             // launch allocated no probe headroom, stop recovery at the
             // encoder target that the Host actually started with.
             if self.ceiling == self.initial {
-                self.ceiling = acknowledged;
+                self.ceiling = self.ceiling.min(acknowledged);
             }
             self.initial = self.initial.min(acknowledged);
             self.confirmed_startup = true;
@@ -940,6 +940,24 @@ mod tests {
         for tick in 11..30 {
             assert_eq!(observe(&mut state, tick * 1000, 8_000, 7000, 520), 0);
         }
+    }
+
+    #[test]
+    fn throughput_preserves_history_on_clock_rollback() {
+        let mut history = ThroughputHistory::default();
+        assert_eq!(history.observe(10_000, 12_000), 12_000);
+        assert_eq!(history.observe(11_000, 16_000), 12_000);
+        assert_eq!(history.observe(9_000, 14_000), 12_000);
+    }
+
+    #[test]
+    fn acknowledged_rate_above_ceiling_still_reduces_under_congestion() {
+        let mut state = AutoBitrate::new(10_000, 20_000, 60).unwrap();
+        assert_eq!(sample(&mut state, 0, 30_000, 60.0, 5.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(
+            sample(&mut state, 1_000, 30_000, 60.0, 5.0, 0.0, 2.0, 2.0),
+            22_500
+        );
     }
 
     #[test]

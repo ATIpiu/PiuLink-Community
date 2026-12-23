@@ -34,6 +34,22 @@ public final class LimeLog {
     private static String currentDay;
     private static int currentSegment;
     private static File currentFile;
+    private static BufferedWriter currentWriter;
+
+    private static final class LogTask implements Runnable {
+        final boolean priority;
+        final Runnable body;
+
+        LogTask(boolean priority, Runnable body) {
+            this.priority = priority;
+            this.body = body;
+        }
+
+        @Override
+        public void run() {
+            body.run();
+        }
+    }
 
     private static final ThreadPoolExecutor WRITER = new ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -45,9 +61,23 @@ public final class LimeLog {
             },
             (runnable, executor) -> {
                 DROPPED.incrementAndGet();
-                if (!executor.isShutdown()) {
-                    executor.getQueue().poll();
-                    if (!executor.getQueue().offer(runnable)) DROPPED.incrementAndGet();
+                if (executor.isShutdown()) return;
+                BlockingQueue<Runnable> q = executor.getQueue();
+                boolean incomingPriority = (runnable instanceof LogTask) && ((LogTask) runnable).priority;
+                Runnable victim = null;
+                for (Runnable queued : q) {
+                    if (!(queued instanceof LogTask) || !((LogTask) queued).priority) {
+                        victim = queued;
+                        break;
+                    }
+                }
+                if (victim != null) {
+                    q.remove(victim);
+                    if (!q.offer(runnable)) DROPPED.incrementAndGet();
+                } else if (incomingPriority) {
+                    // Only evict an older priority item if the incoming event is also priority.
+                    q.poll();
+                    if (!q.offer(runnable)) DROPPED.incrementAndGet();
                 }
             });
 
@@ -107,7 +137,8 @@ public final class LimeLog {
         else if (level == Level.DEBUG) Log.d(TAG, event + " " + safeMessage);
         else Log.i(TAG, event + " " + safeMessage);
 
-        WRITER.execute(() -> {
+        final boolean isError = (level == Level.ERR);
+        WRITER.execute(new LogTask(isError, () -> {
             try {
                 if (System.currentTimeMillis() >= nextCleanupMs) cleanup();
                 LinkedHashMap<String, Object> root = new LinkedHashMap<>();
@@ -132,24 +163,39 @@ public final class LimeLog {
                     ex.put("stack", limit(stack(error), 12000));
                     root.put("exception", ex);
                 }
-                appendJsonLine(root);
+                appendJsonLine(root, isError);
             } catch (Throwable ignored) { }
-        });
+        }));
     }
 
-    private static synchronized void appendJsonLine(Map<String, Object> root) throws IOException {
+    private static synchronized void appendJsonLine(Map<String, Object> root, boolean flushNow) throws IOException {
         File file = currentFile();
-        try (FileOutputStream stream = new FileOutputStream(file, true);
-             OutputStreamWriter writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8);
-             BufferedWriter buffered = new BufferedWriter(writer)) {
-            buffered.write(toJson(root));
-            buffered.newLine();
+        if (currentWriter == null) {
+            currentWriter = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file, true), StandardCharsets.UTF_8));
+        }
+        try {
+            currentWriter.write(toJson(root));
+            currentWriter.newLine();
+            if (flushNow || WRITER.getQueue().isEmpty()) {
+                currentWriter.flush();
+            }
+        } catch (IOException ex) {
+            closeCurrentWriter();
+            throw ex;
+        }
+    }
+
+    private static synchronized void closeCurrentWriter() {
+        if (currentWriter != null) {
+            try { currentWriter.close(); } catch (IOException ignored) { }
+            currentWriter = null;
         }
     }
 
     private static synchronized File currentFile() {
         String day = new SimpleDateFormat("yyyyMMdd", Locale.US) {{ setTimeZone(TimeZone.getTimeZone("UTC")); }}.format(new Date());
         if (currentFile == null || !day.equals(currentDay) || currentFile.length() >= MAX_FILE_BYTES) {
+            closeCurrentWriter();
             if (!day.equals(currentDay)) { currentDay = day; currentSegment = 0; }
             do { currentFile = new File(logDirectory, String.format(Locale.US, "piulink-android-%s-%02d.jsonl", day, currentSegment++)); }
             while (currentFile.exists() && currentFile.length() >= MAX_FILE_BYTES);

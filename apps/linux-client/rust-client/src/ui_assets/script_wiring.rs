@@ -891,7 +891,11 @@ pub(super) fn render_script_wiring() -> String {
     const escHtml = (s) => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
     const safeHttpsUrl = (u) => {{
       const s = String(u || '').trim();
-      return s.startsWith('https://') ? s : 'https://blog.atipiu.org/piulink/';
+      try {{
+        const parsed = new URL(s);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href;
+      }} catch (_e) {{}}
+      return 'https://blog.atipiu.org/piulink/';
     }};
     function render() {{
       const parts = [];
@@ -932,19 +936,31 @@ pub(super) fn render_script_wiring() -> String {
       stack.innerHTML = parts.join('');
       stack.style.display = 'flex';
       stack.querySelectorAll('[data-dismiss-ann]').forEach((btn) => {{
-        btn.addEventListener('click', () => {{
+        btn.addEventListener('click', async () => {{
           const id = btn.getAttribute('data-dismiss-ann');
-          state.announcements = state.announcements.filter((a) => a.id !== id);
-          render();
-          api('notices/dismiss', {{ id }}).catch(() => {{}});
+          btn.disabled = true;
+          try {{
+            await api('notices/dismiss', {{ id }});
+            state.announcements = state.announcements.filter((a) => a.id !== id);
+            render();
+          }} catch (e) {{
+            btn.disabled = false;
+            if (typeof showToast === 'function') showToast('关闭公告失败: ' + (e && e.message ? e.message : String(e)), true);
+          }}
         }});
       }});
       stack.querySelectorAll('[data-skip-ver]').forEach((btn) => {{
-        btn.addEventListener('click', () => {{
+        btn.addEventListener('click', async () => {{
           const version = btn.getAttribute('data-skip-ver');
-          state.update = null;
-          render();
-          api('notices/skip-update', {{ version }}).catch(() => {{}});
+          btn.disabled = true;
+          try {{
+            await api('notices/skip-update', {{ version }});
+            state.update = null;
+            render();
+          }} catch (e) {{
+            btn.disabled = false;
+            if (typeof showToast === 'function') showToast('跳过版本失败: ' + (e && e.message ? e.message : String(e)), true);
+          }}
         }});
       }});
     }}

@@ -72,6 +72,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let host_engine_issue = s.local_host.stream_engine_issue.clone();
     let host_daemon_connected = s.local_host.host_daemon_connected;
     let host_companion_listening = s.local_host.companion_listening;
+    let host_has_physical_display = s.local_host.has_physical_display;
     let host_display_ready = s.local_host.display_ready;
     let host_vdd_installed = s.local_host.vdd_installed;
     let host_vdd_enabled = s.local_host.vdd_enabled;
@@ -89,9 +90,9 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let svc_running_port_down = host_svc_running && !host_port_listening;
     let vdd_disabled_installed = host_installed && host_vdd_installed && !host_vdd_enabled;
     // Having MttVDD installed-but-disabled is normal when Super Screen is off or the
-    // user manually disabled the virtual display. Only treat it as a self-check error
-    // when display capture itself is not ready (e.g. headless host with no physical display).
-    let vdd_blocking_issue = vdd_disabled_installed && !host_display_ready;
+    // user manually disabled the virtual display on a host with a physical monitor.
+    // Flag it as a blocking self-check issue when no physical display is active.
+    let vdd_blocking_issue = vdd_disabled_installed && !host_has_physical_display;
     let diag_has_issue = (host_installed && (!host_ready || !host_daemon_connected || vdd_blocking_issue))
         || !client_error.is_empty()
         || !host_error.is_empty();
@@ -239,7 +240,11 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             r#type: "checkbox",
                                             checked: transparent,
                                             onchange: move |e| {
-                                                state.write().transparent = e.checked();
+                                                let on = e.checked();
+                                                state.write().transparent = on;
+                                                if let Err(err) = settings::save_matte_transparent(on) {
+                                                    announce(state, err);
+                                                }
                                             },
                                         }
                                     }
@@ -253,7 +258,11 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             r#type: "checkbox",
                                             checked: reduced,
                                             onchange: move |e| {
-                                                state.write().reduced_motion = e.checked();
+                                                let on = e.checked();
+                                                state.write().reduced_motion = on;
+                                                if let Err(err) = settings::save_matte_reduced_motion(on) {
+                                                    announce(state, err);
+                                                }
                                             },
                                         }
                                     }
@@ -488,7 +497,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                     });
                                                 },
                                                 Icon { kind: IconKind::Upload, size: 15 }
-                                                span { if diag_busy { "正在上传…" } else { "上传诊断日志" } }
+                                                span { if diag_busy { "正在生成预览…" } else { "上传诊断日志" } }
                                             }
                                         }
                                     } else {

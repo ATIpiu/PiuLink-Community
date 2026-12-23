@@ -37,7 +37,8 @@ impl Policy {
         match magic {
             3 | 4 | 0x17 => self.settings.keyboard,
             5 | 7 | 8 | 9 | VERTICAL_WHEEL | HORIZONTAL_WHEEL | TOUCH | PEN => self.settings.mouse,
-            _ => true,
+            12 | 0x55000004 | 0x55000005 | 0x55000006 | 0x55000007 => true,
+            _ => false,
         }
     }
 

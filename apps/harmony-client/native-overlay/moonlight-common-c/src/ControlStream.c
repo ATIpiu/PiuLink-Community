@@ -1028,7 +1028,7 @@ static bool isPacketSentWaitingForAck(ENetPacket* packet) {
     return false;
 }
 
-static bool sendMessageEnet(short ptype, int paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
+static bool sendMessageEnetWithLockState(short ptype, int paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData, bool enetMutexHeld) {
     ENetPacket* enetPacket;
     int err;
 
@@ -1062,7 +1062,9 @@ static bool sendMessageEnet(short ptype, int paylen, const void* payload, uint8_
 
         // We (ab)use the enetMutex to protect currentEnetSequenceNumber and the cipherContext
         // used inside encryptControlMessage().
-        PltLockMutex(&enetMutex);
+        if (!enetMutexHeld) {
+            PltLockMutex(&enetMutex);
+        }
 
         encPacket = (PNVCTL_ENCRYPTED_PACKET_HEADER)enetPacket->data;
         encPacket->encryptedHeaderType = 0x0001;
@@ -1079,7 +1081,9 @@ static bool sendMessageEnet(short ptype, int paylen, const void* payload, uint8_
         if (!encryptControlMessage(encPacket, packet)) {
             Limelog("Failed to encrypt control stream message\n");
             enet_packet_destroy(enetPacket);
-            PltUnlockMutex(&enetMutex);
+            if (!enetMutexHeld) {
+                PltUnlockMutex(&enetMutex);
+            }
             return false;
         }
 
@@ -1097,7 +1101,17 @@ static bool sendMessageEnet(short ptype, int paylen, const void* payload, uint8_
         packet->type = LE16(ptype);
         memcpy(&packet[1], payload, paylen);
 
-        PltLockMutex(&enetMutex);
+        if (!enetMutexHeld) {
+            PltLockMutex(&enetMutex);
+        }
+    }
+
+    if (stopping || peer == NULL || client == NULL) {
+        enet_packet_destroy(enetPacket);
+        if (!enetMutexHeld) {
+            PltUnlockMutex(&enetMutex);
+        }
+        return false;
     }
 
     volatile bool packetFreed = false;
@@ -1135,11 +1149,16 @@ static bool sendMessageEnet(short ptype, int paylen, const void* payload, uint8_
                 PltSleepMs(1);
                 PltLockMutex(&enetMutex);
 
+                if (stopping || peer == NULL || client == NULL) {
+                    err = -1;
+                    break;
+                }
+
                 // Try to send the packet again
                 err = enet_host_service(client, NULL, 0);
             }
 
-            if (err >= 0 && peer->state == ENET_PEER_STATE_CONNECTED && !packetFreed && !isPacketSentWaitingForAck(enetPacket)) {
+            if (err >= 0 && peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED && !packetFreed && !isPacketSentWaitingForAck(enetPacket)) {
                 Limelog("Control message took over 10 ms to send (net latency: %u ms | packet loss: %f%%)\n",
                         peer->roundTripTime, peer->packetLoss / (float)ENET_PEER_PACKET_LOSS_SCALE);
             }
@@ -1152,7 +1171,9 @@ static bool sendMessageEnet(short ptype, int paylen, const void* payload, uint8_
         enetPacket->freeCallback = NULL;
     }
 
-    PltUnlockMutex(&enetMutex);
+    if (!enetMutexHeld) {
+        PltUnlockMutex(&enetMutex);
+    }
 
     if (err < 0) {
         Limelog("Failed to send ENet control packet\n");
@@ -1163,6 +1184,10 @@ static bool sendMessageEnet(short ptype, int paylen, const void* payload, uint8_
     }
 
     return true;
+}
+
+static bool sendMessageEnet(short ptype, int paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
+    return sendMessageEnetWithLockState(ptype, paylen, payload, channelId, flags, moreData, false);
 }
 
 static bool sendMessageTcp(short ptype, int paylen, const void* payload) {
@@ -2232,6 +2257,7 @@ int stopControlStream(void) {
         PltJoinThread(&invalidateRefFramesThread);
     }
 
+    PltLockMutex(&enetMutex);
     if (peer != NULL) {
         // Gracefully disconnect to ensure the remote host receives all of our final
         // outbound traffic, including any key up events that might be sent.
@@ -2242,6 +2268,7 @@ int stopControlStream(void) {
         enet_host_destroy(client);
         client = NULL;
     }
+    PltUnlockMutex(&enetMutex);
 
     if (ctlSock != INVALID_SOCKET) {
         closeSocket(ctlSock);
@@ -2749,18 +2776,23 @@ int LiSendPiuLinkControl(uint8_t op, uint8_t value) {
     if (op > PIULINK_CONTROL_MAX_OP) {
         return -1;
     }
+    PltLockMutex(&enetMutex);
     if (!atomic_load_explicit(&piulinkControlActive, memory_order_acquire) ||
         stopping || !encryptedControlStream || peer == NULL || client == NULL) {
+        PltUnlockMutex(&enetMutex);
         return -1;
     }
     atomic_store_explicit(&piulinkControlAcks[op], -1, memory_order_release);
     uint32_t payload[2] = { LE32((uint32_t)op), LE32((uint32_t)value) };
-    return sendMessageAndForget((short)PIULINK_CONTROL_PACKET_TYPE,
-                                sizeof(payload),
-                                payload,
-                                0,
-                                ENET_PACKET_FLAG_RELIABLE,
-                                false) ? 0 : -1;
+    bool sent = sendMessageEnetWithLockState((short)PIULINK_CONTROL_PACKET_TYPE,
+                                             sizeof(payload),
+                                             payload,
+                                             0,
+                                             ENET_PACKET_FLAG_RELIABLE,
+                                             false,
+                                             true);
+    PltUnlockMutex(&enetMutex);
+    return sent ? 0 : -1;
 }
 
 int LiGetPiuLinkControlAck(uint8_t op) {

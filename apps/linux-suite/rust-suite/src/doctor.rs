@@ -234,6 +234,22 @@ fn find_desktop_entry(home_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn find_dri_render_node() -> Option<PathBuf> {
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map(|name| name.starts_with("renderD"))
+                .unwrap_or(false)
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
 pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> DoctorReport {
     let home_dir = resolve_home_dir(opts.home_dir.as_deref());
     let components: Vec<ComponentStatus> = CORE_COMPONENTS
@@ -261,7 +277,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
     let pipewire_lib = find_shared_library(&["libpipewire-0.3.so.0"]);
     let pulse_lib = find_shared_library(&["libpulse-simple.so.0", "libpulse.so.0"]);
     let va_lib = find_shared_library(&["libva.so.2"]);
-    let dri_render = Path::new("/dev/dri/renderD128").exists();
+    let dri_render = find_dri_render_node();
     let gtk_lib = find_shared_library(&["libgtk-3.so.0"]);
     let webkit_lib = find_shared_library(&["libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.0.so.37"]);
     let avcodec_lib = find_shared_library(&[
@@ -273,8 +289,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
 
     let display = DisplayEnvironment {
         session_type,
-        // Player currently renders via X11/XWayland; do not report Wayland ready without XWayland.
-        wayland_ready: (wayland_display.is_some() || wayland_lib.is_some())
+        // Player currently renders via X11/XWayland; do not report Wayland ready without a Wayland session and XWayland.
+        wayland_ready: wayland_display.is_some()
+            && wayland_lib.is_some()
             && x11_display.is_some()
             && x11_lib.is_some(),
         x11_ready: x11_display.is_some() && x11_lib.is_some(),
@@ -312,12 +329,12 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
         },
         SubsystemCheck {
             name: "va-api".to_string(),
-            ready: va_lib.is_some() && dri_render,
+            ready: va_lib.is_some() && dri_render.is_some(),
             detail: match (va_lib, dri_render) {
-                (Some(va), true) => format!("{} + /dev/dri/renderD128", va.display()),
-                (Some(va), false) => format!("{} (no /dev/dri/renderD128)", va.display()),
-                (None, true) => "/dev/dri/renderD128 present, libva.so.2 not found".to_string(),
-                (None, false) => "libva.so.2 and /dev/dri/renderD128 not found".to_string(),
+                (Some(va), Some(node)) => format!("{} + {}", va.display(), node.display()),
+                (Some(va), None) => format!("{} (no /dev/dri/renderD*)", va.display()),
+                (None, Some(node)) => format!("{} present, libva.so.2 not found", node.display()),
+                (None, None) => "libva.so.2 and /dev/dri/renderD* not found".to_string(),
             },
         },
         SubsystemCheck {

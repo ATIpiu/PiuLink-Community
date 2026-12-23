@@ -274,6 +274,9 @@ pub fn stream(
     diagnostics: &crate::diagnostics::Diagnostics,
     ping_timeout: Duration,
 ) -> Result<()> {
+    // Keep the system and display awake on this streaming thread for the whole
+    // session (including gamepad-only sessions); Drop releases ES_CONTINUOUS.
+    let _display_awake = crate::display_power::DisplayAwake::acquire();
     let video_socket = video.socket();
     let mut capture = None;
     let mut capture_generation = 0;

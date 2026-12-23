@@ -39,7 +39,7 @@ impl AbsoluteClip {
     }
 
     pub(crate) unsafe fn release(&self) {
-        if self.0.take().is_some_and(|region| holds_clip(&region)) {
+        if self.0.take().is_some() {
             ClipCursor(std::ptr::null());
         }
     }
@@ -117,9 +117,7 @@ impl RelativeMouse {
             return;
         };
         self.motion.reset();
-        if holds_clip(&active.clip) {
-            ClipCursor(std::ptr::null());
-        }
+        ClipCursor(std::ptr::null());
         register(null_mut(), RIDEV_REMOVE);
         if GetForegroundWindow() == active.window {
             SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
@@ -322,7 +320,14 @@ fn video_anchor(start: POINT, end: POINT, monitor: RECT) -> Option<RECT> {
 
 unsafe fn holds_clip(expected: &RECT) -> bool {
     let mut current = RECT::default();
-    GetClipCursor(&mut current) != 0 && same_rect(&current, expected)
+    GetClipCursor(&mut current) != 0 && rect_within_tolerance(&current, expected, 2)
+}
+
+fn rect_within_tolerance(first: &RECT, second: &RECT, tolerance: i32) -> bool {
+    (first.left - second.left).abs() <= tolerance
+        && (first.top - second.top).abs() <= tolerance
+        && (first.right - second.right).abs() <= tolerance
+        && (first.bottom - second.bottom).abs() <= tolerance
 }
 
 fn same_rect(first: &RECT, second: &RECT) -> bool {

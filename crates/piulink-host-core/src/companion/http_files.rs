@@ -163,6 +163,7 @@ fn is_sensitive_path(path: &Path) -> bool {
         "/.ssh",
         "/.gnupg",
         "/.aws",
+        "/.kube",
         "/.config/piulink",
         "/programdata/piulink",
         "/windows/system32/config",
@@ -174,12 +175,49 @@ fn is_sensitive_path(path: &Path) -> bool {
         return true;
     }
 
+    let file_name = normalized.rsplit('/').next().unwrap_or("");
+    if file_name == ".env" || file_name.starts_with(".env.") {
+        return true;
+    }
+    const SENSITIVE_FILE_NAMES: &[&str] = &[
+        "login data",
+        "login data-journal",
+        "cookies",
+        "cookies-journal",
+        "host-tls-key.pem",
+        "device-access.json",
+        "file-transfer.json",
+        "authorized_keys",
+        "administrators_authorized_keys",
+    ];
+    if SENSITIVE_FILE_NAMES.contains(&file_name) {
+        return true;
+    }
+
     const SENSITIVE_ROOTS: &[&str] = &["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/proc", "/sys"];
     SENSITIVE_ROOTS.iter().any(|root| {
         normalized == *root
             || (normalized.starts_with(root)
                 && normalized.as_bytes().get(root.len()) == Some(&b'/'))
     })
+}
+
+pub(super) fn is_permanently_trusted_peer(ctx: &CompanionContext, peer_fp: Option<&str>) -> bool {
+    let Some(fingerprint) = peer_fp.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Some(auth) = &ctx.authority {
+        let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reload_from_disk();
+        if let Some(existing) = guard
+            .devices()
+            .iter()
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(fingerprint))
+        {
+            return existing.trusted;
+        }
+    }
+    ctx.is_paired_in_state_json(fingerprint)
 }
 
 fn resolve_validated_path(raw: &str) -> Result<PathBuf, &'static str> {
@@ -240,15 +278,24 @@ pub(super) fn handle_transfer_roots_route<S: TerminalHttpStream>(
 }
 
 pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
+    ctx: &CompanionContext,
     mut reader: BufReader<&mut S>,
     content_length: usize,
     paired_tls: bool,
+    peer_fp: Option<&str>,
 ) -> std::io::Result<()> {
     if !paired_tls {
         return write_json_response(
             reader.into_inner(),
             403,
             &serde_json::json!({"error": "paired_tls_required"}),
+        );
+    }
+    if !is_permanently_trusted_peer(ctx, peer_fp) {
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "permanent_trust_required"}),
         );
     }
     if content_length == 0 || content_length > MAX_HTTP_BODY_BYTES {
@@ -323,6 +370,11 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
         if is_sensitive_path(&entry_fs_path) {
             continue;
         }
+        if let Ok(canon_entry) = fs::canonicalize(&entry_fs_path) {
+            if is_sensitive_path(&canon_entry) {
+                continue;
+            }
+        }
         let entry_path = strip_windows_verbatim_prefix(&entry_fs_path);
         entries.push(RemoteFileEntry {
             name,
@@ -362,15 +414,24 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
 }
 
 pub(super) fn handle_transfer_download_route<S: TerminalHttpStream>(
+    ctx: &CompanionContext,
     mut reader: BufReader<&mut S>,
     content_length: usize,
     paired_tls: bool,
+    peer_fp: Option<&str>,
 ) -> std::io::Result<()> {
     if !paired_tls {
         return write_json_response(
             reader.into_inner(),
             403,
             &serde_json::json!({"error": "paired_tls_required"}),
+        );
+    }
+    if !is_permanently_trusted_peer(ctx, peer_fp) {
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "permanent_trust_required"}),
         );
     }
     if content_length == 0 || content_length > MAX_HTTP_BODY_BYTES {
@@ -512,6 +573,16 @@ mod tests {
             "/home/alice/.gnupg/private-keys-v1.d/key",
             "/home/alice/.aws",
             "/home/alice/.aws/credentials",
+            "/home/alice/.kube",
+            "/home/alice/.kube/config",
+            "/home/alice/project/.env",
+            "/home/alice/project/.env.local",
+            "/home/alice/AppData/Local/Google/Chrome/User Data/Default/Login Data",
+            "/home/alice/AppData/Local/Google/Chrome/User Data/Default/Network/Cookies",
+            "/home/alice/host-tls-key.pem",
+            "/home/alice/device-access.json",
+            "/home/alice/file-transfer.json",
+            "/home/alice/authorized_keys",
             "/home/alice/.config/piulink",
             "/home/alice/.config/piulink/host-key.pem",
             r"C:\Users\Alice\.gnupg\pubring.kbx",

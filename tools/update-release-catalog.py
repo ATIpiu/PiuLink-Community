@@ -214,23 +214,46 @@ def main(
                     break
     # Keep previous maps available to downloads that are already in progress.
     # Always write LF line endings so Ed25519 signatures match GitHub raw bytes across OSes.
-    new = catalog.with_suffix(".tmp")
-    new.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8", newline="\n")
-    new.replace(catalog)
-
+    catalog_tmp = dist / "channels.json.tmp"
     sig_path = dist / "channels.json.sig"
-    if resolved_key is not None:
-        key_arg, env = resolved_key
-        subprocess.run([str(builder), "sign", str(catalog), key_arg, str(sig_path)], check=True, env=env)
-        subprocess.run([str(builder), "verify", str(catalog), str(sig_path)], check=True)
-        print(f"Signed and verified {sig_path}")
-    else:
-        print(
-            "WARNING: updates/channels.json was updated WITHOUT refreshing updates/channels.json.sig "
-            "(no Ed25519 signing key configured). Run `piulink-update-map sign updates/channels.json <key>` "
-            "before publishing so new clients accept the catalog.",
-            file=sys.stderr,
-        )
+    sig_tmp = dist / "channels.json.sig.tmp"
+    catalog_bak = dist / "channels.json.bak"
+    try:
+        catalog_tmp.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8", newline="\n")
+        if resolved_key is not None:
+            key_arg, env = resolved_key
+            subprocess.run([str(builder), "sign", str(catalog_tmp), key_arg, str(sig_tmp)], check=True, env=env)
+            if not sig_tmp.is_file() or not sig_tmp.read_bytes().strip():
+                raise RuntimeError(f"Signing produced an empty signature file: {sig_tmp}")
+            subprocess.run([str(builder), "verify", str(catalog_tmp), str(sig_tmp)], check=True)
+
+            had_catalog = catalog.exists()
+            if had_catalog:
+                shutil.copy2(catalog, catalog_bak)
+            catalog_tmp.replace(catalog)
+            try:
+                sig_tmp.replace(sig_path)
+            except BaseException:
+                if had_catalog and catalog_bak.exists():
+                    catalog_bak.replace(catalog)
+                elif not had_catalog and catalog.exists():
+                    catalog.unlink(missing_ok=True)
+                raise
+            else:
+                catalog_bak.unlink(missing_ok=True)
+            print(f"Signed and verified {sig_path}")
+        else:
+            catalog_tmp.replace(catalog)
+            print(
+                "WARNING: updates/channels.json was updated WITHOUT refreshing updates/channels.json.sig "
+                "(no Ed25519 signing key configured). Run `piulink-update-map sign updates/channels.json <key>` "
+                "before publishing so new clients accept the catalog.",
+                file=sys.stderr,
+            )
+    except BaseException:
+        catalog_tmp.unlink(missing_ok=True)
+        sig_tmp.unlink(missing_ok=True)
+        raise
 
 
 if __name__ == "__main__":

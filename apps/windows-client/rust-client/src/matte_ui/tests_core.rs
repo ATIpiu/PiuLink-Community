@@ -57,6 +57,7 @@ use super::tests_helpers::*;
             let (mut s, _rx) = populated_state();
             let (reply_tx, _reply_rx) = std_mpsc::channel();
             s.pending_prompt = Some(PendingPrompt {
+                serial: s.connect_serial,
                 prompt: Prompt {
                     id: 1,
                     kind: kind.to_string(),

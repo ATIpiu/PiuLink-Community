@@ -244,7 +244,7 @@ struct PcListPageV2 {
     this.availableUpdateVersion = '';
     try {
       await PreferencesUtil.put('skipped_update_version', version);
-      ToastQueue.show(`已跳过版本 v${version}`);
+      ToastQueue.show({ message: `已跳过版本 v${version}` });
     } catch (_) {
     }
   }
@@ -1026,17 +1026,19 @@ struct PcListPageV2 {
 
       // 下载壁纸到相册 - 使用 SaveButton 安全控件
       // 注意：SaveButton 作为安全控件，背景色透明度有最低限制 (α >= 0x1A)
-      SaveButton({
-        icon: SaveIconStyle.FULL_FILLED,
-        buttonType: ButtonType.Normal
-      })
-        .width(46)
-        .height(46)
-        .borderRadius(13)
-        .iconSize(20)
-        .iconColor(this.cSub())
-        .backgroundColor(this.isDarkMode ? 0xFF222C3E : 0xFFF1F4F9)
-        .onClick(this.handleSaveWallpaperClick)
+      if (this.backgroundImageUrl.length > 0) {
+        SaveButton({
+          icon: SaveIconStyle.FULL_FILLED,
+          buttonType: ButtonType.Normal
+        })
+          .width(46)
+          .height(46)
+          .borderRadius(13)
+          .iconSize(20)
+          .iconColor(this.cSub())
+          .backgroundColor(this.isDarkMode ? 0xFF222C3E : 0xFFF1F4F9)
+          .onClick(this.handleSaveWallpaperClick)
+      }
     }
     .width('100%')
     .alignItems(VerticalAlign.Center)

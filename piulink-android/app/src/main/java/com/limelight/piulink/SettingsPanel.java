@@ -284,7 +284,7 @@ public final class SettingsPanel extends LinearLayout {
         int heading = root ? R.string.settings_label : touch ? MobileSettingsSection.forKey(KEYS[section]).title : TITLES[section];
         title.setText(activity.getString(heading).trim());
         back.setVisibility(root ? GONE : VISIBLE);
-        checkUpdates.setVisibility(root ? VISIBLE : GONE);
+        checkUpdates.setVisibility(!touch && root ? View.VISIBLE : View.GONE);
         title.setTextSize(touch ? (root ? 28 : 22) : 26);
         title.setPaddingRelative(root ? 0 : dp(10), 0, 0, touch ? 0 : getPaddingTop() / 2);
         displayHint.setVisibility(touch && section == 0 ? VISIBLE : GONE);

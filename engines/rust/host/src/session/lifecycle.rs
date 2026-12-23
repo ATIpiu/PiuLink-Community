@@ -1,5 +1,6 @@
 use super::{CancelOutcome, Registry, Sessions};
 use anyhow::{ensure, Context, Result};
+use subtle::ConstantTimeEq;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -13,7 +14,7 @@ pub(super) fn finish_active_session(registry: &std::sync::Weak<Mutex<Registry>>,
     done.store(true, Ordering::Release);
     if let Some(registry) = registry.upgrade() {
         let retired = {
-            let mut registry = registry.lock().unwrap();
+            let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
             registry
                 .active
                 .iter()
@@ -27,7 +28,7 @@ pub(super) fn finish_active_session(registry: &std::sync::Weak<Mutex<Registry>>,
 impl Sessions {
     pub fn shutdown(&self) {
         let (listener, media, application) = {
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             registry.stopping = true;
             let media: Vec<_> = registry.active().map(|s| {
                 s.stop.request();
@@ -51,7 +52,7 @@ impl Sessions {
             thread::sleep(Duration::from_millis(20));
         }
         let retired = {
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut registry.active), registry.application.take())
         };
         drop(retired);
@@ -59,12 +60,12 @@ impl Sessions {
     }
 
     pub fn begin_restart(&self) -> bool {
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         !std::mem::replace(&mut registry.stopping, true)
     }
 
     pub fn can_save_configuration(&self) -> bool {
-        let registry = self.registry.lock().unwrap();
+        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         !registry.stopping
             && !registry.launching
             && registry.active().next().is_none()
@@ -73,7 +74,7 @@ impl Sessions {
 
     pub(crate) fn cancel(&self, owner: &[u8], timeout: Duration) -> CancelOutcome {
         let (streams, application, cancelled_launch) = {
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             let application = registry.application.as_ref()
                 .filter(|app| !app.done.load(Ordering::Acquire))
                 .cloned();
@@ -101,7 +102,7 @@ impl Sessions {
         let deadline = Instant::now() + timeout;
         while streams.iter().any(|done| !done.load(Ordering::Acquire)) ||
             application.as_ref().is_some_and(|app| !app.done.load(Ordering::Acquire)) ||
-            (cancelled_launch && self.registry.lock().unwrap().launching)
+            (cancelled_launch && self.registry.lock().unwrap_or_else(|e| e.into_inner()).launching)
         {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -115,7 +116,7 @@ impl Sessions {
     /// mTLS-authenticated paired client (required for cross-device "结束旧会话并连接" takeover).
     pub(crate) fn cancel_any(&self, timeout: Duration) -> CancelOutcome {
         let (streams, application, cancelled_launch) = {
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             let cancelled_launch = registry.launching;
             if cancelled_launch {
                 registry.launching_revoked = true;
@@ -141,7 +142,7 @@ impl Sessions {
             || application
                 .as_ref()
                 .is_some_and(|app| !app.done.load(Ordering::Acquire))
-            || (cancelled_launch && self.registry.lock().unwrap().launching)
+            || (cancelled_launch && self.registry.lock().unwrap_or_else(|e| e.into_inner()).launching)
         {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -153,7 +154,7 @@ impl Sessions {
     }
 
     pub fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if registry.launching_owner.as_deref().is_some_and(&revoked) {
             registry.launching_revoked = true;
         }
@@ -167,7 +168,7 @@ impl Sessions {
 
     pub fn close_retained(&self) -> bool {
         let (streams, app) = {
-            let state = self.registry.lock().unwrap();
+            let state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             let streams = state.active().map(|s| {
                 s.stop.request();
                 s.done.clone()
@@ -196,7 +197,7 @@ impl Sessions {
     ) -> Result<T> {
         use sha2::{Digest, Sha256};
         let active_capture = || {
-            let registry = self.registry.lock().unwrap();
+            let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             let mut sessions = registry.active();
             let active = sessions.next()?;
             (sessions.next().is_none()
@@ -206,7 +207,7 @@ impl Sessions {
                     .is_some_and(|lease| lease.eq_ignore_ascii_case(id))
                 && active.playing.load(Ordering::Acquire)
                 && !active.stop.flag().load(Ordering::Acquire)
-                && <[u8; 32]>::from(Sha256::digest(&active.owner)) == *owner)
+                && bool::from(<[u8; 32]>::from(Sha256::digest(&active.owner)).ct_eq(owner)))
                 .then(|| active.live.clone())
         };
         let live = active_capture().context("no matching active display session")?;
@@ -219,11 +220,11 @@ impl Sessions {
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.registry.lock().unwrap().stopping
+        self.registry.lock().unwrap_or_else(|e| e.into_inner()).stopping
     }
 
     pub fn can_share_desktop(&self) -> bool {
-        let state = self.registry.lock().unwrap();
+        let state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopping || state.launching {
             return false;
         }
@@ -247,16 +248,16 @@ impl Sessions {
 
     pub fn display_busy(&self, owner: &[u8; 32]) -> bool {
         use sha2::{Digest, Sha256};
-        let state = self.registry.lock().unwrap();
+        let state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         state.stopping
             || state.active().any(|active| {
                 active.playing.load(Ordering::Acquire)
-                    || &<[u8; 32]>::from(Sha256::digest(&active.owner)) != owner
+                    || !bool::from(<[u8; 32]>::from(Sha256::digest(&active.owner)).ct_eq(owner))
             })
             || state.application.as_ref().is_some_and(|a| {
                 !a.done.load(Ordering::Acquire)
                     && (a.stop.load(Ordering::Acquire)
-                        || &<[u8; 32]>::from(Sha256::digest(&a.owner)) != owner)
+                        || !bool::from(<[u8; 32]>::from(Sha256::digest(&a.owner)).ct_eq(owner)))
             })
     }
 }

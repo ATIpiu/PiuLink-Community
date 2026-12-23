@@ -647,9 +647,10 @@ fn transmit(
         preferred_sink,
         move || output.restore_stream_output(),
     );
+    let event_timeout_ms = if continuous { ms.clamp(1, 60) } else { 50 };
     eprintln!("Audio: WASAPI rendering endpoint (event-driven single-clock), 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
     send_frames_event_driven(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
-        capture.read_event_driven(pcm, 50, || Ok(false))
+        capture.read_event_driven(pcm, event_timeout_ms, || Ok(false))
     })
 }
 

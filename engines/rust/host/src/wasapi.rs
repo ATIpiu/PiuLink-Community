@@ -137,17 +137,28 @@ pub(crate) unsafe fn drain(
         if hr.is_err() {
             return status(hr.0);
         }
-        let total = frames as usize * channels as usize;
+        let Some(total) = (frames as usize).checked_mul(channels as usize) else {
+            let _ = client.ReleaseBuffer(frames);
+            return ERROR;
+        };
         if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
             report(REPORT_DISCONTINUITY);
         }
         let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
         let valid = silent || total == 0 || !raw.is_null();
         if valid && total != 0 {
+            let mut unaligned_scratch;
             let src = if silent {
                 None
-            } else {
+            } else if (raw as usize) % std::mem::align_of::<f32>() == 0 {
                 Some(slice::from_raw_parts(raw.cast::<f32>(), total))
+            } else {
+                unaligned_scratch = Vec::with_capacity(total);
+                let base = raw.cast::<f32>();
+                for i in 0..total {
+                    unaligned_scratch.push(ptr::read_unaligned(base.add(i)));
+                }
+                Some(unaligned_scratch.as_slice())
             };
             if append_samples(buffer, used, src, total, channels as usize) {
                 report(REPORT_OVERFLOW);

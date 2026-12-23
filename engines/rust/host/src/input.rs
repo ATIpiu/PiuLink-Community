@@ -556,7 +556,12 @@ fn send_unicode_single(
             let delivered = inject(&events)?;
             if delivered != events.len() {
                 if events.len() == 4 && delivered > 0 && delivered < 4 {
-                    let _ = inject(&events[3..4]);
+                    let release = if delivered == 2 {
+                        &events[2..4]
+                    } else {
+                        &events[3..4]
+                    };
+                    let _ = inject(release);
                 }
                 return Err(InputRejected.into());
             }

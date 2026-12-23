@@ -676,8 +676,6 @@ impl HostRuntimeState {
                         )
                     }
                     "createVdd" => {
-                        self.preferences.exclusive_display = true;
-                        let _ = self.config.save_preferences(&self.preferences);
                         if self.allow_shell_launch {
                             let req_id = Uuid::new_v4().to_string();
                             let owner = self.lock_authority().host_fingerprint().to_string();

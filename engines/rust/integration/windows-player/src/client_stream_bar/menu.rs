@@ -1,10 +1,10 @@
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
-use std::{ptr::null_mut, sync::atomic::Ordering::Relaxed};
+use std::ptr::null_mut;
 
 #[cfg(target_os = "windows")]
 use super::{
-    display::{DISPLAY_ITEMS, DISPLAY_STATUS},
+    display::{pl_client_stream_display_status, DISPLAY_ITEMS},
     theme::{compute_drawer_layout, DISPLAY_APPLIED, DISPLAY_FAILED, DISPLAY_PENDING, HEIGHT},
     win32::*,
 };
@@ -160,7 +160,7 @@ unsafe fn show_menu(
     const SEPARATOR: u32 = 0x800;
     let local = |en, zh| if state.chinese { zh } else { en };
     let checked = |active| if active { CHECKED } else { 0 };
-    let desktop_status = DISPLAY_STATUS.load(Relaxed);
+    let desktop_status = pl_client_stream_display_status();
     // Bento Group 1: 屏幕 (Screen)
     menu.append(DISABLED, 0, local("— Screen —", "— 屏幕 —"));
     if state.live_display {

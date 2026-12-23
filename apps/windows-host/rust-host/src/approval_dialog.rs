@@ -19,14 +19,14 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETWORKAREA,
-    SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const VK_RETURN: u16 = 0x0D;
@@ -47,7 +47,20 @@ extern "system" {
     fn GetDpiForSystem() -> u32;
     fn ReleaseCapture() -> i32;
     fn TrackMouseEvent(lp_event_track: *mut TrackMouseEventStruct) -> i32;
+    fn FlashWindowEx(pfwi: *mut FlashWInfo) -> i32;
 }
+
+#[repr(C)]
+struct FlashWInfo {
+    cb_size: u32,
+    hwnd: HWND,
+    dw_flags: u32,
+    u_count: u32,
+    dw_timeout: u32,
+}
+
+const FLASHW_ALL: u32 = 0x0000_0003;
+const FLASHW_TIMERNOFG: u32 = 0x0000_000C;
 
 #[repr(C)]
 struct TrackMouseEventStruct {
@@ -106,6 +119,9 @@ struct DialogState {
     rect_deny: RECT,
     rect_allow: RECT,
     header_height: i32,
+    opened_at: std::time::Instant,
+    #[allow(dead_code)]
+    default_focus: HitTarget,
 }
 
 impl DialogState {
@@ -142,6 +158,11 @@ pub enum ApprovalPromptOutcome {
 }
 
 const WINDOW_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+const APPROVAL_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(1000);
+
+fn can_approve(opened_at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(opened_at) >= APPROVAL_COOLDOWN
+}
 
 pub struct ApprovalPromptTracker {
     last_prompted: Option<uuid::Uuid>,
@@ -287,6 +308,8 @@ where
         rect_deny,
         rect_allow,
         header_height: s(52),
+        opened_at: std::time::Instant::now(),
+        default_focus: HitTarget::Deny,
     });
 
     unsafe {
@@ -323,7 +346,7 @@ where
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             x,
             y,
             width,
@@ -356,10 +379,25 @@ where
             std::mem::size_of::<COLORREF>() as u32,
         );
 
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
+        state.opened_at = std::time::Instant::now();
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let mut flash = FlashWInfo {
+            cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+            hwnd,
+            dw_flags: FLASHW_ALL | FLASHW_TIMERNOFG,
+            u_count: 3,
+            dw_timeout: 0,
+        };
+        FlashWindowEx(&mut flash);
         InvalidateRect(hwnd, null(), 0);
         SetTimer(hwnd, 1, 200, None);
 
@@ -721,8 +759,10 @@ unsafe extern "system" fn wnd_proc(
                 if hit != HitTarget::None && hit == pressed {
                     match hit {
                         HitTarget::Allow => {
-                            state.decision = ApprovalDecision::AllowOnce;
-                            should_destroy = true;
+                            if can_approve(state.opened_at, std::time::Instant::now()) {
+                                state.decision = ApprovalDecision::AllowOnce;
+                                should_destroy = true;
+                            }
                         }
                         HitTarget::Deny | HitTarget::Close => {
                             state.decision = ApprovalDecision::Deny;
@@ -816,5 +856,14 @@ mod tests {
 
         tracker.record_outcome(req_id, ApprovalPromptOutcome::Cancelled, t0);
         assert!(!tracker.should_prompt(req_id, t0 + std::time::Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn approval_cooldown_blocks_early_clicks() {
+        let t0 = std::time::Instant::now();
+        assert!(!can_approve(t0, t0));
+        assert!(!can_approve(t0, t0 + std::time::Duration::from_millis(999)));
+        assert!(can_approve(t0, t0 + APPROVAL_COOLDOWN));
+        assert!(can_approve(t0, t0 + std::time::Duration::from_secs(5)));
     }
 }

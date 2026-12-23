@@ -426,39 +426,6 @@ fn is_valid_base64_blob(s: &str) -> bool {
     true
 }
 
-/// Splits an optional leading OpenSSH options field (which may contain quoted spaces)
-/// from the `key_type key_data [comment]` remainder.
-fn split_options_and_key(trimmed: &str) -> (&str, &str) {
-    let first_token = trimmed.split_whitespace().next().unwrap_or("");
-    if is_supported_ssh_key_type(first_token) {
-        return ("", trimmed);
-    }
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, ch) in trimmed.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_quotes {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if !in_quotes && ch.is_whitespace() {
-            let rest = trimmed[idx..].trim_start();
-            let next_tok = rest.split_whitespace().next().unwrap_or("");
-            if is_supported_ssh_key_type(next_tok) {
-                return (trimmed[..idx].trim(), rest);
-            }
-        }
-    }
-    ("", trimmed)
-}
-
 pub fn parse_single_key(line: &str) -> Result<SshAuthorizedKey> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -467,13 +434,12 @@ pub fn parse_single_key(line: &str) -> Result<SshAuthorizedKey> {
     if trimmed.chars().any(char::is_control) {
         bail!("SSH public key contains control characters.");
     }
-    let (options, key_part) = split_options_and_key(trimmed);
-    let mut parts = key_part.split_whitespace();
+    let mut parts = trimmed.split_whitespace();
     let Some(key_type) = parts.next() else {
         bail!("Missing SSH key type.");
     };
     if !is_supported_ssh_key_type(key_type) {
-        bail!("Unsupported SSH key type: {key_type}");
+        bail!("Unsupported SSH key type or disallowed key options: {key_type}");
     }
     let Some(key_data) = parts.next() else {
         bail!("Missing SSH key material.");
@@ -483,10 +449,6 @@ pub fn parse_single_key(line: &str) -> Result<SshAuthorizedKey> {
     }
     let comment = parts.collect::<Vec<_>>().join(" ");
     let mut raw_line = String::new();
-    if !options.is_empty() {
-        raw_line.push_str(options);
-        raw_line.push(' ');
-    }
     raw_line.push_str(key_type);
     raw_line.push(' ');
     raw_line.push_str(key_data);
@@ -562,7 +524,7 @@ mod tests {
 
         let mgr = SshManager::new(keys_path.clone(), cfg_path);
         assert_eq!(mgr.configured_port(), 2222);
-        assert_eq!(mgr.list_keys().unwrap().len(), 1);
+        assert_eq!(mgr.list_keys().unwrap().len(), 0);
 
         let added1 = mgr.add_key(key1).unwrap();
         assert_eq!(added1.key_type, "ssh-ed25519");
@@ -574,8 +536,8 @@ mod tests {
         mgr.add_key(key2).unwrap();
 
         let listed = mgr.list_keys().unwrap();
-        assert_eq!(listed.len(), 3);
-        assert_eq!(listed[1].comment, "alice@ipad");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].comment, "alice@ipad");
 
         // Reject invalid key & invalid base64
         assert!(mgr.add_key("not-a-key 123").is_err());
@@ -584,15 +546,15 @@ mod tests {
 
         // Removing by comment MUST NOT delete any key
         assert!(!mgr.remove_key("alice@ipad").unwrap());
-        assert_eq!(mgr.list_keys().unwrap().len(), 3);
+        assert_eq!(mgr.list_keys().unwrap().len(), 2);
 
         // Remove by full key and by exact key_data
         assert!(mgr.remove_key(key2).unwrap());
-        assert_eq!(mgr.list_keys().unwrap().len(), 2);
+        assert_eq!(mgr.list_keys().unwrap().len(), 1);
         assert!(mgr
             .remove_key("AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901==")
             .unwrap());
-        assert_eq!(mgr.list_keys().unwrap().len(), 1);
+        assert_eq!(mgr.list_keys().unwrap().len(), 0);
         assert!(!mgr.remove_key("nonexistent").unwrap());
 
         // Comment and options-prefixed key remain intact on disk
@@ -601,6 +563,28 @@ mod tests {
         assert!(final_content.contains("no-port-forwarding,from=\"10.0.0.1\""));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_single_key_rejects_options_and_accepts_valid_ed25519() {
+        let valid = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901== alice@laptop";
+        let parsed = parse_single_key(valid).expect("valid ssh-ed25519 key should be accepted");
+        assert_eq!(parsed.key_type, "ssh-ed25519");
+        assert_eq!(parsed.key_data, "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901==");
+        assert_eq!(parsed.comment, "alice@laptop");
+
+        for rejected in [
+            r#"command="/bin/sh" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901== evil"#,
+            r#"permitopen="127.0.0.1:22" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901== evil"#,
+            r#"from="10.0.0.1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901== evil"#,
+            r#"environment="FOO=bar" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901== evil"#,
+            r#"no-port-forwarding,command="/bin/sh" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901== evil"#,
+        ] {
+            assert!(
+                parse_single_key(rejected).is_err(),
+                "expected option-prefixed SSH key to be rejected: {rejected}"
+            );
+        }
     }
 
     #[test]

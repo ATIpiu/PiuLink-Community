@@ -39,6 +39,8 @@
     <string name="stream_toast_warnings_off">弱网提示 · 已关闭</string>
     <string name="stream_toast_vkeys_on">虚拟按键 · 已开启</string>
     <string name="stream_toast_vkeys_off">虚拟按键 · 已关闭</string>
+    <string name="stream_toast_zoom_lock_on">缩放锁定 · 已开启</string>
+    <string name="stream_toast_zoom_lock_off">缩放锁定 · 已关闭</string>
     <string name="stream_toast_pip_on">自动画中画 · 已开启</string>
     <string name="stream_toast_pip_off">自动画中画 · 已关闭</string>
     <string name="stream_toast_mic_on">远程麦克风 · 已开启</string>
@@ -48,6 +50,11 @@
     <string name="stream_hot_apply_badge">实时热生效 · 不断连</string>
     <string name="stream_badge_live_streaming">● 当前串流</string>
     <string name="stream_section_display_options">显示与桌面</string>
+    <string name="stream_ui_offset_title">界面调整</string>
+    <string name="stream_ui_offset_summary">微调串流菜单位置，避让刘海屏或挖孔屏遮挡</string>
+    <string name="stream_ui_offset_center">居中</string>
+    <string name="stream_ui_offset_left">左移 %1$d dp</string>
+    <string name="stream_ui_offset_right">右移 %1$d dp</string>
     <string name="stream_section_pointer_touch">指针与触控</string>
     <string name="stream_section_keyboard">键盘与剪贴板</string>
     <string name="stream_keep_keyboard_zoom">打开键盘时保持当前缩放</string>

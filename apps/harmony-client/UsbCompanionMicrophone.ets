@@ -37,11 +37,12 @@ export function usbUpgradeBackend(text: string): string {
     fields.set(key,line.slice(i+1).trim());
   }
   const backend = (fields.get('x-piulink-microphone-backend') || '').toLowerCase();
+  const allowedBackends = new Set<string>(['', 'usbip', 'wasapi', 'auto', 'pipewire', 'pulse', 'pulseaudio', 'coreaudio', 'blackhole']);
   if (fields.get('connection')?.toLowerCase() !== 'upgrade' ||
       fields.get('upgrade') !== 'piulink-microphone-v1' ||
-      (backend !== 'usbip' && backend !== 'wasapi'))
+      !allowedBackends.has(backend))
     throw new Error('主机没有确认虚拟麦克风。');
-  return backend;
+  return backend || 'default';
 }
 
 export function usbUpgradeDevice(text: string): string {
@@ -90,11 +91,13 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       if (reply.statusCode !== 200) throw new Error('当前会话无法查询主机麦克风。');
       const info = JSON.parse(reply.body) as InputStatus;
       const backends = Array.isArray(info.backends)
-        ? info.backends.map((b: string) => b.trim().toLowerCase())
+        ? info.backends.map((b: string) => b.trim().toLowerCase()).filter((b: string) => b.length > 0)
         : [];
-      const preferredBackend = backends.find((b: string) => b === 'wasapi' || b === 'usbip');
-      if (!info.supported || !preferredBackend)
-        throw new Error('主机未提供虚拟麦克风（WASAPI / USB/IP），请检查音频或 USB 驱动。');
+      const preferredBackend = backends.find((b: string) => b === 'wasapi')
+        || backends.find((b: string) => b === 'usbip')
+        || backends[0];
+      if (!info.supported)
+        throw new Error('主机未提供虚拟麦克风，请检查音频或 USB 驱动。');
       if (!await permission()) throw new Error('麦克风录音权限未获准。');
       this.ensureOpen();
       const tcp = await connectTcp(lease.host,lease.port);
@@ -111,9 +114,12 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       const der = remote.encodingFormat === 1 ? CryptoUtil.pemToDer(StringUtil.uint8ArrayToString(remote.data)) : remote.data;
       if (CryptoUtil.base64Encode(der) !== lease.certificate) throw new Error('主机证书与配对记录不符。');
       this.ensureOpen();
+      const backendHeader = preferredBackend
+        ? '\r\nX-PiuLink-Microphone-Backend: ' + preferredBackend
+        : '';
       await tls.send(StringUtil.stringToUint8Array('GET /v1/microphone HTTP/1.1\r\nHost: ' + authority +
         '\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\nX-PiuLink-Session: ' + lease.session +
-        '\r\nX-PiuLink-Microphone-Backend: ' + preferredBackend + '\r\n\r\n').buffer);
+        backendHeader + '\r\n\r\n').buffer);
       const until = Date.now()+25000;
       let head = '';
       while (!head.endsWith('\r\n\r\n')) {
@@ -132,7 +138,11 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       await this.readAck(1);
       this.ensureOpen();
       this.active = true;
-      this.status = device + (activeBackend === 'wasapi' ? '（WASAPI）' : '（USB/IP）');
+      this.status = activeBackend === 'wasapi'
+        ? device + '（WASAPI）'
+        : (activeBackend === 'usbip'
+          ? device + '（USB/IP）'
+          : (activeBackend === 'default' ? device : `${device}（${activeBackend}）`));
       this.monitor();
       return true;
     } catch (error) {

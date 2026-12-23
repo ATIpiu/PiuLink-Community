@@ -178,9 +178,9 @@ public final class RemoteFileBrowserClient {
                     savedLabel = destFile.getAbsolutePath();
                 }
 
+                long received = 0;
                 try (InputStream in = conn.getInputStream(); OutputStream out = destStream) {
                     byte[] buf = new byte[65536];
-                    long received = 0;
                     long lastNotify = 0;
                     int n;
                     while ((n = in.read(buf)) != -1) {
@@ -193,8 +193,12 @@ public final class RemoteFileBrowserClient {
                         }
                     }
                     out.flush();
-                    if (progress != null) progress.onProgress(received, total > 0 ? total : received);
                 }
+
+                if (total > 0 && received != total) {
+                    throw new IOException("Incomplete download: expected " + total + " bytes, received " + received);
+                }
+                if (progress != null) progress.onProgress(received, total > 0 ? total : received);
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
                     ContentValues done = new ContentValues();

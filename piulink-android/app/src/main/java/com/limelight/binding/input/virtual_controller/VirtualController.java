@@ -211,6 +211,7 @@ public class VirtualController {
         int messageRes;
 
         if (currentMode == ControllerMode.Active) {
+            resetInputState();
             currentMode = ControllerMode.MoveButtons;
             messageRes = R.string.stream_osc_mode_move;
         } else if (currentMode == ControllerMode.MoveButtons) {
@@ -234,6 +235,7 @@ public class VirtualController {
     public void startEditingLayout() {
         show();
         if (currentMode == ControllerMode.Active) {
+            resetInputState();
             currentMode = ControllerMode.MoveButtons;
             Toast.makeText(context, R.string.stream_osc_mode_move, Toast.LENGTH_SHORT).show();
         } else {
@@ -247,7 +249,24 @@ public class VirtualController {
         }
     }
 
+    public void resetInputState() {
+        handler.removeCallbacks(delayedRetransmitRunnable);
+        for (VirtualControllerElement element : elements) {
+            element.cancelActiveInput();
+        }
+        handler.removeCallbacks(delayedRetransmitRunnable);
+        inputContext.inputMap = 0x0000;
+        inputContext.leftTrigger = 0x00;
+        inputContext.rightTrigger = 0x00;
+        inputContext.leftStickX = 0x0000;
+        inputContext.leftStickY = 0x0000;
+        inputContext.rightStickX = 0x0000;
+        inputContext.rightStickY = 0x0000;
+        sendControllerInputContextInternal();
+    }
+
     public void resetLayout() {
+        resetInputState();
         VirtualControllerConfigurationLoader.resetProfile(context);
         currentMode = ControllerMode.Active;
         refreshLayout();
@@ -261,6 +280,7 @@ public class VirtualController {
 
     public void hide() {
         hidden = true;
+        resetInputState();
         for (VirtualControllerElement element : elements) {
             element.setVisibility(View.INVISIBLE);
         }
@@ -278,6 +298,7 @@ public class VirtualController {
     }
 
     public void removeElements() {
+        resetInputState();
         for (VirtualControllerElement element : elements) {
             frame_layout.removeView(element);
         }

@@ -45,8 +45,10 @@
                 android:visibility="gone"
                 android:src="@drawable/ic_touchpad_pointer" />
 
-            <com.limelight.piulink.virtualkeys.VirtualKeysLayer
-                android:id="@+id/virtualKeysLayer"
+            <!-- GONE z-order anchor; virtual key controls are mounted directly in
+                 streamVideoStage so Android splits multi-touch across sibling views. -->
+            <View
+                android:id="@+id/virtualKeysAnchor"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:visibility="gone" />

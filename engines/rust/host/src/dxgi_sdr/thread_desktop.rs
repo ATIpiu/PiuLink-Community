@@ -167,10 +167,12 @@ pub(crate) fn is_running_as_system() -> bool {
             0,
             &mut needed,
         );
-        if needed == 0 {
+        let min_size = std::mem::size_of::<TOKEN_USER>();
+        if (needed as usize) < min_size {
             return false;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let word_count = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; word_count];
         if GetTokenInformation(
             std::os::windows::io::AsRawHandle::as_raw_handle(&token),
             TokenUser,
@@ -178,6 +180,7 @@ pub(crate) fn is_running_as_system() -> bool {
             needed,
             &mut needed,
         ) == 0
+            || (needed as usize) < min_size
         {
             return false;
         }

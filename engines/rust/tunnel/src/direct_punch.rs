@@ -514,22 +514,44 @@ pub async fn establish_direct_p2p(
     let all_v6 = peer_candidates.iter().all(|a| a.is_ipv6());
     let has_v4 = peer_candidates.iter().any(|a| a.is_ipv4());
     let has_v6 = peer_candidates.iter().any(|a| a.is_ipv6());
-    let (peer_candidates, bind_ip) = if has_v4 && has_v6 {
+    let (punch_sock, peer_candidates) = if has_v4 && has_v6 {
         // Prefer a dual-stack IPv6 socket so native IPv6 and IPv4 candidates race together
         // (essential on 5G/CGNAT + home IPv6 dual-stack networks).
-        let mapped: Vec<SocketAddr> = peer_candidates
-            .iter()
-            .map(|a| match a {
-                SocketAddr::V4(v4) => SocketAddr::V6(std::net::SocketAddrV6::new(
-                    v4.ip().to_ipv6_mapped(),
-                    v4.port(),
-                    0,
-                    0,
-                )),
-                SocketAddr::V6(_) => *a,
-            })
-            .collect();
-        (mapped, IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED))
+        match bind_preferred_udp(
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            cfg.preferred_local_port,
+        )
+        .await
+        {
+            Ok(sock) => {
+                let mapped: Vec<SocketAddr> = peer_candidates
+                    .into_iter()
+                    .map(|a| match a {
+                        SocketAddr::V4(v4) => SocketAddr::V6(std::net::SocketAddrV6::new(
+                            v4.ip().to_ipv6_mapped(),
+                            v4.port(),
+                            0,
+                            0,
+                        )),
+                        SocketAddr::V6(_) => a,
+                    })
+                    .collect();
+                (Arc::new(sock), mapped)
+            }
+            Err(_) => {
+                // Only drop IPv6 candidates when a dual-stack IPv6 socket cannot be bound.
+                let v4_only: Vec<SocketAddr> = peer_candidates
+                    .into_iter()
+                    .filter(|a| a.is_ipv4())
+                    .collect();
+                let sock = bind_preferred_udp(
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    cfg.preferred_local_port,
+                )
+                .await?;
+                (Arc::new(sock), v4_only)
+            }
+        }
     } else {
         let bind_ip = match (all_v6, all_loopback) {
             (false, true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -537,15 +559,8 @@ pub async fn establish_direct_p2p(
             (true, true) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             (true, false) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
         };
-        (peer_candidates, bind_ip)
-    };
-
-    let punch_sock = match bind_preferred_udp(bind_ip, cfg.preferred_local_port).await {
-        Ok(sock) => Arc::new(sock),
-        Err(_) if has_v4 && has_v6 => {
-            Arc::new(bind_preferred_udp(IpAddr::V4(Ipv4Addr::UNSPECIFIED), cfg.preferred_local_port).await?)
-        }
-        Err(err) => return Err(err),
+        let sock = bind_preferred_udp(bind_ip, cfg.preferred_local_port).await?;
+        (Arc::new(sock), peer_candidates)
     };
 
     let stop = Arc::new(AtomicBool::new(false));

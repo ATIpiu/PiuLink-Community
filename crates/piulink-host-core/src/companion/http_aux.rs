@@ -858,6 +858,7 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
     mut reader: BufReader<&mut S>,
     content_length: usize,
     paired_tls: bool,
+    peer_fp: Option<&str>,
     _peer_ip: IpAddr,
     _headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
@@ -868,6 +869,13 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
                 reader.into_inner(),
                 403,
                 &serde_json::json!({"error": "paired_tls_required"}),
+            );
+        }
+        if !super::http_files::is_permanently_trusted_peer(ctx, peer_fp) {
+            return write_json_response(
+                reader.into_inner(),
+                403,
+                &serde_json::json!({"error": "permanent_trust_required"}),
             );
         }
         if content_length < 16 || content_length > 4096 {
@@ -947,6 +955,13 @@ pub(super) fn handle_transfer_pair_route<S: TerminalHttpStream>(
                 reader.into_inner(),
                 403,
                 &serde_json::json!({"error": "pairing_unavailable"}),
+            );
+        }
+        if !super::http_files::is_permanently_trusted_peer(ctx, peer_fp) {
+            return write_json_response(
+                reader.into_inner(),
+                403,
+                &serde_json::json!({"error": "permanent_trust_required"}),
             );
         }
         if content_length < 20 || content_length > 4096 {
@@ -1217,10 +1232,16 @@ mod tests {
     fn transfer_pair_validates_device_id_length_and_charset() {
         let dir = temp_dir("pair-device-id");
         let ft = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"));
-        let mut ctx = CompanionContext::new("AA".repeat(32));
+        let peer_fp = "BB".repeat(32);
+        let mut auth = crate::access_authority::DeviceAccessAuthority::open(
+            dir.join("device-access.json"),
+        )
+        .unwrap();
+        auth.register_device(&peer_fp, "Test Phone", true).unwrap();
+        let mut ctx = CompanionContext::new("AA".repeat(32))
+            .with_authority(std::sync::Arc::new(std::sync::Mutex::new(auth)));
         ctx.file_transfer = Some(ft);
         let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let peer_fp = "BB".repeat(32);
 
         let send = |device_id: &str| -> (u16, serde_json::Value) {
             let body = serde_json::to_vec(&serde_json::json!({
@@ -1276,6 +1297,68 @@ mod tests {
         let (status, json) = send("Dev_09-azAZ");
         assert_eq!(status, 200, "expected valid charset to pass: {json}");
         assert_eq!(json["status"], "ready");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_once_guest_rejected_from_ssh_authorize_and_transfer_pair() {
+        let dir = temp_dir("allow-once-reject");
+        let ft = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"));
+        let guest_fp = "CC".repeat(32);
+        let mut auth = crate::access_authority::DeviceAccessAuthority::open(
+            dir.join("device-access.json"),
+        )
+        .unwrap();
+        auth.register_device(&guest_fp, "Guest Phone", false).unwrap();
+        let mut ctx = CompanionContext::new("AA".repeat(32))
+            .with_authority(std::sync::Arc::new(std::sync::Mutex::new(auth)));
+        ctx.file_transfer = Some(ft);
+        ctx.ssh = Some(SshManager::new(
+            dir.join("authorized_keys"),
+            dir.join("sshd_config"),
+        ));
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let ssh_body = serde_json::to_vec(&serde_json::json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOne12345678901== guest@phone",
+            "deviceName": "Guest Phone",
+        }))
+        .unwrap();
+        let mut stream1 = MockStream::new(&ssh_body);
+        handle_ssh_authorize_route(
+            &ctx,
+            BufReader::new(&mut stream1),
+            ssh_body.len(),
+            true,
+            Some(&guest_fp),
+            peer_ip,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let (s1, j1) = stream1.parse_response();
+        assert_eq!(s1, 403, "AllowOnce guest must not authorize SSH: {j1}");
+        assert_eq!(j1["error"], "permanent_trust_required");
+
+        let pair_body = serde_json::to_vec(&serde_json::json!({
+            "transport": "tls-v2",
+            "deviceId": "GuestDevice123",
+            "deviceName": "Guest Phone",
+        }))
+        .unwrap();
+        let mut stream2 = MockStream::new(&pair_body);
+        handle_transfer_pair_route(
+            &ctx,
+            BufReader::new(&mut stream2),
+            pair_body.len(),
+            true,
+            peer_ip,
+            Some(&guest_fp),
+        )
+        .unwrap();
+        let (s2, j2) = stream2.parse_response();
+        assert_eq!(s2, 403, "AllowOnce guest must not pair file transfer: {j2}");
+        assert_eq!(j2["error"], "permanent_trust_required");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

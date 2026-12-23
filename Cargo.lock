@@ -4990,6 +4990,14 @@ name = "piulink-stream-rate"
 version = "0.1.0"
 
 [[package]]
+name = "piulink-telemetry"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "piulink-tunnel"
 version = "0.1.0"
 dependencies = [

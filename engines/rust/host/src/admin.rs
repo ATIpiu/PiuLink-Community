@@ -487,6 +487,14 @@ impl From<(u16, Value)> for Response {
     }
 }
 
+fn prelogin_mutation_allowed(method: Option<&str>, path: Option<&str>) -> bool {
+    method == Some("POST")
+        && matches!(
+            path,
+            Some("/api/piulink/device-access" | "/api/piulink/prepared")
+        )
+}
+
 fn handle<R: BufRead>(
     host: &Host,
     tokens: &csrf::Tokens,
@@ -573,7 +581,8 @@ fn handle<R: BufRead>(
         return Ok((401, json!({"status":false})).into());
     }
     if matches!(credentials, CredentialMode::PreloginOnly)
-        && (save_app || save_config || upload_cover || install_gamepad_driver || password_body.is_some())
+        && req.method != Some("GET")
+        && !prelogin_mutation_allowed(req.method, req_path)
     {
         if upload_cover {
             let _ = discard_cover_body(r);
@@ -588,6 +597,17 @@ fn handle<R: BufRead>(
         Ok(csrf::allowed_origins(host.port + 1, field("Origin")?, field("Referer")?))
     };
     let mutation_rejection = || -> Result<Option<Response>> {
+        if matches!(credentials, CredentialMode::PreloginOnly)
+            && !prelogin_mutation_allowed(req.method, req_path)
+        {
+            return Ok(Some(
+                (
+                    403,
+                    json!({"status":false,"error":"admin_mutation_disabled_in_prelogin_mode"}),
+                )
+                    .into(),
+            ));
+        }
         if !origins_allowed()? {
             eprintln!("Host admin mutation rejected with 403: disallowed Origin/Referer on {req_path:?}");
             return Ok(Some((403, json!({"status":false})).into()));
@@ -1370,5 +1390,32 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(1200));
         let _ = client.join();
+    }
+
+    #[test]
+    fn prelogin_mutation_allowlist_is_strict() {
+        assert!(prelogin_mutation_allowed(Some("POST"), Some("/api/piulink/device-access")));
+        assert!(prelogin_mutation_allowed(Some("POST"), Some("/api/piulink/prepared")));
+        assert!(!prelogin_mutation_allowed(Some("GET"), Some("/api/piulink/device-access")));
+        for path in [
+            "/api/clients/update",
+            "/api/clients/unpair",
+            "/api/clients/unpair-all",
+            "/api/apps/close",
+            "/api/apps",
+            "/api/config",
+            "/api/password",
+            "/api/covers/upload",
+            "/api/vigembus/install",
+            "/api/restart",
+            "/api/reset-display-device-persistence",
+            "/api/piulink/virtual-display",
+        ] {
+            assert!(
+                !prelogin_mutation_allowed(Some("POST"), Some(path)),
+                "expected POST {path} to be denied in PreloginOnly mode"
+            );
+        }
+        assert!(!prelogin_mutation_allowed(Some("DELETE"), Some("/api/apps/0")));
     }
 }

@@ -450,7 +450,7 @@ impl MatteUiState {
     }
 
     pub(super) fn pending_for_current_work(&self, serial: u64, prompt: Prompt, tx: std_mpsc::Sender<Answer>) -> Option<PendingPrompt> {
-        let mut pending = PendingPrompt { prompt, reply: Some(tx), password_input: Zeroizing::default() };
+        let mut pending = PendingPrompt { serial, prompt, reply: Some(tx), password_input: Zeroizing::default() };
         let matches_connecting = self.busy && serial == self.connect_serial;
         let matches_live = self
             .live_streams
@@ -698,6 +698,17 @@ impl MatteUiState {
             .iter()
             .rev()
             .find(|s| s.dest.target == target && s.running.load(Ordering::Acquire))
+    }
+
+    pub(super) fn stop_stream_for_target(&mut self, target: &str) -> bool {
+        let mut stopped = false;
+        for entry in &self.live_streams {
+            if entry.dest.target == target && entry.running.load(Ordering::Acquire) {
+                entry.cancel.store(true, Ordering::Release);
+                stopped = true;
+            }
+        }
+        stopped
     }
 
     pub(super) fn is_target_streaming(&self, target: &str) -> bool {

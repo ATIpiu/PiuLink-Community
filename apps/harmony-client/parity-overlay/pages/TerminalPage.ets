@@ -5,6 +5,7 @@
 
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { fileIo } from '@kit.CoreFileKit';
 import { AppNav } from '../common/AppNav';
 import { Logger } from '../common/Logger';
 import { AppColors, AppShadows, AppSizes, AppSpacing } from '../common/Theme';
@@ -16,6 +17,7 @@ import { ToastQueue } from '../utils/ToastQueue';
 
 const TAG = 'TerminalPage';
 const DEFAULT_SSH_PORT = 22;
+const SAFE_SSH_USERNAME_RE = /^[A-Za-z0-9._-]+$/;
 
 export interface TerminalPageParams {
   computerUuid: string;
@@ -101,22 +103,29 @@ struct TerminalPage {
     const headers: Record<string, string> = {
       'Accept': 'application/json'
     };
-    if (pinnedCert && filesDir) {
-      return {
-        connectTimeout: 4000,
-        transferTimeout: 8000,
-        pinnedCert: pinnedCert,
-        skipServerValidation: false,
-        clientCertPath: `${filesDir}/client_cert.pem`,
-        clientKeyPath: `${filesDir}/client_key.pem`,
-        headers: headers
-      };
+    if (!pinnedCert) {
+      throw new Error('缺少主机钉扎证书，已拒绝不安全的 Companion 连接');
+    }
+    if (!filesDir) {
+      throw new Error('缺少客户端证书目录，无法建立 mTLS Companion 连接');
+    }
+    const clientCertPath = `${filesDir}/client_cert.pem`;
+    const clientKeyPath = `${filesDir}/client_key.pem`;
+    try {
+      if (!fileIo.accessSync(clientCertPath) || !fileIo.accessSync(clientKeyPath)) {
+        throw new Error('缺少客户端证书或私钥，已拒绝 Companion 连接');
+      }
+    } catch (err) {
+      const msg = (err as Error).message || '缺少客户端证书或私钥';
+      throw new Error(msg.includes('客户端证书') ? msg : '缺少客户端证书或私钥，已拒绝 Companion 连接');
     }
     return {
       connectTimeout: 4000,
       transferTimeout: 8000,
       pinnedCert: pinnedCert,
-      skipServerValidation: !pinnedCert,
+      skipServerValidation: false,
+      clientCertPath: clientCertPath,
+      clientKeyPath: clientKeyPath,
       headers: headers
     };
   }
@@ -191,17 +200,33 @@ struct TerminalPage {
     }
   }
 
+  private shellSingleQuote(value: string): string {
+    return `'${value.replace(/'/g, `'\\''`)}'`;
+  }
+
+  private getValidatedUsername(): string {
+    const rawUser = this.sshUsername.trim();
+    if (rawUser.length === 0) {
+      return '';
+    }
+    return SAFE_SSH_USERNAME_RE.test(rawUser) ? rawUser : '';
+  }
+
   private getSshCommand(): string {
-    const addr = this.sshAddress || this.host || '127.0.0.1';
-    const userPart = this.sshUsername.length > 0 ? `${this.sshUsername}@` : '';
-    const port = this.sshPort > 0 ? this.sshPort : DEFAULT_SSH_PORT;
-    return `ssh ${userPart}${addr} -p ${port}`;
+    const addr = (this.sshAddress || this.host || '127.0.0.1').trim();
+    const validUser = this.getValidatedUsername();
+    const target = validUser.length > 0 ? `${validUser}@${addr}` : addr;
+    const rawPort = Math.floor(this.sshPort);
+    const port = rawPort > 0 && rawPort <= 65535 ? rawPort : DEFAULT_SSH_PORT;
+    return `ssh ${this.shellSingleQuote(target)} -p ${port}`;
   }
 
   private getSshUri(): string {
-    const addr = formatAddressForUrl(this.sshAddress || this.host || '127.0.0.1');
-    const userPart = this.sshUsername.length > 0 ? `${encodeURIComponent(this.sshUsername)}@` : '';
-    const port = this.sshPort > 0 ? this.sshPort : DEFAULT_SSH_PORT;
+    const addr = formatAddressForUrl((this.sshAddress || this.host || '127.0.0.1').trim());
+    const validUser = this.getValidatedUsername();
+    const userPart = validUser.length > 0 ? `${encodeURIComponent(validUser)}@` : '';
+    const rawPort = Math.floor(this.sshPort);
+    const port = rawPort > 0 && rawPort <= 65535 ? rawPort : DEFAULT_SSH_PORT;
     return `ssh://${userPart}${addr}:${port}`;
   }
 
@@ -475,6 +500,8 @@ struct TerminalPage {
         .borderRadius(10)
         .backgroundColor(this.cSoft())
         .border({ width: 1, color: this.cLine() })
+        .opacity(this.sshEnabled && !this.isBusy ? 1.0 : 0.43)
+        .enabled(this.sshEnabled && !this.isBusy)
         .onClick(() => {
           this.copySshCommand();
         })
@@ -496,7 +523,8 @@ struct TerminalPage {
         .height(42)
         .borderRadius(10)
         .backgroundColor('#3261E7')
-        .opacity(this.sshEnabled ? 1.0 : 0.43)
+        .opacity(this.sshEnabled && !this.isBusy ? 1.0 : 0.43)
+        .enabled(this.sshEnabled && !this.isBusy)
         .onClick(() => {
           this.quickConnectSsh();
         })

@@ -379,7 +379,12 @@ unsafe fn wndproc_inner(
                 && state.compact.get().is_none()
                 && state.controls.focused.load(Ordering::Relaxed)
             {
-                if shape == 14 && !state.relative_mouse.active() {
+                if shape == 14
+                    && !state.relative_mouse.active()
+                    && state.pointer_lock_requested()
+                    && !state.pointer_lock_suspended.get()
+                    && GetForegroundWindow() == window
+                {
                     if let Some(video) = state.video_bounds(window) {
                         state.relative_mouse.capture(window, video);
                     }

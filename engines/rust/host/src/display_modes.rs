@@ -307,7 +307,7 @@ pub struct StreamDisplayMode {
 
 impl StreamDisplayMode {
     pub(crate) fn add_viewer(&self, stop: &Arc<SessionStop>) {
-        let mut state = self.reversion.state.lock().unwrap();
+        let mut state = self.reversion.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(PendingApply { owner: ApplyOwner::Viewers { stops, .. }, .. }) =
             state.apply.as_mut().filter(|pending| pending.belongs_to(&self.applied))
         {
@@ -316,7 +316,7 @@ impl StreamDisplayMode {
     }
 
     pub(crate) fn bind_capture(&self, feeds: &Arc<CaptureFeeds>) {
-        let mut state = self.reversion.state.lock().unwrap();
+        let mut state = self.reversion.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(PendingApply { owner: ApplyOwner::Viewers { capture, .. }, .. }) =
             state.apply.as_mut().filter(|pending| pending.belongs_to(&self.applied))
         {
@@ -342,7 +342,7 @@ impl DisplayModes {
         move || {
             if revert {
                 if let Some(coordinator) = coordinator.upgrade() {
-                    let mut state = coordinator.state.lock().unwrap();
+                    let mut state = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.finish_application(&owner, Instant::now()) {
                         coordinator.changed.notify_one();
                     }
@@ -352,7 +352,7 @@ impl DisplayModes {
     }
 
     pub fn recover_on_start(&self) {
-        let _ops = self.0.ops.lock().unwrap();
+        let _ops = self.0.ops.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(error) = recover_pending() {
             if is_waiting_for_display_error(&error) {
                 self.0.schedule_deferred_retry(
@@ -379,10 +379,10 @@ impl DisplayModes {
         application: Option<&Arc<ApplicationSession>>,
         stop: &Arc<SessionStop>,
     ) -> Result<Option<StreamDisplayMode>> {
-        let _ops = self.0.ops.lock().unwrap();
+        let _ops = self.0.ops.lock().unwrap_or_else(|e| e.into_inner());
         let application = application.map(Arc::downgrade);
         let (pending, is_empty_target) = {
-            let mut state = self.0.state.lock().unwrap();
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(!state.closed, "display mode coordinator is closed");
             state.apply = None;
             let pending = state.pending.take();
@@ -423,7 +423,7 @@ impl DisplayModes {
                 self.0.restore_locked(Some(pending.applied));
             }
             {
-                let state = self.0.state.lock().unwrap();
+                let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.retry.is_some() {
                     eprintln!("Display preparation deferred: a previous display restoration is still pending");
                     anyhow::bail!("a previous display restoration is pending");
@@ -435,7 +435,7 @@ impl DisplayModes {
                     RETRY_INTERVAL.as_millis()
                 );
                 let lease = Arc::new(Mutex::new(None));
-                let mut state = self.0.state.lock().unwrap();
+                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.apply = Some(PendingApply {
                     target,
                     deadline: Instant::now() + RETRY_INTERVAL,
@@ -465,9 +465,9 @@ impl DisplayModes {
     }
 
     pub fn close(&self) {
-        let _ops = self.0.ops.lock().unwrap();
+        let _ops = self.0.ops.lock().unwrap_or_else(|e| e.into_inner());
         let (pending, retry) = {
-            let mut state = self.0.state.lock().unwrap();
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
             state.apply = None;
             let pending = state.pending.take();
@@ -493,11 +493,11 @@ impl Drop for DisplayModes {
 impl Drop for StreamDisplayMode {
     fn drop(&mut self) {
         let (closed, applied, hold) = {
-            let mut state = self.reversion.state.lock().unwrap();
+            let mut state = self.reversion.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.finish_apply_lease(&self.applied, self.application.as_ref(), self.release) {
                 self.reversion.changed.notify_one();
             }
-            let Some(applied) = self.applied.lock().unwrap().take() else {
+            let Some(applied) = self.applied.lock().unwrap_or_else(|e| e.into_inner()).take() else {
                 return;
             };
             let hold = self
@@ -531,7 +531,7 @@ impl Drop for StreamDisplayMode {
         };
         let _ = hold;
         if let Some(applied) = applied {
-            let _ops = self.reversion.ops.lock().unwrap();
+            let _ops = self.reversion.ops.lock().unwrap_or_else(|e| e.into_inner());
             if closed {
                 restore_once(applied);
             } else {
@@ -615,7 +615,7 @@ impl Reversion {
                     pending.attempts
                 );
                 pending.deadline = Instant::now() + RETRY_INTERVAL;
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.apply.is_none() && !state.closed {
                     state.apply = Some(pending);
                 }
@@ -645,7 +645,7 @@ impl Reversion {
             Ok(Some(applied)) => match owner {
                 ApplyOwner::Viewers { lease, capture, .. } => {
                     if let Some(lease) = lease.upgrade() {
-                        *lease.lock().unwrap() = Some(applied);
+                        *lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(applied);
                         if capture.is_some() {
                             eprintln!("Display apply retry completed during capture");
                         } else {
@@ -656,7 +656,7 @@ impl Reversion {
                     }
                 }
                 ApplyOwner::Application { application, release_delay } => {
-                    let mut state = self.state.lock().unwrap();
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if !state.closed {
                         state.pending = Some(Pending {
                             applied,
@@ -678,7 +678,7 @@ impl Reversion {
                     eprintln!(
                         "Display apply retry failed (attempt {next_attempts}/{MAX_APPLY_ATTEMPTS}), rescheduling: {error:#}"
                     );
-                    let mut state = self.state.lock().unwrap();
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.apply.is_none() && !state.closed {
                         state.apply = Some(PendingApply {
                             target,
@@ -745,7 +745,7 @@ impl Reversion {
             );
         }
         retry.deadline = Instant::now() + RETRY_INTERVAL;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.closed {
             state.retry = Some(retry);
             if start_worker {
@@ -793,7 +793,7 @@ impl Reversion {
             // Drop held leases before archiving so exclusive recovery locks are released first.
             drop(retry);
             archive_journals();
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.retry = None;
             return;
         }
@@ -806,7 +806,7 @@ impl Reversion {
             );
         }
         retry.deadline = Instant::now() + delay;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.closed {
             state.retry = Some(retry);
             if start_worker {
@@ -840,7 +840,7 @@ impl Reversion {
                 Exit,
             }
             let work = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     let now = Instant::now();
                     let remaining = if let Some(pending) = state.pending.as_mut() {
@@ -862,18 +862,22 @@ impl Reversion {
                             break Work::Apply(pending);
                         }
                     } else {
-                        state = self.changed.wait_timeout(state, remaining).unwrap().0;
+                        state = self
+                            .changed
+                            .wait_timeout(state, remaining)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
                     }
                 }
             };
             match work {
                 Work::Exit => break,
                 Work::Restore(applied) => {
-                    let _ops = self.ops.lock().unwrap();
+                    let _ops = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                     self.restore_locked(Some(applied));
                 }
                 Work::Retry(mut retry) => {
-                    let _ops = self.ops.lock().unwrap();
+                    let _ops = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                     let pending_result = if retry.hdr.is_none()
                         && retry.mode.is_none()
                         && retry.topology.is_none()
@@ -896,7 +900,7 @@ impl Reversion {
                     }
                 }
                 Work::Apply(pending) => {
-                    let _ops = self.ops.lock().unwrap();
+                    let _ops = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                     self.retry_apply_locked(pending);
                 }
             }
@@ -1039,14 +1043,14 @@ mod tests {
             reversion.schedule_retry_with(retry, None, false, || {
                 archive_faulted_journals_in_dirs(Some(recovery_dir.path()), Some(legacy_dir.path()));
             });
-            retry = reversion.state.lock().unwrap().retry.take().expect("retry retained");
+            retry = reversion.state.lock().unwrap_or_else(|e| e.into_inner()).retry.take().expect("retry retained");
             assert_eq!(retry.attempts, expected);
             assert!(recovery_dir.path().join("hdr.json").exists());
         }
         reversion.schedule_retry_with(retry, None, false, || {
             archive_faulted_journals_in_dirs(Some(recovery_dir.path()), Some(legacy_dir.path()));
         });
-        assert!(reversion.state.lock().unwrap().retry.is_none());
+        assert!(reversion.state.lock().unwrap_or_else(|e| e.into_inner()).retry.is_none());
         assert!(!recovery_dir.path().join("hdr.json").exists());
         assert!(!recovery_dir.path().join("mode.json").exists());
         assert!(!recovery_dir.path().join("topology.json").exists());
@@ -1082,7 +1086,7 @@ mod tests {
             false,
             || archive_faulted_journals_in_dirs(Some(recovery_dir.path()), None),
         );
-        assert!(reversion.state.lock().unwrap().retry.is_none());
+        assert!(reversion.state.lock().unwrap_or_else(|e| e.into_inner()).retry.is_none());
         assert!(!recovery_dir.path().join("hdr.json").exists());
         let has_fault_archive = std::fs::read_dir(recovery_dir.path())
             .unwrap()

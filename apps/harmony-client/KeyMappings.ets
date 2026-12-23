@@ -82,8 +82,11 @@ export class KeyboardMappingSession {
       this.owners.set(target, owners + 1);
     } else {
       this.held.delete(source);
-      if (owners === 1) this.owners.delete(target);
-      else this.owners.set(target, owners - 1);
+      if (owners <= 1) {
+        this.owners.delete(target);
+      } else {
+        this.owners.set(target, owners - 1);
+      }
     }
     let physical: number = modifierFor(source);
     let remote: number = 0;

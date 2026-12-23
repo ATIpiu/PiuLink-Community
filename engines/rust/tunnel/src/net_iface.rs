@@ -60,8 +60,7 @@ pub(crate) fn physical(name: &str) -> bool {
     {
         return false;
     }
-    name.starts_with("vethernet (wsl")
-        || ![
+    ![
             "tailscale",
             "radmin",
             "hamachi",
@@ -491,17 +490,15 @@ fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
         {
             let name = unsafe { decode_wide_cstr(entry.FriendlyName) };
             let desc = unsafe { decode_wide_cstr(entry.Description) };
-            let is_wsl = name.to_ascii_lowercase().starts_with("vethernet (wsl");
             let has_gateway = !entry.FirstGatewayAddress.is_null();
-            let is_vm_gateway = !is_wsl
-                && has_gateway
+            let is_vm_gateway = has_gateway
                 && !windows_description_is_vpn_or_local_virtual(&desc)
                 && windows_description_is_vm_virtual(&desc);
             if !name.is_empty()
                 && physical(&name)
-                && (is_wsl || !windows_description_is_virtual(&desc) || is_vm_gateway)
+                && (!windows_description_is_virtual(&desc) || is_vm_gateway)
             {
-                let is_secondary = is_wsl || !has_gateway;
+                let is_secondary = !has_gateway;
                 let v4_metric = entry.Ipv4Metric;
                 let v6_metric = entry.Ipv6Metric;
                 let v4_if_index = unsafe { entry.Anonymous1.Anonymous.IfIndex };
@@ -571,7 +568,7 @@ fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
     }
 
     // On Cloud PCs / VMs (VirtIO, VMware, Hyper-V, VirtualBox) where no bare-metal gateway
-    // NIC exists, promote default-gateway VM adapters ahead of secondary/WSL adapters.
+    // NIC exists, promote default-gateway VM adapters ahead of secondary adapters.
     if primary_v4.is_empty() && !vm_fallback_v4.is_empty() {
         primary_v4 = vm_fallback_v4;
     }
@@ -1523,6 +1520,8 @@ enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             "蓝牙网络连接",
             "Bluetooth Network Connection",
             "EasyTier",
+            "vEthernet (WSL)",
+            "vEthernet (WSL (Hyper-V firewall))",
         ] {
             assert!(!physical(excluded), "{excluded} should be excluded");
         }

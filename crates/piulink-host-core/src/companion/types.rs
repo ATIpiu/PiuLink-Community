@@ -304,7 +304,7 @@ fn is_windows_clipboard_privacy_blocked() -> bool {
             opened = OpenClipboard(std::ptr::null_mut()) != 0;
         }
         if !opened {
-            return false;
+            return true;
         }
         let _close_guard = ClipboardCloseGuard;
         let handle = GetClipboardData(history_fmt);

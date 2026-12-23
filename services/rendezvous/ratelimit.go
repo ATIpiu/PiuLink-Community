@@ -17,14 +17,14 @@ func normalizePeerKey(raw string) string {
 	}
 	parsed := net.ParseIP(trimmed)
 	if parsed == nil {
-		return trimmed
+		return "invalid"
 	}
 	if v4 := parsed.To4(); v4 != nil {
 		return v4.String()
 	}
 	v6 := parsed.To16()
 	if v6 == nil {
-		return trimmed
+		return "invalid"
 	}
 	return v6.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }

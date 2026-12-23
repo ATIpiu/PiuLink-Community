@@ -52,21 +52,91 @@ def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def write_atomic(path, data):
-    if path.is_file() and path.read_bytes() == data:
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+def _write_temp_file(directory, data):
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as output:
         pending = Path(output.name)
         try:
             output.write(data)
             output.flush()
             os.fsync(output.fileno())
             pending.chmod(0o644)
-            os.replace(pending, path)
-        finally:
+        except Exception:
             pending.unlink(missing_ok=True)
+            raise
+    return pending
+
+
+def write_atomic(path, data):
+    if path.is_file() and path.read_bytes() == data:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = _write_temp_file(path.parent, data)
+    try:
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
     return True
+
+
+def publish_catalog_pair(root, raw_catalog, raw_sig):
+    if not raw_sig or not SIG.fullmatch(raw_sig.decode("ascii").strip()):
+        raise ValueError("invalid catalog signature format")
+    parsed = json.loads(raw_catalog)
+    if not isinstance(parsed, dict) or not 1 <= len(parsed) <= 64:
+        raise ValueError("invalid catalog")
+
+    cat_path = root / "channels.json"
+    sig_path = root / "channels.json.sig"
+    cat_changed = not (cat_path.is_file() and cat_path.read_bytes() == raw_catalog)
+    sig_changed = not (sig_path.is_file() and sig_path.read_bytes() == raw_sig)
+    if not cat_changed and not sig_changed:
+        return False, False
+
+    root.mkdir(parents=True, exist_ok=True)
+    prev_sig = sig_path.read_bytes() if sig_path.is_file() else None
+    pending_sig = None
+    pending_cat = None
+    rollback_sig = None
+    sig_replaced = False
+    try:
+        pending_sig = _write_temp_file(root, raw_sig)
+        pending_cat = _write_temp_file(root, raw_catalog)
+
+        # Re-verify staged artifacts before swapping into place.
+        if not pending_sig.read_bytes().strip():
+            raise ValueError("staged signature is empty")
+        json.loads(pending_cat.read_bytes())
+
+        if prev_sig is not None and sig_changed:
+            rollback_sig = _write_temp_file(root, prev_sig)
+
+        if sig_changed:
+            os.replace(pending_sig, sig_path)
+            pending_sig = None
+            sig_replaced = True
+        if cat_changed:
+            os.replace(pending_cat, cat_path)
+            pending_cat = None
+    except Exception:
+        if sig_replaced:
+            if rollback_sig is not None:
+                try:
+                    os.replace(rollback_sig, sig_path)
+                    rollback_sig = None
+                except OSError:
+                    pass
+            else:
+                sig_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if pending_sig is not None:
+            pending_sig.unlink(missing_ok=True)
+        if pending_cat is not None:
+            pending_cat.unlink(missing_ok=True)
+        if rollback_sig is not None:
+            rollback_sig.unlink(missing_ok=True)
+
+    return cat_changed, sig_changed
 
 
 def sync():
@@ -105,8 +175,7 @@ def sync():
             maps_written += 1
 
     # Publish verbatim bytes so the Ed25519 signature over channels.json stays valid.
-    sig_changed = write_atomic(ROOT / "channels.json.sig", raw_sig)
-    cat_changed = write_atomic(ROOT / "channels.json", raw_catalog)
+    cat_changed, sig_changed = publish_catalog_pair(ROOT, raw_catalog, raw_sig)
     if cat_changed or sig_changed or maps_written:
         print(
             f"Published {len(catalog)} channels ({len(raw_catalog)} bytes verbatim), "

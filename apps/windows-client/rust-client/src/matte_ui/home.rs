@@ -273,6 +273,7 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                         {
                             let target = d.target().to_owned();
                             let target_menu = target.clone();
+                            let target_cancel = target.clone();
                             let dev_name_menu = d.name.clone();
                             let route_badge = if d.address.trim().is_empty() {
                                 "已配对"
@@ -370,12 +371,18 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                         class: if connecting { "p-spinner".to_string() } else { String::new() },
                                                     }
                                                 }
-                                                if connecting || busy {
+                                                if connecting || busy || streaming_ready {
                                                     button {
                                                         r#type: "button",
                                                         class: "p-btn p-ghost p-cancel",
                                                         onclick: move |_| {
-                                                            state.write().cancel_active_work();
+                                                            if streaming_ready {
+                                                                if !state.write().stop_stream_for_target(&target_cancel) {
+                                                                    state.write().cancel_active_work();
+                                                                }
+                                                            } else {
+                                                                state.write().cancel_active_work();
+                                                            }
                                                             announce(state, if streaming_ready { "正在断开当前串流" } else { "已取消当前操作" });
                                                         },
                                                         if streaming_ready { "断开串流" } else { "取消" }

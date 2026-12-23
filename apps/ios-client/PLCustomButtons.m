@@ -327,8 +327,35 @@ static const char PLCBModMeta  = 0x08;
         _buttonsVisible = [defaults objectForKey:PLCustomButtonsVisibleKey] == nil ? YES : [defaults boolForKey:PLCustomButtonsVisibleKey];
         [self buildEditToolbar];
         [self rebuildPads];
+
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(handleAppWillDeactivate:) name:UIApplicationWillResignActiveNotification object:nil];
+        if (@available(iOS 13.0, *)) {
+            [nc addObserver:self selector:@selector(handleAppWillDeactivate:) name:UISceneWillDeactivateNotification object:nil];
+        }
     }
     return self;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    [super willMoveToWindow:newWindow];
+    if (!newWindow) {
+        [self releaseAllKeys];
+    }
+}
+
+- (void)handleAppWillDeactivate:(NSNotification *)note {
+    if (NSThread.isMainThread) {
+        [self releaseAllKeys];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self releaseAllKeys];
+        });
+    }
 }
 
 - (NSUInteger)buttonCount {

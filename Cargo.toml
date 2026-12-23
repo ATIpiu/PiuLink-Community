@@ -17,6 +17,7 @@ members = [
     "crates/piulink-matte-ui",
     "crates/piulink-host-core",
     "crates/piulink-client-app",
+    "crates/piulink-telemetry",
     "apps/windows-host/rust-host",
     "apps/linux-host/rust-host",
     "apps/linux-client/rust-client",

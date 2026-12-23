@@ -30,8 +30,20 @@ fn ice_debug_enabled() -> bool {
     std::env::var_os("PIULINK_ICE_DEBUG").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
+fn is_ice_warning_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("unable")
+        || lower.contains("invalid")
+        || lower.contains("missing")
+}
+
 pub(super) fn ice_debug_log(msg: &str) {
-    if !ice_debug_enabled() {
+    let is_warn = is_ice_warning_message(msg);
+    if !is_warn && !ice_debug_enabled() {
         return;
     }
     #[cfg(target_os = "android")]
@@ -54,15 +66,20 @@ pub(super) fn ice_debug_log(msg: &str) {
                 Some(std::mem::transmute::<*mut libc::c_void, LogWriteFn>(sym))
             }
         });
+        let priority: c_int = if is_warn { 5 } else { 4 };
         if let (Some(f), Ok(c_msg)) = (func, CString::new(msg)) {
             unsafe {
-                let _ = f(4, c"PiuLinkICE".as_ptr(), c_msg.as_ptr());
+                let _ = f(priority, c"PiuLinkICE".as_ptr(), c_msg.as_ptr());
             }
         }
     }
     #[cfg(not(target_os = "android"))]
     {
-        eprintln!("{msg}");
+        if is_warn && !msg.starts_with("[ICE_") {
+            eprintln!("[ICE_WARN] {msg}");
+        } else {
+            eprintln!("{msg}");
+        }
     }
 }
 

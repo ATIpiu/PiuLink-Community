@@ -17,8 +17,9 @@ public:
     void Write(const unsigned char* data, unsigned bytes)
     {
         if (bytes > Capacity) {
-            data += bytes - Capacity;
-            bytes = Capacity;
+            const unsigned skip = (bytes - Capacity + 3u) & ~3u;
+            data += skip;
+            bytes -= skip;
         }
         const unsigned tail = (head + count) % Capacity;
         const unsigned first = bytes < Capacity - tail ? bytes : Capacity - tail;
@@ -26,8 +27,10 @@ public:
         memcpy(storage, data + first, bytes - first);
         count += bytes;
         if (count > Capacity) {
-            head = (head + count - Capacity) % Capacity;
-            count = Capacity;
+            const unsigned drop = (count - Capacity + 3u) & ~3u;
+            const unsigned advance = drop < count ? drop : count;
+            head = (head + advance) % Capacity;
+            count -= advance;
         }
         if (priming && count >= PrefillBytes) {
             priming = false;

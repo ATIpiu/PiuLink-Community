@@ -1,0 +1,376 @@
+//! Pre-allocated 16 KiB crash slot and zero-heap-allocation panic hook.
+//!
+//! Survives `panic = "abort"` by formatting the crash record into a fixed stack
+//! buffer and writing directly to the pre-opened OS handle before aborting.
+
+use crate::redact::redact_in_place_stack;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::panic;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Once;
+
+pub const CRASH_SLOT_SIZE: usize = 16 * 1024;
+pub const CRASH_SLOT_MAGIC: &[u8; 8] = b"PLCRSH01";
+pub const CRASH_SLOT_FILENAME: &str = "last-crash.slot";
+
+// Raw OS handle (HANDLE on Windows, fd on Unix). -1 means uninitialized.
+static RAW_CRASH_HANDLE: AtomicIsize = AtomicIsize::new(-1);
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrashRecord {
+    pub kind: String,
+    pub utc_us: u64,
+    pub mono_us: u64,
+    pub boot_id: u64,
+    pub tid: u64,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub payload: String,
+}
+
+/// Pre-allocate `<log_dir>/last-crash.slot` (16 KiB) and keep its raw OS handle
+/// open for zero-alloc writes during panics / SEH exceptions.
+///
+/// Preserves an existing `PLCRSH01` record until [`recover_last_crash`] runs.
+pub fn init_crash_slot(log_dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(log_dir)?;
+    let path = log_dir.join(CRASH_SLOT_FILENAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&path)?;
+
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len < CRASH_SLOT_SIZE as u64 {
+        file.set_len(CRASH_SLOT_SIZE as u64)?;
+    }
+
+    let raw = leak_raw_handle(file);
+    let prev = RAW_CRASH_HANDLE.swap(raw, Ordering::Release);
+    if prev != -1 && prev != raw {
+        close_raw_handle(prev);
+    }
+    Ok(path)
+}
+
+/// Install a process-wide `std::panic::set_hook` that writes directly to the
+/// pre-allocated crash slot without heap allocation.
+pub fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            let mut file_bytes: &[u8] = b"<unknown>";
+            let mut line: u32 = 0;
+            let mut col: u32 = 0;
+            if let Some(loc) = info.location() {
+                file_bytes = loc.file().as_bytes();
+                line = loc.line();
+                col = loc.column();
+            }
+
+            let payload_bytes: &[u8] = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                s.as_bytes()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.as_bytes()
+            } else {
+                b"<non-string panic payload>"
+            };
+
+            write_crash_record_raw(
+                b"rust_panic",
+                crate::utc_us(),
+                crate::mono_us(),
+                crate::boot_id(),
+                crate::current_tid(),
+                file_bytes,
+                line,
+                col,
+                payload_bytes,
+            );
+
+            prev(info);
+        }));
+    });
+}
+
+/// Write a crash record into the pre-allocated slot using only a fixed stack buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn write_crash_record_raw(
+    kind: &[u8],
+    utc_us: u64,
+    mono_us: u64,
+    boot_id: u64,
+    tid: u64,
+    file: &[u8],
+    line: u32,
+    col: u32,
+    payload: &[u8],
+) {
+    let raw = RAW_CRASH_HANDLE.load(Ordering::Acquire);
+    if raw == -1 {
+        return;
+    }
+
+    let mut redacted = [0u8; 768];
+    let rlen = redact_in_place_stack(payload, &mut redacted);
+
+    let mut buf = [0u8; 2048];
+    let mut w = StackWriter::new(&mut buf);
+    w.push(CRASH_SLOT_MAGIC);
+    w.push(b"\nkind=");
+    w.push(kind);
+    w.push(b"\nutc_us=");
+    w.push_u64(utc_us);
+    w.push(b"\nmono_us=");
+    w.push_u64(mono_us);
+    w.push(b"\nboot_id=");
+    w.push_u64(boot_id);
+    w.push(b"\ntid=");
+    w.push_u64(tid);
+    w.push(b"\nfile=");
+    w.push_sanitized(file);
+    w.push(b"\nline=");
+    w.push_u64(line as u64);
+    w.push(b"\ncol=");
+    w.push_u64(col as u64);
+    w.push(b"\npayload=");
+    w.push_sanitized(&redacted[..rlen]);
+    w.push(b"\n");
+
+    let n = w.len;
+    raw_write_at_zero(raw, &buf[..n]);
+}
+
+/// Read and clear an unrecovered crash record from `<log_dir>/last-crash.slot`.
+/// Keeps the 16 KiB pre-allocated file in place.
+pub fn recover_last_crash(log_dir: &Path) -> Option<CrashRecord> {
+    let path = log_dir.join(CRASH_SLOT_FILENAME);
+    let mut file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+    let mut raw = vec![0u8; 2048];
+    let n = file.read(&mut raw).ok()?;
+    if n < CRASH_SLOT_MAGIC.len() || &raw[..CRASH_SLOT_MAGIC.len()] != CRASH_SLOT_MAGIC {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&raw[CRASH_SLOT_MAGIC.len()..n]);
+    let mut rec = CrashRecord {
+        kind: "unknown".to_string(),
+        utc_us: 0,
+        mono_us: 0,
+        boot_id: 0,
+        tid: 0,
+        file: String::new(),
+        line: 0,
+        col: 0,
+        payload: String::new(),
+    };
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "kind" => rec.kind = v.to_string(),
+                "utc_us" => rec.utc_us = v.parse().unwrap_or(0),
+                "mono_us" => rec.mono_us = v.parse().unwrap_or(0),
+                "boot_id" => rec.boot_id = v.parse().unwrap_or(0),
+                "tid" => rec.tid = v.parse().unwrap_or(0),
+                "file" => rec.file = v.to_string(),
+                "line" => rec.line = v.parse().unwrap_or(0),
+                "col" => rec.col = v.parse().unwrap_or(0),
+                "payload" => rec.payload = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    // Clear the magic header without shrinking the pre-allocated file.
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = file.write_all(&[0u8; 16]);
+        let _ = file.flush();
+    }
+
+    Some(rec)
+}
+
+struct StackWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> StackWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+
+    fn push_sanitized(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.len >= self.buf.len() {
+                break;
+            }
+            self.buf[self.len] = if b == b'\n' || b == b'\r' { b' ' } else { b };
+            self.len += 1;
+        }
+    }
+
+    fn push_u64(&mut self, mut v: u64) {
+        let mut tmp = [0u8; 20];
+        let mut i = 20;
+        if v == 0 {
+            self.push(b"0");
+            return;
+        }
+        while v > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        self.push(&tmp[i..]);
+    }
+}
+
+#[cfg(windows)]
+fn leak_raw_handle(file: fs::File) -> isize {
+    use std::os::windows::io::IntoRawHandle;
+    file.into_raw_handle() as isize
+}
+
+#[cfg(windows)]
+fn close_raw_handle(handle: isize) {
+    extern "system" {
+        fn CloseHandle(hObject: isize) -> i32;
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+}
+
+#[cfg(windows)]
+fn raw_write_at_zero(handle: isize, data: &[u8]) {
+    extern "system" {
+        fn SetFilePointerEx(
+            hFile: isize,
+            liDistanceToMove: i64,
+            lpNewFilePointer: *mut i64,
+            dwMoveMethod: u32,
+        ) -> i32;
+        fn WriteFile(
+            hFile: isize,
+            lpBuffer: *const u8,
+            nNumberOfBytesToWrite: u32,
+            lpNumberOfBytesWritten: *mut u32,
+            lpOverlapped: *mut u8,
+        ) -> i32;
+        fn FlushFileBuffers(hFile: isize) -> i32;
+    }
+    const FILE_BEGIN: u32 = 0;
+    let mut written: u32 = 0;
+    unsafe {
+        let _ = SetFilePointerEx(handle, 0, std::ptr::null_mut(), FILE_BEGIN);
+        let _ = WriteFile(
+            handle,
+            data.as_ptr(),
+            data.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        );
+        let _ = FlushFileBuffers(handle);
+    }
+}
+
+#[cfg(unix)]
+fn leak_raw_handle(file: fs::File) -> isize {
+    use std::os::unix::io::IntoRawFd;
+    file.into_raw_fd() as isize
+}
+
+#[cfg(unix)]
+fn close_raw_handle(fd: isize) {
+    extern "C" {
+        fn close(fd: i32) -> i32;
+    }
+    unsafe {
+        let _ = close(fd as i32);
+    }
+}
+
+#[cfg(unix)]
+fn raw_write_at_zero(fd: isize, data: &[u8]) {
+    extern "C" {
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+        fn fsync(fd: i32) -> i32;
+    }
+    const SEEK_SET: i32 = 0;
+    unsafe {
+        let _ = lseek(fd as i32, 0, SEEK_SET);
+        let _ = write(fd as i32, data.as_ptr(), data.len());
+        let _ = fsync(fd as i32);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn leak_raw_handle(_file: fs::File) -> isize {
+    -1
+}
+
+#[cfg(not(any(windows, unix)))]
+fn close_raw_handle(_handle: isize) {}
+
+#[cfg(not(any(windows, unix)))]
+fn raw_write_at_zero(_handle: isize, _data: &[u8]) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_slot_prealloc_write_and_recover() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-telemetry-crash-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let path = init_crash_slot(&dir).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), CRASH_SLOT_SIZE as u64);
+
+        write_crash_record_raw(
+            b"rust_panic",
+            123456,
+            7890,
+            42,
+            99,
+            b"src/foo.rs",
+            17,
+            5,
+            b"boom token=supersecret123",
+        );
+
+        let rec = recover_last_crash(&dir).expect("should recover crash");
+        assert_eq!(rec.kind, "rust_panic");
+        assert_eq!(rec.utc_us, 123456);
+        assert_eq!(rec.mono_us, 7890);
+        assert_eq!(rec.file, "src/foo.rs");
+        assert_eq!(rec.line, 17);
+        assert_eq!(rec.col, 5);
+        assert!(!rec.payload.contains("supersecret123"));
+        assert!(rec.payload.contains("[REDACTED]"));
+
+        // Second recovery returns None, file remains pre-allocated.
+        assert!(recover_last_crash(&dir).is_none());
+        assert_eq!(fs::metadata(&path).unwrap().len(), CRASH_SLOT_SIZE as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

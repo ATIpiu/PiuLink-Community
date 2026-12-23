@@ -64,10 +64,60 @@ pub(super) fn record(code: &str) {
 }
 
 pub(super) fn record_detail(code: &str, detail: &str) {
-    if !allowed_code(code) {
+    if !is_recordable_code(code) {
         return;
     }
     let _ = record_inner(code, detail);
+}
+
+fn is_recordable_code(code: &str) -> bool {
+    if allowed_code(code) {
+        return true;
+    }
+    if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    code.starts_with("engine.")
+        || code.starts_with("stream.")
+        || code.starts_with("p2p.")
+        || code.starts_with("pair.")
+        || code.starts_with("connect.")
+        || code.starts_with("host.")
+        || code.starts_with("display.")
+        || code.starts_with("crash.")
+        || code.starts_with("player.")
+        || code.starts_with("audio.")
+        || code.starts_with("video.")
+        || code.ends_with(".error")
+        || code.ends_with("_error")
+        || code.ends_with(".fail")
+        || code.ends_with(".failed")
+        || code.ends_with("_failed")
+        || code.ends_with("_unhandled")
+}
+
+fn event_log_level(code: &str) -> &'static str {
+    if code == "app.error"
+        || code == "web.error"
+        || code.starts_with("crash.")
+        || code.ends_with(".error")
+        || code.ends_with("_error")
+        || code.ends_with(".fail")
+        || code.ends_with(".failed")
+        || code.ends_with("_failed")
+        || code.ends_with("_unhandled")
+    {
+        "ERR"
+    } else if code.ends_with(".warn") || code.ends_with(".warning") {
+        "WARN"
+    } else {
+        "INFO"
+    }
 }
 
 fn record_inner(code: &str, detail: &str) -> Result<(), String> {
@@ -86,7 +136,7 @@ fn record_inner(code: &str, detail: &str) -> Result<(), String> {
     push_breadcrumb(now.unix_timestamp(), code, &bounded_detail);
     let mut obj = serde_json::json!({
         "ts": timestamp,
-        "level": if code == "app.error" || code.starts_with("connect.") { "ERR" } else { "INFO" },
+        "level": event_log_level(code),
         "event": code,
         "module": "native-client"
     });

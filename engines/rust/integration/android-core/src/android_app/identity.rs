@@ -71,12 +71,17 @@ impl AndroidIdentity {
         &self,
         expected_server_cert_der: Option<&[u8]>,
     ) -> Result<Arc<ClientConfig>> {
+        let expected_sha256 = match expected_server_cert_der {
+            Some(der) if der.is_empty() => {
+                bail!("expected server certificate DER is empty");
+            }
+            Some(der) => Some(sha256_bytes(der)),
+            None => None,
+        };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cert_chain = vec![CertificateDer::from(self.cert_der.clone())];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
-        let verifier = Arc::new(PinnedOrSelfSignedVerifier {
-            expected_sha256: expected_server_cert_der.map(sha256_bytes),
-        });
+        let verifier = Arc::new(PinnedOrSelfSignedVerifier { expected_sha256 });
 
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

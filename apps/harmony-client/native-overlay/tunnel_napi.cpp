@@ -165,7 +165,7 @@ napi_value TunnelNapi_StartJson(napi_env env, napi_callback_info info) {
     char* errOut = nullptr;
     void* session = pl_tunnel_start_json(configJson.c_str(), &errOut);
     if (errOut != nullptr) {
-        LOGE("pl_tunnel_start_json failed: %{public}s", errOut);
+        LOGE("pl_tunnel_start_json failed (len=%{public}zu): %{private}s", std::strlen(errOut), errOut);
         pl_tunnel_free_string(errOut);
     }
     if (session == nullptr) {
@@ -221,7 +221,7 @@ napi_value TunnelNapi_StartInvite(napi_env env, napi_callback_info info) {
         pinnedDer.size(),
         &errOut);
     if (errOut != nullptr) {
-        LOGE("pl_tunnel_start_invite failed: %{public}s", errOut);
+        LOGE("pl_tunnel_start_invite failed (len=%{public}zu): %{private}s", std::strlen(errOut), errOut);
         pl_tunnel_free_string(errOut);
     }
     if (session == nullptr) {

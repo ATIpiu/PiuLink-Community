@@ -86,6 +86,18 @@ namespace platf {
       timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
       high_resolution_ = timer_ != nullptr;
       if (!timer_) timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+      if (!wake_ || !timer_) {
+        if (timer_) {
+          CloseHandle(timer_);
+          timer_ = nullptr;
+        }
+        if (wake_) {
+          CloseHandle(wake_);
+          wake_ = nullptr;
+        }
+        high_resolution_ = false;
+        return;
+      }
       worker_ = std::thread([this] { run(); });
     }
 
@@ -94,7 +106,7 @@ namespace platf {
         std::lock_guard lock(mutex_);
         stop_ = true;
       }
-      SetEvent(wake_);
+      if (wake_) SetEvent(wake_);
       if (worker_.joinable()) worker_.join();
       if (timer_) CloseHandle(timer_);
       if (wake_) CloseHandle(wake_);
@@ -153,7 +165,7 @@ namespace platf {
       lane_state.hold(sequence, std::move(make_wire));
       /* The due time of a held reply does not depend on which URB it answers, so another URB
        * behind one that is already held needs no wake of the worker. */
-      if (was_empty) SetEvent(wake_);
+      if (was_empty && wake_) SetEvent(wake_);
     }
 
     /**
@@ -173,7 +185,7 @@ namespace platf {
       const bool was_dirty = lane_state.dirty();
       lane_state.new_data(change);
       const bool earlier = change != report_change::stream ? !had_edge : !had_edge && !was_dirty;
-      if (earlier && lane_state.held() != 0) SetEvent(wake_);
+      if (earlier && lane_state.held() != 0 && wake_) SetEvent(wake_);
     }
 
     /** Remove a held reply.  Returns false when it was already sent. */
@@ -223,7 +235,7 @@ namespace platf {
     void
     insert_locked(clock::time_point due, std::uint32_t sequence, make_wire_t make_wire) {
       items_.emplace(due, item_t { sequence, std::move(make_wire) });
-      SetEvent(wake_);
+      if (wake_) SetEvent(wake_);
     }
 
     void
@@ -273,7 +285,10 @@ namespace platf {
             armed_ = *wake;
           }
         }
-        WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, INFINITE);
+        const DWORD wait = WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, INFINITE);
+        if (wait == WAIT_FAILED) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
       }
     }
 

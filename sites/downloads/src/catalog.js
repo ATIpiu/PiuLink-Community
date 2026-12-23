@@ -72,13 +72,13 @@ export const platforms = [
     packages: [
       {
         id: "mac-arm64", title: "Apple Silicon 整合版", role: "client",
-        description: "100% 纯 Rust 架构（主被控一体），内置 VideoToolbox 原生硬解播放器与直连工具（7.72 MiB）。",
+        description: "100% 纯 Rust 架构（主被控一体），内置 VideoToolbox 原生硬解播放器与直连工具（8.00 MiB）。",
         version: "0.7.1", arch: "ARM64", format: "ZIP", bytes: 8388087,
         url: published("v0.7.1", "PiuLink-v0.7.1-macos-arm64-unsigned.zip"),
       },
       {
         id: "mac-x64", title: "Intel 整合版", role: "client",
-        description: "100% 纯 Rust 架构（主被控一体），内置 VideoToolbox 原生硬解播放器与直连工具（9.47 MiB）。",
+        description: "100% 纯 Rust 架构（主被控一体），内置 VideoToolbox 原生硬解播放器与直连工具（9.77 MiB）。",
         version: "0.7.1", arch: "x64", format: "ZIP", bytes: 10245732,
         url: published("v0.7.1", "PiuLink-v0.7.1-macos-x64-unsigned.zip"),
       },
@@ -140,7 +140,7 @@ export const platforms = [
         id: "linux-suite",
         title: "Linux 整合版",
         role: "linux",
-        description: "纯 Rust 统一整合端（x64，3.03 MiB）。单包内置控制端 GUI、串流播放器、被控端与 P2P 隧道，零 .NET / Qt 依赖。",
+        description: "纯 Rust 统一整合端（x64，3.14 MiB）。单包内置控制端 GUI、串流播放器、被控端与 P2P 隧道，零 .NET / Qt 依赖。",
         version: "0.7.1",
         arch: "x64",
         format: "DEB",

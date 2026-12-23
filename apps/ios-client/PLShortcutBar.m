@@ -211,8 +211,35 @@ static const char PLModMeta  = 0x08;
         [self buildViews];
         [self rebuildChips];
         [self updateCollapsedAppearanceAnimated:NO];
+
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(handleAppWillDeactivate:) name:UIApplicationWillResignActiveNotification object:nil];
+        if (@available(iOS 13.0, *)) {
+            [nc addObserver:self selector:@selector(handleAppWillDeactivate:) name:UISceneWillDeactivateNotification object:nil];
+        }
     }
     return self;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    [super willMoveToWindow:newWindow];
+    if (!newWindow) {
+        [self releaseStickyModifiers];
+    }
+}
+
+- (void)handleAppWillDeactivate:(NSNotification *)note {
+    if (NSThread.isMainThread) {
+        [self releaseStickyModifiers];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self releaseStickyModifiers];
+        });
+    }
 }
 
 - (NSArray<PLShortcutChordItem *> *)builtInItems {

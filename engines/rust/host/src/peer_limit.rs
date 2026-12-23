@@ -70,9 +70,18 @@ impl Drop for PeerSlot {
 }
 
 /// Dual-stack sockets report IPv4 peers as IPv4-mapped IPv6 addresses.
+/// Native IPv6 peers are aggregated to their `/64` prefix so addresses within
+/// the same `/64` subnet share one per-peer connection budget.
 fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
         IpAddr::V4(_) => ip,
     }
 }
@@ -125,5 +134,30 @@ mod tests {
         assert_eq!(limiter.active(peer), 4);
         held.lock().unwrap().clear();
         assert_eq!(limiter.active(peer), 0);
+    }
+
+    #[test]
+    fn aggregates_ipv6_peers_by_64_prefix() {
+        let limiter = PeerLimiter::new(2);
+        let addr1: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let addr2: IpAddr = "2001:db8:1:2:abcd:ef01:2345:6789".parse().unwrap();
+        let addr3: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
+        let other_subnet: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+
+        let s1 = limiter.try_acquire(addr1).expect("first slot in /64");
+        let s2 = limiter.try_acquire(addr2).expect("second slot in /64");
+        assert!(
+            limiter.try_acquire(addr3).is_none(),
+            "third address in the same /64 must share the budget"
+        );
+        assert_eq!(limiter.active(addr1), 2);
+        assert_eq!(limiter.active(addr3), 2);
+
+        let other = limiter
+            .try_acquire(other_subnet)
+            .expect("different /64 keeps its own budget");
+        drop(s1);
+        assert!(limiter.try_acquire(addr3).is_some());
+        drop((s2, other));
     }
 }

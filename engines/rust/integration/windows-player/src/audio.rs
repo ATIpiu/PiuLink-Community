@@ -457,7 +457,9 @@ impl JitterRingBuffer {
             }
             if fast_passthrough {
                 let src = self.read_pos * ch;
-                out[i * ch..(i + 1) * ch].copy_from_slice(&self.buf[src..src + ch]);
+                for c in 0..ch {
+                    out[i * ch + c] = sanitize_pcm_sample(self.buf[src + c]);
+                }
                 self.read_pos = (self.read_pos + 1) % self.capacity_frames;
                 self.len_frames -= 1;
                 continue;
@@ -472,7 +474,7 @@ impl JitterRingBuffer {
             let inv_t = 1.0 - t;
             let dst = i * ch;
             for c in 0..ch {
-                out[dst + c] = self.buf[idx0 + c] * inv_t + self.buf[idx1 + c] * t;
+                out[dst + c] = sanitize_pcm_sample(self.buf[idx0 + c] * inv_t + self.buf[idx1 + c] * t);
             }
             self.frac += self.rate;
             let advance = self.frac.floor() as usize;
@@ -484,6 +486,15 @@ impl JitterRingBuffer {
             }
         }
         PullResult::Audio
+    }
+}
+
+#[inline]
+fn sanitize_pcm_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -1231,7 +1242,14 @@ impl Output {
                 .min(self.capacity.saturating_sub(self.client.GetCurrentPadding()?));
             if frames == 0 { return Ok(()); }
             let output = self.render.GetBuffer(frames)?;
-            ptr::copy_nonoverlapping(pcm.as_ptr().cast::<u8>(), output, frames as usize * channels * std::mem::size_of::<f32>());
+            let count = frames as usize * channels;
+            let out_bytes = std::slice::from_raw_parts_mut(output, count * std::mem::size_of::<f32>());
+            for (chunk, &s) in out_bytes
+                .chunks_exact_mut(std::mem::size_of::<f32>())
+                .zip(&pcm[..count])
+            {
+                chunk.copy_from_slice(&sanitize_pcm_sample(s).to_ne_bytes());
+            }
             self.render.ReleaseBuffer(frames, 0)
         }
     }

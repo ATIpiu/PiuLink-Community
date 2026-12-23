@@ -107,9 +107,12 @@ float2 chroma(float3 linear_rgb) {
     return float2(pack_plane(uv.x),pack_plane(uv.y));
 }
 float2 chroma_native(Vertex v) : SV_Target {
-    // Calculate the left tap in the vertex shader's coordinate system.
-    float dx=(rotation & 1) ? sample_offset.y : sample_offset.x;
-    return chroma((desktop.Sample(bilinear,v.uv).rgb+desktop.Sample(bilinear,v.uv-float2(dx,0)).rgb)*0.5);
+    // Map a -1 output-pixel horizontal step (-sample_offset.x, 0) into rotated texture UV space.
+    float2 left_offset = float2(-sample_offset.x, 0.0);
+    if (rotation == 1) left_offset = float2(0.0, -sample_offset.x);
+    else if (rotation == 2) left_offset = float2(sample_offset.x, 0.0);
+    else if (rotation == 3) left_offset = float2(0.0, sample_offset.x);
+    return chroma((desktop.Sample(bilinear, v.uv).rgb + desktop.Sample(bilinear, v.uv + left_offset).rgb) * 0.5);
 }
 float2 chroma_downscaled(Vertex v) : SV_Target {
     float3 sum=desktop.Sample(bilinear,v.upper.yw).rgb+desktop.Sample(bilinear,v.lower.yw).rgb;
@@ -133,9 +136,9 @@ float3 full_chroma(float2 pixel) {
 }
 uint4 ayuv(Vertex v) : SV_Target {
     float3 rgb = full_chroma(v.position.xy);
-    return uint4(dot(v_coeff.xyz,rgb)+v_coeff.w,
-                 dot(u_coeff.xyz,rgb)+u_coeff.w,
-                 dot(y_coeff.xyz,rgb)+y_coeff.w, 0);
+    return uint4(clamp(dot(v_coeff.xyz,rgb)+v_coeff.w, 0.0, 255.0),
+                 clamp(dot(u_coeff.xyz,rgb)+u_coeff.w, 0.0, 255.0),
+                 clamp(dot(y_coeff.xyz,rgb)+y_coeff.w, 0.0, 255.0), 0);
 }
 uint planar444(Vertex v) : SV_Target {
     uint plane = uint(v.position.y) / plane_height;

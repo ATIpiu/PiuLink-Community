@@ -247,6 +247,7 @@ unsafe fn draw_privacy_card(hdc: HDC, area: RECT) {
         &mut title_rect,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
+    SelectObject(hdc, prev_font);
     let _ = DeleteObject(title_font);
 
     let sub_font = create_privacy_font((17.0 * scale).round() as i32, FW_NORMAL as i32);
@@ -268,6 +269,7 @@ unsafe fn draw_privacy_card(hdc: HDC, area: RECT) {
         &mut sub_rect,
         DT_CENTER | DT_WORDBREAK,
     );
+    SelectObject(hdc, prev_font);
     let _ = DeleteObject(sub_font);
 
     let hint_font = create_privacy_font((14.0 * scale).round() as i32, FW_NORMAL as i32);

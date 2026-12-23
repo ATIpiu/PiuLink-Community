@@ -46,6 +46,74 @@ const POST_FIRST_FRAME_IDR_FIRST: Duration = Duration::from_secs(5);
 const POST_FIRST_FRAME_IDR_SECOND: Duration = Duration::from_secs(10);
 const POST_FIRST_FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Debug)]
+pub(super) struct VideoRxStats {
+    pub(super) rx_pkts: u64,
+    pub(super) expired_frames: u64,
+    pub(super) decode_q_drops: u64,
+    pub(super) idr_req_sent: u64,
+    pub(super) idr_req_dropped: u64,
+    pub(super) udp_recv_errs: u64,
+    pub(super) last_udp_errno: Option<i32>,
+    last_logged_at: Instant,
+}
+
+impl VideoRxStats {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            rx_pkts: 0,
+            expired_frames: 0,
+            decode_q_drops: 0,
+            idr_req_sent: 0,
+            idr_req_dropped: 0,
+            udp_recv_errs: 0,
+            last_udp_errno: None,
+            last_logged_at: now,
+        }
+    }
+
+    fn has_anomaly(&self) -> bool {
+        self.expired_frames > 0
+            || self.decode_q_drops > 0
+            || self.idr_req_dropped > 0
+            || self.udp_recv_errs > 0
+    }
+
+    fn maybe_log_1hz(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_logged_at) < Duration::from_secs(1) {
+            return;
+        }
+        if self.has_anomaly() {
+            eprintln!(
+                "pl-client-engine: video-rx 1s rx_pkts={} expired={} dec_q_drops={} idr_sent={} idr_dropped={} udp_errs={} last_errno={:?}",
+                self.rx_pkts,
+                self.expired_frames,
+                self.decode_q_drops,
+                self.idr_req_sent,
+                self.idr_req_dropped,
+                self.udp_recv_errs,
+                self.last_udp_errno,
+            );
+        }
+        self.rx_pkts = 0;
+        self.expired_frames = 0;
+        self.decode_q_drops = 0;
+        self.idr_req_sent = 0;
+        self.idr_req_dropped = 0;
+        self.udp_recv_errs = 0;
+        self.last_udp_errno = None;
+        self.last_logged_at = now;
+    }
+}
+
+fn enqueue_idr(cmd_tx: &CommandSender, stats: &mut VideoRxStats) {
+    if cmd_tx.enqueue(SessionCommand::RequestIdr, true).is_ok() {
+        stats.idr_req_sent += 1;
+    } else {
+        stats.idr_req_dropped += 1;
+    }
+}
+
 fn consume_decode_needs_idr(
     decode_needs_idr: &AtomicBool,
     needs_idr: &mut bool,
@@ -53,6 +121,7 @@ fn consume_decode_needs_idr(
     cmd_tx: &CommandSender,
     last_idr_req: &mut Instant,
     now: Instant,
+    stats: &mut VideoRxStats,
 ) -> bool {
     if !decode_needs_idr.swap(false, Ordering::AcqRel) {
         return false;
@@ -60,7 +129,7 @@ fn consume_decode_needs_idr(
     *needs_idr = true;
     receiver.require_keyframe();
     if now.saturating_duration_since(*last_idr_req) >= DECODE_IDR_COOLDOWN {
-        let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+        enqueue_idr(cmd_tx, stats);
         *last_idr_req = now;
         return true;
     }
@@ -181,11 +250,13 @@ pub(super) fn run_video_loop(
 ) {
     let started = Instant::now();
     let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(DECODE_QUEUE_CAPACITY);
+    let pending_idr: Arc<Mutex<Option<DecodeJob>>> = Arc::new(Mutex::new(None));
     let first_frame_decoded = Arc::new(AtomicBool::new(false));
     let last_decode_submit_ms = Arc::new(AtomicU64::new(0));
     let last_decode_output_ms = Arc::new(AtomicU64::new(0));
 
     let dec_stopped = Arc::clone(&stopped);
+    let dec_pending_idr = Arc::clone(&pending_idr);
     let dec_first_decoded = Arc::clone(&first_frame_decoded);
     let dec_last_submit_ms = Arc::clone(&last_decode_submit_ms);
     let dec_last_output_ms = Arc::clone(&last_decode_output_ms);
@@ -193,15 +264,30 @@ pub(super) fn run_video_loop(
     let decode_thread = match thread::Builder::new()
         .name("pl-video-dec".into())
         .spawn(move || {
-            let Some(mut video_sink) = platform::bridge().and_then(|b| b.open_video_sink()) else {
+            let bridge = platform::bridge();
+            let bridge_present = bridge.is_some();
+            let Some(mut video_sink) = bridge.and_then(|b| b.open_video_sink()) else {
+                eprintln!(
+                    "pl-client-engine: open_video_sink returned None (bridge_present={bridge_present} codec={codec:?})"
+                );
                 return;
             };
             let mut prev_output_count = video_sink.decoded_frame_count();
             let mut wait_idr = false;
-            while let Ok(job) = decode_rx.recv() {
+            while let Ok(dequeued) = decode_rx.recv() {
                 if dec_stopped.load(Ordering::Acquire) {
                     break;
                 }
+                let latest_idr = dec_pending_idr
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                let job = if let Some(idr_job) = latest_idr {
+                    while decode_rx.try_recv().is_ok() {}
+                    idr_job
+                } else {
+                    dequeued
+                };
                 if job.unit.keyframe {
                     wait_idr = false;
                 } else if wait_idr {
@@ -232,6 +318,11 @@ pub(super) fn run_video_loop(
                         enqueue_ms,
                     );
                     if rc != 0 {
+                        eprintln!(
+                            "pl-client-engine: submit_decode_unit failed codec={codec:?} frame={} is_idr={} utype={utype} rc={rc}",
+                            job.unit.number,
+                            job.unit.keyframe
+                        );
                         failed_idr = true;
                         break;
                     }
@@ -292,12 +383,29 @@ pub(super) fn run_video_loop(
     let mut progress = VideoFrameProgress::default();
     let mut window_baseline = (0_u64, 0_u64);
     let mut partial_frame_since: Option<(u32, Instant)> = None;
+    let mut stats = VideoRxStats::new(started);
 
     while !stopped.load(Ordering::Acquire) {
+        stats.maybe_log_1hz(Instant::now());
         let first_decoded = first_frame_decoded.load(Ordering::Acquire);
-        if decode_thread.is_finished()
-            || (!first_decoded && started.elapsed() >= Duration::from_secs(12))
-        {
+        let dec_finished = decode_thread.is_finished();
+        if dec_finished || (!first_decoded && started.elapsed() >= Duration::from_secs(12)) {
+            eprintln!(
+                "pl-client-engine: video startup ended elapsed_ms={} any_traffic={} dec_finished={} first_decoded={} frames_seen={} frames_decoded={} rx_pkts={} expired={} dec_q_drops={} idr_sent={} idr_dropped={} udp_errs={} last_errno={:?}",
+                started.elapsed().as_millis(),
+                any_traffic,
+                dec_finished,
+                first_decoded,
+                telemetry.video_frames_seen.load(Ordering::Relaxed),
+                telemetry.video_frames_decoded.load(Ordering::Relaxed),
+                stats.rx_pkts,
+                stats.expired_frames,
+                stats.decode_q_drops,
+                stats.idr_req_sent,
+                stats.idr_req_dropped,
+                stats.udp_recv_errs,
+                stats.last_udp_errno,
+            );
             if wait_until_started(&start_gate)
                 && !stopped.load(Ordering::Acquire)
                 && !terminated.swap(true, Ordering::AcqRel)
@@ -316,7 +424,7 @@ pub(super) fn run_video_loop(
                 StallAction::None => {}
                 StallAction::RequestIdr => {
                     if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                        let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                        enqueue_idr(&cmd_tx, &mut stats);
                         last_idr_req = now;
                     }
                 }
@@ -344,6 +452,7 @@ pub(super) fn run_video_loop(
             &cmd_tx,
             &mut last_idr_req,
             Instant::now(),
+            &mut stats,
         );
         match partial_frame_since {
             Some((pending_num, since)) => {
@@ -353,20 +462,22 @@ pub(super) fn run_video_loop(
                         .map(|num| (num, Instant::now()));
                 } else if since.elapsed() >= Duration::from_millis(120) {
                     if receiver.expire_pending() {
+                        stats.expired_frames += 1;
                         needs_idr = true;
                         let recv_ms = monotonic_millis();
                         let mut disconnected = false;
                         let mut next_ev = receiver.pop_ready();
                         while let Some(ev) = next_ev.take() {
-                            next_ev = handle_receive_event(
+                            next_ev = handle_receive_event_with_stats(
                                 ev,
                                 receiver,
                                 &mut needs_idr,
                                 recv_ms,
                                 &decode_tx,
+                                &pending_idr,
                                 &cmd_tx,
                                 &mut last_idr_req,
-                                &stopped,
+                                &mut stats,
                                 &mut disconnected,
                             );
                             if disconnected {
@@ -377,7 +488,7 @@ pub(super) fn run_video_loop(
                             break;
                         }
                         if needs_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
-                            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                            enqueue_idr(&cmd_tx, &mut stats);
                             last_idr_req = Instant::now();
                         }
                     }
@@ -421,7 +532,7 @@ pub(super) fn run_video_loop(
             last_ping = Instant::now();
         }
         if needs_idr && last_idr_req.elapsed() >= Duration::from_millis(250) {
-            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+            enqueue_idr(&cmd_tx, &mut stats);
             last_idr_req = Instant::now();
         }
 
@@ -431,6 +542,7 @@ pub(super) fn run_video_loop(
                 let mut disconnected = false;
                 drain_udp_burst(&sock, &mut dgram, first_n, &stopped, |packet| {
                     let n = packet.len();
+                    stats.rx_pkts += 1;
                     let recv_ms = monotonic_millis();
                     let mut counted_dgram = false;
                     let mut next_ev = Some(receiver.push(packet));
@@ -457,16 +569,18 @@ pub(super) fn run_video_loop(
                             &cmd_tx,
                             &mut last_idr_req,
                             Instant::now(),
+                            &mut stats,
                         );
-                        next_ev = handle_receive_event(
+                        next_ev = handle_receive_event_with_stats(
                             ev,
                             receiver,
                             &mut needs_idr,
                             recv_ms,
                             &decode_tx,
+                            &pending_idr,
                             &cmd_tx,
                             &mut last_idr_req,
-                            &stopped,
+                            &mut stats,
                             &mut disconnected,
                         );
                         if disconnected {
@@ -480,9 +594,12 @@ pub(super) fn run_video_loop(
                 }
             }
             Err(ref err) if is_transient_udp_recv_error(err) => continue,
-            _ => {
+            Err(ref err) => {
+                stats.udp_recv_errs += 1;
+                stats.last_udp_errno = err.raw_os_error();
                 thread::sleep(Duration::from_millis(5));
             }
+            Ok(_) => {}
         }
     }
 
@@ -490,6 +607,7 @@ pub(super) fn run_video_loop(
     let _ = decode_thread.join();
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_receive_event(
     ev: ReceiveEvent,
@@ -499,7 +617,36 @@ pub(super) fn handle_receive_event(
     decode_tx: &mpsc::SyncSender<DecodeJob>,
     cmd_tx: &CommandSender,
     last_idr_req: &mut Instant,
-    stopped: &AtomicBool,
+    _stopped: &AtomicBool,
+    disconnected: &mut bool,
+) -> Option<ReceiveEvent> {
+    let pending_idr = Mutex::new(None);
+    let mut stats = VideoRxStats::new(Instant::now());
+    handle_receive_event_with_stats(
+        ev,
+        receiver,
+        needs_idr,
+        recv_ms,
+        decode_tx,
+        &pending_idr,
+        cmd_tx,
+        last_idr_req,
+        &mut stats,
+        disconnected,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_receive_event_with_stats(
+    ev: ReceiveEvent,
+    receiver: &mut VideoReceiver,
+    needs_idr: &mut bool,
+    recv_ms: i64,
+    decode_tx: &mpsc::SyncSender<DecodeJob>,
+    pending_idr: &Mutex<Option<DecodeJob>>,
+    cmd_tx: &CommandSender,
+    last_idr_req: &mut Instant,
+    stats: &mut VideoRxStats,
     disconnected: &mut bool,
 ) -> Option<ReceiveEvent> {
     match ev {
@@ -511,41 +658,34 @@ pub(super) fn handle_receive_event(
             if *needs_idr {
                 return receiver.pop_ready();
             }
-            let mut job = DecodeJob { unit, recv_ms };
-            let mut queued = false;
-            let retry_limit = if is_keyframe { 20 } else { 5 };
-            for attempt in 0..=retry_limit {
-                match decode_tx.try_send(job) {
-                    Ok(()) => {
-                        queued = true;
-                        break;
-                    }
-                    Err(mpsc::TrySendError::Full(returned)) => {
-                        job = returned;
-                        if attempt == retry_limit || stopped.load(Ordering::Acquire) {
-                            break;
+            let job = DecodeJob { unit, recv_ms };
+            match decode_tx.try_send(job) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if is_keyframe {
+                        if let Ok(mut slot) = pending_idr.lock() {
+                            if slot.replace(returned).is_some() {
+                                stats.decode_q_drops += 1;
+                            }
                         }
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        *disconnected = true;
-                        break;
+                    } else {
+                        stats.decode_q_drops += 1;
+                        *needs_idr = true;
+                        receiver.require_keyframe();
+                        let next_ev = receiver.pop_ready();
+                        let next_is_idr =
+                            matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
+                        if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
+                            enqueue_idr(cmd_tx, stats);
+                            *last_idr_req = Instant::now();
+                        }
+                        return next_ev;
                     }
                 }
-            }
-            if *disconnected {
-                return None;
-            }
-            if !queued {
-                *needs_idr = true;
-                receiver.require_keyframe();
-                let next_ev = receiver.pop_ready();
-                let next_is_idr = matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
-                if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
-                    let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
-                    *last_idr_req = Instant::now();
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    *disconnected = true;
+                    return None;
                 }
-                return next_ev;
             }
             receiver.pop_ready()
         }
@@ -554,7 +694,7 @@ pub(super) fn handle_receive_event(
             let next_ev = receiver.pop_ready();
             let next_is_idr = matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
             if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
-                let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                enqueue_idr(cmd_tx, stats);
                 *last_idr_req = Instant::now();
             }
             next_ev
@@ -593,7 +733,12 @@ pub(super) fn run_audio_loop(
         );
     }
 
-    let Some(mut audio_sink) = platform::bridge().and_then(|b| b.open_audio_sink(default_pcm_len)) else {
+    let bridge = platform::bridge();
+    let bridge_present = bridge.is_some();
+    let Some(mut audio_sink) = bridge.and_then(|b| b.open_audio_sink(default_pcm_len)) else {
+        eprintln!(
+            "pl-client-engine: open_audio_sink returned None (bridge_present={bridge_present} default_pcm_len={default_pcm_len})"
+        );
         return;
     };
 
@@ -622,7 +767,7 @@ pub(super) fn run_audio_loop(
 mod tests {
     use super::{
         consume_decode_needs_idr, CommandSender, SessionCommand, StallAction, VideoReceiver,
-        VideoStallWatchdog, DECODE_IDR_COOLDOWN, POST_FIRST_FRAME_IDR_FIRST,
+        VideoRxStats, VideoStallWatchdog, DECODE_IDR_COOLDOWN, POST_FIRST_FRAME_IDR_FIRST,
         POST_FIRST_FRAME_IDR_SECOND, POST_FIRST_FRAME_STALL_TIMEOUT,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -729,6 +874,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = CommandSender::channel();
         let t0 = Instant::now();
         let mut last_idr_req = t0;
+        let mut stats = VideoRxStats::new(t0);
 
         // Within 120ms cooldown: marks needs_idr and clears flag, but does not enqueue.
         let sent = consume_decode_needs_idr(
@@ -738,6 +884,7 @@ mod tests {
             &cmd_tx,
             &mut last_idr_req,
             t0 + DECODE_IDR_COOLDOWN - Duration::from_millis(1),
+            &mut stats,
         );
         assert!(!sent);
         assert!(needs_idr);
@@ -755,6 +902,7 @@ mod tests {
             &cmd_tx,
             &mut last_idr_req,
             t1,
+            &mut stats,
         );
         assert!(sent);
         assert!(needs_idr);
@@ -774,9 +922,11 @@ mod tests {
             &cmd_tx,
             &mut last_idr_req,
             t1 + Duration::from_millis(50),
+            &mut stats,
         );
         assert!(!sent);
         assert!(cmd_rx.receiver.try_recv().is_err());
+        assert_eq!(stats.idr_req_sent, 1);
     }
 
     #[test]
@@ -806,12 +956,12 @@ mod tests {
     }
 
     #[test]
-    fn interframe_uses_5ms_grace_window_when_decode_queue_briefly_full() {
-        use super::{handle_receive_event, AccessUnit, DecodeJob, ReceiveEvent};
-        use std::sync::{mpsc, Arc};
-        use std::thread;
+    fn full_decode_queue_drops_pframe_and_stashes_idr_without_sleeping() {
+        use super::{handle_receive_event_with_stats, AccessUnit, DecodeJob, ReceiveEvent};
+        use std::sync::{mpsc, Mutex};
 
-        let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(1);
+        let (decode_tx, _decode_rx) = mpsc::sync_channel::<DecodeJob>(1);
+        let pending_idr = Mutex::new(None);
         decode_tx
             .try_send(DecodeJob {
                 unit: AccessUnit {
@@ -825,23 +975,16 @@ mod tests {
             })
             .unwrap();
 
-        let drainer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(2));
-            let first = decode_rx.recv().unwrap();
-            assert_eq!(first.unit.number, 1);
-            let second = decode_rx.recv().unwrap();
-            assert_eq!(second.unit.number, 2);
-        });
-
         let mut receiver =
             VideoReceiver::for_codec(None, 1024, [7, 1, 431, 0], crate::Codec::H264).unwrap();
         let (cmd_tx, cmd_rx) = CommandSender::channel();
-        let stopped = Arc::new(AtomicBool::new(false));
         let mut needs_idr = false;
         let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+        let mut stats = VideoRxStats::new(Instant::now());
         let mut disconnected = false;
 
-        let next = handle_receive_event(
+        // P-frame on full queue is dropped immediately without sleeping and requests IDR.
+        let next = handle_receive_event_with_stats(
             ReceiveEvent::Frame(AccessUnit {
                 number: 2,
                 timestamp_90khz: 6000,
@@ -853,15 +996,45 @@ mod tests {
             &mut needs_idr,
             10,
             &decode_tx,
+            &pending_idr,
             &cmd_tx,
             &mut last_idr_req,
-            &stopped,
+            &mut stats,
+            &mut disconnected,
+        );
+        assert!(next.is_none());
+        assert!(needs_idr);
+        assert!(!disconnected);
+        assert_eq!(stats.decode_q_drops, 1);
+        assert_eq!(stats.idr_req_sent, 1);
+        assert!(matches!(
+            cmd_rx.receiver.try_recv(),
+            Ok(SessionCommand::RequestIdr)
+        ));
+
+        // IDR on full queue is stashed in pending_idr without sleeping or requesting another IDR.
+        let next = handle_receive_event_with_stats(
+            ReceiveEvent::Frame(AccessUnit {
+                number: 3,
+                timestamp_90khz: 9000,
+                host_latency_100us: 0,
+                keyframe: true,
+                bytes: vec![7, 8, 9],
+            }),
+            &mut receiver,
+            &mut needs_idr,
+            12,
+            &decode_tx,
+            &pending_idr,
+            &cmd_tx,
+            &mut last_idr_req,
+            &mut stats,
             &mut disconnected,
         );
         assert!(next.is_none());
         assert!(!needs_idr);
         assert!(!disconnected);
-        assert!(cmd_rx.receiver.try_recv().is_err());
-        drainer.join().unwrap();
+        assert_eq!(stats.idr_req_sent, 1);
+        assert_eq!(pending_idr.lock().unwrap().as_ref().unwrap().unit.number, 3);
     }
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -16,6 +16,7 @@ pub const DEFAULT_OFFICIAL_ASSIST_URL: &str = "https://blog.atipiu.org/piulink-s
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CLI_TIMEOUT: Duration = Duration::from_secs(75);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CLI_PIPE_BYTES: usize = 2 * 1024 * 1024;
 
 const SYSTEM_PROMPT: &str = r#"你是 PiuLink 内置在用户本机应用中的「AI 排障助手」。
 你的职责：用清晰、简短的中文大白话帮用户定位和解决 PiuLink 远程桌面与串流问题。
@@ -171,6 +172,31 @@ fn build_cli_command(executable: &Path, args: &[&str]) -> Command {
     cmd
 }
 
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    reader: Option<R>,
+    limit: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let Some(mut reader) = reader else {
+            return Vec::new();
+        };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < limit {
+                        let take = (limit - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        buf
+    })
+}
+
 fn invoke_local_cli(tool: LocalCliTool, executable: &Path, prompt: &str) -> Result<String, String> {
     let (args, use_stdin): (&[&str], bool) = match tool {
         LocalCliTool::Codex => (&["exec", "--skip-git-repo-check", "-"], true),
@@ -190,6 +216,9 @@ fn invoke_local_cli(tool: LocalCliTool, executable: &Path, prompt: &str) -> Resu
         .spawn()
         .map_err(|e| format!("启动 {} 失败：{e}", tool.display_name()))?;
 
+    let stdout_handle = spawn_bounded_reader(child.stdout.take(), MAX_CLI_PIPE_BYTES);
+    let stderr_handle = spawn_bounded_reader(child.stderr.take(), MAX_CLI_PIPE_BYTES);
+
     if use_stdin {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(prompt.as_bytes());
@@ -197,37 +226,38 @@ fn invoke_local_cli(tool: LocalCliTool, executable: &Path, prompt: &str) -> Resu
     }
 
     let started = Instant::now();
-    let mut timed_out = false;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if started.elapsed() >= CLI_TIMEOUT {
-                    timed_out = true;
                     let _ = child.kill();
                     let _ = child.wait();
-                    break;
+                    return Err(format!(
+                        "{} 响应超时（>{}秒），可切换其他后端重试",
+                        tool.display_name(),
+                        CLI_TIMEOUT.as_secs()
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(format!("等待 {} 失败：{e}", tool.display_name())),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 {} 失败：{e}", tool.display_name()));
+            }
         }
-    }
+    };
 
-    if timed_out {
-        return Err(format!("{} 响应超时（>{}秒），可切换其他后端重试", tool.display_name(), CLI_TIMEOUT.as_secs()));
-    }
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("读取 {} 输出失败：{e}", tool.display_name()))?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if !output.status.success() && stdout.is_empty() {
+    if !status.success() && stdout.is_empty() {
         let detail = if stderr.is_empty() {
-            format!("退出码 {:?}", output.status.code())
+            format!("退出码 {:?}", status.code())
         } else {
             sanitize_and_truncate_output(&stderr, 400)
         };

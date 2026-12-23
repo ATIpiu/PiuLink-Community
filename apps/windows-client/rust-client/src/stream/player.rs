@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::{
+    collections::VecDeque,
     env,
+    fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
@@ -8,7 +10,7 @@ use std::{
     ptr::null,
     sync::{atomic::AtomicBool, Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
@@ -116,9 +118,13 @@ impl Player {
         Ok(session)
     }
 }
+const STDERR_RING_CAP: usize = 64;
+const STDERR_LINE_MAX_CHARS: usize = 512;
+const STDERR_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 #[derive(Default)]
 struct StderrTail {
-    last_line: Option<String>,
+    lines: VecDeque<String>,
     eof: bool,
 }
 
@@ -128,41 +134,89 @@ pub(super) struct Session {
     last_stderr: Arc<(Mutex<StderrTail>, std::sync::Condvar)>,
 }
 
+fn open_player_stderr_log() -> Option<std::fs::File> {
+    let base = env::var_os("LOCALAPPDATA")?;
+    let dir = PathBuf::from(base)
+        .join("ATIPiu Labs")
+        .join("PiuLink Client")
+        .join("logs");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("player-stderr.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= STDERR_LOG_MAX_BYTES {
+            let backup = dir.join("player-stderr.log.1");
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&path, &backup);
+        }
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()
+}
+
 fn spawn_stderr_tail(
     stderr: Option<ChildStderr>,
 ) -> Arc<(Mutex<StderrTail>, std::sync::Condvar)> {
     let tail = Arc::new((Mutex::new(StderrTail::default()), std::sync::Condvar::new()));
     if let Some(stderr) = stderr {
         let tail_ref = Arc::clone(&tail);
-        thread::spawn(move || {
-            use std::io::BufRead as _;
-            let mut reader = BufReader::new(stderr);
-            let mut buf = Vec::with_capacity(256);
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf);
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let mut clipped = trimmed.chars().take(200).collect::<String>();
-                        if trimmed.chars().count() > 200 {
-                            clipped.push_str("...");
-                        }
-                        if let Ok(mut guard) = tail_ref.0.lock() {
-                            guard.last_line = Some(clipped);
+        let _ = thread::Builder::new()
+            .name("pl-player-stderr".into())
+            .spawn(move || {
+                use std::io::BufRead as _;
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::with_capacity(256);
+                let mut log_file = open_player_stderr_log();
+                if let Some(ref mut file) = log_file {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let _ = writeln!(file, "--- player session start ts={ts} ---");
+                }
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf);
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let mut clipped =
+                                trimmed.chars().take(STDERR_LINE_MAX_CHARS).collect::<String>();
+                            if trimmed.chars().count() > STDERR_LINE_MAX_CHARS {
+                                clipped.push_str("...");
+                            }
+                            if let Some(ref mut file) = log_file {
+                                let ts = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default();
+                                let _ = writeln!(
+                                    file,
+                                    "[{}.{:03}] {}",
+                                    ts.as_secs(),
+                                    ts.subsec_millis(),
+                                    clipped
+                                );
+                            }
+                            if let Ok(mut guard) = tail_ref.0.lock() {
+                                if guard.lines.len() >= STDERR_RING_CAP {
+                                    guard.lines.pop_front();
+                                }
+                                guard.lines.push_back(clipped);
+                            }
                         }
                     }
                 }
-            }
-            if let Ok(mut guard) = tail_ref.0.lock() {
-                guard.eof = true;
-                tail_ref.1.notify_all();
-            }
-        });
+                if let Ok(mut guard) = tail_ref.0.lock() {
+                    guard.eof = true;
+                    tail_ref.1.notify_all();
+                }
+            });
     } else if let Ok(mut guard) = tail.0.lock() {
         guard.eof = true;
     }
@@ -339,7 +393,7 @@ impl Session {
                 break;
             }
         }
-        guard.last_line.clone()
+        guard.lines.back().cloned()
     }
 
     pub fn poll(&mut self) -> Result<Option<ExitStatus>, String> {

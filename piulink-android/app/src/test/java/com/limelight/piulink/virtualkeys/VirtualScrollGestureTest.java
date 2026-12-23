@@ -37,4 +37,12 @@ public class VirtualScrollGestureTest {
         assertEquals(0, gesture.consume(-100f, 0f));
         assertEquals(0, gesture.consume(0f, 10f));
     }
+
+    @Test
+    public void hugeSwipeIsCappedInBothDirections() {
+        VirtualScrollGesture gesture = new VirtualScrollGesture();
+        assertEquals(120, gesture.consume(-5000f, 10f));
+        gesture.reset();
+        assertEquals(-120, gesture.consume(5000f, 10f));
+    }
 }

@@ -97,27 +97,27 @@ impl MacRuntime {
     }
 
     pub fn set_device_enabled(&self, dev_id: &str, enabled: bool) -> Result<(), String> {
-        let _ = self.send_ipc("Device reply ", |id| {
+        let reply = self.send_ipc("Device reply ", |id| {
             format!("device-enabled {id} {dev_id} {}", if enabled { "true" } else { "false" })
         })?;
-        Ok(())
+        ensure_ipc_ok(&reply)
     }
 
     pub fn unpair_device(&self, dev_id: &str) -> Result<(), String> {
-        let _ = self.send_ipc("Device reply ", |id| format!("unpair {id} {dev_id}"))?;
-        Ok(())
+        let reply = self.send_ipc("Device reply ", |id| format!("unpair {id} {dev_id}"))?;
+        ensure_ipc_ok(&reply)
     }
 
     pub fn unpair_all_devices(&self) -> Result<(), String> {
-        let _ = self.send_ipc("Device reply ", |id| format!("unpair-all {id}"))?;
-        Ok(())
+        let reply = self.send_ipc("Device reply ", |id| format!("unpair-all {id}"))?;
+        ensure_ipc_ok(&reply)
     }
 
     pub fn set_session_guardian(&self, enabled: bool) -> Result<(), String> {
-        let _ = self.send_ipc("Session guardian reply ", |id| {
+        let reply = self.send_ipc("Session guardian reply ", |id| {
             format!("session-guardian {id} {}", if enabled { "true" } else { "false" })
         })?;
-        Ok(())
+        ensure_ipc_ok(&reply)
     }
 
     pub fn set_super_screen_isolate(&self, enabled: bool) -> Result<bool, String> {
@@ -229,8 +229,24 @@ impl MacRuntime {
     }
 
     pub fn disconnect_session(&self) -> Result<(), String> {
-        let _ = self.send_ipc("Disconnect reply ", |id| format!("disconnect-session {id}"))?;
+        let reply = self.send_ipc("Disconnect reply ", |id| format!("disconnect-session {id}"))?;
+        ensure_ipc_ok(&reply)
+    }
+}
+
+fn ensure_ipc_ok(reply: &str) -> Result<(), String> {
+    let val: Value =
+        serde_json::from_str(reply).map_err(|e| format!("解析主机响应失败：{e}"))?;
+    if val.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(())
+    } else {
+        let err = val
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("主机未接受操作。")
+            .to_owned();
+        Err(err)
     }
 }
 

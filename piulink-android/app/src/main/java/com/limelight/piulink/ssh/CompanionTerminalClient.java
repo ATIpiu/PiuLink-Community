@@ -162,12 +162,35 @@ public final class CompanionTerminalClient {
         }
         String hostId = paired.uuid != null ? paired.uuid : (knownComputer != null ? knownComputer.uuid : uniqueId);
         int companionPort = DeviceAccessFlow.companionPort(context, hostId, cleanHost);
+        if (readTimeoutMs > 15000) {
+            // The Rust companionHttpsRequest bridge currently uses a fixed timeout; use the
+            // pinned mTLS HttpURLConnection path so UAC/admin prompts honor the full timeout.
+            HttpURLConnection connection = null;
+            try {
+                connection = ComputerSsh.openCompanionRequest(
+                        context, cleanHost, path, paired, method, body,
+                        connectTimeoutMs, readTimeoutMs, null);
+                int status = connection.getResponseCode();
+                InputStream stream = (status >= 200 && status < 300)
+                        ? connection.getInputStream()
+                        : connection.getErrorStream();
+                String responseBody = stream == null ? "" : readBoundedUtf8(stream, maxResponseBytes);
+                if (status < 200 || status >= 300) {
+                    throw new CompanionHttpException(status, responseBody);
+                }
+                return responseBody;
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        }
         try {
             JSONObject rpc = new JSONObject();
             rpc.put("host", cleanHost);
             rpc.put("port", companionPort);
             rpc.put("method", method);
             rpc.put("path", path);
+            rpc.put("connectTimeoutMs", connectTimeoutMs);
+            rpc.put("readTimeoutMs", readTimeoutMs);
             rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
                     paired.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
             if (body != null) {
@@ -193,5 +216,20 @@ public final class CompanionTerminalClient {
         } catch (Exception e) {
             throw new IOException(e);
         }
+    }
+
+    private static String readBoundedUtf8(InputStream input, int maxBytes) throws IOException {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        int count;
+        try (InputStream in = input) {
+            while ((count = in.read(buffer)) != -1) {
+                if (bytes.size() + count > maxBytes) {
+                    throw new IOException("Response too large");
+                }
+                bytes.write(buffer, 0, count);
+            }
+        }
+        return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
     }
 }

@@ -161,6 +161,8 @@ fn classify_acquisition(status: HRESULT) -> Acquisition {
         DXGI_ERROR_WAIT_TIMEOUT => Acquisition::Timeout,
         DXGI_ERROR_ACCESS_LOST
         | DXGI_ERROR_ACCESS_DENIED
+        | DXGI_ERROR_DEVICE_REMOVED
+        | DXGI_ERROR_DEVICE_RESET
         | DXGI_ERROR_SESSION_DISCONNECTED
         | DUPLICATION_WAIT_ABANDONED => Acquisition::Reinitialize,
         _ if status == windows::Win32::Foundation::E_ACCESSDENIED => Acquisition::Reinitialize,
@@ -180,7 +182,9 @@ fn classify_release(status: HRESULT) -> Release {
     match status {
         S_OK => Release::Released,
         DXGI_ERROR_INVALID_CALL => Release::AlreadyReleased,
-        DXGI_ERROR_ACCESS_LOST => Release::Reinitialize,
+        DXGI_ERROR_ACCESS_LOST
+        | DXGI_ERROR_DEVICE_REMOVED
+        | DXGI_ERROR_DEVICE_RESET => Release::Reinitialize,
         _ => Release::Error,
     }
 }
@@ -576,6 +580,14 @@ mod tests {
         assert!(status.is_ok());
         assert_eq!(classify_acquisition(status), Acquisition::Reinitialize);
         assert_eq!(classify_acquisition(S_OK), Acquisition::Frame);
+    }
+
+    #[test]
+    fn device_removed_and_reset_request_reinitialize() {
+        for status in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            assert_eq!(classify_acquisition(status), Acquisition::Reinitialize);
+            assert_eq!(classify_release(status), Release::Reinitialize);
+        }
     }
 
     #[test]

@@ -11,9 +11,11 @@ use super::persistence::{
 use super::MacRuntime;
 use crate::state::AppleAppState;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -165,7 +167,7 @@ impl MacRuntime {
 
     pub fn export_diagnostics_report(&self, state: &AppleAppState) -> Result<PathBuf, String> {
         let out_dir = home_dir().join("Downloads");
-        let _ = fs::create_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).map_err(|e| format!("创建诊断报告目录失败：{e}"))?;
         let out_path = out_dir.join("PiuLink-Diagnostics-Skill.md");
         let logs = self.read_recent_logs();
         let report = format!(
@@ -178,7 +180,8 @@ impl MacRuntime {
             state.host_summary.error.as_deref().unwrap_or("无"),
             if logs.trim().is_empty() { "（暂无日志）" } else { logs.trim() },
         );
-        fs::write(&out_path, report).map_err(|e| format!("导出诊断报告失败：{e}"))?;
+        let redacted = redact_diagnostics_text(&report);
+        fs::write(&out_path, redacted).map_err(|e| format!("导出诊断报告失败：{e}"))?;
         Ok(out_path)
     }
 
@@ -429,14 +432,13 @@ impl MacRuntime {
     }
 
     pub fn read_recent_logs(&self) -> String {
+        const MAX_LOG_BYTES: u64 = 128 * 1024;
+        const MAX_LOG_LINES: usize = 200;
+
         let log_dir = home_dir().join("Library/Logs/PiuLink");
         let host_log = log_dir.join("host.log");
-        if let Ok(content) = fs::read_to_string(&host_log) {
-            if !content.trim().is_empty() {
-                let lines: Vec<&str> = content.lines().collect();
-                let start = lines.len().saturating_sub(200);
-                return lines[start..].join("\n");
-            }
+        if let Some(tail) = read_tail_lines(&host_log, MAX_LOG_BYTES, MAX_LOG_LINES) {
+            return tail;
         }
         if let Ok(entries) = fs::read_dir(&log_dir) {
             let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
@@ -452,17 +454,14 @@ impl MacRuntime {
                 .collect();
             files.sort_by(|a, b| b.0.cmp(&a.0));
             if let Some((_, newest)) = files.first() {
-                if let Ok(content) = fs::read_to_string(newest) {
-                    if !content.trim().is_empty() {
-                        let lines: Vec<&str> = content.lines().collect();
-                        let start = lines.len().saturating_sub(200);
-                        return lines[start..].join("\n");
-                    }
+                if let Some(tail) = read_tail_lines(newest, MAX_LOG_BYTES, MAX_LOG_LINES) {
+                    return tail;
                 }
             }
         }
         let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        g.logs.join("\n")
+        let start = g.logs.len().saturating_sub(MAX_LOG_LINES);
+        g.logs[start..].join("\n")
     }
 
     pub fn has_auto_start(&self) -> bool {
@@ -523,4 +522,299 @@ impl MacRuntime {
         }
         Ok(())
     }
+}
+
+fn read_tail_lines(path: &Path, max_bytes: u64, max_lines: usize) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let offset = len.saturating_sub(max_bytes);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((len - offset).min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    let slice = if offset > 0 {
+        match raw.find('\n') {
+            Some(pos) => &raw[pos + 1..],
+            None => &raw,
+        }
+    } else {
+        &raw
+    };
+    if slice.trim().is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = slice.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
+}
+
+fn redact_diagnostics_text(input: &str) -> String {
+    let s = redact_user_paths(input);
+    let s = redact_join_keys(&s);
+    let s = redact_bearer_tokens(&s);
+    let s = redact_kv_secrets(&s);
+    let s = redact_ipv6_addresses(&s);
+    redact_ipv4_addresses(&s)
+}
+
+fn redact_user_paths(input: &str) -> String {
+    const PREFIX: &str = "/Users/";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx + PREFIX.len()]);
+        let after = &rest[idx + PREFIX.len()..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '/' | '\\' | '"' | '\'' | ')' | ']' | '>' | ',' | ';' | ':')
+            })
+            .unwrap_or(after.len());
+        if end > 0 {
+            out.push_str("<redacted>");
+            rest = &after[end..];
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_join_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"join#") {
+            out.push_str(&input[i..i + 5]);
+            i += 5;
+            let start = i;
+            while i < bytes.len() {
+                let ch = input[i..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(ch, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            if i > start {
+                out.push_str("<redacted>");
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok
+            && i + 7 <= bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+        {
+            out.push_str(&input[i..i + 6]);
+            i += 6;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() {
+                let ch = input[i..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            if i > start {
+                out.push_str("<redacted>");
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    const KEYS: &[&[u8]] = &[b"password", b"permit"];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut matched_len = None;
+        for key in KEYS {
+            if i + key.len() <= bytes.len() && bytes[i..i + key.len()].eq_ignore_ascii_case(key) {
+                let is_has_flag = (i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"has"))
+                    || (i >= 4 && bytes[i - 4..i].eq_ignore_ascii_case(b"has_"));
+                if !is_has_flag {
+                    matched_len = Some(key.len());
+                    break;
+                }
+            }
+        }
+        if let Some(klen) = matched_len {
+            let mut j = i + klen;
+            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                j += 1;
+            }
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                j += 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let quote = bytes[j];
+                    j += 1;
+                    out.push_str(&input[i..j]);
+                    let val_start = j;
+                    while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == quote {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j > val_start {
+                        out.push_str("<redacted>");
+                    }
+                    if j < bytes.len() && bytes[j] == quote {
+                        out.push(quote as char);
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                } else if j < bytes.len()
+                    && !matches!(bytes[j], b'\n' | b'\r' | b'}' | b']' | b',' | b';' | b')')
+                {
+                    out.push_str(&input[i..j]);
+                    let val_start = j;
+                    while j < bytes.len() {
+                        let ch = input[j..].chars().next().unwrap();
+                        if ch.is_whitespace()
+                            || matches!(ch, '}' | ']' | ',' | ';' | ')' | '"' | '\'' | '&')
+                        {
+                            break;
+                        }
+                        j += ch.len_utf8();
+                    }
+                    if j > val_start {
+                        out.push_str("<redacted>");
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_ipv6_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if prev_ok && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let mut j = i;
+            let mut colon_count = 0usize;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':' || bytes[j] == b'.')
+            {
+                if bytes[j] == b':' {
+                    colon_count += 1;
+                }
+                j += 1;
+            }
+            if colon_count >= 2 {
+                let addr_end = j;
+                let mut total_end = addr_end;
+                if total_end < bytes.len() && bytes[total_end] == b'%' {
+                    let mut z = total_end + 1;
+                    while z < bytes.len()
+                        && (bytes[z].is_ascii_alphanumeric()
+                            || matches!(bytes[z], b'_' | b'-' | b'.'))
+                    {
+                        z += 1;
+                    }
+                    if z > total_end + 1 {
+                        total_end = z;
+                    }
+                }
+                let next_ok = total_end == bytes.len()
+                    || !(bytes[total_end].is_ascii_alphanumeric() || bytes[total_end] == b'_');
+                if next_ok && Ipv6Addr::from_str(&input[i..addr_end]).is_ok() {
+                    out.push_str("<redacted-ipv6>");
+                    i = total_end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_ipv4_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'.'
+                || bytes[i - 1] == b'_');
+        if prev_ok && bytes[i].is_ascii_digit() {
+            let mut j = i;
+            let mut dot_count = 0usize;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                if bytes[j] == b'.' {
+                    dot_count += 1;
+                }
+                j += 1;
+            }
+            let next_ok = j == bytes.len()
+                || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'.' || bytes[j] == b'_');
+            if dot_count == 3 && next_ok && Ipv4Addr::from_str(&input[i..j]).is_ok() {
+                out.push_str("<redacted-ip>");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }

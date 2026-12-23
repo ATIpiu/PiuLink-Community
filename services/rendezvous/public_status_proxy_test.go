@@ -92,6 +92,8 @@ func TestPublicStatusProxyPreservesLegacyRegistration(t *testing.T) {
 	poll("", 204)
 	check("")
 	poll("enabled", 204)
-	now = now.Add(16 * time.Second)
+	now = now.Add(26 * time.Second)
+	check("enabled")
+	now = now.Add(10 * time.Second)
 	check("")
 }

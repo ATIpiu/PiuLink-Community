@@ -94,8 +94,11 @@ export struct VirtualWasdOverlay {
   @State private draftBottomVp: number = 36;
   @State private draftScale: number = 1.0;
   @State private draftOpacity: number = 0.78;
+  @State private containerWidthVp: number = 0;
+  @State private containerHeightVp: number = 0;
 
   private activePointerId: number = -1;
+  private dragPointerId: number = -1;
   private dragStartX: number = 0;
   private dragStartY: number = 0;
   private dragOriginLeftVp: number = 36;
@@ -146,12 +149,28 @@ export struct VirtualWasdOverlay {
     return this.editMode ? this.draftOpacity : this.config.opacity;
   }
 
+  private maxLeftVp(): number {
+    if (this.containerWidthVp > 0) {
+      return Math.max(0, Math.floor(this.containerWidthVp - this.currentBaseSize()));
+    }
+    return 1600;
+  }
+
+  private maxBottomVp(): number {
+    if (this.containerHeightVp > 0) {
+      return Math.max(0, Math.floor(this.containerHeightVp - this.currentBaseSize()));
+    }
+    return 1200;
+  }
+
   private currentLeftVp(): number {
-    return this.editMode ? this.draftLeftVp : this.config.leftVp;
+    const raw = this.editMode ? this.draftLeftVp : this.config.leftVp;
+    return clamp(raw, 0, this.maxLeftVp());
   }
 
   private currentBottomVp(): number {
-    return this.editMode ? this.draftBottomVp : this.config.bottomVp;
+    const raw = this.editMode ? this.draftBottomVp : this.config.bottomVp;
+    return clamp(raw, 0, this.maxBottomVp());
   }
 
   private emitKeyDiff(w: boolean, a: boolean, s: boolean, d: boolean): void {
@@ -253,22 +272,27 @@ export struct VirtualWasdOverlay {
   private handleEditDragTouch(event: TouchEvent): void {
     const changed = event.changedTouches;
     if (!changed || changed.length === 0) return;
-    const t = changed[0];
     if (event.type === TouchType.Down) {
+      if (this.dragPointerId !== -1) return;
+      const t = changed[0];
+      this.dragPointerId = t.id;
       this.dragStartX = t.windowX;
       this.dragStartY = t.windowY;
-      this.dragOriginLeftVp = this.draftLeftVp;
-      this.dragOriginBottomVp = this.draftBottomVp;
+      this.dragOriginLeftVp = this.currentLeftVp();
+      this.dragOriginBottomVp = this.currentBottomVp();
       return;
     }
+    const t = changed.find((item) => item.id === this.dragPointerId);
+    if (!t) return;
     if (event.type === TouchType.Move) {
       const dx = t.windowX - this.dragStartX;
       const dy = t.windowY - this.dragStartY;
-      this.draftLeftVp = clamp(Math.round(this.dragOriginLeftVp + dx), 0, 1600);
-      this.draftBottomVp = clamp(Math.round(this.dragOriginBottomVp - dy), 0, 1200);
+      this.draftLeftVp = clamp(Math.round(this.dragOriginLeftVp + dx), 0, this.maxLeftVp());
+      this.draftBottomVp = clamp(Math.round(this.dragOriginBottomVp - dy), 0, this.maxBottomVp());
       return;
     }
     if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.dragPointerId = -1;
       this.emitDraftConfig();
     }
   }
@@ -502,6 +526,12 @@ export struct VirtualWasdOverlay {
     }
     .width('100%')
     .height('100%')
+    .onAreaChange((_oldValue: Area, newValue: Area) => {
+      const w = Number(newValue.width);
+      const h = Number(newValue.height);
+      if (Number.isFinite(w) && w > 0) this.containerWidthVp = w;
+      if (Number.isFinite(h) && h > 0) this.containerHeightVp = h;
+    })
     .hitTestBehavior(this.editMode ? HitTestMode.Default : HitTestMode.Transparent)
   }
 }

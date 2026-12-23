@@ -28,6 +28,7 @@ public final class BackgroundStreamService extends Service {
     private static final int NOTIFICATION_ID = 48014; // 48012 belongs to FileReceiveService.
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable timeout;
+    private String activeSession;
     private boolean noisyReceiverRegistered;
     private final BroadcastReceiver becomingNoisyReceiver = new BroadcastReceiver() {
         @Override
@@ -60,6 +61,7 @@ public final class BackgroundStreamService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String session = intent == null ? null : intent.getStringExtra(EXTRA_SESSION);
         if (session == null) { stopSelfResult(startId); return START_NOT_STICKY; }
+        activeSession = session;
         int minutes = intent.getIntExtra(EXTRA_TIMEOUT_MINUTES, 15);
         Intent stop = new Intent(this, BackgroundStreamActionReceiver.class).setAction(ACTION_STOP)
                 .setData(new android.net.Uri.Builder().scheme("piulink").authority("background").appendPath(session).build())
@@ -101,7 +103,20 @@ public final class BackgroundStreamService extends Service {
         return START_NOT_STICKY;
     }
 
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        if (activeSession != null) {
+            Intent stop = new Intent(this, BackgroundStreamActionReceiver.class).setAction(ACTION_STOP)
+                    .setData(new android.net.Uri.Builder().scheme("piulink").authority("background").appendPath(activeSession).build())
+                    .putExtra(EXTRA_SESSION, activeSession);
+            sendBroadcast(stop);
+            activeSession = null;
+        }
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
+    }
+
     @Override public void onDestroy() {
+        activeSession = null;
         if (timeout != null) handler.removeCallbacks(timeout);
         if (noisyReceiverRegistered) {
             try {

@@ -281,7 +281,12 @@ pub(super) fn start_session(
 
     let video_sock = match open_media_udp(&setup.video, net_handle) {
         Ok(s) => s,
-        Err(_) => {
+        Err(err) => {
+            eprintln!(
+                "pl-client-engine: connect.fail stage=video_udp peer={} os_err={:?} err={err}",
+                setup.video.peer,
+                err.raw_os_error()
+            );
             platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
             platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, -600);
             return -600;
@@ -289,7 +294,12 @@ pub(super) fn start_session(
     };
     let audio_sock = match open_media_udp(&setup.audio, net_handle) {
         Ok(s) => s,
-        Err(_) => {
+        Err(err) => {
+            eprintln!(
+                "pl-client-engine: connect.fail stage=audio_udp peer={} os_err={:?} err={err}",
+                setup.audio.peer,
+                err.raw_os_error()
+            );
             platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
             platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, -700);
             return -700;
@@ -307,18 +317,20 @@ pub(super) fn start_session(
     let audio_key =
         (setup.encryption_enabled & 4 != 0).then_some((&params.ri_aes_key, params.ri_key_id));
     let (ctrl_res, video_res, audio_res) = thread::scope(|scope| {
-        let ctrl_handle = scope.spawn(|| {
-            ControlStream::connect(
-                setup.control,
-                setup.control_data,
-                &params.ri_aes_key,
-                params.ri_key_id,
-                version,
-                setup.encryption_enabled,
-                net_handle,
-                stopped,
-            )
-        });
+        let ctrl_handle = thread::Builder::new()
+            .name("pl-control-connect".into())
+            .spawn_scoped(scope, || {
+                ControlStream::connect(
+                    setup.control,
+                    setup.control_data,
+                    &params.ri_aes_key,
+                    params.ri_key_id,
+                    version,
+                    setup.encryption_enabled,
+                    net_handle,
+                    stopped,
+                )
+            });
 
         let video_res = match VideoReceiver::for_codec(video_key, setup.packet_size, version, setup.codec) {
             Some(receiver) => {
@@ -353,7 +365,15 @@ pub(super) fn start_session(
                         Ok(receiver)
                     }
                 }
-                Err(_) => Err(-701),
+                Err(err) => {
+                    eprintln!(
+                        "pl-client-engine: connect.fail stage=audio_receiver sr={} ch={} spf={} err={err}",
+                        setup.opus.sample_rate,
+                        setup.opus.channels,
+                        setup.opus.samples_per_frame
+                    );
+                    Err(-701)
+                }
             }
         } else {
             Err(0)
@@ -363,9 +383,25 @@ pub(super) fn start_session(
             stopped.store(true, Ordering::Release);
         }
 
-        let ctrl_res = match ctrl_handle.join() {
-            Ok(res) => res,
-            Err(_) => Err(io::Error::other("Control connect worker panicked")),
+        let ctrl_res = match ctrl_handle {
+            Ok(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(panic_payload) => {
+                    let msg = panic_payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("<non-string panic>");
+                    eprintln!("pl-client-engine: connect.fail stage=control_connect_panic msg={msg}");
+                    Err(io::Error::other(format!(
+                        "Control connect worker panicked: {msg}"
+                    )))
+                }
+            },
+            Err(err) => {
+                eprintln!("pl-client-engine: connect.fail stage=control_connect_spawn err={err}");
+                Err(err)
+            }
         };
         (ctrl_res, video_res, audio_res)
     });

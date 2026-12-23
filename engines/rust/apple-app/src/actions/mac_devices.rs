@@ -172,13 +172,25 @@ impl AppleAppController {
                     .selected_device_id
                     .as_deref()
                     .is_some_and(|sel| sel.eq_ignore_ascii_case(&id));
+                let removing_pending = self
+                    .pending_connect_device_id
+                    .as_deref()
+                    .is_some_and(|pid| pid.eq_ignore_ascii_case(&id));
                 self.state.devices.retain(|d| !d.id.eq_ignore_ascii_case(&id));
-                if removing_selected {
-                    self.state.selected_device_id = self.state.devices.first().map(|d| d.id.clone());
+                if removing_selected || removing_pending {
+                    #[cfg(target_os = "macos")]
+                    if let Some(ref mut rt) = self.mac_rt {
+                        rt.cancel_background_approval();
+                    }
+                    self.pending_connect_app = None;
+                    self.pending_connect_device_id = None;
                     self.state.connecting = false;
                     self.state.awaiting_access = false;
                     self.state.pairing_in_progress = false;
                     self.state.prompt = None;
+                }
+                if removing_selected {
+                    self.state.selected_device_id = self.state.devices.first().map(|d| d.id.clone());
                     self.state.live_stream.active = false;
                     self.state.live_stream.available = false;
                     if self.state.modal.as_deref() == Some("live-stream") {

@@ -280,14 +280,20 @@ pub fn append_bounded_log_line(path: &Path, line: &str, max_bytes: u64) -> std::
         }
     }
 
-    let mut payload = line.as_bytes().to_vec();
-    if !payload.ends_with(b"\n") {
-        payload.push(b'\n');
+    let mut sanitized: String = line
+        .trim_end_matches(['\r', '\n'])
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    if sanitized.len() >= cap {
+        let mut cut = cap - 1;
+        while cut > 0 && !sanitized.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        sanitized.truncate(cut);
     }
-    if payload.len() > cap {
-        payload.truncate(cap - 1);
-        payload.push(b'\n');
-    }
+    sanitized.push('\n');
+    let payload = sanitized.into_bytes();
 
     let current_len = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
     if current_len + payload.len() <= cap {
@@ -353,6 +359,32 @@ mod tests {
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("\"seq\":119"), "newest line must be kept");
         assert!(!content.contains("\"seq\":0"), "oldest line must be overwritten");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bounded_log_sanitizes_newlines_and_truncates_on_utf8_boundary() {
+        let path = std::env::temp_dir().join(format!(
+            "piulink-bounded-log-utf8-test-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let cap = 1024u64;
+
+        // Embedded CR/LF must be flattened to spaces so one call writes exactly one line.
+        append_bounded_log_line(&path, "first\r\nsecond\nthird", cap).unwrap();
+        let single = fs::read_to_string(&path).unwrap();
+        assert_eq!(single, "first  second third\n");
+
+        // Oversized multi-byte UTF-8 input must truncate on a valid char boundary (byte 1023 splits a 3-byte char).
+        let _ = fs::remove_file(&path);
+        let oversized = format!("a{}", "中".repeat(500));
+        append_bounded_log_line(&path, &oversized, cap).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.len() <= cap as usize);
+        let text = String::from_utf8(bytes).expect("truncated log line must remain valid UTF-8");
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with('\n'));
         let _ = fs::remove_file(&path);
     }
 }

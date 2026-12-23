@@ -136,8 +136,35 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
 
         [self updateAppearance];
         [self reloadShortcuts];
+
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(handleAppWillDeactivate:) name:UIApplicationWillResignActiveNotification object:nil];
+        if (@available(iOS 13.0, *)) {
+            [nc addObserver:self selector:@selector(handleAppWillDeactivate:) name:UISceneWillDeactivateNotification object:nil];
+        }
     }
     return self;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    [super willMoveToWindow:newWindow];
+    if (!newWindow) {
+        [self clearArmedModifiers];
+    }
+}
+
+- (void)handleAppWillDeactivate:(NSNotification *)note {
+    if (NSThread.isMainThread) {
+        [self clearArmedModifiers];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self clearArmedModifiers];
+        });
+    }
 }
 
 - (UIButton *)makeIconButton:(NSString *)symbol label:(NSString *)label action:(SEL)action {

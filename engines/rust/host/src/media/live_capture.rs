@@ -219,7 +219,9 @@ impl LiveCapture {
         self.changes
             .try_send(Change::Rate { request, reply })
             .map_err(|_| anyhow::anyhow!("media session unavailable"))?;
-        let native = result.recv().context("encoder left the session")??;
+        let native = result
+            .recv_timeout(Duration::from_secs(5))
+            .context("encoder left the session or timed out")??;
         match request {
             RateRequest::Manual(kbps) => opened.mode.set_bitrate(kbps),
             RateRequest::Adaptive(on) => {

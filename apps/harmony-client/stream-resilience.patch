@@ -81,7 +81,7 @@ index 39afaf5..eda6496 100644
    // ==================== 连接终止 ====================
  
    /**
-@@ -475,15 +540,38 @@ export class StreamLifecycleManager {
+@@ -475,15 +540,39 @@ export class StreamLifecycleManager {
      // 应用在后台时连接断开：延迟处理，等回到前台时尝试重连
      if (this.wasInBackground) {
        Logger.info('StreamLifecycleManager', `[StreamPage] 后台期间连接断开，延迟处理 (errorCode=${errorCode})`);
@@ -101,6 +101,7 @@ index 39afaf5..eda6496 100644
 +      const attempt = this.reconnectAttempts;
 +      const delayMs = StreamLifecycleManager.getReconnectDelayMs(attempt);
 +      this.cancelPendingReconnect();
++      this.consumeReconnectAttempt();
 +      Logger.warn(
 +        'StreamLifecycleManager',
 +        `[StreamPage] 瞬时断连 (errorCode=${errorCode})，将在 ${delayMs}ms 后提示确认重连 (已重连次数=${attempt})`

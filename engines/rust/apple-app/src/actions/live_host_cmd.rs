@@ -775,8 +775,6 @@ impl AppleAppController {
                     self.state.toast = Some(msg.into());
                     return DispatchResult::err(cmd, msg);
                 }
-                self.state.host_settings.allow_public_direct = next;
-                self.state.host_settings.public_direct = next;
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
                     let op = if next {
@@ -788,11 +786,15 @@ impl AppleAppController {
                         self.state.form_error = Some(err.clone());
                         return DispatchResult::err(cmd, err);
                     }
+                    self.state.host_settings.allow_public_direct = next;
+                    self.state.host_settings.public_direct = next;
                     if !next && self.state.modal.as_deref() == Some("host-invite") {
                         self.state.modal = None;
                     }
                     return DispatchResult::ok(cmd, "已切换跨网 P2P 邀请。");
                 }
+                self.state.host_settings.allow_public_direct = next;
+                self.state.host_settings.public_direct = next;
                 self.state.host_settings.invite_enabled = next;
                 if next {
                     if self.state.host_settings.invite_link.is_none() {
@@ -962,24 +964,22 @@ impl AppleAppController {
                     .or_else(|| payload.get("value"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if enabled && !(flag == Some(true) && pwd.is_empty() && self.state.host_settings.password_hash_set) {
+                let mut next_hash_set = self.state.host_settings.password_hash_set;
+                if enabled && !(flag == Some(true) && pwd.is_empty() && next_hash_set) {
                     if !Self::valid_host_password(pwd) {
                         let msg = "连接密码需为 8–128 位有效字符，且不能全为空白或包含控制字符。";
                         self.state.form_error = Some(msg.into());
                         return DispatchResult::err(cmd, msg);
                     }
-                    self.state.host_settings.password_hash_set = true;
+                    next_hash_set = true;
                 } else if !pwd.is_empty() {
                     if !Self::valid_host_password(pwd) {
                         let msg = "连接密码需为 8–128 位有效字符，且不能全为空白或包含控制字符。";
                         self.state.form_error = Some(msg.into());
                         return DispatchResult::err(cmd, msg);
                     }
-                    self.state.host_settings.password_hash_set = true;
+                    next_hash_set = true;
                 }
-                self.state.host_settings.password_enabled = enabled;
-                self.state.host_settings.has_password =
-                    self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
                     let pwd_opt = if pwd.is_empty() { None } else { Some(pwd) };
@@ -988,6 +988,10 @@ impl AppleAppController {
                         return DispatchResult::err(cmd, err);
                     }
                 }
+                self.state.host_settings.password_hash_set = next_hash_set;
+                self.state.host_settings.password_enabled = enabled;
+                self.state.host_settings.has_password =
+                    self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
                 DispatchResult::ok(cmd, "已更新主机连接密码设置。")
             }
             "set-mode" | "select-mode" => {

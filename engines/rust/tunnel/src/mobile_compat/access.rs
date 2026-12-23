@@ -33,13 +33,28 @@ pub fn read_access_pin_at(host: &str, companion_port: u16) -> Result<String, Str
     let sock = connect_tcp(host, port, deadline.saturating_duration_since(Instant::now()))?;
     let mut stream = DeadlineStream::new(sock, deadline);
     stream.write_all(&[2]).map_err(|e| e.to_string())?;
-    let mut pin = [0u8; 64];
-    stream.read_exact(&mut pin).map_err(|e| e.to_string())?;
-    let s = std::str::from_utf8(&pin).map_err(|_| "invalid Host key".to_string())?;
-    if !valid_pin(s) {
-        return Err("invalid Host key".into());
+    read_access_pin_from(&mut stream)
+}
+
+fn read_access_pin_from<R: Read>(reader: &mut R) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(68);
+    reader
+        .take(68)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read Host key: {e}"))?;
+    let raw = std::str::from_utf8(&buf)
+        .map_err(|_| "invalid Host key: non-UTF-8 response".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.len() != 64
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        || !valid_pin(trimmed)
+    {
+        return Err(format!(
+            "invalid Host key: expected 64 ASCII hex digits, got {} bytes",
+            trimmed.len()
+        ));
     }
-    Ok(s.to_owned())
+    Ok(trimmed.to_owned())
 }
 
 pub(super) fn read_access_msg<T: DeserializeOwned, R: Read>(r: &mut R) -> Result<T, std::io::Error> {
@@ -316,5 +331,42 @@ pub(super) fn owner_approval_wait_failure(kind: ErrorKind, elapsed: Duration) ->
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_access_pin_from;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_access_pin_validates_exact_64_ascii_hex_digits() {
+        let valid = "0123456789ABCDEF".repeat(4);
+        assert_eq!(
+            read_access_pin_from(&mut Cursor::new(valid.as_bytes())).unwrap(),
+            valid
+        );
+        let with_crlf = format!("{valid}\r\n");
+        assert_eq!(
+            read_access_pin_from(&mut Cursor::new(with_crlf.as_bytes())).unwrap(),
+            valid
+        );
+
+        // Reject partial read
+        assert!(read_access_pin_from(&mut Cursor::new(&valid.as_bytes()[..63])).is_err());
+        // Reject trailing junk
+        let with_junk = format!("{valid}Z");
+        assert!(read_access_pin_from(&mut Cursor::new(with_junk.as_bytes())).is_err());
+        // Reject trailing junk after newline
+        let with_nl_junk = format!("{valid}\n!");
+        assert!(read_access_pin_from(&mut Cursor::new(with_nl_junk.as_bytes())).is_err());
+        // Reject non-hex
+        let non_hex = "G".repeat(64);
+        assert!(read_access_pin_from(&mut Cursor::new(non_hex.as_bytes())).is_err());
+        // Reject lowercase hex (valid_pin requires uppercase A-F)
+        let lower = "a".repeat(64);
+        assert!(read_access_pin_from(&mut Cursor::new(lower.as_bytes())).is_err());
+        // Reject non-UTF-8
+        assert!(read_access_pin_from(&mut Cursor::new(vec![0xFFu8; 64])).is_err());
     }
 }

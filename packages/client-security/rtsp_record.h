@@ -14,6 +14,7 @@ typedef struct {
 // Return -1 for an invalid record, 0 for more data, or 1 for a complete record.
 static inline int pl_rtsp_record(PlRtspRecord* record, const unsigned char* data,
                                  size_t previous, size_t size, bool eof) {
+    if (!record || (size && !data)) return -1;
     if (size > PL_RTSP_LIMIT) return -1;
     if (!record->headerComplete && size >= 4) {
         if (data[0] & 0x80) {
@@ -49,8 +50,10 @@ static inline int pl_rtsp_record(PlRtspRecord* record, const unsigned char* data
                 if (at == stop) return -1;
                 for (; at < stop; at++) {
                     if (data[at] < '0' || data[at] > '9') return -1;
-                    length = length * 10 + (data[at] - '0');
-                    if (length > PL_RTSP_LIMIT - end) return -1;
+                    size_t digit = (size_t)(data[at] - '0');
+                    size_t max_len = PL_RTSP_LIMIT - end;
+                    if (digit > max_len || length > (max_len - digit) / 10) return -1;
+                    length = length * 10 + digit;
                 }
                 record->expected = end + length;
             }

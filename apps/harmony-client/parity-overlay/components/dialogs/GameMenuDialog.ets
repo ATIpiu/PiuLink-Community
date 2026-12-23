@@ -269,8 +269,9 @@ export interface GameMenuCallbacks {
   onResetPanZoom?: () => void;
   onSwitchCustomKeyProfile?: (name: string) => void;
   // ── 新增 4-Tab 对齐回调 ──
-  onToggleHostScreenOff?: (off: boolean) => void;
-  onToggleLockOnDisconnect?: (enabled: boolean) => void;
+  onToggleHostScreenOff?: (off: boolean) => Promise<boolean>;
+  onToggleLockOnDisconnect?: (enabled: boolean) => Promise<boolean>;
+  onHudModeChanged?: (mode: string) => void;
   onToggleSuperScreen?: (enter: boolean) => Promise<boolean>;
   onRefreshDisplays?: () => Promise<StreamDisplayItem[]>;
   onSwitchCaptureDisplay?: (outputId: string, label: string) => Promise<boolean>;
@@ -385,10 +386,13 @@ export struct GameMenuDialog {
   @State private activeHelpKey: string = '';
   @State private activeHelpDoc: HelpDoc | null = null;
   private isClosing: boolean = false;
+  private closeTimer: number = -1;
 
   // ── 屏幕 Tab 状态 ──
   @State private hostScreenOffLocal: boolean = false;
+  @State private isTogglingHostScreenOff: boolean = false;
   @State private lockOnDisconnectLocal: boolean = false;
+  @State private isTogglingLockOnDisconnect: boolean = false;
   @State private superScreenActiveLocal: boolean = false;
   @State private isTogglingSuperScreen: boolean = false;
   @State private hostDisplays: StreamDisplayItem[] = [];
@@ -453,6 +457,7 @@ export struct GameMenuDialog {
   private isTogglingAbr: boolean = false;
   private isSyncingAbrToggle: boolean = false;
   private bitrateDebounceTimer: number = -1;
+  private pendingBitrateCommit: number | null = null;
   @State private audioVibrationEnabled: boolean = false;
   @State private audioVibrationStrength: number = 60;
   @State private audioVibrationSceneMode: string = '游戏/电影';
@@ -465,6 +470,7 @@ export struct GameMenuDialog {
   // 弹窗控制器
   private touchModeDialogController: CustomDialogController | undefined = undefined;
   private usbDriverDialogController: CustomDialogController | undefined = undefined;
+  private touchGesturesGuideDialogController: CustomDialogController | undefined = undefined;
 
   @Styles cardStyle() {
     .backgroundColor(PG.CardBg)
@@ -543,14 +549,21 @@ export struct GameMenuDialog {
   aboutToDisappear(): void {
     if (this.micTimer !== -1) clearInterval(this.micTimer);
     this.micTimer = -1;
+    if (this.closeTimer !== -1) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = -1;
+    }
     this.isDpiMenuVisible = false;
     this.dpiMenuGeneration++;
     this.dpiPickerDialogController?.close();
     this.dpiPickerDialogController = undefined;
-    if (this.bitrateDebounceTimer !== -1) {
-      clearTimeout(this.bitrateDebounceTimer);
-      this.bitrateDebounceTimer = -1;
-    }
+    this.touchModeDialogController?.close();
+    this.touchModeDialogController = undefined;
+    this.usbDriverDialogController?.close();
+    this.usbDriverDialogController = undefined;
+    this.touchGesturesGuideDialogController?.close();
+    this.touchGesturesGuideDialogController = undefined;
+    this.flushPendingBitrateChange();
   }
 
   private async loadAsyncPreferences(): Promise<void> {
@@ -597,6 +610,7 @@ export struct GameMenuDialog {
   private animateOut(): void {
     if (this.isClosing) return;
     this.isClosing = true;
+    this.flushPendingBitrateChange();
     const callbacks = this.callbacks;
     this.getUIContext().animateTo({
       duration: ANIMATION_DURATION_OUT,
@@ -604,7 +618,11 @@ export struct GameMenuDialog {
     }, () => {
       this.drawerOffsetX = this.drawerWidthVp + 24;
     });
-    setTimeout(() => {
+    if (this.closeTimer !== -1) {
+      clearTimeout(this.closeTimer);
+    }
+    this.closeTimer = setTimeout(() => {
+      this.closeTimer = -1;
       callbacks.onClose?.();
       callbacks.onDismiss();
     }, ANIMATION_DURATION_OUT + 30);
@@ -737,6 +755,7 @@ export struct GameMenuDialog {
     if (this.viewModel.overlayState?.config) {
       this.viewModel.overlayState.configVersion++;
     }
+    this.callbacks.onHudModeChanged?.(mode);
     if (mode === 'detailed') {
       ToastQueue.show({ message: 'HUD · 详细（自动记录诊断日志）', duration: 1600 });
     } else if (mode === 'simple') {
@@ -1047,30 +1066,51 @@ export struct GameMenuDialog {
     }
   }
 
+  private async commitBitrateChange(newBitrate: number): Promise<void> {
+    this.isAdjustingBitrate = true;
+    try {
+      const success = await this.viewModel.setBitrate(newBitrate);
+      if (success) {
+        this.currentBitrate = newBitrate;
+        PreferencesUtil.put(SettingsKeys.BITRATE, newBitrate).catch(() => {});
+        PreferencesUtil.put(SettingsKeys.ADAPTIVE_BITRATE, false).catch(() => {});
+        ToastQueue.show({ message: `码率已调整为 ${this.formatBitrate(newBitrate)}`, duration: 2000 });
+      } else {
+        this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
+        ToastQueue.show({ message: '码率调整失败', duration: 2000 });
+      }
+    } catch (err) {
+      this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
+      ToastQueue.show({ message: `码率调整失败: ${(err as Error).message}`, duration: 2000 });
+    } finally {
+      this.isAdjustingBitrate = false;
+    }
+  }
+
+  private flushPendingBitrateChange(): void {
+    if (this.bitrateDebounceTimer !== -1) {
+      clearTimeout(this.bitrateDebounceTimer);
+      this.bitrateDebounceTimer = -1;
+    }
+    if (this.pendingBitrateCommit !== null) {
+      const targetBitrate = this.pendingBitrateCommit;
+      this.pendingBitrateCommit = null;
+      this.commitBitrateChange(targetBitrate).catch(() => {});
+    }
+  }
+
   private applyBitrateChange(): void {
     if (this.bitrateDebounceTimer !== -1) {
       clearTimeout(this.bitrateDebounceTimer);
     }
-    this.bitrateDebounceTimer = setTimeout(async () => {
-      const newBitrate = this.sliderValueToBitrate(this.bitrateSliderValue);
-      this.isAdjustingBitrate = true;
-      try {
-        const success = await this.viewModel.setBitrate(newBitrate);
-        if (success) {
-          this.currentBitrate = newBitrate;
-          PreferencesUtil.put(SettingsKeys.BITRATE, newBitrate).catch(() => {});
-          PreferencesUtil.put(SettingsKeys.ADAPTIVE_BITRATE, false).catch(() => {});
-          ToastQueue.show({ message: `码率已调整为 ${this.formatBitrate(newBitrate)}`, duration: 2000 });
-        } else {
-          this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
-          ToastQueue.show({ message: '码率调整失败', duration: 2000 });
-        }
-      } catch (err) {
-        this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
-        ToastQueue.show({ message: `码率调整失败: ${(err as Error).message}`, duration: 2000 });
-      } finally {
-        this.isAdjustingBitrate = false;
-        this.bitrateDebounceTimer = -1;
+    const targetBitrate = this.sliderValueToBitrate(this.bitrateSliderValue);
+    this.pendingBitrateCommit = targetBitrate;
+    this.bitrateDebounceTimer = setTimeout(() => {
+      this.bitrateDebounceTimer = -1;
+      const pending = this.pendingBitrateCommit;
+      this.pendingBitrateCommit = null;
+      if (pending !== null) {
+        this.commitBitrateChange(pending).catch(() => {});
       }
     }, BITRATE_DEBOUNCE_MS);
   }
@@ -1981,9 +2021,16 @@ export struct GameMenuDialog {
         this.hostScreenOffLocal,
         'privacy',
         () => {
+          if (this.isTogglingHostScreenOff || !this.callbacks.onToggleHostScreenOff) return;
           const next = !this.hostScreenOffLocal;
-          this.hostScreenOffLocal = next;
-          this.callbacks.onToggleHostScreenOff?.(next);
+          this.isTogglingHostScreenOff = true;
+          this.callbacks.onToggleHostScreenOff(next).then((ok: boolean) => {
+            if (ok) {
+              this.hostScreenOffLocal = next;
+            }
+          }).catch(() => {}).finally(() => {
+            this.isTogglingHostScreenOff = false;
+          });
         }
       )
       this.BentoFeatureTile(
@@ -2180,13 +2227,14 @@ export struct GameMenuDialog {
           .backgroundColor(PG.GlacierSoftBg)
           .margin({ right: 6 })
           .onClick(() => {
-            const guide = new CustomDialogController({
+            this.touchGesturesGuideDialogController?.close();
+            this.touchGesturesGuideDialogController = new CustomDialogController({
               builder: TouchGesturesGuideDialog({}),
               autoCancel: true,
               customStyle: true,
               alignment: DialogAlignment.Center
             });
-            guide.open();
+            this.touchGesturesGuideDialogController.open();
           })
         Text('更多 ›')
           .fontSize(OV_FONT_XS)
@@ -2807,9 +2855,16 @@ export struct GameMenuDialog {
         this.lockOnDisconnectLocal,
         'lockDisc',
         () => {
+          if (this.isTogglingLockOnDisconnect || !this.callbacks.onToggleLockOnDisconnect) return;
           const next = !this.lockOnDisconnectLocal;
-          this.lockOnDisconnectLocal = next;
-          this.callbacks.onToggleLockOnDisconnect?.(next);
+          this.isTogglingLockOnDisconnect = true;
+          this.callbacks.onToggleLockOnDisconnect(next).then((ok: boolean) => {
+            if (ok) {
+              this.lockOnDisconnectLocal = next;
+            }
+          }).catch(() => {}).finally(() => {
+            this.isTogglingLockOnDisconnect = false;
+          });
         }
       )
     }

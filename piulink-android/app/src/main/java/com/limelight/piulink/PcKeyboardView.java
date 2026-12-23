@@ -38,6 +38,8 @@ public final class PcKeyboardView extends LinearLayout {
     }
 
     public void bind(Listener listener, Runnable close) {
+        removeAllViews();
+        modifiers = 0;
         android.content.SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(getContext());
         lockModifiers = prefs.getBoolean(StreamLayout.LOCK_MODS, false);
         int font = StreamLayout.KB_FONT.read(prefs);
@@ -80,14 +82,14 @@ public final class PcKeyboardView extends LinearLayout {
                     });
                 }
                 key.setOnClickListener(v -> {
-                    if (hide) { close.run(); return; }
+                    if (hide) { if (close != null) close.run(); return; }
                     byte mod = KeyboardCustomization.modifier(code);
                     if (code == KeyEvent.KEYCODE_META_LEFT) {
                         if ((modifiers & KeyboardPacket.MODIFIER_META) != 0) {
                             // Second tap while armed sends the bare Win key and disarms.
                             modifiers &= ~KeyboardPacket.MODIFIER_META;
                             refreshKeys();
-                            listener.press(code, modifiers);
+                            if (listener != null) listener.press(code, modifiers);
                             if (!lockModifiers) clearModifiers();
                         } else {
                             // First tap arms Win for chords (Win+D, Win+E, Win+L, etc.).
@@ -98,7 +100,7 @@ public final class PcKeyboardView extends LinearLayout {
                         modifiers ^= mod;
                         refreshKeys();
                     } else {
-                        listener.press(code, modifiers);
+                        if (listener != null) listener.press(code, modifiers);
                         if (!lockModifiers) clearModifiers();
                     }
                 });

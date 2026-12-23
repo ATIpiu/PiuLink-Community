@@ -518,14 +518,10 @@ fn dispatch_api(
                 } else {
                     match p2p_tunnel::resolve_presence_concurrent(&parsed, &configured_servers) {
                         Ok((winner, presence)) => {
-                            let best_ip = presence
-                                .addresses
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| winner.clone());
+                            let best_ip = presence.addresses.first().cloned().unwrap_or_default();
                             (best_ip, None, Some(winner), presence.addresses)
                         }
-                        Err(_) => (parsed.service_base.clone(), None, None, Vec::new()),
+                        Err(_) => (String::new(), None, None, Vec::new()),
                     }
                 };
             let rec = save_host_record(&state.paths, &parsed.host_id, &name, &addr, port, None)?;
@@ -1277,9 +1273,10 @@ fn dispatch_api(
                 .trim()
                 .to_string();
             if !id.is_empty() {
+                let _guard = notices_state_lock().lock().unwrap_or_else(|e| e.into_inner());
                 let notices_path = state.paths.data_dir.join("notices-state.json");
                 let mut saved: Value = match std::fs::read_to_string(&notices_path) {
-                    Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+                    Ok(s) => serde_json::from_str(&s)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
                     Err(e) => return Err(e.into()),
                 };
@@ -1297,10 +1294,7 @@ fn dispatch_api(
                     dismissed.push(id);
                 }
                 saved["dismissedAnnouncementIds"] = json!(dismissed);
-                if let Some(parent) = notices_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?)?;
+                write_notices_state_atomic(&notices_path, &saved)?;
             }
             Ok(json!({ "ok": true }))
         }
@@ -1312,22 +1306,35 @@ fn dispatch_api(
                 .trim()
                 .to_string();
             if !version.is_empty() {
+                let _guard = notices_state_lock().lock().unwrap_or_else(|e| e.into_inner());
                 let notices_path = state.paths.data_dir.join("notices-state.json");
                 let mut saved: Value = match std::fs::read_to_string(&notices_path) {
-                    Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+                    Ok(s) => serde_json::from_str(&s)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
                     Err(e) => return Err(e.into()),
                 };
                 saved["skippedUpdateVersion"] = json!(version);
-                if let Some(parent) = notices_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&notices_path, serde_json::to_string_pretty(&saved)?)?;
+                write_notices_state_atomic(&notices_path, &saved)?;
             }
             Ok(json!({ "ok": true }))
         }
         other => anyhow::bail!("unknown IPC endpoint: {other}"),
     }
+}
+
+fn notices_state_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn write_notices_state_atomic(path: &std::path::Path, saved: &Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(saved)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn write_json(stream: &mut TcpStream, status: u16, val: &Value) -> Result<()> {

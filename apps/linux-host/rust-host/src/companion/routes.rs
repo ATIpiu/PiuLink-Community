@@ -29,8 +29,28 @@ use serde::Deserialize;
 use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+const DIAG_UPLOAD_MAX_INFLIGHT: usize = 2;
+const DIAG_UPLOAD_COOLDOWN: Duration = Duration::from_secs(10);
+static DIAG_UPLOAD_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static DIAG_UPLOAD_LAST_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+struct DiagUploadInflightGuard;
+impl Drop for DiagUploadInflightGuard {
+    fn drop(&mut self) {
+        DIAG_UPLOAD_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn is_valid_correlation_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -612,60 +632,239 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let client_platform = parsed
-                .get("clientPlatform")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let client_report_id = parsed
-                .get("clientReportId")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&correlation_id)
-                .to_string();
-            let corr_bg = correlation_id.clone();
-            std::thread::Builder::new()
-                .name("piulink-host-joint-diag".into())
-                .spawn(move || {
-                    let now_sec = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let payload = serde_json::json!({
-                        "schema": 1,
-                        "platform": "linux-host",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "description": format!("joint-upload correlation={} client={} clientReport={}", corr_bg, client_platform, client_report_id),
-                        "events": [{
-                            "time": now_sec,
-                            "code": "diag.snapshot",
-                            "level": "info",
-                            "detail": format!("joint_upload correlation={} client={} client_report={}", corr_bg, client_platform, client_report_id),
-                        }],
-                    })
-                    .to_string();
-                    let _ = std::process::Command::new("curl")
-                        .args([
-                            "-sS",
-                            "--max-time",
-                            "10",
-                            "-X",
-                            "POST",
-                            "-H",
-                            "Content-Type: application/json",
-                            "-d",
-                            &payload,
-                            "https://47.93.41.226:8443/piulink/v1/diagnostics",
-                        ])
-                        .status();
+            if !is_valid_correlation_id(&correlation_id) {
+                let resp = serde_json::json!({ "error": "invalid_correlation_id" });
+                write_http_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::to_vec(&resp).unwrap(),
+                )?;
+            } else if DIAG_UPLOAD_INFLIGHT
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur < DIAG_UPLOAD_MAX_INFLIGHT).then_some(cur + 1)
                 })
-                .ok();
-            let resp = serde_json::json!({
-                "ok": true,
-                "accepted": true,
-                "correlationId": correlation_id,
-                "hostPlatform": "linux-host",
-            });
-            write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                .is_err()
+            {
+                let resp = serde_json::json!({ "error": "too_many_requests" });
+                write_http_json(
+                    stream,
+                    429,
+                    "Too Many Requests",
+                    &serde_json::to_vec(&resp).unwrap(),
+                )?;
+            } else {
+                let inflight_guard = DiagUploadInflightGuard;
+                let now = Instant::now();
+                let last_lock = DIAG_UPLOAD_LAST_AT.get_or_init(|| Mutex::new(None));
+                let rate_limited = {
+                    let mut guard = last_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_some_and(|prev| now.duration_since(prev) < DIAG_UPLOAD_COOLDOWN) {
+                        true
+                    } else {
+                        *guard = Some(now);
+                        false
+                    }
+                };
+                if rate_limited {
+                    drop(inflight_guard);
+                    let resp = serde_json::json!({ "error": "rate_limited" });
+                    write_http_json(
+                        stream,
+                        429,
+                        "Too Many Requests",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                } else {
+                    let client_platform: String = parsed
+                        .get("clientPlatform")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(64)
+                        .collect();
+                    let client_report_id: String = parsed
+                        .get("clientReportId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&correlation_id)
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(128)
+                        .collect();
+                    let corr_bg = correlation_id.clone();
+                    let spawn_res = std::thread::Builder::new()
+                        .name("piulink-host-joint-diag".into())
+                        .spawn(move || {
+                            let _guard = inflight_guard;
+                            let now_sec = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let mut events = vec![serde_json::json!({
+                                "time": now_sec,
+                                "code": "diag.snapshot",
+                                "level": "info",
+                                "detail": format!("joint_upload correlation={} client={} client_report={}", corr_bg, client_platform, client_report_id),
+                            })];
+                            let mut log_candidates: Vec<PathBuf> = Vec::new();
+                            if let Some(state_home) = std::env::var_os("XDG_STATE_HOME") {
+                                log_candidates.push(PathBuf::from(state_home).join("piulink").join("host.log"));
+                            } else if let Some(home) = std::env::var_os("HOME") {
+                                log_candidates.push(
+                                    PathBuf::from(home)
+                                        .join(".local")
+                                        .join("state")
+                                        .join("piulink")
+                                        .join("host.log"),
+                                );
+                            }
+                            log_candidates.push(PathBuf::from("/var/log/piulink-host.log"));
+                            for path in log_candidates {
+                                use std::io::{Read, Seek, SeekFrom};
+                                let Ok(mut file) = std::fs::File::open(&path) else {
+                                    continue;
+                                };
+                                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                                let start = len.saturating_sub(32 * 1024);
+                                if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+                                    continue;
+                                }
+                                let mut buf = Vec::new();
+                                if file.read_to_end(&mut buf).is_err() {
+                                    continue;
+                                }
+                                let text = String::from_utf8_lossy(&buf);
+                                let mut lines: Vec<&str> = text.lines().collect();
+                                if start > 0 && !lines.is_empty() {
+                                    lines.remove(0);
+                                }
+                                let skip = lines.len().saturating_sub(64);
+                                for line in lines.into_iter().skip(skip) {
+                                    let trimmed = line.trim();
+                                    if trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    let mut cleaned: String = trimmed
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(320)
+                                        .collect();
+                                    for key in [
+                                        "bearer ",
+                                        "\"token\":\"",
+                                        "\"secret\":\"",
+                                        "\"password\":\"",
+                                        "\"invite\":\"",
+                                        "token=",
+                                        "secret=",
+                                        "password=",
+                                        "invite=",
+                                    ] {
+                                        let lower = cleaned.to_ascii_lowercase();
+                                        if let Some(pos) = lower.find(key) {
+                                            let val_start = pos + key.len();
+                                            let quoted = key.ends_with('"');
+                                            let rest = &cleaned[val_start..];
+                                            let val_len = if quoted {
+                                                rest.find('"').unwrap_or(rest.len())
+                                            } else {
+                                                rest.find(|c: char| {
+                                                    c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"')
+                                                })
+                                                .unwrap_or(rest.len())
+                                            };
+                                            cleaned.replace_range(val_start..val_start + val_len, "<redacted>");
+                                        }
+                                    }
+                                    let lower = cleaned.to_ascii_lowercase();
+                                    let level = if lower.contains("error") || lower.contains("panic") {
+                                        "error"
+                                    } else if lower.contains("warn") || lower.contains("fail") {
+                                        "warn"
+                                    } else {
+                                        "info"
+                                    };
+                                    events.push(serde_json::json!({
+                                        "time": now_sec,
+                                        "code": "host.log",
+                                        "level": level,
+                                        "detail": cleaned,
+                                    }));
+                                }
+                                break;
+                            }
+                            let payload = serde_json::json!({
+                                "schema": 1,
+                                "platform": "linux-host",
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "description": format!("joint-upload correlation={} client={} clientReport={}", corr_bg, client_platform, client_report_id),
+                                "events": events,
+                            })
+                            .to_string();
+                            match std::process::Command::new("curl")
+                                .args([
+                                    "-sS",
+                                    "--max-time",
+                                    "10",
+                                    "-X",
+                                    "POST",
+                                    "-H",
+                                    "Content-Type: application/json",
+                                    "--data-binary",
+                                    "@-",
+                                    "https://47.93.41.226:8443/piulink/v1/diagnostics",
+                                ])
+                                .stdin(std::process::Stdio::piped())
+                                .spawn()
+                            {
+                                Ok(mut child) => {
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        use std::io::Write as _;
+                                        let _ = stdin.write_all(payload.as_bytes());
+                                    }
+                                    match child.wait() {
+                                        Ok(status) if status.success() => {}
+                                        Ok(status) => {
+                                            eprintln!(
+                                                "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: curl exited with {status}"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: {err}"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: {err}"
+                                    );
+                                }
+                            }
+                        });
+                    if spawn_res.is_err() {
+                        let resp = serde_json::json!({ "error": "diag_upload_unavailable" });
+                        write_http_json(
+                            stream,
+                            503,
+                            "Service Unavailable",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    } else {
+                        let resp = serde_json::json!({
+                            "ok": true,
+                            "accepted": true,
+                            "correlationId": correlation_id,
+                            "hostPlatform": "linux-host",
+                        });
+                        write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                    }
+                }
+            }
         }
         ("POST", "/v1/transfer/pair") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(&body);

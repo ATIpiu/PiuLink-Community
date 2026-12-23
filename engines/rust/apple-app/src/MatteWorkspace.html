@@ -626,12 +626,15 @@ const focusKey = node => node?.id || (node?.dataset.setting ? 'setting:'+node.da
   node?.dataset.hostToggle ? 'host-toggle:'+node.dataset.hostToggle :
   node?.dataset.action ? [node.dataset.action,node.dataset.id,node.dataset.tab,node.dataset.scope,node.dataset.filter,node.dataset.cmd,node.dataset.val,node.dataset.index,node.dataset.app].join(':') : '');
 const findFocus = (node, key) => key && [...node.querySelectorAll(focusable)].find(item => focusKey(item) === key);
+let isComposing = false;
+document.addEventListener('compositionstart', () => { isComposing = true; });
+document.addEventListener('compositionend', () => { isComposing = false; });
 function paint(selector, html, force = false) {
   const node = $(selector);
   if (!force && seen.get(node) === html) return;
   const activeEl = node.contains(document.activeElement) ? document.activeElement : null;
   const active = activeEl ? focusKey(activeEl) : '';
-  if (!force && (active === 'p-host-pwd-input' || active === 'p-trust-pwd-input' || active === 'p-auth-password' || active === 'p-host-audio-sink')) {
+  if (!force && (isComposing || (activeEl && activeEl.matches('input, textarea, select')))) {
     return;
   }
   const body = node.querySelector('.p-modal-body');
@@ -1192,7 +1195,6 @@ function renderHostSettingsBody() {
         '<div class="p-inline-actions" style="flex-wrap:wrap">' +
           '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-inbox">打开接收目录</button>' +
           '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-logs">打开日志目录</button>' +
-          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-console">本机 Web 控制台</button>' +
           '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="export-skill">导出 AI 诊断报告</button>' +
         '</div></div>') +
       secRow('音频、输入与系统服务', '配置 macOS 辅助功能输入、音频路由、开机自启与会话守护。',
@@ -2174,7 +2176,6 @@ function context() {
     ['apps','打开应用列表','LayoutGrid'],['remark','编辑备注','Pencil'],
     ['displays','显示器列表','Monitor'],['routes','连接线路管理','History'],['wake','发送唤醒包','Power'],
     ['ssh','SSH 终端','Terminal'],
-    ...(state.isMac ? [['unlock', state.selected?.hasUnlockCredential ? '锁屏自动解锁密码（已保存）' : '锁屏自动解锁密码', 'Shield']] : []),
     ['transfer','发送文件','Send'],['transfer-folder','发送文件夹','Folder'],
     ...(state.selected?.canDisconnectP2p?[['disconnect-p2p','断开 P2P 连接','Power']]:[]),['remove','移除设备','Trash2'],
   ].map(([action,text,icon])=>withAction(action,text,icon,'p-menu-item','role="menuitem"')).join(''));

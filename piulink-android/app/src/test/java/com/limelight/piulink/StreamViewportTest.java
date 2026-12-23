@@ -67,4 +67,27 @@ public class StreamViewportTest {
         v.pinch(.1f,300,200);
         assertEquals(1f,v.scale,0); assertEquals(0f,v.x,0); assertEquals(0f,v.y,0);
     }
+
+    @Test public void zoomLockBlocksPinchButKeepsCurrentZoomAndPan() {
+        StreamViewport v = new StreamViewport();
+        v.layout(1000,600,0,0,1000,600,false);
+        v.setZoomLocked(true);
+        v.pinch(2f,500,300);
+        assertEquals(1f,v.scale,0f);
+        v.setZoomLocked(false);
+        v.pinch(2f,300,200);
+        float x = v.x, y = v.y;
+        v.setZoomLocked(true);
+        v.pinch(0.5f,500,300);
+        v.pinch(1.5f,100,100);
+        assertEquals(2f,v.scale,0f);
+        assertEquals(x,v.x,0f);
+        assertEquals(y,v.y,0f);
+        v.pan(20f,10f);
+        assertEquals(x+20f,v.x,0.001f);
+        assertEquals(y+10f,v.y,0.001f);
+        v.setZoomLocked(false);
+        v.pinch(0.5f,300,200);
+        assertEquals(1f,v.scale,0f);
+    }
 }

@@ -196,6 +196,11 @@ public abstract class VirtualControllerElement extends View {
         invalidate();
     }
 
+    /** Clears active touch/timer state when hiding, removing, or entering layout edit mode. */
+    protected void cancelActiveInput() {
+        actionCancel();
+    }
+
     protected int getDefaultColor() {
         if (virtualController.getControllerMode() == VirtualController.ControllerMode.MoveButtons)
             return configMoveColor;

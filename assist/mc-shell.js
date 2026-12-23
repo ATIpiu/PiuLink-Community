@@ -278,7 +278,15 @@ function runDaemon(nodeId, shellType) {
         return;
       }
       const desc = JSON.parse(rawJson);
-      if (!desc.port || !desc.token) {
+      const port = desc && typeof desc === 'object' ? desc.port : null;
+      const token = desc && typeof desc === 'object' ? desc.token : null;
+      if (
+        !Number.isInteger(port) ||
+        port < 1 ||
+        port > 65535 ||
+        typeof token !== 'string' ||
+        !/^[A-Za-z0-9._-]{8,128}$/.test(token)
+      ) {
         p2pState = 'invalid-descriptor';
         return;
       }
@@ -311,8 +319,11 @@ function runDaemon(nodeId, shellType) {
         fingerprint: localOffer.fingerprint,
         secret: localOffer.secret,
       })).toString('base64');
+      if (!/^[A-Za-z0-9+/=]+$/.test(offerPayload)) {
+        throw new Error('Invalid offer payload encoding');
+      }
 
-      const startCmd = `$b = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${offerPayload}')); Invoke-RestMethod -Uri "http://127.0.0.1:${desc.port}/p2p/start" -Method Post -Headers @{Authorization="Bearer ${desc.token}"} -ContentType "application/json" -Body $b | ConvertTo-Json -Compress`;
+      const startCmd = `$b = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${offerPayload}')); Invoke-RestMethod -Uri "http://127.0.0.1:${port}/p2p/start" -Method Post -Headers @{Authorization="Bearer ${token}"} -ContentType "application/json" -Body $b | ConvertTo-Json -Compress`;
       const startRes = await execOverRelay(startCmd, 12000);
       const replyLine = (startRes.output || '').split(/\r?\n/).map((s) => s.trim()).find((s) => s.startsWith('{') && s.endsWith('}'));
       if (!replyLine) {
@@ -332,12 +343,12 @@ function runDaemon(nodeId, shellType) {
       if (readyMsg.type !== 'ready' || !readyMsg.localPort) {
         throw new Error('P2P did not become ready');
       }
-      const health = await p2pHttp(readyMsg.localPort, desc.token, 'GET', '/health', null, 3000);
+      const health = await p2pHttp(readyMsg.localPort, token, 'GET', '/health', null, 3000);
       if (health.status !== 200) {
         throw new Error(`P2P health HTTP ${health.status}`);
       }
       p2pPort = readyMsg.localPort;
-      p2pToken = desc.token;
+      p2pToken = token;
       p2pPeer = readyMsg.peer || null;
       p2pReady = true;
       p2pState = 'connected';

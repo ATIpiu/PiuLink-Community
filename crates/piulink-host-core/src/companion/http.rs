@@ -742,17 +742,25 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
         ("GET", "/v1/microphone") => handle_microphone_route(ctx, reader, paired_tls, &headers),
         ("GET", "/v1/ssh") => handle_ssh_route(ctx, reader, paired_tls, peer_ip, &headers),
         ("POST", "/v1/ssh/authorize") => {
-            handle_ssh_authorize_route(ctx, reader, content_length, paired_tls, peer_ip, &headers)
+            handle_ssh_authorize_route(
+                ctx,
+                reader,
+                content_length,
+                paired_tls,
+                peer_fp,
+                peer_ip,
+                &headers,
+            )
         }
         ("POST", "/v1/transfer/pair") => {
             handle_transfer_pair_route(ctx, reader, content_length, paired_tls, peer_ip, peer_fp)
         }
         ("GET", "/v1/transfer/roots") => handle_transfer_roots_route(ctx, reader, paired_tls),
         ("POST", "/v1/transfer/list") => {
-            handle_transfer_list_route(reader, content_length, paired_tls)
+            handle_transfer_list_route(ctx, reader, content_length, paired_tls, peer_fp)
         }
         ("POST", "/v1/transfer/download") => {
-            handle_transfer_download_route(reader, content_length, paired_tls)
+            handle_transfer_download_route(ctx, reader, content_length, paired_tls, peer_fp)
         }
         ("POST", "/v1/diagnostics/upload") => {
             handle_joint_diagnostics_upload_route(reader, content_length, paired_tls)
@@ -798,6 +806,178 @@ fn gpu_vendor_label(vendor: crate::models::GpuVendor) -> &'static str {
     }
 }
 
+const MAX_DIAG_LOG_TAIL_BYTES: u64 = 32 * 1024;
+const MAX_DIAG_LOG_EVENTS: usize = 64;
+const MAX_DIAG_LINE_CHARS: usize = 320;
+
+fn redact_diag_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len().min(MAX_DIAG_LINE_CHARS));
+    for ch in line.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        if out.len() >= MAX_DIAG_LINE_CHARS {
+            break;
+        }
+    }
+    let lowered = out.to_ascii_lowercase();
+    for key in [
+        "authorization: bearer ",
+        "bearer ",
+        "\"token\":\"",
+        "\"secret\":\"",
+        "\"password\":\"",
+        "\"apikey\":\"",
+        "\"api_key\":\"",
+        "\"invite\":\"",
+        "token=",
+        "secret=",
+        "password=",
+        "apikey=",
+        "api_key=",
+        "invite=",
+    ] {
+        if lowered.contains(key) {
+            let mut redacted = out.clone();
+            let mut search_from = 0usize;
+            while search_from < redacted.len() {
+                let lower_slice = redacted[search_from..].to_ascii_lowercase();
+                let Some(rel) = lower_slice.find(key) else {
+                    break;
+                };
+                let val_start = search_from + rel + key.len();
+                let is_quoted = key.ends_with('"');
+                let rest = &redacted[val_start..];
+                let val_len = if is_quoted {
+                    rest.find('"').unwrap_or(rest.len())
+                } else {
+                    rest.find(|c: char| {
+                        c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')')
+                    })
+                    .unwrap_or(rest.len())
+                };
+                redacted.replace_range(val_start..val_start + val_len, "<redacted>");
+                search_from = val_start + "<redacted>".len();
+            }
+            out = redacted;
+        }
+    }
+    out
+}
+
+fn read_log_tail_lines(path: &std::path::Path, max_bytes: u64) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines
+        .into_iter()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(redact_diag_line)
+        .collect()
+}
+
+fn infer_log_level(line: &str, is_crash: bool) -> &'static str {
+    if is_crash {
+        return "error";
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("error") || lower.contains("panic") || lower.contains("fatal") {
+        "error"
+    } else if lower.contains("warn") || lower.contains("fail") || lower.contains("timeout") {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+fn collect_host_log_tail_events(now_sec: u64) -> Vec<serde_json::Value> {
+    let mut candidates: Vec<(&'static str, std::path::PathBuf, bool)> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            let base = std::path::PathBuf::from(program_data).join("PiuLink");
+            candidates.push(("service-crash.log", base.join("service-crash.log"), true));
+            candidates.push((
+                "prelogin-host.log",
+                base.join("logs").join("prelogin-host.log"),
+                false,
+            ));
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let base = std::path::PathBuf::from(local_app_data)
+                .join("ATIPiu Labs")
+                .join("PiuLink Host")
+                .join("logs");
+            candidates.push(("stream-host.log", base.join("stream-host.log"), false));
+            candidates.push(("host.log", base.join("host.log"), false));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let base = std::path::PathBuf::from(home)
+                .join("Library")
+                .join("Logs")
+                .join("PiuLink");
+            candidates.push(("host.log", base.join("host.log"), false));
+            candidates.push(("stream.log", base.join("stream.log"), false));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(state_home) = std::env::var_os("XDG_STATE_HOME") {
+            let base = std::path::PathBuf::from(state_home).join("piulink");
+            candidates.push(("host.log", base.join("host.log"), false));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            let base = std::path::PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("piulink");
+            candidates.push(("host.log", base.join("host.log"), false));
+        }
+    }
+
+    let mut events = Vec::new();
+    for (label, path, is_crash) in candidates {
+        let lines = read_log_tail_lines(&path, MAX_DIAG_LOG_TAIL_BYTES);
+        let take_n = lines.len().min(MAX_DIAG_LOG_EVENTS / 2);
+        let skip_n = lines.len().saturating_sub(take_n);
+        for line in lines.into_iter().skip(skip_n) {
+            events.push(serde_json::json!({
+                "time": now_sec,
+                "code": if is_crash { "host.crash" } else { "host.log" },
+                "level": infer_log_level(&line, is_crash),
+                "detail": format!("[{label}] {line}"),
+            }));
+        }
+    }
+    if events.len() > MAX_DIAG_LOG_EVENTS {
+        let drop_n = events.len() - MAX_DIAG_LOG_EVENTS;
+        events.drain(0..drop_n);
+    }
+    events
+}
+
 fn build_joint_diagnostics_payload(
     now_sec: u64,
     host_platform: &str,
@@ -805,6 +985,26 @@ fn build_joint_diagnostics_payload(
     client_platform: &str,
     client_report_id: &str,
     snapshot: &crate::models::HostSnapshot,
+) -> serde_json::Value {
+    build_joint_diagnostics_payload_with_logs(
+        now_sec,
+        host_platform,
+        correlation_id,
+        client_platform,
+        client_report_id,
+        snapshot,
+        Vec::new(),
+    )
+}
+
+fn build_joint_diagnostics_payload_with_logs(
+    now_sec: u64,
+    host_platform: &str,
+    correlation_id: &str,
+    client_platform: &str,
+    client_report_id: &str,
+    snapshot: &crate::models::HostSnapshot,
+    extra_events: Vec<serde_json::Value>,
 ) -> serde_json::Value {
     let corr = sanitize_diag_token(correlation_id, "");
     let client = sanitize_diag_token(client_platform, "unknown");
@@ -854,38 +1054,41 @@ fn build_joint_diagnostics_payload(
         "warn"
     };
 
+    let mut events = vec![
+        serde_json::json!({
+            "time": now_sec,
+            "code": "diag.snapshot",
+            "level": "info",
+            "detail": format!("joint_upload correlation={} client={} client_report={}", corr, client, report),
+        }),
+        serde_json::json!({
+            "time": now_sec,
+            "code": "host.health",
+            "level": health_level,
+            "detail": format!(
+                "arch={} engine={} endpoint={} display={} display_code={} tailscale={} firewall={} gpu_count={} gpu_vendors={} has_lan={} has_overlay={}",
+                arch,
+                engine_state,
+                endpoint_state,
+                display_state,
+                display_code,
+                tailscale_state,
+                firewall_state,
+                snapshot.gpus.len(),
+                gpu_vendors_str,
+                !snapshot.lan_addresses.is_empty(),
+                snapshot.overlay_ready()
+            ),
+        }),
+    ];
+    events.extend(extra_events);
+
     serde_json::json!({
         "schema": 1,
         "platform": host_platform,
         "version": env!("CARGO_PKG_VERSION"),
         "description": format!("joint-upload correlation={} client={} clientReport={}", corr, client, report),
-        "events": [
-            {
-                "time": now_sec,
-                "code": "diag.snapshot",
-                "level": "info",
-                "detail": format!("joint_upload correlation={} client={} client_report={}", corr, client, report),
-            },
-            {
-                "time": now_sec,
-                "code": "host.health",
-                "level": health_level,
-                "detail": format!(
-                    "arch={} engine={} endpoint={} display={} display_code={} tailscale={} firewall={} gpu_count={} gpu_vendors={} has_lan={} has_overlay={}",
-                    arch,
-                    engine_state,
-                    endpoint_state,
-                    display_state,
-                    display_code,
-                    tailscale_state,
-                    firewall_state,
-                    snapshot.gpus.len(),
-                    gpu_vendors_str,
-                    !snapshot.lan_addresses.is_empty(),
-                    snapshot.overlay_ready()
-                ),
-            },
-        ],
+        "events": events,
     })
 }
 
@@ -951,13 +1154,15 @@ fn handle_joint_diagnostics_upload_route<S: Read + Write>(
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let snapshot = crate::diagnostics::HostDiagnosticsService::default().check();
-            let payload = build_joint_diagnostics_payload(
+            let log_events = collect_host_log_tail_events(now_sec);
+            let payload = build_joint_diagnostics_payload_with_logs(
                 now_sec,
                 host_platform,
                 &corr_bg,
                 &client_platform,
                 &client_report_id,
                 &snapshot,
+                log_events,
             )
             .to_string();
             let cfg = ureq::Agent::config_builder()
@@ -965,11 +1170,26 @@ fn handle_joint_diagnostics_upload_route<S: Read + Write>(
                 .http_status_as_error(false)
                 .build();
             let agent = ureq::Agent::new_with_config(cfg);
-            let _ = agent
+            match agent
                 .post("https://47.93.41.226:8443/piulink/v1/diagnostics")
                 .header("Content-Type", "application/json")
                 .header("User-Agent", "PiuLink-Host-JointDiag")
-                .send(payload.as_str());
+                .send(payload.as_str())
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        eprintln!(
+                            "[piulink-host] joint diagnostics upload returned HTTP {status} for correlation={corr_bg}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-host] joint diagnostics upload failed for correlation={corr_bg}: {err}"
+                    );
+                }
+            }
         })
         .ok();
 

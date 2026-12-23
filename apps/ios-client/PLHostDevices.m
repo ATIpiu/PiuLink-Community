@@ -110,8 +110,7 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
             connected = YES;
             signaled = YES;
             dispatch_semaphore_signal(ready);
-        } else if (state == nw_connection_state_waiting ||
-                   state == nw_connection_state_failed ||
+        } else if (state == nw_connection_state_failed ||
                    state == nw_connection_state_cancelled) {
             signaled = YES;
             dispatch_semaphore_signal(ready);
@@ -337,6 +336,14 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
         _category = nil;
     }
 }
+- (void)dealloc {
+    self.cancelled = YES;
+    if (_audio) {
+        AudioQueueStop(_audio, true);
+        AudioQueueDispose(_audio, true);
+        _audio = NULL;
+    }
+}
 @end
 
 @interface PLSessionMicrophone ()
@@ -368,7 +375,12 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     }
     return self;
 }
-- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    PLMicCapture *capture = _current;
+    _current = nil;
+    [capture stop];
+}
 - (BOOL)busy { return _current != nil; }
 - (void)background:(NSNotification *)note { [self stop]; }
 - (void)interruption:(NSNotification *)note {
@@ -484,7 +496,14 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     NSString *request = [NSString stringWithFormat:@"GET /v1/microphone HTTP/1.1\r\nHost: %@\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\nX-PiuLink-Session: %@\r\n%@\r\n", [self hostHeader], _lease, selection];
     if (![wire write:[request dataUsingEncoding:NSUTF8StringEncoding]]) return nil;
     NSDictionary *headers = [wire headers:101];
-    if (![headers[@"upgrade"] isEqual:@"piulink-microphone-v1"] || ![[headers[@"connection"] lowercaseString] isEqual:@"upgrade"] ||
+    BOOL hasUpgradeConnection = NO;
+    for (NSString *tok in [[headers[@"connection"] lowercaseString] componentsSeparatedByString:@","]) {
+        if ([[tok stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] isEqualToString:@"upgrade"]) {
+            hasUpgradeConnection = YES;
+            break;
+        }
+    }
+    if (![headers[@"upgrade"] isEqual:@"piulink-microphone-v1"] || !hasUpgradeConnection ||
         (![backend isEqual:@"auto"] && ![headers[@"x-piulink-microphone-backend"] isEqual:backend])) return nil;
     NSData *name = [[NSData alloc] initWithBase64EncodedString:headers[@"x-piulink-input"] ?: @"" options:0];
     if (!name.length) return nil;

@@ -41,6 +41,7 @@ public final class DiagnosticReport {
     private static final Pattern VERSION = Pattern.compile("[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,5}");
     private static final Pattern SYMBOL = Pattern.compile("[A-Za-z_$][A-Za-z0-9_.$]{0,158}");
     private static final Pattern SCRUB_URL = Pattern.compile("(?i)\\b(?:https?|piulink|rtsp|ws|wss)://[^\\s\"'<>]+");
+    private static final Pattern SCRUB_JSON_SECRET = Pattern.compile("(?i)(\"(?:password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)\"\\s*:\\s*\")(?:[^\"\\\\]|\\\\.)*\"");
     private static final Pattern SCRUB_SECRET = Pattern.compile("(?i)\\b(password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)\\s*([:=])\\s*[^\\s,;\"'&]+");
     private static final Pattern SCRUB_BEARER = Pattern.compile("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{8,}");
     private static final Pattern SCRUB_IPV4 = Pattern.compile("\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?\\b");
@@ -89,6 +90,7 @@ public final class DiagnosticReport {
         if (raw == null || raw.isEmpty()) return null;
         String s = SCRUB_URL.matcher(raw).replaceAll("[url]");
         s = SCRUB_BEARER.matcher(s).replaceAll("Bearer [redacted]");
+        s = SCRUB_JSON_SECRET.matcher(s).replaceAll("$1[redacted]\"");
         s = SCRUB_SECRET.matcher(s).replaceAll("$1$2[redacted]");
         s = SCRUB_PATH.matcher(s).replaceAll("[path]");
         s = SCRUB_IPV4.matcher(s).replaceAll("[ip]");

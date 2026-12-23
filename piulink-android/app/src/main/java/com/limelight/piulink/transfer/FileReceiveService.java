@@ -54,20 +54,25 @@ public final class FileReceiveService extends Service {
                 Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
         return builder.build();
     }
-    @Override public void onCreate() {
-        super.onCreate();
+    private boolean ensureForeground() {
         if (Build.VERSION.SDK_INT >= 26)
             notifications().createNotificationChannel(new NotificationChannel(CHANNEL, "文件传输", NotificationManager.IMPORTANCE_LOW));
-        Notification starting = notification(getString(R.string.file_receiver_starting));
+        String statusText = getString(listener != null ? R.string.file_receiver_ready : R.string.file_receiver_starting);
+        Notification current = notification(statusText);
         try {
-            if (Build.VERSION.SDK_INT >= 29) startForeground(PORT, starting, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-            else startForeground(PORT, starting);
+            if (Build.VERSION.SDK_INT >= 29) startForeground(PORT, current, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            else startForeground(PORT, current);
+            return true;
         } catch (IllegalStateException | SecurityException unavailable) {
             stopping = true;
             LimeLog.warning("Could not promote the file receiver to foreground: " + unavailable.getClass().getSimpleName());
             stopSelf();
-            return;
+            return false;
         }
+    }
+    @Override public void onCreate() {
+        super.onCreate();
+        if (!ensureForeground()) return;
         android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wifi != null) {
             wifiLock = wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PiuLink:FileReceiver");
@@ -140,7 +145,7 @@ public final class FileReceiveService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        if (stopping) {
+        if (!ensureForeground() || stopping) {
             stopSelfResult(id);
             return START_NOT_STICKY;
         }
@@ -283,12 +288,13 @@ public final class FileReceiveService extends Service {
                 saved.flush();
             }
             byte[] hash = digest.digest();
-            synchronized (commitLock) {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    stage = "publish";
-                    savedUri = findPublished(name, size, hash);
-                    if (savedUri != null) {
+            if (Build.VERSION.SDK_INT >= 29) {
+                stage = "publish";
+                Uri existing = findPublished(name, size, hash);
+                synchronized (commitLock) {
+                    if (existing != null) {
                         if (getContentResolver().delete(pending, null, null) != 1) throw new IOException("Cannot discard duplicate download");
+                        savedUri = existing;
                     } else {
                         ContentValues complete = new ContentValues();
                         complete.put(MediaStore.Downloads.IS_PENDING, 0);
@@ -296,10 +302,10 @@ public final class FileReceiveService extends Service {
                         savedUri = pending;
                     }
                     pending = null;
-                } else {
-                    savedLegacyFile = commitLegacy(temporary, destination, hash);
-                    temporary = null;
                 }
+            } else {
+                savedLegacyFile = commitLegacy(temporary, destination, hash);
+                temporary = null;
             }
             committed = true;
             stage = "ack"; LimeLog.infoEvent("transfer.android.committed", "file-transfer", "file committed locally; sending acknowledgement", operationId, LimeLog.fields("size_bytes", size));
@@ -340,7 +346,7 @@ public final class FileReceiveService extends Service {
     }
     private static final Object commitLock = new Object();
 
-    private static byte[] hashFile(InputStream source) throws IOException {
+    private byte[] hashFile(InputStream source) throws IOException {
         try (InputStream stream = source) {
             if (stream == null) throw new FileNotFoundException();
             MessageDigest digest;
@@ -348,7 +354,10 @@ public final class FileReceiveService extends Service {
             catch (java.security.NoSuchAlgorithmException e) { throw new AssertionError(e); }
             byte[] bytes = new byte[65536];
             int count;
-            while ((count = stream.read(bytes)) != -1) digest.update(bytes, 0, count);
+            while ((count = stream.read(bytes)) != -1) {
+                if (stopping) throw new InterruptedIOException("service stopping");
+                digest.update(bytes, 0, count);
+            }
             return digest.digest();
         }
     }
@@ -376,23 +385,32 @@ public final class FileReceiveService extends Service {
         return null;
     }
 
-    private static File commitLegacy(File temporary, File wanted, byte[] hash) throws IOException {
+    private File commitLegacy(File temporary, File wanted, byte[] hash) throws IOException {
         for (int index = 0; index < 10000; index++) {
             File destination = index == 0 ? wanted : new File(wanted.getParentFile(), index + "-" + wanted.getName());
-            if (destination.isFile() && destination.length() == temporary.length() &&
-                    MessageDigest.isEqual(hash, hashFile(new FileInputStream(destination)))) {
-                if (!temporary.delete()) throw new IOException("Cannot discard duplicate download");
-                return destination;
+            if (destination.isFile() && destination.length() == temporary.length()) {
+                try {
+                    if (MessageDigest.isEqual(hash, hashFile(new FileInputStream(destination)))) {
+                        synchronized (commitLock) {
+                            if (destination.isFile() && destination.length() == temporary.length()) {
+                                if (!temporary.delete()) throw new IOException("Cannot discard duplicate download");
+                                return destination;
+                            }
+                        }
+                    }
+                } catch (FileNotFoundException ignored) { /* Deleted concurrently. */ }
             }
             if (Build.VERSION.SDK_INT >= 26) {
                 try { java.nio.file.Files.move(temporary.toPath(), destination.toPath()); return destination; }
                 catch (java.nio.file.FileAlreadyExistsException collision) { continue; }
             } else {
-                // Legacy root flavor: synchronized prevents collisions between this service's receive workers.
-                // Android <26 has no NIO no-replace move; external-app races remain unsupported.
-                if (destination.exists()) continue;
-                if (temporary.renameTo(destination)) return destination;
-                throw new IOException("Cannot finish download");
+                synchronized (commitLock) {
+                    // Legacy root flavor: synchronized prevents collisions between this service's receive workers.
+                    // Android <26 has no NIO no-replace move; external-app races remain unsupported.
+                    if (destination.exists()) continue;
+                    if (temporary.renameTo(destination)) return destination;
+                    throw new IOException("Cannot finish download");
+                }
             }
         }
         throw new IOException("Too many files with this name");

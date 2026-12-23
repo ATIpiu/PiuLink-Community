@@ -336,10 +336,14 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         let _ = session::send_piulink_control(7, if enabled { 1 } else { 0 });
                     }
                     IpcCommand::SendKeyChord { vk, modifiers } => {
-                        send_key_chord(vk, modifiers);
+                        if !view_only {
+                            send_key_chord(vk, modifiers);
+                        }
                     }
                     IpcCommand::SendCtrlAltDel => {
-                        send_key_chord(0x2E, MODIFIER_CTRL | MODIFIER_ALT);
+                        if !view_only {
+                            send_key_chord(0x2E, MODIFIER_CTRL | MODIFIER_ALT);
+                        }
                     }
                     IpcCommand::ToggleMute => {
                         let _ = bridge.toggle_mute();

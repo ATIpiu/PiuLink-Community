@@ -71,9 +71,10 @@ public class VirtualKeyInputDispatcherTest {
         assertFalse(dispatcher.isKeyHeld(0x45));
         assertFalse(dispatcher.isMouseButtonHeld(MouseButtonPacket.BUTTON_LEFT));
         assertEquals(6, sink.events.size());
-        assertTrue(sink.events.contains("K:80a0:4:00"));
-        assertTrue(sink.events.contains("K:8045:4:00"));
-        assertTrue(sink.events.contains("M:1:up"));
+        // Non-modifier E is released before LSHIFT so the host never observes an orphaned modifier state.
+        assertEquals("K:8045:4:01", sink.events.get(3));
+        assertEquals("K:80a0:4:00", sink.events.get(4));
+        assertEquals("M:1:up", sink.events.get(5));
     }
 
     @Test

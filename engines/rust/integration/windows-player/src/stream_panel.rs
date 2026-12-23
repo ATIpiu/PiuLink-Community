@@ -448,13 +448,25 @@ pub unsafe fn show_stream_panel(
     SetForegroundWindow(hwnd);
 
     let mut msg = MSG::default();
-    while !panel_state.done.get() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+    let mut quit_code: Option<i32> = None;
+    while !panel_state.done.get() {
+        let ret = GetMessageW(&mut msg, null_mut(), 0, 0);
+        if ret == 0 {
+            quit_code = Some(msg.wParam as i32);
+            break;
+        }
+        if ret < 0 {
+            break;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     DestroyWindow(hwnd);
+    if let Some(code) = quit_code {
+        PostQuitMessage(code);
+    }
 
     match panel_state.selected.get() {
         Some(PanelItem::MouseDesktop) if panel_state.snap.desktop_mouse => MenuAction::default(),

@@ -15,7 +15,7 @@ use std::{
     },
     path::Path,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
     thread,
     time::Duration,
 };
@@ -27,13 +27,19 @@ use windows_sys::Win32::{
         SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TokenUIAccess,
         SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
     },
-    Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES},
+    Storage::FileSystem::{
+        GetFileAttributesW, WriteFile, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    },
     System::{
-        Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS},
+        Diagnostics::Debug::{
+            SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+        },
         Environment::*,
         JobObjects::*,
+        LibraryLoader::GetModuleHandleW,
         RemoteDesktop::*,
         Services::*,
+        SystemInformation::GetSystemTimeAsFileTime,
         Threading::*,
     },
 };
@@ -153,21 +159,133 @@ impl Drop for Environment {
 }
 
 #[cfg(windows)]
+static CRASH_LOG_HANDLE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+#[cfg(windows)]
+static MODULE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(windows)]
+fn init_crash_log() {
+    let base = unsafe { GetModuleHandleW(null()) } as usize;
+    MODULE_BASE.store(base, Ordering::Release);
+    let program_data = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    let dir = program_data.join("PiuLink");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("service-crash.log");
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::os::windows::io::IntoRawHandle;
+        let raw = file.into_raw_handle();
+        let prev = CRASH_LOG_HANDLE.swap(raw, Ordering::AcqRel);
+        if !prev.is_null() {
+            unsafe { CloseHandle(prev) };
+        }
+    }
+}
+
+#[cfg(windows)]
+struct StackBuf {
+    buf: [u8; 512],
+    len: usize,
+}
+
+#[cfg(windows)]
+impl StackBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 512],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+
+    fn push_dec(&mut self, mut value: u64) {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        if value == 0 {
+            self.push_bytes(b"0");
+            return;
+        }
+        while value > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+        self.push_bytes(&tmp[i..]);
+    }
+
+    fn push_hex(&mut self, value: u64, min_digits: usize) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut tmp = [b'0'; 16];
+        let mut v = value;
+        for i in (0..16).rev() {
+            tmp[i] = HEX[(v & 0xF) as usize];
+            v >>= 4;
+        }
+        let mut start = 0;
+        while start + min_digits < 16 && tmp[start] == b'0' {
+            start += 1;
+        }
+        self.push_bytes(b"0x");
+        self.push_bytes(&tmp[start..]);
+    }
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
-    if let Some(info) = unsafe { info.as_ref() } {
-        if let Some(record) = unsafe { info.ExceptionRecord.as_ref() } {
-            let program_data = std::env::var_os("ProgramData")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
-            let dir = program_data.join("PiuLink");
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(
-                dir.join("service-crash.log"),
-                format!(
-                    "code=0x{:08X} addr={:p} flags=0x{:X}\n",
-                    record.ExceptionCode, record.ExceptionAddress, record.ExceptionFlags
-                ),
-            );
+    let handle = CRASH_LOG_HANDLE.load(Ordering::Acquire);
+    if !handle.is_null() {
+        if let Some(info) = unsafe { info.as_ref() } {
+            if let Some(record) = unsafe { info.ExceptionRecord.as_ref() } {
+                let mut ft = FILETIME::default();
+                unsafe { GetSystemTimeAsFileTime(&mut ft) };
+                let ticks_100ns = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+                const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+                let unix_ms = ticks_100ns.saturating_sub(EPOCH_DIFF_100NS) / 10_000;
+                let tid = unsafe { GetCurrentThreadId() };
+                let addr = record.ExceptionAddress as usize;
+                let base = MODULE_BASE.load(Ordering::Acquire);
+                let mut out = StackBuf::new();
+                out.push_bytes(b"utc_ms=");
+                out.push_dec(unix_ms);
+                out.push_bytes(b" tid=");
+                out.push_dec(u64::from(tid));
+                out.push_bytes(b" code=");
+                out.push_hex(u64::from(record.ExceptionCode as u32), 8);
+                out.push_bytes(b" flags=");
+                out.push_hex(u64::from(record.ExceptionFlags), 1);
+                out.push_bytes(b" addr=");
+                out.push_hex(addr as u64, 1);
+                out.push_bytes(b" base=");
+                out.push_hex(base as u64, 1);
+                if base != 0 && addr >= base {
+                    out.push_bytes(b" rva=");
+                    out.push_hex((addr - base) as u64, 1);
+                }
+                out.push_bytes(b"\n");
+                let mut written = 0u32;
+                let _ = unsafe {
+                    WriteFile(
+                        handle,
+                        out.buf.as_ptr(),
+                        out.len as u32,
+                        &mut written,
+                        null_mut(),
+                    )
+                };
+            }
         }
     }
     EXCEPTION_CONTINUE_SEARCH
@@ -473,6 +591,63 @@ fn open_stream_host_log(local_app_data: &OsStr, token: &OwnedHandle) -> Option<s
 }
 
 #[cfg(windows)]
+fn open_prelogin_stream_host_log() -> Option<std::fs::File> {
+    let base = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    let dir = base.join("PiuLink").join("logs");
+    if any_reparse_point_in_chain(&base, &dir) {
+        eprintln!("Service: refusing to use reparse point in prelogin log dir {}", dir.display());
+        return None;
+    }
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("Service: failed to create prelogin log dir {}: {err}", dir.display());
+        return None;
+    }
+    let path = dir.join("prelogin-host.log");
+    let backup = dir.join("prelogin-host.log.1");
+    if any_reparse_point_in_chain(&base, &path) || any_reparse_point_in_chain(&base, &backup) {
+        eprintln!("Service: refusing to rotate/open reparse point in {}", dir.display());
+        return None;
+    }
+    let retention = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    if let Ok(meta) = std::fs::symlink_metadata(&backup) {
+        if !meta.file_type().is_symlink()
+            && meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention)
+        {
+            let _ = std::fs::remove_file(&backup);
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            eprintln!("Service: refusing to open symlink prelogin-host.log");
+            return None;
+        }
+        let expired = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention);
+        if expired {
+            let _ = std::fs::remove_file(&path);
+        } else if meta.len() >= STREAM_HOST_LOG_MAX_BYTES {
+            let _ = std::fs::remove_file(&backup);
+            if let Err(err) = std::fs::rename(&path, &backup) {
+                eprintln!("Service: failed to rotate prelogin-host.log: {err}");
+            }
+        }
+    }
+    let file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("Service: failed to open {}: {err}", path.display());
+            return None;
+        }
+    };
+    if unsafe { SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        eprintln!("Service: failed to mark prelogin-host.log handle inheritable: {}", io::Error::last_os_error());
+        return None;
+    }
+    Some(file)
+}
+
+#[cfg(windows)]
 fn launch_in_session_ex(
     token: &OwnedHandle,
     executable: &Path,
@@ -508,8 +683,11 @@ fn launch_in_session_ex(
         let is_prelogin_override = extra_env
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("PIULINK_PROFILE_LOCALAPPDATA"));
-        // Never open/rotate logs inside user-writable %LOCALAPPDATA% when running as pre-login SYSTEM.
-        let log_file = if redirect_stream_host && !is_prelogin_override {
+        // Never open/rotate logs inside user-writable %LOCALAPPDATA% when running as pre-login SYSTEM;
+        // redirect pre-login worker output to SYSTEM-owned %ProgramData%\PiuLink\logs\prelogin-host.log.
+        let log_file = if redirect_stream_host && is_prelogin_override {
+            open_prelogin_stream_host_log()
+        } else if redirect_stream_host {
             extra_env
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("LOCALAPPDATA"))
@@ -1804,6 +1982,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
 }
 #[cfg(windows)]
 fn main() -> io::Result<()> {
+    init_crash_log();
     unsafe { SetUnhandledExceptionFilter(Some(unhandled_exception_filter)) };
     let cli_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if cli_args.len() == 4 && cli_args[0] == "--secure-input-broker" {

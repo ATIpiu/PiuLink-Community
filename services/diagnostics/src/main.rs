@@ -16,8 +16,8 @@ const MAX_DESCRIPTION: usize = 500;
 const MAX_DETAIL: usize = 240;
 const MAX_REPORTS: usize = 2048;
 const RETENTION_SECS: u64 = 14 * 24 * 3600;
-const DAILY_BYTES: i64 = 512 * 1024;
-const MONTHLY_BYTES: i64 = 4 * 1024 * 1024;
+const DAILY_BYTES: i64 = 8 * 1024 * 1024;
+const MONTHLY_BYTES: i64 = 64 * 1024 * 1024;
 const MAX_CONCURRENCY: usize = 8;
 const EVENT_LIST: &str = include_str!("../events.txt");
 
@@ -102,8 +102,10 @@ struct Patterns {
     report_file: Regex,
     receipt: Regex,
     url: Regex,
+    secret_json: Regex,
     secret_kv: Regex,
     bearer_hdr: Regex,
+    email: Regex,
     ipv4: Regex,
     ipv6: Regex,
     win_path: Regex,
@@ -119,15 +121,20 @@ fn patterns() -> &'static Patterns {
         report_file: Regex::new(r"^[a-f0-9]{20}\.json$").unwrap(),
         receipt: Regex::new(r"^[a-f0-9]{20}$").unwrap(),
         url: Regex::new(r#"(?i)\b(?:https?|piulink|rtsp|ws|wss)://[^\s"'<>]+"#).unwrap(),
+        secret_json: Regex::new(
+            r#"(?i)"(password|passwd|pwd|secret|token|access_token|refresh_token|cookie|set-cookie|session|session_id|permit|pin|authorization|bearer|invite|apikey|api_key)"\s*:\s*"(?:\\.|[^"\\])*""#,
+        )
+        .unwrap(),
         secret_kv: Regex::new(
-            r#"(?i)\b(password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)\s*([:=])\s*[^\s,;"'&]+"#,
+            r#"(?i)\b(password|passwd|pwd|secret|token|access_token|refresh_token|cookie|set-cookie|session|session_id|permit|pin|authorization|bearer|invite|apikey|api_key)\s*([:=])\s*[^\s,;"'&]+"#,
         )
         .unwrap(),
         bearer_hdr: Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(),
+        email: Regex::new(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b").unwrap(),
         ipv4: Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b").unwrap(),
         ipv6: Regex::new(r"(?i)\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\]?(?::\d{1,5})?").unwrap(),
         win_path: Regex::new(r#"(?i)[a-z]:[\\/](?:users|documents and settings)[\\/][^\s"'<>]+"#).unwrap(),
-        unix_path: Regex::new(r#"(?:/Users/|/home/|/var/mobile/|/private/var/)[^\s"'<>]+"#).unwrap(),
+        unix_path: Regex::new(r#"(?:/Users/|/home/|/root/|/data/user/|/storage/emulated/|/var/mobile/|/private/var/)[^\s"'<>]+"#).unwrap(),
         unc_path: Regex::new(r#"\\\\[^\s"'<>]+"#).unwrap(),
     })
 }
@@ -139,7 +146,9 @@ fn scrub_sensitive(raw: &str) -> String {
     let p = patterns();
     let s = p.url.replace_all(raw, "[url]");
     let s = p.bearer_hdr.replace_all(&s, "Bearer [redacted]");
+    let s = p.secret_json.replace_all(&s, "\"$1\": \"[redacted]\"");
     let s = p.secret_kv.replace_all(&s, "$1$2[redacted]");
+    let s = p.email.replace_all(&s, "[email]");
     let s = p.win_path.replace_all(&s, "[path]");
     let s = p.unix_path.replace_all(&s, "[path]");
     let s = p.unc_path.replace_all(&s, "[path]");
@@ -1814,5 +1823,31 @@ mod tests {
         assert_eq!(c.handle_request(&req).status, 201);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn budget_constants_and_expanded_redaction() {
+        assert_eq!(DAILY_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MONTHLY_BYTES, 64 * 1024 * 1024);
+
+        let json = r#"{"token": "abc123", "access_token": "xyz\"456", "cookie": "sid=999", "session": "sess-1"}"#;
+        let scrubbed_json = scrub_sensitive(json);
+        assert!(!scrubbed_json.contains("abc123"));
+        assert!(!scrubbed_json.contains("xyz"));
+        assert!(!scrubbed_json.contains("sid=999"));
+        assert!(!scrubbed_json.contains("sess-1"));
+        assert_eq!(
+            scrubbed_json,
+            r#"{"token": "[redacted]", "access_token": "[redacted]", "cookie": "[redacted]", "session": "[redacted]"}"#
+        );
+
+        let email_and_paths = "contact alice.smith+test@example.com /root/.ssh/id_rsa /data/user/0/org.piulink/files/a.bin /storage/emulated/0/Download/b.bin";
+        let scrubbed = scrub_sensitive(email_and_paths);
+        assert!(!scrubbed.contains("alice.smith+test@example.com"));
+        assert!(scrubbed.contains("[email]"));
+        assert!(!scrubbed.contains("/root/"));
+        assert!(!scrubbed.contains("/data/user/"));
+        assert!(!scrubbed.contains("/storage/emulated/"));
+        assert_eq!(scrubbed, "contact [email] [path] [path] [path]");
     }
 }

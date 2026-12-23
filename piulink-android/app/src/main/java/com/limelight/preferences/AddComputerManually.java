@@ -527,17 +527,17 @@ public class AddComputerManually extends ThemedActivity {
                 return accessMessage(access.status);
             }
             catch (com.limelight.computers.DirectInviteTunnel.PublicDirectDisabled closed) {
-                attempt.stage = "p2p";
+                attempt.stage = "p2p_config";
                 attempt.reason = "rejected";
                 return R.string.invite_public_entry_closed;
             }
             catch (com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful failure) {
-                attempt.stage = "p2p";
+                attempt.stage = "p2p_punch";
                 attempt.reason = com.limelight.DiagnosticReport.connectionReason(failure);
                 return failure.publicEntryReportedEnabled ? R.string.invite_punch_failed_entry_open : R.string.invite_punch_failed_entry_unknown;
             }
             catch (com.limelight.computers.DirectInviteTunnel.TunnelHostUnreachable failure) {
-                attempt.stage = "p2p";
+                attempt.stage = "p2p_host_unreachable";
                 attempt.reason = "unreachable";
                 return R.string.invite_tunnel_host_unreachable;
             }

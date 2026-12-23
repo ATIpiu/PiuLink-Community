@@ -86,7 +86,9 @@ impl Viewport {
         }
         if self.keyboard != ime {
             self.caret_x = f32::NAN;
-            self.pointer_x = f32::NAN;
+            if !ime {
+                self.pointer_x = f32::NAN;
+            }
             self.center_caret = true;
         }
         if self.width != w || self.height != h || self.bottom != b {
@@ -127,8 +129,18 @@ impl Viewport {
         if self.width <= 0.0 || self.zoom <= 1.0 || !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        self.manual_x += dx;
-        self.manual_y += dy;
+        let base_x = if self.keyboard && self.keep_keyboard_zoom {
+            self.x
+        } else {
+            self.manual_x
+        };
+        let base_y = if self.keyboard && self.keep_keyboard_zoom {
+            self.y
+        } else {
+            self.manual_y
+        };
+        self.manual_x = bound(base_x + dx, self.width * self.zoom, self.left, self.right);
+        self.manual_y = bound(base_y + dy, self.height * self.zoom, self.top, self.bottom);
         self.update();
     }
 
@@ -191,10 +203,10 @@ impl Viewport {
             self.y = bound(self.manual_y, h, self.top, self.bottom);
         } else if self.keyboard && !self.caret_x.is_finite() {
             // When the user opens the soft keyboard manually without a host caret,
-            // keep the stream full-width (no tiny letterboxed postage stamp) and
-            // center around the last pointer position (or center of the screen).
-            let width_fit = (self.right - self.left) / self.width;
-            self.scale = self.zoom.max(1.0_f32.min(width_fit));
+            // keep the stream full-width (even if a ROM shrunk the view vertically)
+            // and center around the last pointer/tap position (or center of the screen).
+            let width_fit = ((self.right - self.left) / self.width).clamp(1.0, 4.0);
+            self.scale = self.zoom.max(width_fit);
             let focus_x = if self.pointer_x.is_finite() {
                 self.pointer_x
             } else {
@@ -295,6 +307,19 @@ pub extern "C" fn pl_android_viewport_approach(
     elapsed_ms: f32,
     response_ms: f32,
 ) -> f32 {
+    if !target.is_finite() {
+        return if shown.is_finite() { shown } else { 0.0 };
+    }
+    if !shown.is_finite()
+        || !elapsed_ms.is_finite()
+        || !response_ms.is_finite()
+        || response_ms <= 0.0
+    {
+        return target;
+    }
+    if elapsed_ms <= 0.0 {
+        return shown;
+    }
     let remaining = target - shown;
     if remaining.abs() <= 0.4 {
         return target;
@@ -390,6 +415,15 @@ mod tests {
         v.layout([1200., 800., 0., 0., 1200., 400.], true);
         // Without a reported caret, manual IME keeps full-width scale instead of shrinking into letterboxes.
         assert!(v.scale >= 1.0);
+        // Even if a ROM shrinks the video view vertically (e.g. adjustResize), manual IME scales up to fill width.
+        let mut shrunk = Viewport::default();
+        shrunk.layout([2400., 1080., 0., 0., 2400., 1080.], false);
+        shrunk.layout([640., 360., 0., 0., 2400., 360.], true);
+        assert!(
+            (shrunk.scale - 3.75).abs() < 0.01,
+            "expected width_fit scale ~3.75, got {}",
+            shrunk.scale
+        );
         v.position(0.5, 0.92, true);
         assert!((0.0..=350.).contains(&(0.92 * 800. * v.scale + v.y)));
         v.position(0.5, 0.1, true);
@@ -412,6 +446,12 @@ mod tests {
         assert_eq!(2., v.scale);
         v.layout([1200., 800., 0., 0., 1200., 800.], false);
         assert_eq!((2., x, y), (v.scale, v.x, v.y));
+        // B298: panning past an edge while keep_keyboard_zoom is active responds immediately on reverse drag.
+        v.layout([1200., 800., 0., 0., 1200., 400.], true);
+        v.pan(3000., 0.);
+        assert_eq!(0., v.x);
+        v.pan(-10., 0.);
+        assert_eq!(-10., v.x);
     }
 
     #[test]
@@ -435,5 +475,33 @@ mod tests {
         assert_eq!(pl_android_pinch_classify(7., 60., 8), 1);
         assert_eq!(pl_android_pinch_classify(9., 8., 8), 1);
         assert_eq!(pl_android_pinch_classify(10., 8., 8), 2);
+    }
+
+    #[test]
+    fn approach_guards_non_finite_and_non_positive_durations() {
+        assert_eq!(pl_android_viewport_approach(10.0, 100.0, 8.0, 0.0), 100.0);
+        assert_eq!(pl_android_viewport_approach(10.0, 100.0, 8.0, -5.0), 100.0);
+        assert_eq!(pl_android_viewport_approach(10.0, 100.0, 0.0, 24.0), 10.0);
+        assert_eq!(pl_android_viewport_approach(10.0, 100.0, -4.0, 24.0), 10.0);
+        assert_eq!(
+            pl_android_viewport_approach(f32::NAN, 100.0, 8.0, 24.0),
+            100.0
+        );
+        assert_eq!(
+            pl_android_viewport_approach(10.0, f32::INFINITY, 8.0, 24.0),
+            10.0
+        );
+        assert_eq!(
+            pl_android_viewport_approach(f32::NAN, f32::NAN, 8.0, 24.0),
+            0.0
+        );
+        assert_eq!(
+            pl_android_viewport_approach(10.0, 100.0, f32::NAN, 24.0),
+            100.0
+        );
+        assert_eq!(
+            pl_android_viewport_approach(10.0, 100.0, 8.0, f32::INFINITY),
+            100.0
+        );
     }
 }

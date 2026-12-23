@@ -45,28 +45,22 @@ export class AutoUnlockService {
     return cleaned.length > 0 ? cleaned : undefined;
   }
 
-  private static buildMtlsConfig(serverCert?: string): HttpClientConfig {
+  private static buildMtlsConfig(serverCert?: string): HttpClientConfig | null {
     const pinnedCert = AutoUnlockService.normalizePinnedCert(serverCert);
     const filesDir = PreferencesUtil.getFilesDir();
+    if (!pinnedCert || !filesDir) {
+      return null;
+    }
     const headers: Record<string, string> = {
       'Content-Type': 'application/json'
     };
-    if (pinnedCert && filesDir) {
-      return {
-        connectTimeout: 4000,
-        transferTimeout: 10000,
-        pinnedCert: pinnedCert,
-        skipServerValidation: false,
-        clientCertPath: `${filesDir}/client_cert.pem`,
-        clientKeyPath: `${filesDir}/client_key.pem`,
-        headers: headers
-      };
-    }
     return {
       connectTimeout: 4000,
       transferTimeout: 10000,
       pinnedCert: pinnedCert,
-      skipServerValidation: !pinnedCert,
+      skipServerValidation: false,
+      clientCertPath: `${filesDir}/client_cert.pem`,
+      clientKeyPath: `${filesDir}/client_key.pem`,
       headers: headers
     };
   }
@@ -157,6 +151,9 @@ export class AutoUnlockService {
     const payload: AutoUnlockRequest = { credential: credential };
     const body = JSON.stringify(payload);
     const config = AutoUnlockService.buildMtlsConfig(serverCert);
+    if (!config) {
+      return { ok: false, message: '缺少主机证书或客户端身份文件，请重新配对后再使用自动解锁' };
+    }
 
     const primaryUrl = `https://${formattedHost}:${primaryPort}/piulink/auto-unlock`;
     try {

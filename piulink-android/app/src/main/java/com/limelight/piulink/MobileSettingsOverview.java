@@ -1297,7 +1297,7 @@ public final class MobileSettingsOverview extends LinearLayout {
                         android.widget.Toast.LENGTH_SHORT).show();
                 return;
             }
-            prefs.edit().putString("list_fps", Integer.toString(fps)).apply();
+            MonitorSelection.applyGlobalStreamFps(activity, fps);
             PreferenceConfiguration.noteDisplaySettingsChanged(activity);
             refresh(true);
         });

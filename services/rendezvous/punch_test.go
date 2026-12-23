@@ -514,3 +514,38 @@ func TestV2HostLongPollWakesImmediatelyOnOpen(t *testing.T) {
 		t.Fatal("v2/open did not wake blocked v2/host long-poll")
 	}
 }
+
+func TestPruneLockedRemovesUnusedHostWakeEntries(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := &punchState{
+		calls: map[string]*call{
+			"c1": {room: "room-call", expires: now.Add(time.Minute)},
+		},
+		hosts: map[string]hostPoll{
+			"room-active":  {until: now.Add(time.Minute)},
+			"room-expired": {until: now.Add(-time.Second)},
+		},
+		hostWake: map[string]chan struct{}{
+			"room-active":  make(chan struct{}),
+			"room-expired": make(chan struct{}),
+			"room-call":    make(chan struct{}),
+			"room-orphan":  make(chan struct{}),
+		},
+	}
+	s.Lock()
+	s.pruneLocked(now)
+	s.Unlock()
+
+	if _, ok := s.hostWake["room-active"]; !ok {
+		t.Fatal("active host wake channel was pruned")
+	}
+	if _, ok := s.hostWake["room-call"]; !ok {
+		t.Fatal("wake channel for room with active call was pruned")
+	}
+	if _, ok := s.hostWake["room-expired"]; ok {
+		t.Fatal("expired host wake channel was not pruned")
+	}
+	if _, ok := s.hostWake["room-orphan"]; ok {
+		t.Fatal("orphan host wake channel was not pruned")
+	}
+}

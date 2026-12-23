@@ -144,6 +144,8 @@ struct PLWindowHandle {
     uint16_t active_mod_mask;
     IOPMAssertionID sleep_assertion;
     bool has_sleep_assertion;
+    _Atomic bool present_pending;
+    _Atomic(CVPixelBufferRef) pending_pb;
 };
 
 static void pl_push_event(PLWindowHandle *h, PLWindowEvent ev) {
@@ -1171,6 +1173,10 @@ int32_t pl_window_poll_events(PLWindowHandle *h, PLWindowEvent *out_buf, int32_t
     return count;
 }
 
+static pthread_mutex_t g_vt_window_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct PLVtDecoder PLVtDecoder;
+static void pl_vt_detach_window_locked(PLWindowHandle *h);
+
 void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
     if (!h || !h->view || !pb) return;
     int32_t pw = (int32_t)CVPixelBufferGetWidth(pb);
@@ -1179,18 +1185,40 @@ void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
         h->video_width = pw;
         h->video_height = ph;
     }
+    // CVID-5: Coalesce pending main-queue presentations so main-thread stalls
+    // keep only the newest frame instead of exhausting the CVPixelBuffer pool.
     CVPixelBufferRetain(pb);
+    CVPixelBufferRef prev = atomic_exchange_explicit(&h->pending_pb, pb, memory_order_acq_rel);
+    if (prev) {
+        CVPixelBufferRelease(prev);
+    }
+    if (atomic_exchange_explicit(&h->present_pending, true, memory_order_acq_rel)) {
+        return;
+    }
     PLPlayerView *view = h->view;
+    _Atomic bool *pending_flag = &h->present_pending;
+    _Atomic(CVPixelBufferRef) *pending_slot = &h->pending_pb;
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
-            if (surface) {
-                [CATransaction begin];
-                [CATransaction setDisableActions:YES];
-                view.layer.contents = (__bridge id)surface;
-                [CATransaction commit];
+            // Drain the coalesced slot safely via local pointers captured before destroy
+            pthread_mutex_lock(&g_vt_window_mu);
+            if (!view.owner) {
+                pthread_mutex_unlock(&g_vt_window_mu);
+                return;
             }
-            CVPixelBufferRelease(pb);
+            CVPixelBufferRef latest = atomic_exchange_explicit(pending_slot, NULL, memory_order_acq_rel);
+            atomic_store_explicit(pending_flag, false, memory_order_release);
+            pthread_mutex_unlock(&g_vt_window_mu);
+            if (latest) {
+                IOSurfaceRef surface = CVPixelBufferGetIOSurface(latest);
+                if (surface) {
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    view.layer.contents = (__bridge id)surface;
+                    [CATransaction commit];
+                }
+                CVPixelBufferRelease(latest);
+            }
         }
     });
 }
@@ -1303,6 +1331,22 @@ void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
 void pl_window_destroy(PLWindowHandle *h) {
     if (!h) return;
     @autoreleasepool {
+        // CVID-1: Detach all live VideoToolbox decoders from this window handle before
+        // tearing down or freeing it, eliminating cross-thread UAF in pl_vt_output_cb.
+        pthread_mutex_lock(&g_vt_window_mu);
+        pl_vt_detach_window_locked(h);
+        CVPixelBufferRef leftover = atomic_exchange_explicit(&h->pending_pb, NULL, memory_order_acq_rel);
+        atomic_store_explicit(&h->present_pending, false, memory_order_release);
+        if (h->view) {
+            if (h->view.barController) {
+                h->view.barController.owner = NULL;
+            }
+            h->view.owner = NULL;
+        }
+        pthread_mutex_unlock(&g_vt_window_mu);
+        if (leftover) {
+            CVPixelBufferRelease(leftover);
+        }
         if (h->mouse_captured) {
             CGAssociateMouseAndMouseCursorPosition(true);
             [NSCursor unhide];
@@ -1310,12 +1354,6 @@ void pl_window_destroy(PLWindowHandle *h) {
         if (h->has_sleep_assertion) {
             IOPMAssertionRelease(h->sleep_assertion);
             h->has_sleep_assertion = false;
-        }
-        if (h->view) {
-            if (h->view.barController) {
-                h->view.barController.owner = NULL;
-            }
-            h->view.owner = NULL;
         }
         if (h->delegate) {
             h->delegate.owner = NULL;
@@ -1691,6 +1729,7 @@ typedef struct PLVtDecoder {
     int32_t width;
     int32_t height;
     PLWindowHandle *window;
+    PLVtDecoder *next;
     CMVideoFormatDescriptionRef fmt_desc;
     VTDecompressionSessionRef session;
     uint8_t *vps;
@@ -1704,6 +1743,16 @@ typedef struct PLVtDecoder {
     _Atomic OSStatus last_cb_status;
     _Atomic OSStatus async_error_status;
 } PLVtDecoder;
+
+static PLVtDecoder *g_vt_decoders = NULL;
+
+static void pl_vt_detach_window_locked(PLWindowHandle *h) {
+    for (PLVtDecoder *it = g_vt_decoders; it != NULL; it = it->next) {
+        if (it->window == h) {
+            it->window = NULL;
+        }
+    }
+}
 
 static void pl_vt_output_cb(
     void *decompressionOutputRefCon,
@@ -1724,9 +1773,11 @@ static void pl_vt_output_cb(
         atomic_fetch_add_explicit(&dec->decoded_frames, 1, memory_order_release);
         atomic_store_explicit(&dec->last_decode_ok, true, memory_order_release);
         atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
+        pthread_mutex_lock(&g_vt_window_mu);
         if (dec->window) {
             pl_window_present_pixelbuffer(dec->window, (CVPixelBufferRef)imageBuffer);
         }
+        pthread_mutex_unlock(&g_vt_window_mu);
     } else {
         atomic_store_explicit(&dec->last_cb_status, status, memory_order_release);
         if (status != noErr) {
@@ -1748,6 +1799,10 @@ PLVtDecoder *pl_vt_create(int32_t codec, int32_t width, int32_t height, PLWindow
     dec->width = width > 0 ? width : 1280;
     dec->height = height > 0 ? height : 720;
     dec->window = window;
+    pthread_mutex_lock(&g_vt_window_mu);
+    dec->next = g_vt_decoders;
+    g_vt_decoders = dec;
+    pthread_mutex_unlock(&g_vt_window_mu);
     return dec;
 }
 
@@ -1935,7 +1990,7 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
                 if ((b & 0x80) == 0) break;
                 shift += 7;
             }
-            if (p + obu_size > len) break;
+            if (obu_size > len - p) break;
             if (obu_type == 1) {
                 size_t total_obu = (p + obu_size) - obu_start;
                 if (pl_replace_buf(&dec->sps, &dec->sps_len, data + obu_start, total_obu)) {
@@ -2059,7 +2114,10 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
     atomic_store_explicit(&dec->last_decode_ok, false, memory_order_release);
     atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
     VTDecodeInfoFlags flags_out = 0;
-    st = VTDecompressionSessionDecodeFrame(dec->session, sample_buf, 0, NULL, &flags_out);
+    VTDecodeFrameFlags decode_flags =
+        kVTDecodeFrame_EnableAsynchronousDecompression |
+        kVTDecodeFrame_1xRealTimePlayback;
+    st = VTDecompressionSessionDecodeFrame(dec->session, sample_buf, decode_flags, NULL, &flags_out);
     CFRelease(sample_buf);
     if (st != noErr) {
         fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame failed (codec=%d st=%d)\n",
@@ -2090,6 +2148,20 @@ void pl_vt_flush(PLVtDecoder *dec) {
 
 void pl_vt_destroy(PLVtDecoder *dec) {
     if (!dec) return;
+    // Detach and unlink before waiting on async VideoToolbox frames so teardown
+    // callbacks cannot stall presenting into a window that is disconnecting.
+    pthread_mutex_lock(&g_vt_window_mu);
+    PLVtDecoder **pp = &g_vt_decoders;
+    while (*pp) {
+        if (*pp == dec) {
+            *pp = dec->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    dec->window = NULL;
+    dec->next = NULL;
+    pthread_mutex_unlock(&g_vt_window_mu);
     pl_vt_reset_session(dec);
     free(dec->vps);
     free(dec->sps);

@@ -166,6 +166,23 @@ fn proof(key: &[u8], role: &str, id: &str, sdp: &str) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+const MAX_INVALID_OFFERS: usize = 5;
+
+fn verify_offer_mac(key: &[u8], suffix: &str, offer: &Signal) -> bool {
+    if offer.id.len() != 64 || offer.description.sdp.len() > 24_000 {
+        return false;
+    }
+    let expected = proof(
+        key,
+        &format!("offer{suffix}"),
+        &offer.id,
+        &offer.description.sdp,
+    );
+    hex_decode(&offer.description.mac)
+        .map(|m| m.len() == expected.len() && bool::from(m.ct_eq(&expected)))
+        .unwrap_or(false)
+}
+
 pub fn notify(kind: &str, value: &str) {
     let msg = serde_json::json!({ "type": kind, "value": value });
     println!("{msg}");
@@ -205,6 +222,7 @@ async fn run_session(
     let mut first = true;
     let suffix = if presentation { ".present" } else { "" };
     let mut rejected = false;
+    let mut invalid_offers = 0usize;
 
     let res = async {
         while Instant::now() < until {
@@ -235,17 +253,8 @@ async fn run_session(
                         first = false;
                     }
                     if reply.action == "offer" {
-                        let expected = proof(
-                            &key,
-                            &format!("offer{suffix}"),
-                            &reply.id,
-                            &reply.description.sdp,
-                        );
-                        let valid_mac = hex_decode(&reply.description.mac)
-                            .map(|m| m.len() == expected.len() && bool::from(m.ct_eq(&expected)))
-                            .unwrap_or(false);
-                        if reply.id.len() != 64 || reply.description.sdp.len() > 24_000 || !valid_mac {
-                            rejected = dir
+                        if !verify_offer_mac(&key, suffix, &reply) {
+                            let reject_ok = dir
                                 .post(Signal {
                                     action: "reject".into(),
                                     id: reply.id.clone(),
@@ -253,8 +262,18 @@ async fn run_session(
                                 })
                                 .await
                                 .is_ok();
-                            return Err("网页邀请校验失败，已关闭此次访问".to_string());
+                            invalid_offers += 1;
+                            eprintln!(
+                                "web-session rejected invalid offer ({invalid_offers}/{MAX_INVALID_OFFERS}): id_len={}",
+                                reply.id.len()
+                            );
+                            if invalid_offers >= MAX_INVALID_OFFERS {
+                                rejected = reject_ok;
+                                return Err("连续收到无效网页邀请，已关闭此次访问".to_string());
+                            }
+                            continue;
                         }
+                        invalid_offers = 0;
                         notify("approval", &reply.id);
                         let approval_deadline = tokio::time::Instant::now() + Duration::from_secs(40);
                         let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
@@ -673,5 +692,39 @@ async fn main() {
         if !*cancel_rx.borrow() {
             notify("error", &err);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed_offer(key: &[u8], suffix: &str, id: &str, sdp: &str) -> Signal {
+        Signal {
+            action: "offer".into(),
+            id: id.into(),
+            description: Description {
+                sdp: sdp.into(),
+                mac: hex_encode(&proof(key, &format!("offer{suffix}"), id, sdp)),
+            },
+        }
+    }
+
+    #[test]
+    fn verify_offer_mac_accepts_valid_and_rejects_forged() {
+        let key = [0x42u8; 32];
+        let id = "a".repeat(64);
+        let offer = signed_offer(&key, "", &id, "v=0\r\n");
+        assert!(verify_offer_mac(&key, "", &offer));
+
+        let mut tampered = offer.clone();
+        tampered.description.mac = "00".repeat(32);
+        assert!(!verify_offer_mac(&key, "", &tampered));
+
+        let short_id = signed_offer(&key, "", "abcd", "v=0\r\n");
+        assert!(!verify_offer_mac(&key, "", &short_id));
+
+        let oversized_sdp = signed_offer(&key, "", &id, &"x".repeat(24_001));
+        assert!(!verify_offer_mac(&key, "", &oversized_sdp));
     }
 }

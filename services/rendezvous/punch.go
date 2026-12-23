@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -209,6 +210,23 @@ func (s *punchState) pruneLocked(now time.Time) []punchAuditRecord {
 	for id, h := range s.hosts {
 		if !now.Before(h.until) {
 			delete(s.hosts, id)
+		}
+	}
+	if len(s.hostWake) > 0 {
+		var activeRooms map[string]struct{}
+		for room := range s.hostWake {
+			if _, ok := s.hosts[room]; ok {
+				continue
+			}
+			if activeRooms == nil {
+				activeRooms = make(map[string]struct{}, len(s.calls))
+				for _, c := range s.calls {
+					activeRooms[c.room] = struct{}{}
+				}
+			}
+			if _, hasCall := activeRooms[room]; !hasCall {
+				delete(s.hostWake, room)
+			}
 		}
 	}
 	return flushed
@@ -455,9 +473,9 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			return
 		}
 		role := 0
-		if key == c.tickets[1] {
+		if subtle.ConstantTimeCompare([]byte(key), []byte(c.tickets[1])) == 1 {
 			role = 1
-		} else if key != c.tickets[0] {
+		} else if subtle.ConstantTimeCompare([]byte(key), []byte(c.tickets[0])) != 1 {
 			w.WriteHeader(403)
 			return
 		}
@@ -536,9 +554,9 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 			return
 		}
 		role := 0
-		if key == c.tickets[1] {
+		if subtle.ConstantTimeCompare([]byte(key), []byte(c.tickets[1])) == 1 {
 			role = 1
-		} else if key != c.tickets[0] {
+		} else if subtle.ConstantTimeCompare([]byte(key), []byte(c.tickets[0])) != 1 {
 			w.WriteHeader(403)
 			return
 		}
@@ -620,9 +638,9 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 			return
 		}
 		role := 0
-		if key == c.tickets[1] {
+		if subtle.ConstantTimeCompare([]byte(key), []byte(c.tickets[1])) == 1 {
 			role = 1
-		} else if key != c.tickets[0] {
+		} else if subtle.ConstantTimeCompare([]byte(key), []byte(c.tickets[0])) != 1 {
 			s.Unlock()
 			w.WriteHeader(403)
 			return

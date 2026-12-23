@@ -56,7 +56,7 @@ const RFI_AV1: i32 = 0x40;
 
 #[no_mangle]
 pub extern "C" fn pl_client_decoder_threads(hardware: bool, cpu_count: i32) -> i32 {
-    if hardware { 1 } else { cpu_count.min(MAX_CPU_SLICES) }
+    if hardware { 1 } else { cpu_count.clamp(1, MAX_CPU_SLICES) }
 }
 
 /// The codec pointer, when supplied, is FFmpeg's NUL-terminated AVCodec name.
@@ -290,6 +290,19 @@ mod tests {
             }
             assert_eq!(pl_client_decoder_observe(&mut state, 12, false).missing, 1);
         }
+    }
+
+    #[test]
+    fn decoder_threads_and_slices_clamp_non_positive_cpu_count() {
+        for cpu_count in [-1, 0] {
+            assert_eq!(pl_client_decoder_threads(false, cpu_count), 1);
+            assert_eq!(pl_client_decoder_threads(true, cpu_count), 1);
+            let caps = unsafe {
+                pl_client_decoder_capabilities(false, 0, false, false, cpu_count, std::ptr::null())
+            };
+            assert_eq!((caps >> 24) as u8, 1);
+        }
+        assert_eq!(pl_client_decoder_threads(false, 8), MAX_CPU_SLICES);
     }
 
     #[test]

@@ -53,8 +53,13 @@ static void resetFrames(void) {
     needsKeyframe = true;
 }
 
+static bool callbackIsActive(void *context) {
+    return atomic_load(&usingRust) && (uintptr_t)context == atomic_load(&callbackGeneration);
+}
+
 static int submitFragment(void *context, const uint8_t *bytes, size_t size, int32_t type,
     int32_t number, int32_t kind, uint16_t latency, int64_t received, int64_t enqueued) {
+    if (!callbackIsActive(context)) return DR_OK;
     if (!bytes || !size || size > maxFrameBytes ||
         (type != BUFFER_TYPE_PICDATA && type != BUFFER_TYPE_SPS && type != BUFFER_TYPE_PPS &&
          type != BUFFER_TYPE_VPS)) return DR_NEED_IDR;
@@ -139,72 +144,88 @@ needKeyframe:
 }
 
 static void stageStarting(void *context, int32_t stage) {
+    if (!callbackIsActive(context) || !connectionCallbacks.stageStarting) return;
     @autoreleasepool { connectionCallbacks.stageStarting(stage); }
 }
 
 static void stageComplete(void *context, int32_t stage) {
+    if (!callbackIsActive(context) || !connectionCallbacks.stageComplete) return;
     @autoreleasepool { connectionCallbacks.stageComplete(stage); }
 }
 
 static void stageFailed(void *context, int32_t stage, int32_t error) {
+    if (!callbackIsActive(context) || !connectionCallbacks.stageFailed) return;
     @autoreleasepool { connectionCallbacks.stageFailed(stage, error); }
 }
 
 static void connectionStarted(void *context) {
+    if (!callbackIsActive(context)) return;
     @autoreleasepool {
         NSLog(@"PiuLink shared Rust client stream started");
-        connectionCallbacks.connectionStarted();
+        if (connectionCallbacks.connectionStarted) {
+            connectionCallbacks.connectionStarted();
+        }
     }
 }
 
 static void connectionTerminated(void *context, int32_t error) {
-    if (PLRustSessionActive() && (uintptr_t)context == atomic_load(&callbackGeneration)) {
-        @autoreleasepool { connectionCallbacks.connectionTerminated(error); }
-    }
+    if (!callbackIsActive(context) || !connectionCallbacks.connectionTerminated) return;
+    @autoreleasepool { connectionCallbacks.connectionTerminated(error); }
 }
 
 static void connectionStatus(void *context, int32_t status) {
+    if (!callbackIsActive(context) || !connectionCallbacks.connectionStatusUpdate) return;
     @autoreleasepool { connectionCallbacks.connectionStatusUpdate(status); }
 }
 
 static void rumble(void *context, uint16_t id, uint16_t low, uint16_t high) {
+    if (!callbackIsActive(context) || !connectionCallbacks.rumble) return;
     @autoreleasepool { connectionCallbacks.rumble(id, low, high); }
 }
 
 static void rumbleTriggers(void *context, uint16_t id, uint16_t left, uint16_t right) {
+    if (!callbackIsActive(context) || !connectionCallbacks.rumbleTriggers) return;
     @autoreleasepool { connectionCallbacks.rumbleTriggers(id, left, right); }
 }
 
 static void setMotionEventState(void *context, uint16_t controller, uint8_t motionType, uint16_t rate) {
+    if (!callbackIsActive(context) || !connectionCallbacks.setMotionEventState) return;
     @autoreleasepool { connectionCallbacks.setMotionEventState(controller, motionType, rate); }
 }
 
 static void setControllerLed(void *context, uint16_t controller, uint8_t red, uint8_t green, uint8_t blue) {
+    if (!callbackIsActive(context) || !connectionCallbacks.setControllerLED) return;
     @autoreleasepool { connectionCallbacks.setControllerLED(controller, red, green, blue); }
 }
 
 static int32_t videoSetup(void *context, int32_t format, int32_t width, int32_t height, int32_t fps) {
+    if (!callbackIsActive(context) || !videoCallbacks.setup) return -1;
     @autoreleasepool { return videoCallbacks.setup(format, width, height, fps, NULL, 0); }
 }
 
 static void videoStart(void *context) {
+    if (!callbackIsActive(context) || !videoCallbacks.start) return;
     @autoreleasepool { videoCallbacks.start(); }
 }
 
 static void videoStop(void *context) {
+    if (!callbackIsActive(context) || !videoCallbacks.stop) return;
     @autoreleasepool { videoCallbacks.stop(); }
 }
 
 static int32_t audioInit(void *context, int32_t audio, int32_t rate, int32_t samples) {
+    if (!callbackIsActive(context) || !initializePcm) return -1;
     if (audio != AUDIO_CONFIGURATION_STEREO) return -1;
     @autoreleasepool { return initializePcm(rate, samples); }
 }
 
 static void audioPlay(void *context, const int16_t *bytes, size_t count) {
+    if (!callbackIsActive(context) || !submitPcm) return;
     submitPcm(bytes, count);
 }
 
 static void audioCleanup(void *context) {
+    if (!callbackIsActive(context) || !releasePcm) return;
     @autoreleasepool { releasePcm(); }
 }
 
@@ -317,11 +338,11 @@ int PLGetPiuLinkControlAck(int op) {
 
 void PLStopRustSession(void) {
     atomic_fetch_add(&callbackGeneration, 1);
+    atomic_store(&usingRust, false);
     pl_client_engine_stop();
     pthread_mutex_lock(&frameLock);
     resetFrames();
     pthread_mutex_unlock(&frameLock);
-    atomic_store(&usingRust, false);
 }
 
 void PLInterruptRustSession(void) { pl_client_engine_interrupt(); }

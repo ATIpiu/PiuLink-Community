@@ -400,6 +400,16 @@ pub(crate) fn set_local_host_port(
         .map(LocalHostSummary::from_state)
 }
 
+fn apply_host_pref_with<T, F, G>(request: F, sync_local: G) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+    G: FnOnce(&mut T) -> Result<(), String>,
+{
+    let mut result = request()?;
+    sync_local(&mut result)?;
+    Ok(result)
+}
+
 pub(crate) fn set_local_host_pref(
     executable: &Path,
     name: &str,
@@ -410,33 +420,36 @@ pub(crate) fn set_local_host_pref(
         .filter(|t| t.is_installed())
         .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
     // Keep the desktop client's own HKCU\...\Run\PiuLink entry & tray-prefs in sync
-    // regardless of whether the request is handled over the PiuLink.Host named pipe
-    // or the direct fallback engine.
-    match name {
-        "autoStart" => {
-            let silent = super::local_direct::current_client_silent_pref();
-            super::local_direct::sync_client_autostart(value, silent)?;
-        }
-        "silentStart" => {
-            super::local_direct::sync_client_silent_pref(value)?;
-        }
-        _ => {}
-    }
-    let mut summary = target
-        .request(
-            access::Command::SetHostPref {
-                name: name.to_owned(),
-                value,
-            },
-            stop,
-        )
-        .map(LocalHostSummary::from_state)?;
-    if name == "autoStart" {
-        summary.auto_start = value && super::local_direct::is_registry_autostart_enabled();
-    } else if name == "silentStart" {
-        summary.silent_start = value;
-    }
-    Ok(summary)
+    // only after the host accepts the preference change.
+    apply_host_pref_with(
+        || {
+            target
+                .request(
+                    access::Command::SetHostPref {
+                        name: name.to_owned(),
+                        value,
+                    },
+                    stop,
+                )
+                .map(LocalHostSummary::from_state)
+        },
+        |summary| {
+            match name {
+                "autoStart" => {
+                    let silent = super::local_direct::current_client_silent_pref();
+                    super::local_direct::sync_client_autostart(value, silent)?;
+                    summary.auto_start =
+                        value && super::local_direct::is_registry_autostart_enabled();
+                }
+                "silentStart" => {
+                    super::local_direct::sync_client_silent_pref(value)?;
+                    summary.silent_start = value;
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(crate) fn run_local_host_action(
@@ -480,4 +493,34 @@ pub(crate) fn set_local_host_language(
         .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
     let state = target.request(access::Command::SetLanguage(code.to_owned()), stop)?;
     Ok(state.languages.map(HostLanguagesState::from).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_host_pref_syncs_only_after_request_succeeds() {
+        let mut synced = false;
+        let err = apply_host_pref_with(
+            || Err::<(), String>("host rejected".into()),
+            |_| {
+                synced = true;
+                Ok(())
+            },
+        );
+        assert_eq!(err.unwrap_err(), "host rejected");
+        assert!(!synced);
+
+        let ok = apply_host_pref_with(
+            || Ok::<u32, String>(1),
+            |v| {
+                synced = true;
+                *v = 2;
+                Ok(())
+            },
+        );
+        assert_eq!(ok.unwrap(), 2);
+        assert!(synced);
+    }
 }

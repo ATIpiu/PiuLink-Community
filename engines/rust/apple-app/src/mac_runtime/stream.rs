@@ -760,10 +760,15 @@ impl MacRuntime {
         let dest = match local_dest.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => PathBuf::from(p),
             None => {
-                let file_name = remote_path
+                let raw_name = remote_path
                     .rsplit(['/', '\\'])
                     .next()
-                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                let file_name = Path::new(raw_name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains('\0'))
                     .unwrap_or("downloaded_file");
                 file_inbox_dir().join(file_name)
             }

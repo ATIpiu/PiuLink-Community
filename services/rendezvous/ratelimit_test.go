@@ -59,6 +59,33 @@ func TestIPRateLimiterAggregatesIPv6ToSlash64(t *testing.T) {
 	}
 }
 
+func TestIPRateLimiterCollapsesInvalidPeerKeys(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	lim := newIPRateLimiter(2, time.Minute, 4)
+
+	if got := normalizePeerKey("not-an-ip-1"); got != "invalid" {
+		t.Fatalf("normalizePeerKey non-IP = %q, want %q", got, "invalid")
+	}
+	if got := normalizePeerKey("spoofed;header=value"); got != "invalid" {
+		t.Fatalf("normalizePeerKey non-IP = %q, want %q", got, "invalid")
+	}
+	if ok, _ := lim.allow("arbitrary-1", now); !ok {
+		t.Fatal("first invalid peer key should be allowed")
+	}
+	if ok, _ := lim.allow("arbitrary-2", now); !ok {
+		t.Fatal("second invalid peer key should share the invalid bucket")
+	}
+	if ok, _ := lim.allow("arbitrary-3", now); ok {
+		t.Fatal("third invalid peer key must be rate limited in the shared invalid bucket")
+	}
+	if len(lim.buckets) != 1 {
+		t.Fatalf("expected 1 collapsed bucket for invalid peer keys, got %d", len(lim.buckets))
+	}
+	if ok, _ := lim.allow("203.0.113.55", now); !ok {
+		t.Fatal("valid IP must not be crowded out by non-IP strings")
+	}
+}
+
 func TestV2OpenRateLimitedByPeerIP(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	d := &directory{rooms: map[string]entry{}, webRooms: map[string]*webRoom{}, now: func() time.Time { return now }}

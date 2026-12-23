@@ -1,0 +1,10 @@
+[package]
+name = "piulink-telemetry"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared lock-free telemetry, redaction, rolling JSONL writer, and zero-alloc crash slot for PiuLink."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
