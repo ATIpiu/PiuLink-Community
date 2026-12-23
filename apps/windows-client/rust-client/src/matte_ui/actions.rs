@@ -418,6 +418,17 @@ pub(super) fn start_stream_inner(
                     }
                 }
             }
+            if let Some(hud_mode) = crate::devices::sync_player_hud_mode(profile_id) {
+                settings.extras.set_hud_mode(&hud_mode);
+                if s.selected_id == target {
+                    s.draft_settings.extras.set_hud_mode(&hud_mode);
+                }
+                if let Some(entry) = s.devices.iter_mut().find(|d| d.target() == target) {
+                    if let Some(ref mut stgs) = entry.stream_settings {
+                        stgs.extras.set_hud_mode(&hud_mode);
+                    }
+                }
+            }
         }
     }
     // Persist settings when explicitly overridden or once initialized from the remote
@@ -518,7 +529,10 @@ pub(super) fn start_stream_inner(
         );
         if !matches!(result, Ok(Reply::StreamReadyToReconfigure(_))) {
             if let Some(profile_id) = saved_profile_uuid {
-                if crate::devices::sync_player_display_mode(profile_id).is_some() {
+                let display_changed =
+                    crate::devices::sync_player_display_mode(profile_id).is_some();
+                let hud_changed = crate::devices::sync_player_hud_mode(profile_id).is_some();
+                if display_changed || hud_changed {
                     let save_cancel = AtomicBool::new(false);
                     if let Ok(Reply::Devices(devices)) =
                         crate::devices::handle(Action::LoadDevices, &save_cancel)

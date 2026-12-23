@@ -639,9 +639,13 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
-                                checked: stgs.extras.show_performance_overlay,
+                                checked: stgs.extras.effective_hud_mode() != "off",
                                 onchange: move |e| {
-                                    state.write().draft_settings.extras.show_performance_overlay = e.checked();
+                                    state
+                                        .write()
+                                        .draft_settings
+                                        .extras
+                                        .set_performance_overlay_enabled(e.checked());
                                     persist_draft_settings(state);
                                 },
                             }

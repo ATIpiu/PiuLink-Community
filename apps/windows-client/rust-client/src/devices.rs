@@ -81,6 +81,20 @@ fn player_display_modes_file() -> Option<PathBuf> {
         })
 }
 
+fn player_hud_modes_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| {
+            base.join("PiuLink")
+                .join("Client")
+                .join("player-hud-modes.json")
+        })
+}
+
+fn is_valid_hud_mode(mode: &str) -> bool {
+    matches!(mode, "off" | "simple" | "detailed")
+}
+
 fn is_valid_display_mode(mode: &str) -> bool {
     matches!(mode, "fullscreen" | "windowed" | "borderless")
 }
@@ -162,6 +176,82 @@ pub(crate) fn sync_player_display_mode(profile_id: Uuid) -> Option<String> {
     let modes_path = player_display_modes_file()?;
     let repo = Repository::local().ok()?;
     sync_player_display_mode_in(&repo, &modes_path, profile_id)
+}
+
+fn take_player_hud_mode_at(path: &std::path::Path, profile_id: Uuid) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).ok()?;
+    let key = profile_id.to_string().to_ascii_lowercase();
+    let mode = map
+        .remove(&key)
+        .or_else(|| map.remove(&profile_id.to_string()))
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|mode| is_valid_hud_mode(mode));
+    if mode.is_some() {
+        if let Ok(updated) = serde_json::to_string_pretty(&map) {
+            let _ = write_text_atomic(path, &updated);
+        }
+    }
+    mode
+}
+
+fn clear_player_hud_mode_at(path: &std::path::Path, profile_id: Uuid) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut map) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+    else {
+        return;
+    };
+    let key = profile_id.to_string().to_ascii_lowercase();
+    let removed_lower = map.remove(&key).is_some();
+    let removed_exact = map.remove(&profile_id.to_string()).is_some();
+    if removed_lower || removed_exact {
+        if let Ok(updated) = serde_json::to_string_pretty(&map) {
+            let _ = write_text_atomic(path, &updated);
+        }
+    }
+}
+
+fn clear_player_hud_mode(profile_id: Uuid) {
+    if let Some(path) = player_hud_modes_file() {
+        clear_player_hud_mode_at(&path, profile_id);
+    }
+}
+
+fn sync_player_hud_mode_in(
+    repo: &Repository,
+    modes_path: &std::path::Path,
+    profile_id: Uuid,
+) -> Option<String> {
+    let mode = take_player_hud_mode_at(modes_path, profile_id)?;
+    let cancel = AtomicBool::new(false);
+    let _ = repo.mutate(&cancel, |profiles| {
+        let Some(profile) = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+        else {
+            return Ok(());
+        };
+        let mut settings = profile
+            .device()
+            .ok()
+            .and_then(|d| d.stream_settings)
+            .unwrap_or_else(load_default_stream_settings);
+        if settings.extras.set_hud_mode(&mode) && validate_settings(&settings).is_ok() {
+            profile.configure(&settings);
+        }
+        Ok(())
+    });
+    Some(mode)
+}
+
+/// Applies a pending player-selected tri-state HUD mode recorded for `profile_id`.
+pub(crate) fn sync_player_hud_mode(profile_id: Uuid) -> Option<String> {
+    let modes_path = player_hud_modes_file()?;
+    let repo = Repository::local().ok()?;
+    sync_player_hud_mode_in(&repo, &modes_path, profile_id)
 }
 
 fn rendezvous_servers_file() -> Option<PathBuf> {
@@ -674,6 +764,7 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
                 profile.device().map(Reply::Configured)
             })?;
             clear_player_display_mode(id);
+            clear_player_hud_mode(id);
             Ok(configured)
         }
         Action::SetAppFavorite {
@@ -1532,6 +1623,101 @@ mod tests {
         assert_eq!(
             sync_player_display_mode_in(&repo, &modes_path, id_b).as_deref(),
             Some("fullscreen")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_hud_mode_sync_updates_both_representations_and_is_isolated() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-player-hud-sync-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let hosts_path = dir.join("hosts.json");
+        let modes_path = dir.join("player-hud-modes.json");
+        let repo = Repository::for_test(hosts_path);
+        let cancel = AtomicBool::new(false);
+
+        let mut settings_a = StreamSettings::default();
+        settings_a.extras.set_hud_mode("off");
+        let mut settings_b = StreamSettings::default();
+        settings_b.extras.set_hud_mode("simple");
+
+        let (id_a, id_b) = repo
+            .mutate(&cancel, |profiles| {
+                let mut a = repository::Profile::new("DevA", "192.168.1.10:48989", None, None)?;
+                a.configure(&settings_a);
+                let id_a = a.id().unwrap();
+                let mut b = repository::Profile::new("DevB", "192.168.1.11:48989", None, None)?;
+                b.configure(&settings_b);
+                let id_b = b.id().unwrap();
+                profiles.push(a);
+                profiles.push(b);
+                Ok((id_a, id_b))
+            })
+            .unwrap();
+
+        let mut map = serde_json::Map::new();
+        map.insert(id_a.to_string(), serde_json::Value::String("detailed".into()));
+        write_text_atomic(&modes_path, &serde_json::to_string_pretty(&map).unwrap()).unwrap();
+
+        assert_eq!(sync_player_hud_mode_in(&repo, &modes_path, id_b), None);
+        assert_eq!(
+            sync_player_hud_mode_in(&repo, &modes_path, id_a).as_deref(),
+            Some("detailed")
+        );
+        assert_eq!(sync_player_hud_mode_in(&repo, &modes_path, id_a), None);
+
+        let loaded = repo.load().unwrap();
+        let dev_a = loaded
+            .iter()
+            .find(|p| p.id() == Some(id_a))
+            .unwrap()
+            .device()
+            .unwrap();
+        let dev_b = loaded
+            .iter()
+            .find(|p| p.id() == Some(id_b))
+            .unwrap()
+            .device()
+            .unwrap();
+        let extras_a = dev_a.stream_settings.unwrap().extras;
+        let extras_b = dev_b.stream_settings.unwrap().extras;
+        assert_eq!(extras_a.effective_hud_mode(), "detailed");
+        assert!(extras_a.show_performance_overlay);
+        assert_eq!(extras_b.effective_hud_mode(), "simple");
+        assert!(extras_b.show_performance_overlay);
+
+        let mut map = serde_json::Map::new();
+        map.insert(id_b.to_string(), serde_json::Value::String("off".into()));
+        write_text_atomic(&modes_path, &serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        assert_eq!(
+            sync_player_hud_mode_in(&repo, &modes_path, id_b).as_deref(),
+            Some("off")
+        );
+        let loaded = repo.load().unwrap();
+        let dev_b = loaded
+            .iter()
+            .find(|p| p.id() == Some(id_b))
+            .unwrap()
+            .device()
+            .unwrap();
+        let extras_b = dev_b.stream_settings.unwrap().extras;
+        assert_eq!(extras_b.effective_hud_mode(), "off");
+        assert!(!extras_b.show_performance_overlay);
+
+        let mut map = serde_json::Map::new();
+        map.insert(id_a.to_string(), serde_json::Value::String("simple".into()));
+        map.insert(id_b.to_string(), serde_json::Value::String("detailed".into()));
+        write_text_atomic(&modes_path, &serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        clear_player_hud_mode_at(&modes_path, id_a);
+        assert_eq!(sync_player_hud_mode_in(&repo, &modes_path, id_a), None);
+        assert_eq!(
+            sync_player_hud_mode_in(&repo, &modes_path, id_b).as_deref(),
+            Some("detailed")
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -363,6 +363,27 @@ impl Window {
                     }
                 }
             }
+            if let Some(hud_mode) = crate::devices::sync_player_hud_mode(profile_id) {
+                settings.extras.set_hud_mode(&hud_mode);
+                if let Some(saved) = self
+                    .saved
+                    .iter_mut()
+                    .find(|d| d.id.as_deref() == Some(&profile_id.to_string()))
+                {
+                    if let Some(ref mut stgs) = saved.stream_settings {
+                        stgs.extras.set_hud_mode(&hud_mode);
+                    }
+                }
+                if let Some(visible) = self
+                    .visible
+                    .iter_mut()
+                    .find(|d| d.id.as_deref() == Some(&profile_id.to_string()))
+                {
+                    if let Some(ref mut stgs) = visible.stream_settings {
+                        stgs.extras.set_hud_mode(&hud_mode);
+                    }
+                }
+            }
         }
         self.populate_settings(&settings);
         self.layout();

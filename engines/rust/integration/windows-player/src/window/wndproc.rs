@@ -174,7 +174,7 @@ unsafe fn wndproc_inner(
             }
             state.update_pointer_lock(window);
             if state.controls.painting.load(Ordering::Relaxed)
-                && state.controls.stats.load(Ordering::Relaxed)
+                && state.controls.hud_visible()
             {
                 InvalidateRect(window, null(), 0);
             }

@@ -129,7 +129,7 @@ impl PlaybackHooks for Hooks {
         if let Ok(mut performance) = self.controls.performance.lock() {
             performance.profile = Some(profile);
         }
-        if self.controls.stats.load(Ordering::Relaxed) {
+        if self.controls.hud_visible() {
             unsafe { InvalidateRect(self.window as HWND, null(), 0) };
         }
     }
@@ -393,7 +393,7 @@ impl PlaybackHooks for Hooks {
         if let Ok(mut performance) = self.controls.performance.lock() {
             performance.sample = Some(sample);
         }
-        if self.controls.stats.load(Ordering::Relaxed) {
+        if self.controls.hud_visible() {
             unsafe { InvalidateRect(self.window as HWND, null(), 0) };
         }
     }
