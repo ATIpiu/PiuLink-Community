@@ -8,6 +8,7 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputFilter;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -158,11 +159,7 @@ public final class VirtualControlsPresetManager {
     }
 
     private int columnCount() {
-        int widthDp = activity.getResources().getConfiguration().screenWidthDp;
-        boolean portrait = activity.getResources().getConfiguration().orientation
-                == android.content.res.Configuration.ORIENTATION_PORTRAIT;
-        if (widthDp >= 600) return 4;
-        return portrait ? 2 : 3;
+        return 2;
     }
 
     private View buildHeader() {
@@ -325,7 +322,7 @@ public final class VirtualControlsPresetManager {
         int availableWidth = activity.getResources().getDisplayMetrics().widthPixels - dp(40);
         int gap = dp(10);
         int cardWidth = Math.max(dp(108), (availableWidth - gap * (columns - 1)) / columns);
-        int previewHeight = Math.max(dp(78), Math.min(dp(118), Math.round(cardWidth * 0.56f)));
+        int previewHeight = previewHeightFor(cardWidth - dp(18));
         for (int i = 0; i < presets.size(); i++) {
             VirtualControlPresetStore.Preset preset = presets.get(i);
             boolean selected = preset.id.equals(activeId);
@@ -347,6 +344,21 @@ public final class VirtualControlsPresetManager {
                 }
             });
         }
+    }
+
+    private int previewHeightFor(int previewWidth) {
+        float aspectRatio = screenAspectRatio();
+        int naturalHeight = Math.round(previewWidth / aspectRatio);
+        return Math.max(dp(84), Math.min(dp(190), naturalHeight));
+    }
+
+    private float screenAspectRatio() {
+        View stage = activity.findViewById(R.id.streamVideoStage);
+        if (stage != null && stage.getWidth() > 0 && stage.getHeight() > 0) {
+            return (float) stage.getWidth() / stage.getHeight();
+        }
+        DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
+        return (float) metrics.widthPixels / metrics.heightPixels;
     }
 
     private View buildCard(VirtualControlPresetStore.Preset preset, boolean selected,
@@ -531,6 +543,9 @@ public final class VirtualControlsPresetManager {
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF();
+        private final RectF screenRect = new RectF();
+        private float screenWidthPx;
+        private float screenHeightPx;
 
         LayoutPreviewView(android.content.Context context,
                           VirtualControlPresetStore.Kind kind, String data) {
@@ -572,27 +587,16 @@ public final class VirtualControlsPresetManager {
         }
 
         private void drawGamepad(Canvas canvas, int width, int height) {
+            if (!computeScreenRect(width, height)) return;
             try {
                 JSONArray array = new JSONArray(data);
-                int maxRight = 0;
-                int maxBottom = 0;
-                for (int i = 0; i < array.length(); i++) {
-                    JSONObject entry = array.optJSONObject(i);
-                    if (entry == null) continue;
-                    maxRight = Math.max(maxRight, entry.optInt("LEFT") + entry.optInt("WIDTH"));
-                    maxBottom = Math.max(maxBottom, entry.optInt("TOP") + entry.optInt("HEIGHT"));
-                }
-                if (maxRight <= 0 || maxBottom <= 0) return;
-                float scale = Math.min((width - dpFloat(14f)) / maxRight,
-                        (height - dpFloat(10f)) / maxBottom);
-                float offsetX = (width - maxRight * scale) / 2f;
-                float offsetY = (height - maxBottom * scale) / 2f;
+                float scale = screenRect.width() / screenWidthPx;
                 for (int i = 0; i < array.length(); i++) {
                     JSONObject entry = array.optJSONObject(i);
                     if (entry == null) continue;
                     int id = entry.optInt("id");
-                    float left = offsetX + entry.optInt("LEFT") * scale;
-                    float top = offsetY + entry.optInt("TOP") * scale;
+                    float left = screenRect.left + entry.optInt("LEFT") * scale;
+                    float top = screenRect.top + entry.optInt("TOP") * scale;
                     float w = entry.optInt("WIDTH") * scale;
                     float h = entry.optInt("HEIGHT") * scale;
                     rect.set(left, top, left + w, top + h);
@@ -628,16 +632,16 @@ public final class VirtualControlsPresetManager {
         }
 
         private void drawKeys(Canvas canvas, int width, int height) {
+            if (!computeScreenRect(width, height)) return;
             try {
                 List<VirtualKeyItem> items = VirtualKeyLayoutStore.parseLayoutSnapshot(data);
-                float referenceWidth = 360f;
-                float scale = width / referenceWidth;
+                float density = activity.getResources().getDisplayMetrics().density;
+                float scale = screenRect.width() / screenWidthPx;
                 for (VirtualKeyItem item : items) {
                     if (item == null) continue;
-                    float centerX = item.xPercent * width;
-                    float centerY = item.yPercent * height;
-                    float radius = Math.max(dpFloat(5f), item.sizeDp * 0.5f * scale);
-                    radius = Math.min(radius, Math.min(width, height) * 0.28f);
+                    float centerX = screenRect.left + item.xPercent * screenRect.width();
+                    float centerY = screenRect.top + item.yPercent * screenRect.height();
+                    float radius = item.sizeDp * density * 0.5f * scale;
                     rect.set(centerX - radius, centerY - radius, centerX + radius, centerY + radius);
                     canvas.drawRoundRect(rect, radius, radius, fillPaint);
                     canvas.drawRoundRect(rect, radius, radius, strokePaint);
@@ -646,6 +650,26 @@ public final class VirtualControlsPresetManager {
                 }
             } catch (JSONException ignored) {
             }
+        }
+
+        private boolean computeScreenRect(int width, int height) {
+            View stage = activity.findViewById(R.id.streamVideoStage);
+            if (stage != null && stage.getWidth() > 0 && stage.getHeight() > 0) {
+                screenWidthPx = stage.getWidth();
+                screenHeightPx = stage.getHeight();
+            } else {
+                DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
+                screenWidthPx = metrics.widthPixels;
+                screenHeightPx = metrics.heightPixels;
+            }
+            if (screenWidthPx <= 0 || screenHeightPx <= 0) return false;
+            float scale = Math.min(width / screenWidthPx, height / screenHeightPx);
+            float shownWidth = screenWidthPx * scale;
+            float shownHeight = screenHeightPx * scale;
+            float left = (width - shownWidth) / 2f;
+            float top = (height - shownHeight) / 2f;
+            screenRect.set(left, top, left + shownWidth, top + shownHeight);
+            return true;
         }
 
         private void drawCenteredLabel(Canvas canvas, String label, RectF box, float baseSize) {
