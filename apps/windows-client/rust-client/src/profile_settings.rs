@@ -13,6 +13,8 @@ pub struct StreamExtras {
     pub show_performance_overlay: bool,
     #[serde(default)]
     pub hud_mode: String,
+    #[serde(default)]
+    pub last_active_hud_mode: String,
     pub frame_pacing: bool,
     pub multi_controller: bool,
     pub mute_on_focus_loss: bool,
@@ -42,6 +44,7 @@ impl Default for StreamExtras {
             content_adaptive: false,
             show_performance_overlay: true,
             hud_mode: String::new(),
+            last_active_hud_mode: String::new(),
             frame_pacing: false,
             multi_controller: true,
             mute_on_focus_loss: false,
@@ -90,6 +93,9 @@ impl StreamExtras {
         let Some(canonical) = Self::normalize_hud_mode(mode) else {
             return false;
         };
+        if canonical != "off" {
+            self.last_active_hud_mode = canonical.to_string();
+        }
         self.hud_mode = canonical.to_string();
         self.show_performance_overlay = canonical != "off";
         true
@@ -98,12 +104,22 @@ impl StreamExtras {
     /// Keeps the settings-page switch and the tri-state mode in one source of truth.
     pub fn set_performance_overlay_enabled(&mut self, enabled: bool) {
         if enabled {
-            self.hud_mode = if self.effective_hud_mode() == "detailed" {
-                "detailed".into()
+            let current = self.effective_hud_mode();
+            let restored = if current == "detailed" {
+                "detailed"
             } else {
-                "simple".into()
+                match Self::normalize_hud_mode(&self.last_active_hud_mode) {
+                    Some("detailed") => "detailed",
+                    _ => "simple",
+                }
             };
+            self.hud_mode = restored.into();
+            self.last_active_hud_mode = restored.into();
         } else {
+            let current = self.effective_hud_mode();
+            if current != "off" {
+                self.last_active_hud_mode = current.into();
+            }
             self.hud_mode = "off".into();
         }
         self.show_performance_overlay = enabled;
@@ -118,6 +134,11 @@ impl StreamExtras {
             || !Self::SCALES.contains(&self.display_scale_percent)
             || (!self.hud_mode.trim().is_empty()
                 && Self::normalize_hud_mode(&self.hud_mode).is_none())
+            || (!self.last_active_hud_mode.trim().is_empty()
+                && !matches!(
+                    Self::normalize_hud_mode(&self.last_active_hud_mode),
+                    Some("simple" | "detailed")
+                ))
         {
             return Err("请检查高级连接设置中的快捷键、色彩范围、HUD 模式、摇杆死区和显示缩放。".into());
         }
@@ -171,9 +192,27 @@ mod tests {
         extras.set_performance_overlay_enabled(false);
         assert_eq!(extras.effective_hud_mode(), "off");
         assert!(!extras.show_performance_overlay);
+        assert_eq!(extras.last_active_hud_mode, "detailed");
+        extras.set_performance_overlay_enabled(true);
+        assert_eq!(extras.effective_hud_mode(), "detailed");
+        assert!(extras.show_performance_overlay);
+        assert!(extras.validate().is_ok());
+
+        // Switching explicitly to simple updates last_active_hud_mode.
+        assert!(extras.set_hud_mode("simple"));
+        extras.set_performance_overlay_enabled(false);
+        assert_eq!(extras.effective_hud_mode(), "off");
         extras.set_performance_overlay_enabled(true);
         assert_eq!(extras.effective_hud_mode(), "simple");
-        assert!(extras.show_performance_overlay);
+
+        // Profiles written before lastActiveHudMode existed still preserve detailed across off/on.
+        let mut legacy_detailed =
+            serde_json::from_str::<StreamExtras>(r#"{"hudMode":"detailed"}"#).unwrap();
+        legacy_detailed.set_performance_overlay_enabled(false);
+        assert_eq!(legacy_detailed.effective_hud_mode(), "off");
+        legacy_detailed.set_performance_overlay_enabled(true);
+        assert_eq!(legacy_detailed.effective_hud_mode(), "detailed");
+
         assert!(!extras.set_hud_mode("invalid"));
         assert_eq!(extras.effective_hud_mode(), "simple");
     }
