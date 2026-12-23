@@ -97,6 +97,10 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
             height: Option<u32>,
             #[serde(default)]
             fps: Option<u32>,
+            #[serde(default)]
+            client_dpi_percent: Option<u16>,
+            #[serde(default)]
+            fullscreen: Option<bool>,
         }
         let Ok(cmd) = serde_json::from_slice::<SessionDisplayCmd>(&buf) else {
             return write_json_response(
@@ -155,6 +159,15 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     && cmd.width.is_some_and(|w| w > 0)
                     && cmd.height.is_some_and(|h| h > 0)
                     && cmd.fps.is_none_or(|f| (15..=480).contains(&f))
+                    && cmd.expected_count.is_none()
+            }
+            "auto-fit-stream" => {
+                cmd.width.is_some_and(|w| (320..=8192).contains(&w))
+                    && cmd.height.is_some_and(|h| (240..=8192).contains(&h))
+                    && cmd.fps.is_none_or(|f| (15..=480).contains(&f))
+                    && cmd
+                        .client_dpi_percent
+                        .is_none_or(|d| (50..=500).contains(&d))
                     && cmd.expected_count.is_none()
             }
             "enable" | "disable" => {
@@ -279,6 +292,8 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
 
         let mut encoded_video: Option<(u32, u32, u32)> = None;
         let mut active_override: Option<(u32, u32, u32)> = None;
+        let mut auto_fit_kind: Option<&'static str> = None;
+        let mut auto_fit_dpi: Option<u32> = None;
         let host_fp = Some(ctx.host_fingerprint.as_str());
 
         match cmd.action.as_str() {
@@ -323,6 +338,47 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 &serde_json::json!({"error": "display_mode_unavailable"}),
                             );
                         }
+                    }
+                }
+            }
+            "auto-fit-stream" => {
+                let (Some(w), Some(h)) = (cmd.width, cmd.height) else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_request"}),
+                    );
+                };
+                let Some(target) = active_display.as_ref() else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "output_unavailable"}),
+                    );
+                };
+                match super::auto_fit::handle_auto_fit_stream(
+                    ctx,
+                    &cmd.session_id,
+                    peer_fp,
+                    target,
+                    w,
+                    h,
+                    cmd.fps,
+                    cmd.client_dpi_percent,
+                    cmd.fullscreen.unwrap_or(false),
+                ) {
+                    Ok(outcome) => {
+                        auto_fit_kind = Some(outcome.resize_kind);
+                        active_override = outcome.active_override;
+                        encoded_video = outcome.encoded_video;
+                        auto_fit_dpi = outcome.applied_dpi_percent;
+                    }
+                    Err((err_code, status)) => {
+                        return write_json_response(
+                            reader.into_inner(),
+                            status,
+                            &serde_json::json!({"error": err_code}),
+                        );
                     }
                 }
             }
@@ -1550,6 +1606,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
             "virtualResolutions": inv.virtual_resolutions,
             "virtualRefreshRates": inv.virtual_refresh_rates,
         });
+        if let Some(obj) = resp.as_object_mut() {
+            if let Some(kind) = auto_fit_kind {
+                obj.insert("resizeKind".to_string(), serde_json::json!(kind));
+            }
+            if let Some(dpi) = auto_fit_dpi {
+                obj.insert("appliedDpiPercent".to_string(), serde_json::json!(dpi));
+            }
+        }
         if vdd_managed {
             if let Some(obj) = resp.as_object_mut() {
                 obj.insert(

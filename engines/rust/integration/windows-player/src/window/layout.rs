@@ -11,7 +11,7 @@ use windows_sys::Win32::{
         MONITOR_DEFAULTTONEAREST,
     },
     UI::{
-        HiDpi::GetDpiForSystem,
+        HiDpi::{GetDpiForSystem, GetDpiForWindow},
         WindowsAndMessaging::{
             GetWindowPlacement, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
             SetWindowPos, SystemParametersInfoW, GWL_STYLE, SPI_GETWORKAREA, SWP_FRAMECHANGED,
@@ -181,6 +181,99 @@ impl State {
         }
         self.update_system_keys(window);
         self.update_pointer_lock(window);
+        self.schedule_auto_fit(window, true);
+    }
+
+    pub(super) unsafe fn compute_auto_fit_target(
+        &self,
+        window: HWND,
+    ) -> Option<piulink_client_app::AutoFitTarget> {
+        let fullscreen = self.windowed.get().is_some();
+        let rect = if fullscreen {
+            Self::monitor_rect(window).unwrap_or_else(|| self.viewport(window))
+        } else {
+            self.viewport(window)
+        };
+        let raw_w = (rect.right - rect.left).max(0) as u32;
+        let raw_h = (rect.bottom - rect.top).max(0) as u32;
+        if raw_w < 320 || raw_h < 240 {
+            return None;
+        }
+        let dpi = GetDpiForWindow(window);
+        let dpi_percent = piulink_client_app::dpi_percent_from_dpi(if dpi == 0 { 96 } else { dpi });
+        Some(piulink_client_app::AutoFitTarget::from_physical(
+            raw_w,
+            raw_h,
+            dpi_percent,
+            fullscreen,
+            self.codec_alignment,
+        ))
+    }
+
+    pub(super) unsafe fn schedule_auto_fit(&self, window: HWND, immediate: bool) {
+        if !self.controls.live_display || !self.playing.get() || self.compact.get().is_some() {
+            return;
+        }
+        let Some(target) = self.compute_auto_fit_target(window) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let mut debouncer = self.auto_fit_debouncer.borrow_mut();
+        if immediate && !debouncer.is_in_interactive_drag() {
+            KillTimer(window, super::AUTO_FIT_DEBOUNCE);
+            if let Some(ready) = debouncer.observe_immediate(target, now) {
+                debouncer.mark_dispatched(ready);
+                if let Ok(mut slot) = self.controls.auto_fit_intent.lock() {
+                    *slot = Some(ready);
+                }
+            }
+        } else {
+            debouncer.observe(target, now);
+            if !debouncer.is_in_interactive_drag() {
+                SetTimer(
+                    window,
+                    super::AUTO_FIT_DEBOUNCE,
+                    super::AUTO_FIT_DEBOUNCE_MS,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub(super) unsafe fn end_interactive_resize(&self, window: HWND) {
+        if !self.controls.live_display || !self.playing.get() || self.compact.get().is_some() {
+            self.auto_fit_debouncer
+                .borrow_mut()
+                .end_interactive_drag(std::time::Instant::now());
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut debouncer = self.auto_fit_debouncer.borrow_mut();
+        if let Some(target) = self.compute_auto_fit_target(window) {
+            debouncer.observe(target, now);
+        }
+        KillTimer(window, super::AUTO_FIT_DEBOUNCE);
+        if let Some(ready) = debouncer.end_interactive_drag(now) {
+            debouncer.mark_dispatched(ready);
+            if let Ok(mut slot) = self.controls.auto_fit_intent.lock() {
+                *slot = Some(ready);
+            }
+        }
+    }
+
+    pub(super) unsafe fn flush_auto_fit(&self, window: HWND) {
+        KillTimer(window, super::AUTO_FIT_DEBOUNCE);
+        if !self.controls.live_display || !self.playing.get() || self.compact.get().is_some() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut debouncer = self.auto_fit_debouncer.borrow_mut();
+        if let Some(ready) = debouncer.poll_ready(now) {
+            debouncer.mark_dispatched(ready);
+            if let Ok(mut slot) = self.controls.auto_fit_intent.lock() {
+                *slot = Some(ready);
+            }
+        }
     }
 
     unsafe fn monitor_rect_from_handle(monitor: HMONITOR) -> Option<RECT> {

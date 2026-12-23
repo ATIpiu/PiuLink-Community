@@ -764,6 +764,13 @@ impl Source {
         self.next_before(deadline)
     }
 
+    pub(super) fn take_pending_resize(&mut self) -> Option<(u32, u32)> {
+        match self {
+            Self::Graphics(capture) => capture.take_pending_resize(),
+            Self::Duplication(_) => None,
+        }
+    }
+
     pub(super) fn next_before(&mut self, deadline: Instant) -> Result<Option<DesktopFrame>> {
         match self {
             Self::Graphics(capture) => {

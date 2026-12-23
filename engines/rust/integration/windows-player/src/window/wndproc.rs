@@ -4,8 +4,8 @@ use super::{
     layout::target_rect_for_dpi_change,
     start_wait_animation,
     state::{HotkeyAction, State},
-    FINISH_FOR_RECONNECT, GUIDE_HIDE, MOUSE_LEAVE, NEW_FRAME, SESSION_ENDED, SPINNER,
-    STARTUP_PHASE,
+    AUTO_FIT_DEBOUNCE, FINISH_FOR_RECONNECT, GUIDE_HIDE, MOUSE_LEAVE, NEW_FRAME, SESSION_ENDED,
+    SPINNER, STARTUP_PHASE,
 };
 use crate::{
     chrome::{self, Button, Chrome},
@@ -134,6 +134,7 @@ unsafe fn wndproc_inner(
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
+            state.schedule_auto_fit(window, false);
         }
         WM_DISPLAYCHANGE => {
             state.reset_surface_retry();
@@ -142,8 +143,18 @@ unsafe fn wndproc_inner(
             }
             InvalidateRect(window, null(), 0);
         }
-        WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
+        WM_ENTERMENULOOP => {
             state.release(window);
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        WM_ENTERSIZEMOVE => {
+            state.release(window);
+            state.auto_fit_debouncer.borrow_mut().begin_interactive_drag();
+            KillTimer(window, AUTO_FIT_DEBOUNCE);
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        WM_EXITSIZEMOVE => {
+            state.end_interactive_resize(window);
             return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_SIZE | WM_MOVE => {
@@ -155,6 +166,7 @@ unsafe fn wndproc_inner(
                     }
                 } else {
                     state.reset_surface_retry_if_failed();
+                    state.schedule_auto_fit(window, wparam == SIZE_MAXIMIZED as usize);
                 }
                 let painting = wparam != SIZE_MINIMIZED as usize;
                 state
@@ -236,6 +248,9 @@ unsafe fn wndproc_inner(
             KillTimer(window, FINISH_FOR_RECONNECT);
             state.stop.store(true, Ordering::Release);
             DestroyWindow(window);
+        }
+        WM_TIMER if wparam == AUTO_FIT_DEBOUNCE => {
+            state.flush_auto_fit(window);
         }
         WM_TIMER if wparam == GUIDE_HIDE => {
             KillTimer(window, GUIDE_HIDE);

@@ -6,6 +6,7 @@
 //! - `0x03`: Returns a 4-byte big-endian length-prefixed JSON `DisplayInventoryResponse`.
 
 
+mod auto_fit;
 mod context;
 mod enumeration;
 mod http;

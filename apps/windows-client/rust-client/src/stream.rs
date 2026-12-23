@@ -908,6 +908,16 @@ fn control(
                         prompts.notify("open_file_transfer", lease.host.host_id());
                     }
                     if let Some(coordinator) = &mut coordinator {
+                        if let Some(auto_fit) = message.auto_fit_stream {
+                            coordinator.handle_auto_fit(
+                                &mut pipe,
+                                auto_fit.width,
+                                auto_fit.height,
+                                auto_fit.client_dpi_percent,
+                                auto_fit.fullscreen,
+                                cancel,
+                            )?;
+                        }
                         coordinator.handle(
                             &mut pipe,
                             message.display_mode_request,
@@ -945,6 +955,21 @@ fn send_microphone_status(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AutoFitStreamRequest {
+    width: u32,
+    height: u32,
+    #[serde(default = "default_dpi_percent")]
+    client_dpi_percent: u16,
+    #[serde(default)]
+    fullscreen: bool,
+}
+
+fn default_dpi_percent() -> u16 {
+    100
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Telemetry {
     protocol_version: u8,
     #[serde(default)]
@@ -955,6 +980,8 @@ struct Telemetry {
     microphone_port: Option<u16>,
     #[serde(default)]
     open_file_transfer: bool,
+    #[serde(default)]
+    auto_fit_stream: Option<AutoFitStreamRequest>,
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {

@@ -668,6 +668,18 @@ impl NativeEncoder {
             Self::Amf(e) => e.encode(frame, idr),
         }
     }
+
+    fn reconfigure_resolution(
+        &mut self,
+        new_w: u32,
+        new_h: u32,
+        new_texture: &ID3D11Texture2D,
+    ) -> Result<()> {
+        match self {
+            Self::Nvenc(e) => e.reconfigure_resolution(new_w, new_h, Some(new_texture)),
+            Self::Amf(_) => anyhow::bail!("AMF live resolution reconfigure not supported"),
+        }
+    }
 }
 
 pub fn stream(args: &[String]) -> Result<()> {
@@ -791,16 +803,16 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
             Some(&mut surface),
         )?;
     }
-    let surface = surface.context("allocate hardware encoder surface")?;
-    let converter = match &input {
+    let mut _surface = surface.context("allocate hardware encoder surface")?;
+    let mut converter = match &input {
         Input::Local(_) => Converter::with_texture(
-            &first, settings.width, settings.height, color, white, rotation, Some(&surface),
+            &first, settings.width, settings.height, color, white, rotation, Some(&_surface),
         )?,
         Input::Shared(reader) => Converter::with_shared_textures(
-            reader.textures(), settings.width, settings.height, color, white, rotation, Some(&surface),
+            reader.textures(), settings.width, settings.height, color, white, rotation, Some(&_surface),
         )?,
     };
-    let mut encoder = NativeEncoder::open(&surface, &settings, use_amf)?;
+    let mut encoder = NativeEncoder::open(&_surface, &settings, use_amf)?;
     if adaptive && !use_amf {
         ensure!(
             encoder.set_rate(RateChange::Enable),
@@ -1004,6 +1016,62 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                         match src.next_for_encode(due, &timer) {
                             Ok(Some(next)) => {
                                 let (texture, slice) = next.texture()?;
+                                if let Some((raw_w, raw_h)) = src.take_pending_resize() {
+                                    let step = if settings.codec == 2 { 8 } else { 2 };
+                                    let new_w = ((raw_w / step) * step).clamp(64, 8192);
+                                    let new_h = ((raw_h / step) * step).clamp(64, 8192);
+                                    let mut next_surface = None;
+                                    let alloc = unsafe {
+                                        device.CreateTexture2D(
+                                            &D3D11_TEXTURE2D_DESC {
+                                                Width: new_w,
+                                                Height: new_h * rows,
+                                                ArraySize: 1,
+                                                MipLevels: 1,
+                                                Format: format,
+                                                SampleDesc: DXGI_SAMPLE_DESC {
+                                                    Count: 1,
+                                                    Quality: 0,
+                                                },
+                                                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                                                ..Default::default()
+                                            },
+                                            None,
+                                            Some(&mut next_surface),
+                                        )
+                                    };
+                                    if alloc.is_ok() {
+                                        if let Some(new_surf) = next_surface {
+                                            if let Ok(new_conv) = Converter::with_texture(
+                                                &texture,
+                                                new_w,
+                                                new_h,
+                                                color,
+                                                white,
+                                                rotation,
+                                                Some(&new_surf),
+                                            ) {
+                                                match encoder.reconfigure_resolution(
+                                                    new_w, new_h, &new_surf,
+                                                ) {
+                                                    Ok(()) => {
+                                                        _surface = new_surf;
+                                                        converter = new_conv;
+                                                        pending_idr = true;
+                                                        eprintln!(
+                                                            "PLRESIZE {new_w} {new_h}"
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        eprintln!(
+                                                            "Hot encoder resize to {new_w}x{new_h} declined: {err}"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 converter.render(&texture, slice)?;
                                 local.lost_since = None;
                                 true

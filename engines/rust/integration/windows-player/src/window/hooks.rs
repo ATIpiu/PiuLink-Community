@@ -215,6 +215,12 @@ impl PlaybackHooks for Hooks {
                 .controls
                 .file_transfer_intent
                 .swap(false, Ordering::AcqRel);
+            let auto_fit = self
+                .controls
+                .auto_fit_intent
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
             let sent = (if microphone != 0 {
                 pipe.request_microphone(
                     microphone > 0,
@@ -226,6 +232,18 @@ impl PlaybackHooks for Hooks {
             .and_then(|()| {
                 if open_file_transfer {
                     pipe.request_open_file_transfer()
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| {
+                if let Some(target) = auto_fit {
+                    pipe.request_auto_fit_stream(
+                        target.width,
+                        target.height,
+                        target.dpi_percent,
+                        target.fullscreen,
+                    )
                 } else {
                     Ok(())
                 }

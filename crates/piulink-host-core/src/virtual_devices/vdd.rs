@@ -1,10 +1,41 @@
 #[cfg(windows)]
 use super::probe::wide;
+pub use super::vdd_settings::COMMON_ASPECT_PRESETS;
 use super::vdd_settings::get_vdd_settings_dir;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Returns the pre-registered virtual display aspect-ratio presets
+/// (16:9, 16:10, 3:2, 21:9, 4:3).
+pub fn common_aspect_presets() -> &'static [(u32, u32)] {
+    COMMON_ASPECT_PRESETS
+}
+
+/// Finds the pre-registered aspect-ratio preset closest in aspect ratio and pixel
+/// area to `(width, height)`.
+pub fn nearest_aspect_preset(width: u32, height: u32) -> (u32, u32) {
+    let w = width.max(1) as f64;
+    let h = height.max(1) as f64;
+    let target_aspect = w / h;
+    let target_area = w * h;
+    COMMON_ASPECT_PRESETS
+        .iter()
+        .copied()
+        .min_by(|&(aw, ah), &(bw, bh)| {
+            let a_aspect_err = ((aw as f64 / ah as f64) - target_aspect).abs();
+            let b_aspect_err = ((bw as f64 / bh as f64) - target_aspect).abs();
+            let a_area_err = ((aw as f64 * ah as f64) - target_area).abs() / target_area;
+            let b_area_err = ((bw as f64 * bh as f64) - target_area).abs() / target_area;
+            let a_score = a_aspect_err * 4.0 + a_area_err;
+            let b_score = b_aspect_err * 4.0 + b_area_err;
+            a_score
+                .partial_cmp(&b_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or((1920, 1080))
+}
 
 /// Detailed PnP status of the installed MttVDD / Indirect Display adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -81,6 +81,8 @@ pub struct Encoder {
     init: NV_ENC_INITIALIZE_PARAMS,
     config: NV_ENC_CONFIG,
     version: NvencApiVersion,
+    buffer_format: NV_ENC_BUFFER_FORMAT,
+    stacked: bool,
     controller: Controller,
     reference_buffer: u32,
     last_picture: u64,
@@ -101,6 +103,52 @@ impl Drop for Encoder {
             (self.api.nvEncDestroyEncoder.unwrap())(self.session);
         }
     }
+}
+
+const DEFAULT_MAX_ENCODE_WIDTH: u32 = 4096;
+const DEFAULT_MAX_ENCODE_HEIGHT: u32 = 2304;
+const TIER_8K_MAX_ENCODE_WIDTH: u32 = 7680;
+const TIER_8K_MAX_ENCODE_HEIGHT: u32 = 4320;
+
+/// Computes the NVENC `maxEncodeWidth` / `maxEncodeHeight` envelope for
+/// zero-drop `nvEncReconfigureEncoder` resolution changes.
+///
+/// Pre-allocates `4096x2304` by default (or the `7680x4320` 8K tier when
+/// requested / needed and supported by the GPU), clamped to reported
+/// `NV_ENC_CAPS::WIDTH_MAX` / `HEIGHT_MAX` while never dropping below the
+/// active stream dimensions.
+pub(crate) fn resolve_max_encode_dimensions(
+    width: u32,
+    height: u32,
+    cap_max_width: i32,
+    cap_max_height: i32,
+    request_8k: bool,
+) -> (u32, u32) {
+    let want_8k =
+        request_8k || width > DEFAULT_MAX_ENCODE_WIDTH || height > DEFAULT_MAX_ENCODE_HEIGHT;
+    let target_w = if want_8k {
+        TIER_8K_MAX_ENCODE_WIDTH
+    } else {
+        DEFAULT_MAX_ENCODE_WIDTH
+    };
+    let target_h = if want_8k {
+        TIER_8K_MAX_ENCODE_HEIGHT
+    } else {
+        DEFAULT_MAX_ENCODE_HEIGHT
+    };
+    let cap_w = if cap_max_width > 0 {
+        (cap_max_width as u32) & !1
+    } else {
+        target_w
+    };
+    let cap_h = if cap_max_height > 0 {
+        (cap_max_height as u32) & !1
+    } else {
+        target_h
+    };
+    let max_w = target_w.min(cap_w).max(width);
+    let max_h = target_h.min(cap_h).max(height);
+    (max_w & !1, max_h & !1)
 }
 
 const SPATIAL_AQ_STRENGTH: u32 = 8;
@@ -342,6 +390,8 @@ impl Encoder {
                 registered: null_mut(),
                 output: null_mut(),
                 version,
+                buffer_format: format,
+                stacked,
                 init: std::mem::zeroed(),
                 config: std::mem::zeroed(),
                 cuda,
@@ -398,6 +448,16 @@ impl Encoder {
                 !yuv444 || supported(NV_ENC_CAPS::SUPPORT_YUV444_ENCODE),
                 "NVENC 4:4:4 encoding unsupported"
             );
+            let request_8k = std::env::var("PIULINK_NVENC_8K")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+            let (max_w, max_h) = resolve_max_encode_dimensions(
+                s.width,
+                s.height,
+                capability(NV_ENC_CAPS::WIDTH_MAX),
+                capability(NV_ENC_CAPS::HEIGHT_MAX),
+                request_8k,
+            );
             configure(&mut encoder.config, s, refs, ten_bit, yuv444);
             let init = &mut encoder.init;
             init.version = version.initialize_params_ver();
@@ -407,6 +467,8 @@ impl Encoder {
             init.encodeHeight = s.height;
             init.darWidth = s.width;
             init.darHeight = s.height;
+            init.maxEncodeWidth = max_w;
+            init.maxEncodeHeight = max_h;
             init.frameRateNum = s.numerator;
             init.frameRateDen = s.denominator;
             init.enablePTD = 1;
@@ -454,6 +516,125 @@ impl Encoder {
         config.rcParams.maxBitRate = bps;
         config.rcParams.vbvBufferSize = vbv;
         config.rcParams.vbvInitialDelay = vbv;
+    }
+
+    #[allow(dead_code)]
+    pub fn max_encode_dimensions(&self) -> (u32, u32) {
+        (self.init.maxEncodeWidth, self.init.maxEncodeHeight)
+    }
+
+    #[allow(dead_code)]
+    pub fn encode_dimensions(&self) -> (u32, u32) {
+        (self.init.encodeWidth, self.init.encodeHeight)
+    }
+
+    /// Hot-reconfigures the active NVENC session to `(new_w, new_h)` in <2 ms
+    /// with `resetEncoder = 1` and `forceIDR = 1`, emitting a fresh SPS/PPS IDR
+    /// frame without tearing down the stream.
+    pub fn reconfigure_resolution(
+        &mut self,
+        new_w: u32,
+        new_h: u32,
+        new_texture: Option<&ID3D11Texture2D>,
+    ) -> Result<()> {
+        ensure!(
+            new_w >= 64
+                && new_h >= 64
+                && new_w % 2 == 0
+                && new_h % 2 == 0
+                && new_w <= self.init.maxEncodeWidth
+                && new_h <= self.init.maxEncodeHeight,
+            "NVENC dynamic resize {new_w}x{new_h} exceeds pre-allocated envelope {}x{}",
+            self.init.maxEncodeWidth,
+            self.init.maxEncodeHeight
+        );
+        if (new_w, new_h) == (self.init.encodeWidth, self.init.encodeHeight)
+            && new_texture.is_none()
+        {
+            return Ok(());
+        }
+        unsafe {
+            let mut next_cuda = None;
+            let mut next_registered = null_mut();
+            if let Some(texture) = new_texture {
+                let mut desc = Default::default();
+                texture.GetDesc(&mut desc);
+                let rows = new_h
+                    .checked_mul(if self.stacked { 3 } else { 1 })
+                    .context("NVENC resized surface height overflow")?;
+                ensure!(
+                    (desc.Width, desc.Height) == (new_w, rows),
+                    "NVENC resized surface mismatch: got {}x{}, expected {}x{}",
+                    desc.Width,
+                    desc.Height,
+                    new_w,
+                    rows
+                );
+                let cuda_surface = self
+                    .stacked
+                    .then(|| cuda::Surface::open(texture, new_w, new_h))
+                    .transpose()?;
+                let mut reg: NV_ENC_REGISTER_RESOURCE = std::mem::zeroed();
+                reg.version = self.version.register_resource_ver();
+                reg.width = new_w;
+                reg.height = new_h;
+                if let Some(cuda) = &cuda_surface {
+                    reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE::CUDADEVICEPTR;
+                    reg.resourceToRegister = cuda.address as usize as *mut c_void;
+                    reg.pitch = cuda.pitch.try_into()?;
+                } else {
+                    reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE::DIRECTX;
+                    reg.resourceToRegister = texture.as_raw();
+                }
+                reg.bufferFormat = self.buffer_format;
+                check(
+                    (self.api.nvEncRegisterResource.unwrap())(self.session, &mut reg),
+                    "register resized encoder texture",
+                )?;
+                next_registered = reg.registeredResource;
+                next_cuda = cuda_surface;
+            }
+
+            let mut next_init = self.init;
+            next_init.encodeWidth = new_w;
+            next_init.encodeHeight = new_h;
+            next_init.darWidth = new_w;
+            next_init.darHeight = new_h;
+            let mut next_config = self.config;
+            let mut args: NV_ENC_RECONFIGURE_PARAMS = std::mem::zeroed();
+            args.version = self.version.reconfigure_params_ver();
+            args.reInitEncodeParams = next_init;
+            args.reInitEncodeParams.encodeConfig = &mut next_config;
+            args.set_resetEncoder(1);
+            args.set_forceIDR(1);
+            let status = (self.api.nvEncReconfigureEncoder.unwrap())(self.session, &mut args);
+            if status != NVENCSTATUS::SUCCESS {
+                if !next_registered.is_null() {
+                    let _ = (self.api.nvEncUnregisterResource.unwrap())(
+                        self.session,
+                        next_registered,
+                    );
+                }
+                check(status, "reconfigure encoder resolution")?;
+            }
+
+            if let Some(texture) = new_texture {
+                if !self.registered.is_null() {
+                    let _ = (self.api.nvEncUnregisterResource.unwrap())(
+                        self.session,
+                        self.registered,
+                    );
+                }
+                self.registered = next_registered;
+                self.cuda = next_cuda;
+                self._texture = texture.clone();
+            }
+            next_init.encodeConfig = null_mut();
+            self.init = next_init;
+            self.config = next_config;
+            self.invalidated = (0, 0);
+            Ok(())
+        }
     }
 
     pub fn set_rate(&mut self, change: RateChange) -> bool {
@@ -755,5 +936,33 @@ mod tuning_tests {
         assert_eq!(adaptive_target_kbps(3_000, 5_000, 3840, 2160), 5_000);
         // Recovery back to ceiling passes through immediately
         assert_eq!(adaptive_target_kbps(10_188, 10_188, 3840, 2160), 10_188);
+    }
+
+    #[test]
+    fn nvenc_max_encode_envelope_preallocates_4k_and_8k_tiers() {
+        // Default 1080p stream pre-allocates 4096x2304 when GPU supports >= 4K.
+        assert_eq!(
+            resolve_max_encode_dimensions(1920, 1080, 8192, 8192, false),
+            (4096, 2304)
+        );
+        // 8K tier explicitly requested pre-allocates 7680x4320 when GPU supports it.
+        assert_eq!(
+            resolve_max_encode_dimensions(1920, 1080, 8192, 8192, true),
+            (7680, 4320)
+        );
+        // 8K tier automatically enabled if initial stream exceeds 4096x2304.
+        assert_eq!(
+            resolve_max_encode_dimensions(5120, 2880, 8192, 8192, false),
+            (7680, 4320)
+        );
+        // Clamps to GPU reported caps without dropping below active stream size.
+        assert_eq!(
+            resolve_max_encode_dimensions(1920, 1080, 4096, 2160, true),
+            (4096, 2160)
+        );
+        assert_eq!(
+            resolve_max_encode_dimensions(2560, 1600, 0, 0, false),
+            (4096, 2304)
+        );
     }
 }

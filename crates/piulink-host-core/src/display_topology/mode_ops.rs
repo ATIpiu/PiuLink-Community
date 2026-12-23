@@ -102,6 +102,27 @@ pub fn resize_display_mode(
     height: u32,
     refresh_rate: Option<u32>,
 ) -> Result<(u32, u32, u32)> {
+    resize_display_mode_inner(windows_name, width, height, refresh_rate, false)
+}
+
+/// Resizes a Windows display temporarily using `CDS_FULLSCREEN` so dynamic
+/// streaming resolution changes do not pollute the Windows display registry.
+pub fn resize_display_mode_ephemeral(
+    windows_name: &str,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+) -> Result<(u32, u32, u32)> {
+    resize_display_mode_inner(windows_name, width, height, refresh_rate, true)
+}
+
+fn resize_display_mode_inner(
+    windows_name: &str,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+    ephemeral_fullscreen: bool,
+) -> Result<(u32, u32, u32)> {
     if !(320..=16384).contains(&width) || !(320..=16384).contains(&height) {
         bail!("Invalid display dimensions: {width}x{height}");
     }
@@ -112,7 +133,14 @@ pub fn resize_display_mode(
     }
     #[cfg(windows)]
     {
-        let applied = apply_win32_display_mode(windows_name, width, height, refresh_rate, false)?;
+        let applied = apply_win32_display_mode_with_flags(
+            windows_name,
+            width,
+            height,
+            refresh_rate,
+            false,
+            ephemeral_fullscreen,
+        )?;
         if !applied {
             bail!("Display '{windows_name}' has no active desktop mode to resize");
         }
@@ -138,7 +166,7 @@ pub fn resize_display_mode(
     }
     #[cfg(not(windows))]
     {
-        let _ = windows_name;
+        let _ = (windows_name, ephemeral_fullscreen);
         Ok((width, height, refresh_rate.unwrap_or(60)))
     }
 }
@@ -151,11 +179,30 @@ pub(super) fn apply_win32_display_mode(
     refresh_rate: Option<u32>,
     set_primary: bool,
 ) -> Result<bool> {
+    apply_win32_display_mode_with_flags(
+        windows_name,
+        width,
+        height,
+        refresh_rate,
+        set_primary,
+        false,
+    )
+}
+
+#[cfg(windows)]
+fn apply_win32_display_mode_with_flags(
+    windows_name: &str,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+    set_primary: bool,
+    ephemeral_fullscreen: bool,
+) -> Result<bool> {
     use std::mem::size_of;
     use windows_sys::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_NORESET, CDS_SET_PRIMARY, CDS_TEST,
-        CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
-        DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_FULLSCREEN, CDS_NORESET,
+        CDS_SET_PRIMARY, CDS_TEST, CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+        DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
     };
 
     let dev_wide = to_wide_null(windows_name);
@@ -257,12 +304,17 @@ pub(super) fn apply_win32_display_mode(
             bail!("ChangeDisplaySettingsExW commit failed with code {commit}");
         }
     } else {
+        let apply_flags = if ephemeral_fullscreen {
+            CDS_FULLSCREEN
+        } else {
+            0
+        };
         let commit = unsafe {
             ChangeDisplaySettingsExW(
                 dev_wide.as_ptr(),
                 &dm,
                 std::ptr::null_mut(),
-                0,
+                apply_flags,
                 std::ptr::null(),
             )
         };

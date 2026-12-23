@@ -19,7 +19,8 @@ pub(crate) mod win32_dc;
 mod tests;
 
 pub use mode_ops::{
-    capture_desktop_mode, get_display_scale, resize_display_mode, set_display_scale,
+    capture_desktop_mode, get_display_scale, resize_display_mode, resize_display_mode_ephemeral,
+    set_display_scale,
 };
 #[allow(unused_imports)]
 pub(crate) use recovery::{
