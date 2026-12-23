@@ -1,5 +1,5 @@
 use super::directory::{is_directory_header, Kind, TemporaryArchive};
-use super::protocol::read_header;
+use super::protocol::{read_header, DropTransferAckV2};
 use super::{
     DESKTOP_PORT, DIRECTORY_COMMIT_TIMEOUT, MAX_RECEIVERS, POLL_INTERVAL, STANDARD_PORT,
     TRANSFER_IDLE,
@@ -137,6 +137,86 @@ pub(super) fn send_file_detailed(
     }
     progress(size, true);
     Ok(())
+}
+
+pub(super) fn send_file_detailed_v2(
+    mut output: impl Read + Write,
+    input: &mut impl Read,
+    header: &[u8],
+    size: u64,
+    timing: &TransferTiming<'_>,
+    mut progress: impl FnMut(u64, bool),
+) -> Result<DropTransferAckV2, SendItemError> {
+    let transfer = (|| -> io::Result<()> {
+        timing.check_alive()?;
+        output.write_all(header)?;
+        progress(0, false);
+        let mut block = [0; MAXIMUM_CHUNK];
+        let mut sent = 0;
+        let mut last_report = Instant::now();
+        while sent < size {
+            timing.set_idle(TRANSFER_IDLE);
+            timing.check_alive()?;
+            let length = (size - sent).min(block.len() as u64) as usize;
+            let received = input.read(&mut block[..length])?;
+            if received == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            output.write_all(&block[..received])?;
+            sent += received as u64;
+            if sent == size || last_report.elapsed() >= Duration::from_millis(200) {
+                progress(sent, false);
+                last_report = Instant::now();
+            }
+        }
+        timing.set_idle(TRANSFER_IDLE);
+        output.flush()
+    })();
+    transfer.map_err(|error| match error.kind() {
+        _ if timing.stopped.load(Ordering::Acquire) => SendItemError::CancelledBeforeComplete,
+        io::ErrorKind::TimedOut => {
+            SendItemError::Other("传输连续两分钟没有进展，连接已中止。".into())
+        }
+        _ => SendItemError::Other(format!("文件传输中断（{error}）。")),
+    })?;
+
+    let mut ack = [0u8; 1];
+    timing.set_idle(
+        if header.starts_with(piulink_file_transfer::MAGIC_V2_DIR) {
+            DIRECTORY_COMMIT_TIMEOUT
+        } else {
+            Duration::from_secs(180)
+        },
+    );
+    if output.read_exact(&mut ack).is_err() {
+        if timing.stopped.load(Ordering::Acquire) {
+            return Err(SendItemError::CancelledAwaitingAck);
+        }
+        return Err(SendItemError::Other(
+            "主机未确认保存，请检查主机的下载文件夹后再决定是否重试。".into(),
+        ));
+    }
+    if ack[0] != 1 {
+        return Err(SendItemError::Other("主机拒绝或未能保存该文件。".into()));
+    }
+    let mut meta_len_buf = [0u8; 2];
+    let meta = if output.read_exact(&mut meta_len_buf).is_ok() {
+        let meta_len = u16::from_be_bytes(meta_len_buf) as usize;
+        if meta_len > 0 && meta_len <= 16 * 1024 {
+            let mut meta_buf = vec![0u8; meta_len];
+            if output.read_exact(&mut meta_buf).is_ok() {
+                serde_json::from_slice::<DropTransferAckV2>(&meta_buf).unwrap_or_default()
+            } else {
+                DropTransferAckV2::default()
+            }
+        } else {
+            DropTransferAckV2::default()
+        }
+    } else {
+        DropTransferAckV2::default()
+    };
+    progress(size, true);
+    Ok(meta)
 }
 
 pub(super) fn receive_file(

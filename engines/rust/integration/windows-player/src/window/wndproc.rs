@@ -1,11 +1,15 @@
 use super::{
     client_area,
+    drop_target::{
+        normalize_drop_point, revoke_drop_target, screen_to_client, DropHoverState, DropSignal,
+        DroppedFilesEvent,
+    },
     input::{modifiers, physical_virtual_key, tracked_modifier},
     layout::target_rect_for_dpi_change,
     start_wait_animation,
     state::{HotkeyAction, State},
-    AUTO_FIT_DEBOUNCE, FINISH_FOR_RECONNECT, GUIDE_HIDE, MOUSE_LEAVE, NEW_FRAME, SESSION_ENDED,
-    SPINNER, STARTUP_PHASE,
+    AUTO_FIT_DEBOUNCE, DROP_EVENT, FINISH_FOR_RECONNECT, GUIDE_HIDE, MOUSE_LEAVE, NEW_FRAME,
+    SESSION_ENDED, SPINNER, STARTUP_PHASE,
 };
 use crate::{
     chrome::{self, Button, Chrome},
@@ -355,7 +359,62 @@ unsafe fn wndproc_inner(
             }
             DestroyWindow(window);
         }
-        WM_DESTROY => PostQuitMessage(0),
+        DROP_EVENT => {
+            let mut needs_paint = false;
+            let signals: Vec<DropSignal> = state
+                .drop_receiver
+                .borrow()
+                .as_ref()
+                .map(|rx| rx.try_iter().collect())
+                .unwrap_or_default();
+            let rect = state
+                .video_bounds(window)
+                .unwrap_or_else(|| state.viewport(window));
+            for signal in signals {
+                match signal {
+                    DropSignal::Hover { screen_x, screen_y } => {
+                        let client_pt = screen_to_client(window, screen_x, screen_y);
+                        let (nx, ny) = normalize_drop_point(client_pt, rect);
+                        let next = Some(DropHoverState { nx, ny });
+                        if state.drop_hover.replace(next) != next {
+                            needs_paint = true;
+                        }
+                    }
+                    DropSignal::Leave => {
+                        if state.drop_hover.replace(None).is_some() {
+                            needs_paint = true;
+                        }
+                    }
+                    DropSignal::Dropped {
+                        paths,
+                        screen_x,
+                        screen_y,
+                    } => {
+                        if state.drop_hover.replace(None).is_some() {
+                            needs_paint = true;
+                        }
+                        if !paths.is_empty() {
+                            let client_pt = screen_to_client(window, screen_x, screen_y);
+                            let (drop_nx, drop_ny) = normalize_drop_point(client_pt, rect);
+                            if let Ok(mut queue) = state.controls.pending_drops.lock() {
+                                queue.push_back(DroppedFilesEvent {
+                                    paths,
+                                    drop_nx,
+                                    drop_ny,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if needs_paint {
+                InvalidateRect(window, null(), 0);
+            }
+        }
+        WM_DESTROY => {
+            revoke_drop_target(window);
+            PostQuitMessage(0);
+        }
         WM_SETFOCUS => {
             state.controls.focused.store(true, Ordering::Relaxed);
             state.update_system_keys(window);

@@ -68,6 +68,7 @@ impl Player {
         pipe: &EnginePipe,
         live: bool,
         auto_reconnect: bool,
+        virtual_file_drag: bool,
         profile_id: Option<uuid::Uuid>,
     ) -> Result<Session, String> {
         let payload = Zeroizing::new(
@@ -87,6 +88,10 @@ impl Player {
             .env(
                 "PIULINK_SESSION_DISPLAY_CONTROL",
                 if live { "1" } else { "0" },
+            )
+            .env(
+                "PIULINK_VIRTUAL_FILE_DRAG",
+                if virtual_file_drag { "1" } else { "0" },
             );
         if let Some(id) = profile_id {
             command.env("PIULINK_PROFILE_ID", id.to_string());

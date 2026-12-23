@@ -1,5 +1,12 @@
+use super::drop_target::{
+    notify_shell_item_created, place_paths_on_clipboard_hdrop, resolve_drop_target,
+    DropExtensionV2, DropTargetKind, ResolvedDropTarget, TransferAckMetaV2, V2_EXTENSION_BYTES,
+};
 use super::manager::{validate_local_inbox_path, validate_no_reparse_components, FileTransferManager};
-use super::{TRANSFER_ARCHIVE_MAGIC_DIR, TRANSFER_MAGIC_DIR, TRANSFER_MAGIC_FILE};
+use super::{
+    TRANSFER_ARCHIVE_MAGIC_DIR, TRANSFER_MAGIC_DIR, TRANSFER_MAGIC_DIR_V2, TRANSFER_MAGIC_FILE,
+    TRANSFER_MAGIC_FILE_V2,
+};
 use crate::access_authority::DeviceAccessAuthority;
 use crate::tls_identity::{compute_cert_sha256_upper, HostTlsIdentity};
 use anyhow::{bail, Result};
@@ -357,11 +364,16 @@ fn handle_tls_transfer(
 
     let mut header = [0u8; 22];
     tls.read_exact(&mut header)?;
-    let is_dir = &header[0..8] == TRANSFER_MAGIC_DIR;
-    if !is_dir && &header[0..8] != TRANSFER_MAGIC_FILE {
-        let _ = tls.write_all(&[0u8]);
-        bail!("Invalid transfer protocol magic.");
-    }
+    let (is_dir, is_v2) = match &header[0..8] {
+        m if m == TRANSFER_MAGIC_FILE => (false, false),
+        m if m == TRANSFER_MAGIC_DIR => (true, false),
+        m if m == TRANSFER_MAGIC_FILE_V2 => (false, true),
+        m if m == TRANSFER_MAGIC_DIR_V2 => (true, true),
+        _ => {
+            let _ = tls.write_all(&[0u8]);
+            bail!("Invalid transfer protocol magic.");
+        }
+    };
     let device_len = u16::from_be_bytes([header[8], header[9]]) as usize;
     let token_len = u16::from_be_bytes([header[10], header[11]]) as usize;
     let name_len = u16::from_be_bytes([header[12], header[13]]) as usize;
@@ -393,6 +405,14 @@ fn handle_tls_transfer(
     let token = &fields[device_len..device_len + token_len];
     let raw_name = std::str::from_utf8(&fields[device_len + token_len..])?;
 
+    let v2_ext = if is_v2 {
+        let mut ext_buf = [0u8; V2_EXTENSION_BYTES];
+        tls.read_exact(&mut ext_buf)?;
+        DropExtensionV2::decode(&ext_buf)
+    } else {
+        None
+    };
+
     if token.ct_eq(cfg.token.as_bytes()).unwrap_u8() != 1 {
         let _ = tls.write_all(&[0u8]);
         bail!("Unauthorized file transfer token.");
@@ -402,7 +422,26 @@ fn handle_tls_transfer(
     validate_local_inbox_path(&inbox)?;
     fs::create_dir_all(&inbox)?;
 
-    let temp_path = inbox.join(format!(".piulink-{}.tmp", Uuid::new_v4().simple()));
+    let resolved = match v2_ext {
+        Some(ref ext) => resolve_drop_target(ext, &inbox),
+        None => ResolvedDropTarget {
+            directory: inbox.clone(),
+            kind: DropTargetKind::Inbox,
+            set_clipboard: false,
+        },
+    };
+    let target_dir = if resolved.directory != inbox {
+        if validate_no_reparse_components(&resolved.directory).is_ok() && resolved.directory.is_dir()
+        {
+            resolved.directory.clone()
+        } else {
+            inbox.clone()
+        }
+    } else {
+        inbox.clone()
+    };
+
+    let temp_path = target_dir.join(format!(".piulink-{}.tmp", Uuid::new_v4().simple()));
     let write_res: Result<()> = (|| {
         let mut out = OpenOptions::new()
             .write(true)
@@ -421,6 +460,7 @@ fn handle_tls_transfer(
             remaining -= n as u64;
         }
         out.flush()?;
+        out.sync_all()?;
         Ok(())
     })();
 
@@ -431,20 +471,66 @@ fn handle_tls_transfer(
     }
 
     let safe_name = sanitize_transfer_filename(raw_name);
-    if is_dir {
-        if let Err(err) = unpack_directory_stream(&temp_path, &inbox, &safe_name) {
-            let _ = fs::remove_file(&temp_path);
-            let _ = tls.write_all(&[0u8]);
-            return Err(err);
+    let saved_path = if is_dir {
+        match unpack_directory_stream(&temp_path, &target_dir, &safe_name) {
+            Ok(dir_path) => {
+                let _ = fs::remove_file(&temp_path);
+                dir_path
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                let _ = tls.write_all(&[0u8]);
+                return Err(err);
+            }
         }
-        let _ = fs::remove_file(&temp_path);
-    } else if let Err(err) = commit_unique_file(&temp_path, &inbox, &safe_name) {
-        let _ = fs::remove_file(&temp_path);
-        let _ = tls.write_all(&[0u8]);
-        return Err(err);
-    }
+    } else {
+        match commit_unique_file(&temp_path, &target_dir, &safe_name) {
+            Ok(file_path) => file_path,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                let _ = tls.write_all(&[0u8]);
+                return Err(err);
+            }
+        }
+    };
 
-    tls.write_all(&[1u8])?;
+    notify_shell_item_created(&saved_path, is_dir);
+    let clipboard_placed = if resolved.set_clipboard {
+        place_paths_on_clipboard_hdrop(std::slice::from_ref(&saved_path))
+    } else {
+        false
+    };
+
+    if is_v2 {
+        let final_kind = if target_dir == inbox && resolved.kind != DropTargetKind::Inbox {
+            if clipboard_placed {
+                DropTargetKind::InboxWithClipboard
+            } else {
+                DropTargetKind::Inbox
+            }
+        } else {
+            resolved.kind
+        };
+        let final_name = saved_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&safe_name)
+            .to_string();
+        let meta = TransferAckMetaV2 {
+            resolved_dir: target_dir.to_string_lossy().into_owned(),
+            target_kind: final_kind.as_str().to_string(),
+            file_name: final_name,
+        };
+        let meta_bytes = serde_json::to_vec(&meta).unwrap_or_default();
+        let meta_len = u16::try_from(meta_bytes.len()).unwrap_or(0);
+        tls.write_all(&[1u8])?;
+        tls.write_all(&meta_len.to_be_bytes())?;
+        if meta_len > 0 {
+            tls.write_all(&meta_bytes[..meta_len as usize])?;
+        }
+    } else {
+        tls.write_all(&[1u8])?;
+    }
     tls.flush()?;
     Ok(())
 }

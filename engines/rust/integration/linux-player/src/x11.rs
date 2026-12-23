@@ -19,7 +19,13 @@ const BUTTON_RELEASE: c_int = 5;
 const MOTION_NOTIFY: c_int = 6;
 const FOCUS_OUT: c_int = 10;
 const CONFIGURE_NOTIFY: c_int = 22;
+const SELECTION_NOTIFY: c_int = 31;
 const CLIENT_MESSAGE: c_int = 33;
+
+const XA_ATOM: c_ulong = 4;
+const PROP_MODE_REPLACE: c_int = 0;
+const ANY_PROPERTY_TYPE: c_ulong = 0;
+const XDND_VERSION: c_ulong = 5;
 
 const KEY_PRESS_MASK: c_long = 1 << 0;
 const KEY_RELEASE_MASK: c_long = 1 << 1;
@@ -126,6 +132,19 @@ struct XClientMessageEvent {
     data: [c_long; 5],
 }
 
+#[repr(C)]
+struct XSelectionEvent {
+    r#type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut c_void,
+    requestor: c_ulong,
+    selection: c_ulong,
+    target: c_ulong,
+    property: c_ulong,
+    time: c_ulong,
+}
+
 type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type FnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnXDefaultScreen = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -206,6 +225,48 @@ type FnXWarpPointer = unsafe extern "C" fn(
     c_int,
     c_int,
 ) -> c_int;
+type FnXChangeProperty = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    c_ulong,
+    c_int,
+    c_int,
+    *const u8,
+    c_int,
+) -> c_int;
+type FnXConvertSelection = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    c_ulong,
+    c_ulong,
+    c_ulong,
+) -> c_int;
+type FnXGetWindowProperty = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    c_long,
+    c_long,
+    c_int,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut *mut u8,
+) -> c_int;
+type FnXTranslateCoordinates = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    c_int,
+    c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_ulong,
+) -> c_int;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -245,6 +306,10 @@ struct X11Api {
     x_grab_pointer: FnXGrabPointer,
     x_ungrab_pointer: FnXUngrabPointer,
     x_warp_pointer: FnXWarpPointer,
+    x_change_property: FnXChangeProperty,
+    x_convert_selection: FnXConvertSelection,
+    x_get_window_property: FnXGetWindowProperty,
+    x_translate_coordinates: FnXTranslateCoordinates,
 }
 
 impl X11Api {
@@ -279,6 +344,10 @@ impl X11Api {
                 x_grab_pointer: lib.symbol("XGrabPointer")?,
                 x_ungrab_pointer: lib.symbol("XUngrabPointer")?,
                 x_warp_pointer: lib.symbol("XWarpPointer")?,
+                x_change_property: lib.symbol("XChangeProperty")?,
+                x_convert_selection: lib.symbol("XConvertSelection")?,
+                x_get_window_property: lib.symbol("XGetWindowProperty")?,
+                x_translate_coordinates: lib.symbol("XTranslateCoordinates")?,
                 _lib: lib,
             })
         }
@@ -342,6 +411,33 @@ pub enum WindowEvent {
     },
     ScrollVertical(i16),
     ScrollHorizontal(i16),
+    FilesDropped {
+        paths: Vec<String>,
+        drop_nx: f32,
+        drop_ny: f32,
+    },
+}
+
+struct XdndAtoms {
+    aware: c_ulong,
+    enter: c_ulong,
+    position: c_ulong,
+    status: c_ulong,
+    leave: c_ulong,
+    drop: c_ulong,
+    finished: c_ulong,
+    selection: c_ulong,
+    action_copy: c_ulong,
+    uri_list: c_ulong,
+    data_prop: c_ulong,
+}
+
+#[derive(Default)]
+struct XdndState {
+    source_window: c_ulong,
+    has_uri_list: bool,
+    last_root_x: i32,
+    last_root_y: i32,
 }
 
 pub struct X11Window {
@@ -355,6 +451,8 @@ pub struct X11Window {
     wm_delete: c_ulong,
     net_wm_state: c_ulong,
     net_wm_state_fullscreen: c_ulong,
+    xdnd: XdndAtoms,
+    xdnd_state: XdndState,
     width: usize,
     height: usize,
     video_width: usize,
@@ -424,9 +522,35 @@ impl X11Window {
         let wm_delete = intern(&api, display, "WM_DELETE_WINDOW");
         let net_wm_state = intern(&api, display, "_NET_WM_STATE");
         let net_wm_state_fullscreen = intern(&api, display, "_NET_WM_STATE_FULLSCREEN");
+        let xdnd = XdndAtoms {
+            aware: intern(&api, display, "XdndAware"),
+            enter: intern(&api, display, "XdndEnter"),
+            position: intern(&api, display, "XdndPosition"),
+            status: intern(&api, display, "XdndStatus"),
+            leave: intern(&api, display, "XdndLeave"),
+            drop: intern(&api, display, "XdndDrop"),
+            finished: intern(&api, display, "XdndFinished"),
+            selection: intern(&api, display, "XdndSelection"),
+            action_copy: intern(&api, display, "XdndActionCopy"),
+            uri_list: intern(&api, display, "text/uri-list"),
+            data_prop: intern(&api, display, "PIULINK_XDND_DATA"),
+        };
         let mut proto = wm_delete;
         unsafe {
             (api.x_set_wm_protocols)(display, window, &mut proto, 1);
+            if xdnd.aware != 0 {
+                let version = XDND_VERSION;
+                (api.x_change_property)(
+                    display,
+                    window,
+                    xdnd.aware,
+                    XA_ATOM,
+                    32,
+                    PROP_MODE_REPLACE,
+                    (&version as *const c_ulong).cast::<u8>(),
+                    1,
+                );
+            }
         }
 
         let gc = unsafe { (api.x_create_gc)(display, window, 0, null_mut()) };
@@ -454,6 +578,8 @@ impl X11Window {
             wm_delete,
             net_wm_state,
             net_wm_state_fullscreen,
+            xdnd,
+            xdnd_state: XdndState::default(),
             width: w,
             height: h,
             video_width: w,
@@ -641,6 +767,20 @@ impl X11Window {
                     let cm = unsafe { &*(&raw as *const XEventRaw as *const XClientMessageEvent) };
                     if cm.data[0] as c_ulong == self.wm_delete {
                         out.push(WindowEvent::CloseRequested);
+                    } else if cm.message_type == self.xdnd.enter {
+                        self.handle_xdnd_enter(cm);
+                    } else if cm.message_type == self.xdnd.position {
+                        self.handle_xdnd_position(cm);
+                    } else if cm.message_type == self.xdnd.leave {
+                        self.xdnd_state = XdndState::default();
+                    } else if cm.message_type == self.xdnd.drop {
+                        self.handle_xdnd_drop(cm);
+                    }
+                }
+                SELECTION_NOTIFY => {
+                    let se = unsafe { &*(&raw as *const XEventRaw as *const XSelectionEvent) };
+                    if let Some(event) = self.handle_xdnd_selection(se) {
+                        out.push(event);
                     }
                 }
                 CONFIGURE_NOTIFY => {
@@ -745,6 +885,225 @@ impl X11Window {
         }
         out
     }
+
+    fn handle_xdnd_enter(&mut self, cm: &XClientMessageEvent) {
+        let source = cm.data[0] as c_ulong;
+        let more_than_three = (cm.data[1] & 1) != 0;
+        let mut has_uri = more_than_three;
+        if !has_uri {
+            for idx in 2..=4 {
+                if cm.data[idx] as c_ulong == self.xdnd.uri_list {
+                    has_uri = true;
+                    break;
+                }
+            }
+        }
+        self.xdnd_state = XdndState {
+            source_window: source,
+            has_uri_list: has_uri,
+            last_root_x: 0,
+            last_root_y: 0,
+        };
+    }
+
+    fn handle_xdnd_position(&mut self, cm: &XClientMessageEvent) {
+        let source = cm.data[0] as c_ulong;
+        let packed_xy = cm.data[2] as u64;
+        self.xdnd_state.source_window = source;
+        self.xdnd_state.last_root_x = ((packed_xy >> 16) & 0xFFFF) as i16 as i32;
+        self.xdnd_state.last_root_y = (packed_xy & 0xFFFF) as i16 as i32;
+
+        let accepted = self.xdnd_state.has_uri_list;
+        let mut reply = XEventRaw { pad: [0; 24] };
+        let rcm = unsafe { &mut *(&mut reply as *mut XEventRaw as *mut XClientMessageEvent) };
+        rcm.r#type = CLIENT_MESSAGE;
+        rcm.window = source;
+        rcm.message_type = self.xdnd.status;
+        rcm.format = 32;
+        rcm.data[0] = self.window as c_long;
+        rcm.data[1] = if accepted { 1 } else { 0 };
+        rcm.data[2] = 0;
+        rcm.data[3] = 0;
+        rcm.data[4] = if accepted {
+            self.xdnd.action_copy as c_long
+        } else {
+            0
+        };
+        unsafe {
+            (self.api.x_send_event)(self.display, source, 0, 0, &mut reply);
+            (self.api.x_flush)(self.display);
+        }
+    }
+
+    fn handle_xdnd_drop(&mut self, cm: &XClientMessageEvent) {
+        let source = cm.data[0] as c_ulong;
+        let time = cm.data[2] as c_ulong;
+        self.xdnd_state.source_window = source;
+        if !self.xdnd_state.has_uri_list || self.xdnd.selection == 0 || self.xdnd.uri_list == 0 {
+            self.send_xdnd_finished(source, false);
+            self.xdnd_state = XdndState::default();
+            return;
+        }
+        unsafe {
+            (self.api.x_convert_selection)(
+                self.display,
+                self.xdnd.selection,
+                self.xdnd.uri_list,
+                self.xdnd.data_prop,
+                self.window,
+                time,
+            );
+            (self.api.x_flush)(self.display);
+        }
+    }
+
+    fn handle_xdnd_selection(&mut self, se: &XSelectionEvent) -> Option<WindowEvent> {
+        if se.selection != self.xdnd.selection {
+            return None;
+        }
+        let source = self.xdnd_state.source_window;
+        if se.property == 0 {
+            self.send_xdnd_finished(source, false);
+            self.xdnd_state = XdndState::default();
+            return None;
+        }
+        let mut actual_type: c_ulong = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut prop_ptr: *mut u8 = null_mut();
+        let rc = unsafe {
+            (self.api.x_get_window_property)(
+                self.display,
+                self.window,
+                se.property,
+                0,
+                16 * 1024,
+                1,
+                ANY_PROPERTY_TYPE,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop_ptr,
+            )
+        };
+        let paths = if rc == 0 && !prop_ptr.is_null() && actual_format == 8 && nitems > 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(prop_ptr, nitems as usize) };
+            let text = String::from_utf8_lossy(bytes);
+            let parsed = parse_xdnd_uri_list(&text);
+            unsafe { (self.api.x_free)(prop_ptr.cast()) };
+            parsed
+        } else {
+            if !prop_ptr.is_null() {
+                unsafe { (self.api.x_free)(prop_ptr.cast()) };
+            }
+            Vec::new()
+        };
+
+        let mut win_x: c_int = 0;
+        let mut win_y: c_int = 0;
+        let mut child: c_ulong = 0;
+        unsafe {
+            (self.api.x_translate_coordinates)(
+                self.display,
+                self.root,
+                self.window,
+                self.xdnd_state.last_root_x,
+                self.xdnd_state.last_root_y,
+                &mut win_x,
+                &mut win_y,
+                &mut child,
+            );
+        }
+        let (drop_nx, drop_ny) =
+            normalize_drop_to_viewport(win_x, win_y, self.video_viewport());
+        let accepted = !paths.is_empty();
+        self.send_xdnd_finished(source, accepted);
+        self.xdnd_state = XdndState::default();
+        accepted.then_some(WindowEvent::FilesDropped {
+            paths,
+            drop_nx,
+            drop_ny,
+        })
+    }
+
+    fn send_xdnd_finished(&self, source: c_ulong, accepted: bool) {
+        if source == 0 || self.xdnd.finished == 0 {
+            return;
+        }
+        let mut reply = XEventRaw { pad: [0; 24] };
+        let rcm = unsafe { &mut *(&mut reply as *mut XEventRaw as *mut XClientMessageEvent) };
+        rcm.r#type = CLIENT_MESSAGE;
+        rcm.window = source;
+        rcm.message_type = self.xdnd.finished;
+        rcm.format = 32;
+        rcm.data[0] = self.window as c_long;
+        rcm.data[1] = if accepted { 1 } else { 0 };
+        rcm.data[2] = if accepted {
+            self.xdnd.action_copy as c_long
+        } else {
+            0
+        };
+        unsafe {
+            (self.api.x_send_event)(self.display, source, 0, 0, &mut reply);
+            (self.api.x_flush)(self.display);
+        }
+    }
+}
+
+pub fn normalize_drop_to_viewport(
+    win_x: i32,
+    win_y: i32,
+    vp: VideoViewportRect,
+) -> (f32, f32) {
+    let w = vp.width.max(1) as f32;
+    let h = vp.height.max(1) as f32;
+    let nx = ((win_x - vp.x) as f32 / w).clamp(0.0, 1.0);
+    let ny = ((win_y - vp.y) as f32 / h).clamp(0.0, 1.0);
+    (nx, ny)
+}
+
+pub fn parse_xdnd_uri_list(raw: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("file://localhost") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("file://") {
+            r
+        } else {
+            continue;
+        };
+        let decoded = percent_decode_uri(rest);
+        if !decoded.is_empty() {
+            paths.push(decoded);
+        }
+    }
+    paths
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
 }
 
 fn intern(api: &X11Api, display: *mut c_void, name: &str) -> c_ulong {
@@ -768,5 +1127,30 @@ impl Drop for X11Window {
                 (self.api.x_close_display)(self.display);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_xdnd_uri_list_decodes_file_urls_and_skips_comments() {
+        let raw = "# comment\r\nfile:///home/user/My%20File.txt\r\nfile://localhost/tmp/a%2Bb.png\r\nhttps://example.com/ignored\r\n";
+        let paths = parse_xdnd_uri_list(raw);
+        assert_eq!(paths, vec!["/home/user/My File.txt", "/tmp/a+b.png"]);
+    }
+
+    #[test]
+    fn normalize_drop_to_viewport_clamps_within_letterbox() {
+        let vp = VideoViewportRect {
+            x: 100,
+            y: 50,
+            width: 800,
+            height: 400,
+        };
+        assert_eq!(normalize_drop_to_viewport(500, 250, vp), (0.5, 0.5));
+        assert_eq!(normalize_drop_to_viewport(0, 0, vp), (0.0, 0.0));
+        assert_eq!(normalize_drop_to_viewport(1200, 900, vp), (1.0, 1.0));
     }
 }

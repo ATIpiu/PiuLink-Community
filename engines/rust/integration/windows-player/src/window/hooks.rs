@@ -221,6 +221,12 @@ impl PlaybackHooks for Hooks {
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take());
+            let pending_drops: Vec<_> = self
+                .controls
+                .pending_drops
+                .lock()
+                .map(|mut queue| queue.drain(..).collect())
+                .unwrap_or_default();
             let sent = (if microphone != 0 {
                 pipe.request_microphone(
                     microphone > 0,
@@ -243,10 +249,16 @@ impl PlaybackHooks for Hooks {
                         target.height,
                         target.dpi_percent,
                         target.fullscreen,
-                    )
-                } else {
-                    Ok(())
+                    )?;
                 }
+                for drop_event in pending_drops {
+                    pipe.send_dropped_files(
+                        &drop_event.paths,
+                        drop_event.drop_nx,
+                        drop_event.drop_ny,
+                    )?;
+                }
+                Ok(())
             });
             match sent.and_then(|()| {
                 pipe.poll(

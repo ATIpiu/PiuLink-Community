@@ -1,6 +1,6 @@
 use super::directory::Kind;
 use super::{DESKTOP_PORT, STANDARD_PORT, TRANSFER_MODE};
-use piulink_file_transfer::{Header, HEADER_BYTES, MAXIMUM_BYTES};
+use piulink_file_transfer::{DropExtensionV2, Header, HEADER_BYTES, MAXIMUM_BYTES};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use subtle::ConstantTimeEq;
@@ -100,6 +100,51 @@ pub(super) fn encode_payload_header(
     encoded.extend_from_slice(token.as_bytes());
     encoded.extend_from_slice(name.as_bytes());
     Ok(encoded)
+}
+
+pub(super) fn encode_payload_header_v2(
+    device: &str,
+    token: &str,
+    name: &str,
+    size: u64,
+    kind: Kind,
+    ext: &DropExtensionV2,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if kind == Kind::File && size > MAXIMUM_BYTES {
+        return Err("每个文件最大为 2 GiB。".into());
+    }
+    let invalid = || "文件名或传输授权无效。".to_owned();
+    let mut fixed = [0; HEADER_BYTES];
+    let header = Header {
+        device: device.len().try_into().map_err(|_| invalid())?,
+        token: token.len().try_into().map_err(|_| invalid())?,
+        name: name.len().try_into().map_err(|_| invalid())?,
+        size,
+    };
+    if !header.encode_v2(kind == Kind::Directory, &mut fixed) {
+        return Err(invalid());
+    }
+    let ext_bytes = ext.encode();
+    let mut encoded = Zeroizing::new(Vec::with_capacity(
+        fixed.len() + device.len() + token.len() + name.len() + ext_bytes.len(),
+    ));
+    encoded.extend_from_slice(&fixed);
+    encoded.extend_from_slice(device.as_bytes());
+    encoded.extend_from_slice(token.as_bytes());
+    encoded.extend_from_slice(name.as_bytes());
+    encoded.extend_from_slice(&ext_bytes);
+    Ok(encoded)
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DropTransferAckV2 {
+    #[serde(default)]
+    pub resolved_dir: String,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub file_name: String,
 }
 
 pub(super) fn read_header(

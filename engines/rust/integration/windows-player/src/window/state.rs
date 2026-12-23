@@ -1,5 +1,6 @@
 use super::{
     config::Config,
+    drop_target::{DropHoverState, DropSignal, DroppedFilesEvent},
     render::{Bitmap, ChromeLayout, GpuPresentKey, PaintBuffer, SurfaceRetryState},
 };
 use crate::{
@@ -19,7 +20,7 @@ use piulink_windows_player::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8},
@@ -372,6 +373,8 @@ pub(super) struct State {
     pub(super) system_keys: RefCell<Option<SystemKeys>>,
     pub(super) codec_alignment: piulink_client_app::CodecAlignment,
     pub(super) auto_fit_debouncer: RefCell<piulink_client_app::AdaptiveResizeDebouncer>,
+    pub(super) drop_hover: Cell<Option<DropHoverState>>,
+    pub(super) drop_receiver: RefCell<Option<mpsc::Receiver<DropSignal>>>,
 }
 
 pub(super) struct Controls {
@@ -401,6 +404,8 @@ pub(super) struct Controls {
     pub(super) microphone_intent: AtomicI32,
     pub(super) file_transfer_intent: AtomicBool,
     pub(super) auto_fit_intent: Mutex<Option<piulink_client_app::AutoFitTarget>>,
+    pub(super) pending_drops: Mutex<VecDeque<DroppedFilesEvent>>,
+    pub(super) virtual_file_drag: bool,
     pub(super) foundation_microphone: bool,
     pub(super) microphone_port: AtomicU16,
 }
@@ -509,6 +514,9 @@ pub(super) fn new_state(
         microphone_intent: AtomicI32::new(0),
         file_transfer_intent: AtomicBool::new(false),
         auto_fit_intent: Mutex::new(None),
+        pending_drops: Mutex::new(VecDeque::new()),
+        virtual_file_drag: !std::env::var_os("PIULINK_VIRTUAL_FILE_DRAG")
+            .is_some_and(|value| value == "0"),
         foundation_microphone: std::env::var_os("PIULINK_SESSION_MICROPHONE")
             .is_some_and(|value| value == "foundation"),
         microphone_port: AtomicU16::new(0),
@@ -563,6 +571,8 @@ pub(super) fn new_state(
         system_keys: RefCell::new(None),
         codec_alignment: piulink_client_app::CodecAlignment::from_codec_name(&config.codec),
         auto_fit_debouncer: RefCell::new(piulink_client_app::AdaptiveResizeDebouncer::default()),
+        drop_hover: Cell::new(None),
+        drop_receiver: RefCell::new(None),
         fullscreen_on_ready: Cell::new(matches!(
             config.display_mode.as_str(),
             "fullscreen" | "borderless"
