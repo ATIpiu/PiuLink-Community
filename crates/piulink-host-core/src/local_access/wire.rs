@@ -166,6 +166,8 @@ pub struct WireState {
     #[serde(default)]
     pub service_stopped: bool,
     pub active_stream_count: u32,
+    #[serde(default)]
+    pub active_stream_fingerprints: Vec<String>,
     pub companion_listening: bool,
     pub file_transfer_listening: bool,
     pub file_inbox: String,
