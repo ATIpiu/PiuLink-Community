@@ -141,8 +141,8 @@ public class DiagnosticReportTest {
 
         JSONArray rows = new JSONArray();
         DiagnosticReport.recentEvents(new File[]{previous, current}, rows);
-        // 1 video_stalled + 1 diag.start + at most 4 routine legacy.message + 1 pair_refresh_failed = 7
-        assertEquals(7, rows.length());
+        // 1 video_stalled + 1 diag.start + at most 16 routine legacy.message + 1 pair_refresh_failed = 19
+        assertEquals(19, rows.length());
         assertEquals("stream.android.video_stalled", rows.getJSONObject(0).getString("code"));
         assertEquals("diag.start", rows.getJSONObject(1).getString("code"));
         assertEquals("transfer.android.pair_refresh_failed", rows.getJSONObject(rows.length() - 1).getString("code"));
