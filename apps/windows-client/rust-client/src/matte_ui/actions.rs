@@ -179,17 +179,22 @@ pub(super) fn available_video_codecs(codec_modes: Option<u32>) -> Vec<&'static s
 }
 
 pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
-    let (device_key, address, tx) = {
+    let (device_key, address) = {
         let st = state.read();
         let Some(dev) = st.selected_device() else {
             return;
         };
-        (
-            dev.target().to_string(),
-            dev.address.clone(),
-            st.tx.clone(),
-        )
+        (dev.target().to_string(), dev.address.clone())
     };
+    spawn_probe_host_codecs_for(state, device_key, address);
+}
+
+pub(super) fn spawn_probe_host_codecs_for(
+    state: Signal<MatteUiState>,
+    device_key: String,
+    address: String,
+) {
+    let tx = state.read().tx.clone();
     if address.trim().is_empty() {
         return;
     }

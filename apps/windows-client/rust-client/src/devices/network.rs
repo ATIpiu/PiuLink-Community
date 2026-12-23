@@ -322,6 +322,40 @@ pub(super) fn read_host_id(endpoint: &Endpoint, cancelled: &AtomicBool) -> Optio
     )
 }
 
+pub(super) fn read_host_name(endpoint: &Endpoint, cancelled: &AtomicBool) -> Option<String> {
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    server_info(
+        &direct_http(Duration::from_millis(800)),
+        endpoint,
+        parse_host_name,
+    )
+}
+
+fn parse_host_name(xml: &roxmltree::Document<'_>) -> Option<String> {
+    let root = xml.root_element();
+    if root.attribute("status_code")? != "200" {
+        return None;
+    }
+    let name = root
+        .children()
+        .find(|node| node.has_tag_name("hostname"))?
+        .text()?
+        .trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+pub(super) fn is_self_host_invite(invite: &Invite<'_>) -> bool {
+    if cfg!(test) || std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1") {
+        return false;
+    }
+    invite
+        .hints
+        .iter()
+        .any(|hint| is_self_host_address(&hint.address.to_string()))
+}
+
 fn parse_host_id(xml: &roxmltree::Document<'_>) -> Option<Uuid> {
     let root = xml.root_element();
     if root.attribute("status_code")? != "200" {

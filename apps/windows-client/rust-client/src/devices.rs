@@ -223,7 +223,7 @@ impl Drop for HudModesLock {
 }
 
 fn take_player_hud_mode_at(path: &std::path::Path, profile_id: Uuid) -> Option<String> {
-    let _lock = HudModesLock::acquire(path);
+    let _lock = HudModesLock::acquire(path)?;
     let text = fs::read_to_string(path).ok()?;
     let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).ok()?;
     let key = profile_id.to_string().to_ascii_lowercase();
@@ -241,7 +241,9 @@ fn take_player_hud_mode_at(path: &std::path::Path, profile_id: Uuid) -> Option<S
 }
 
 fn clear_player_hud_mode_at(path: &std::path::Path, profile_id: Uuid) {
-    let _lock = HudModesLock::acquire(path);
+    let Some(_lock) = HudModesLock::acquire(path) else {
+        return;
+    };
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
@@ -271,7 +273,9 @@ fn restore_player_hud_mode_at(
     profile_id: Uuid,
     mode: &str,
 ) {
-    let _lock = HudModesLock::acquire(path);
+    let Some(_lock) = HudModesLock::acquire(path) else {
+        return;
+    };
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
@@ -958,6 +962,12 @@ fn save_device(name: &str, input: &str, cancelled: &AtomicBool) -> Result<Reply,
     store_device(name, &endpoint, link, cancelled).map_err(Into::into)
 }
 
+pub(crate) fn is_placeholder_device_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    matches!(trimmed, "" | "受邀电脑" | "新电脑" | "localhost")
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+}
+
 pub(crate) fn save_invite_route(
     name: &str,
     link: &str,
@@ -970,13 +980,17 @@ pub(crate) fn save_invite_route(
         if invite.host_id != route.host_id() {
             return Err("该连接与邀请中的主机不符。".into());
         }
+        if network::is_self_host_invite(&invite) {
+            return Err("不能连接本机作为远程主机。".into());
+        }
         let endpoint = Endpoint::parse_persisted(route.address())?;
-        store_device(
-            validate_name(name)?,
-            &endpoint,
-            Some(link.trim()),
-            cancelled,
-        )
+        let validated = validate_name(name)?;
+        let resolved_name = if is_placeholder_device_name(validated) {
+            network::read_host_name(&endpoint, cancelled).unwrap_or_else(|| validated.to_owned())
+        } else {
+            validated.to_owned()
+        };
+        store_device(&resolved_name, &endpoint, Some(link.trim()), cancelled)
     })();
     match result {
         Err(ref error) if error == CANCELLED => Ok(Reply::Cancelled),

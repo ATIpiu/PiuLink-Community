@@ -64,18 +64,17 @@ pub(super) fn handle_ui_event(
                                     }
                                     s.sync_draft_from_selected();
                                 }
-                                let probe_placeholder = {
+                                let placeholder_targets: Vec<(String, String)> = {
                                     let s = state.read();
-                                    s.selected_device().is_some_and(|d| {
-                                        let current_name = d.name.trim();
-                                        matches!(
-                                            current_name,
-                                            "" | "受邀电脑" | "新电脑" | "localhost"
-                                        ) || current_name.parse::<std::net::IpAddr>().is_ok()
-                                    })
+                                    s.devices
+                                        .iter()
+                                        .filter(|d| crate::devices::is_placeholder_device_name(&d.name))
+                                        .take(6)
+                                        .map(|d| (d.target().to_owned(), d.address.clone()))
+                                        .collect()
                                 };
-                                if probe_placeholder {
-                                    spawn_probe_host_codecs(state);
+                                for (target, address) in placeholder_targets {
+                                    spawn_probe_host_codecs_for(state, target, address);
                                 }
                                 if !*auto_receiver_attempted {
                                     *auto_receiver_attempted = true;
