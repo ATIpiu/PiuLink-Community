@@ -13,6 +13,35 @@ pub struct TelemetryMessage {
     pub rtt_ms: i32,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedFilesPayload<'a> {
+    pub paths: &'a [String],
+    pub drop_nx: f32,
+    pub drop_ny: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedFilesIpcMessage<'a> {
+    pub protocol_version: u8,
+    pub send_dropped_files: DroppedFilesPayload<'a>,
+}
+
+pub fn encode_dropped_files_event(paths: &[String], drop_nx: f32, drop_ny: f32) -> Option<Vec<u8>> {
+    let msg = DroppedFilesIpcMessage {
+        protocol_version: 1,
+        send_dropped_files: DroppedFilesPayload {
+            paths,
+            drop_nx,
+            drop_ny,
+        },
+    };
+    let mut line = serde_json::to_vec(&msg).ok()?;
+    line.push(b'\n');
+    Some(line)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlMessage {
@@ -109,6 +138,13 @@ mod unix_ipc {
             }
         }
 
+        pub fn send_dropped_files(&mut self, paths: &[String], drop_nx: f32, drop_ny: f32) -> bool {
+            if let Some(line) = encode_dropped_files_event(paths, drop_nx, drop_ny) {
+                return self.stream.write_all(&line).is_ok();
+            }
+            false
+        }
+
         pub fn poll_commands(&mut self) -> Vec<IpcCommand> {
             let mut buf = [0u8; 2048];
             loop {
@@ -150,6 +186,10 @@ mod unix_ipc {
         }
 
         pub fn send_telemetry(&mut self, _msg: &TelemetryMessage) {}
+
+        pub fn send_dropped_files(&mut self, _paths: &[String], _drop_nx: f32, _drop_ny: f32) -> bool {
+            false
+        }
 
         pub fn poll_commands(&mut self) -> Vec<IpcCommand> {
             Vec::new()
@@ -213,5 +253,15 @@ mod tests {
             parse_control_line(br#"{"protocolVersion":1,"command":"toggleFullscreen"}"#),
             Some(IpcCommand::ToggleFullscreen)
         );
+    }
+
+    #[test]
+    fn encodes_dropped_files_ipc_event_line() {
+        let paths = vec!["/tmp/report.pdf".to_string()];
+        let line = encode_dropped_files_event(&paths, 0.5, 0.25).expect("encoded drop line");
+        assert!(line.ends_with(b"\n"));
+        let val: serde_json::Value = serde_json::from_slice(&line).expect("valid json");
+        assert_eq!(val["protocolVersion"], 1);
+        assert_eq!(val["sendDroppedFiles"]["paths"][0], "/tmp/report.pdf");
     }
 }

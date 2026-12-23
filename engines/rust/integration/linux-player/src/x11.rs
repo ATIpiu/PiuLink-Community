@@ -1057,10 +1057,10 @@ pub fn normalize_drop_to_viewport(
     win_y: i32,
     vp: VideoViewportRect,
 ) -> (f32, f32) {
-    let w = vp.width.max(1) as f32;
-    let h = vp.height.max(1) as f32;
-    let nx = ((win_x - vp.x) as f32 / w).clamp(0.0, 1.0);
-    let ny = ((win_y - vp.y) as f32 / h).clamp(0.0, 1.0);
+    let w = vp.fit_w.max(1) as f32;
+    let h = vp.fit_h.max(1) as f32;
+    let nx = ((win_x - vp.off_x as i32) as f32 / w).clamp(0.0, 1.0);
+    let ny = ((win_y - vp.off_y as i32) as f32 / h).clamp(0.0, 1.0);
     (nx, ny)
 }
 
@@ -1144,10 +1144,10 @@ mod tests {
     #[test]
     fn normalize_drop_to_viewport_clamps_within_letterbox() {
         let vp = VideoViewportRect {
-            x: 100,
-            y: 50,
-            width: 800,
-            height: 400,
+            off_x: 100,
+            off_y: 50,
+            fit_w: 800,
+            fit_h: 400,
         };
         assert_eq!(normalize_drop_to_viewport(500, 250, vp), (0.5, 0.5));
         assert_eq!(normalize_drop_to_viewport(0, 0, vp), (0.0, 0.0));

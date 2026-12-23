@@ -567,6 +567,31 @@ impl Chrome {
         text(dc, panel, self.body, message, FG, DT_CENTER);
     }
 
+    pub fn format_drop_hover_label(file_count: usize) -> String {
+        if file_count > 0 {
+            format!("松开复制到远端当前位置（{file_count} 个项目）")
+        } else {
+            "松开复制到远端当前位置".to_owned()
+        }
+    }
+
+    pub fn drop_hover_panel(&self, viewport: RECT) -> Option<RECT> {
+        let margin = self.s(20);
+        let avail_w = viewport.right - viewport.left - margin * 2;
+        let width = self.s(380).min(avail_w);
+        let height = self.s(44);
+        let top = viewport.bottom - height - self.s(32);
+        (width >= self.s(200) && top >= viewport.top + margin)
+            .then(|| rect((viewport.left + viewport.right - width) / 2, top, width, height))
+    }
+
+    pub unsafe fn paint_drop_hover(&self, dc: HDC, panel: RECT, file_count: usize) {
+        let pill = (panel.bottom - panel.top).max(2);
+        rounded(dc, panel, pill, rgb(16, 35, 44), Some(EMERALD));
+        let label = Self::format_drop_hover_label(file_count);
+        text(dc, panel, self.title, &label, FG, DT_CENTER);
+    }
+
     fn fullscreen_buttons(&self, area: RECT) -> (RECT, RECT, RECT) {
         let panel = self.fullscreen_panel(area);
         let pad = self.s(8);
@@ -1095,6 +1120,29 @@ mod tests {
         assert_eq!(
             chrome.button(area, center(win_dismiss), false, false, false, true),
             Button::DismissGuide
+        );
+    }
+
+    #[test]
+    fn drop_hover_panel_geometry_and_label_formatting() {
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        let viewport = rect(0, 40, 1280, 720);
+        let panel = chrome.drop_hover_panel(viewport).expect("drop hover panel");
+        assert!(panel.left >= viewport.left && panel.right <= viewport.right);
+        assert!(panel.top >= viewport.top && panel.bottom <= viewport.bottom);
+        assert_eq!(
+            Chrome::format_drop_hover_label(0),
+            "松开复制到远端当前位置"
+        );
+        assert_eq!(
+            Chrome::format_drop_hover_label(3),
+            "松开复制到远端当前位置（3 个项目）"
         );
     }
 }

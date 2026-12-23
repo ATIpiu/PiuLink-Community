@@ -323,7 +323,10 @@ pub fn prepare_host_display_select(
 // ===== Bidirectional File Transfer (Companion mTLS) =====
 
 const TRANSFER_MAGIC: &[u8; 8] = b"PIULINK1";
+const TRANSFER_MAGIC_V2: &[u8; 8] = b"PIULINK2";
 const TRANSFER_HEADER_BYTES: usize = 22;
+const TRANSFER_V2_EXTENSION_BYTES: usize = 28;
+const DROP_FLAG_AUTO_RENAME: u32 = 1;
 const TRANSFER_MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const TRANSFER_CHUNK_BYTES: usize = 64 * 1024;
 const TRANSFER_MODE_TLS_V2: &str = "tls-v2";
@@ -869,9 +872,237 @@ pub fn upload_transfer_file(
     })
 }
 
+fn encode_transfer_v2_header(
+    device_id: &str,
+    token: &str,
+    file_name: &str,
+    size: u64,
+    drop_nx: f32,
+    drop_ny: f32,
+    transfer_id: [u8; 16],
+) -> Result<Vec<u8>> {
+    if size > TRANSFER_MAX_UPLOAD_BYTES {
+        bail!("file exceeds 2 GiB transfer limit ({size} bytes)");
+    }
+    let dev_len = u16::try_from(device_id.len()).context("device id too long")?;
+    let tok_len = u16::try_from(token.len()).context("transfer token too long")?;
+    let name_len = u16::try_from(file_name.len()).context("file name too long")?;
+    if !(8..=128).contains(&dev_len)
+        || !(32..=128).contains(&tok_len)
+        || !(1..=512).contains(&name_len)
+    {
+        bail!("invalid transfer header field length");
+    }
+    let mut header = Vec::with_capacity(
+        TRANSFER_HEADER_BYTES
+            + device_id.len()
+            + token.len()
+            + file_name.len()
+            + TRANSFER_V2_EXTENSION_BYTES,
+    );
+    header.extend_from_slice(TRANSFER_MAGIC_V2);
+    header.extend_from_slice(&dev_len.to_be_bytes());
+    header.extend_from_slice(&tok_len.to_be_bytes());
+    header.extend_from_slice(&name_len.to_be_bytes());
+    header.extend_from_slice(&size.to_be_bytes());
+    header.extend_from_slice(device_id.as_bytes());
+    header.extend_from_slice(token.as_bytes());
+    header.extend_from_slice(file_name.as_bytes());
+    header.extend_from_slice(&drop_nx.to_be_bytes());
+    header.extend_from_slice(&drop_ny.to_be_bytes());
+    header.extend_from_slice(&DROP_FLAG_AUTO_RENAME.to_be_bytes());
+    header.extend_from_slice(&transfer_id);
+    Ok(header)
+}
+
+/// Uploads a dropped local file to the remote host using `PIULINK2` with normalized drop
+/// coordinates `(drop_nx, drop_ny)`, automatically falling back to `PIULINK1` when the host
+/// does not support V2 or coordinates are out of `[0.0, 1.0]`.
+pub fn upload_dropped_transfer_file(
+    host: &str,
+    companion_port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    local_path: &Path,
+    drop_nx: f32,
+    drop_ny: f32,
+    timeout: Duration,
+) -> Result<UploadTransferResult> {
+    let has_coords = (0.0..=1.0).contains(&drop_nx) && (0.0..=1.0).contains(&drop_ny);
+    if !has_coords {
+        return upload_transfer_file(host, companion_port, identity, local_path, timeout);
+    }
+
+    match upload_transfer_file_v2(
+        host,
+        companion_port,
+        identity,
+        local_path,
+        drop_nx,
+        drop_ny,
+        timeout,
+    ) {
+        Ok(res) => Ok(res),
+        Err(v2_err) => {
+            crate::append_client_log(&format!(
+                "drop-upload PIULINK2 failed ({v2_err}), falling back to PIULINK1"
+            ));
+            upload_transfer_file(host, companion_port, identity, local_path, timeout)
+        }
+    }
+}
+
+fn upload_transfer_file_v2(
+    host: &str,
+    companion_port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    local_path: &Path,
+    drop_nx: f32,
+    drop_ny: f32,
+    timeout: Duration,
+) -> Result<UploadTransferResult> {
+    let meta = fs::metadata(local_path)
+        .with_context(|| format!("stat local file {}", local_path.display()))?;
+    if !meta.is_file() {
+        bail!("not a regular file: {}", local_path.display());
+    }
+    let size = meta.len();
+    if size > TRANSFER_MAX_UPLOAD_BYTES {
+        bail!("file exceeds 2 GiB transfer limit ({size} bytes)");
+    }
+    let file_name = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("invalid file name for {}", local_path.display()))?
+        .to_string();
+
+    let device_id = format!("linux-{}", identity.fingerprint);
+    let device_name = local_device_display_name();
+
+    let pair_req = serde_json::to_vec(&serde_json::json!({
+        "deviceId": device_id,
+        "deviceName": device_name,
+        "refreshOnly": true,
+        "transport": TRANSFER_MODE_TLS_V2,
+    }))?;
+    let (status, headers, body) = mtls_http_request(
+        host,
+        companion_port,
+        identity,
+        "POST",
+        "/v1/transfer/pair",
+        Some(&pair_req),
+        timeout,
+    )?;
+    if !(200..=299).contains(&status) {
+        let first_line = headers.lines().next().unwrap_or("empty response");
+        let detail = String::from_utf8_lossy(&body);
+        bail!("Companion POST /v1/transfer/pair rejected ({first_line}): {detail}");
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PairReply {
+        token: String,
+        port: u16,
+        transport: String,
+    }
+    let reply: PairReply =
+        serde_json::from_slice(&body).context("parse /v1/transfer/pair reply")?;
+    if reply.transport != TRANSFER_MODE_TLS_V2
+        || reply.port == 0
+        || !(32..=128).contains(&reply.token.len())
+    {
+        bail!("host returned invalid tls-v2 transfer authorization");
+    }
+
+    let transfer_id = *uuid::Uuid::new_v4().as_bytes();
+    let header_bytes = encode_transfer_v2_header(
+        &device_id,
+        &reply.token,
+        &file_name,
+        size,
+        drop_nx,
+        drop_ny,
+        transfer_id,
+    )?;
+    let mut tcp = connect_with_timeout(host, reply.port, timeout)?;
+    let io_timeout = timeout.max(Duration::from_secs(120));
+    tcp.set_read_timeout(Some(io_timeout))?;
+    tcp.set_write_timeout(Some(io_timeout))?;
+
+    let tls_cfg = identity.rustls_config(None)?;
+    let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
+        .context("create TLS server name")?;
+    let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
+        .context("init mTLS file upload connection")?;
+    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+
+    tls.write_all(&header_bytes)
+        .context("write PIULINK2 transfer header")?;
+
+    let mut input = File::open(local_path)
+        .with_context(|| format!("open local file {}", local_path.display()))?;
+    let mut chunk = vec![0u8; TRANSFER_CHUNK_BYTES];
+    let mut sent: u64 = 0;
+    while sent < size {
+        let to_read = ((size - sent) as usize).min(chunk.len());
+        let n = input.read(&mut chunk[..to_read])?;
+        if n == 0 {
+            bail!("unexpected EOF reading local file {}", local_path.display());
+        }
+        tls.write_all(&chunk[..n])
+            .context("write file payload chunk")?;
+        sent += n as u64;
+    }
+    tls.flush().context("flush uploaded file payload")?;
+
+    let mut ack = [0u8; 1];
+    tls.read_exact(&mut ack)
+        .context("await host PIULINK2 transfer acknowledgement")?;
+    if ack[0] == 2 {
+        // V2 structured JSON ack: u16 big-endian length + JSON body.
+        let mut len_buf = [0u8; 2];
+        tls.read_exact(&mut len_buf)
+            .context("read PIULINK2 ack length")?;
+        let ack_len = u16::from_be_bytes(len_buf) as usize;
+        if ack_len > 0 && ack_len <= 16 * 1024 {
+            let mut ack_body = vec![0u8; ack_len];
+            let _ = tls.read_exact(&mut ack_body);
+        }
+    } else if ack[0] != 1 {
+        bail!("host rejected PIULINK2 upload (ack={})", ack[0]);
+    }
+
+    Ok(UploadTransferResult {
+        local_path: local_path.to_string_lossy().to_string(),
+        file_name,
+        size_bytes: size,
+        transfer_port: reply.port,
+    })
+}
+
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn encodes_piulink2_drop_transfer_header() {
+        let dev = "linux-0123456789ABCDEF";
+        let tok = "A".repeat(48);
+        let tid = [0x42u8; 16];
+        let hdr = encode_transfer_v2_header(dev, &tok, "demo.txt", 4096, 0.25, 0.75, tid).unwrap();
+        assert_eq!(&hdr[..8], b"PIULINK2");
+        let ext_start = TRANSFER_HEADER_BYTES + dev.len() + tok.len() + "demo.txt".len();
+        assert_eq!(hdr.len(), ext_start + TRANSFER_V2_EXTENSION_BYTES);
+        let nx = f32::from_be_bytes(hdr[ext_start..ext_start + 4].try_into().unwrap());
+        let ny = f32::from_be_bytes(hdr[ext_start + 4..ext_start + 8].try_into().unwrap());
+        let flags = u32::from_be_bytes(hdr[ext_start + 8..ext_start + 12].try_into().unwrap());
+        assert!((nx - 0.25).abs() < 1e-6);
+        assert!((ny - 0.75).abs() < 1e-6);
+        assert_eq!(flags, DROP_FLAG_AUTO_RENAME);
+        assert_eq!(&hdr[ext_start + 12..ext_start + 28], &tid);
+    }
 
     #[test]
     fn encodes_piulink1_transfer_header() {

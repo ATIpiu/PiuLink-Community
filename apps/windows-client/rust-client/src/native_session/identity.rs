@@ -8,7 +8,7 @@ use rustls::{
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub(super) struct Identity {
     pin: CertificateDer<'static>,
     key: Arc<CertifiedKey>,

@@ -582,15 +582,24 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         drop_ny,
                     } => {
                         if !view_only && !paths.is_empty() {
-                            let event = serde_json::json!({
-                                "protocolVersion": 1,
-                                "sendDroppedFiles": {
-                                    "paths": paths,
-                                    "dropNx": drop_nx,
-                                    "dropNy": drop_ny,
-                                }
+                            let sent_over_ipc = ipc.as_mut().is_some_and(|ipc_bridge| {
+                                ipc_bridge.send_dropped_files(&paths, drop_nx, drop_ny)
                             });
-                            println!("{event}");
+                            if !sent_over_ipc {
+                                let event = serde_json::json!({
+                                    "protocolVersion": 1,
+                                    "sendDroppedFiles": {
+                                        "paths": paths,
+                                        "dropNx": drop_nx,
+                                        "dropNy": drop_ny,
+                                    }
+                                });
+                                println!("{event}");
+                            }
+                            active_toast = Some((
+                                format!("COPYING {} FILE(S) TO HOST...", paths.len()),
+                                Instant::now() + Duration::from_millis(2400),
+                            ));
                         }
                     }
                 }

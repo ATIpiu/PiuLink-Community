@@ -661,8 +661,17 @@ fn playback(
     thread::scope(|scope| {
         let stop = &stopped;
         let clipboard_privacy_filter = settings.extras.clipboard_privacy_filter;
+        let virtual_file_drag = settings.extras.virtual_file_drag;
         let clipboard_thread = (settings.share_clipboard && !lease.id.is_empty()).then(|| {
-            scope.spawn(move || clipboard::sync(lease, prompts, stop, clipboard_privacy_filter))
+            scope.spawn(move || {
+                clipboard::sync(
+                    lease,
+                    prompts,
+                    stop,
+                    clipboard_privacy_filter,
+                    virtual_file_drag,
+                )
+            })
         });
         let profile_id = request.unlock_profile;
         let control_thread = scope.spawn(move || {

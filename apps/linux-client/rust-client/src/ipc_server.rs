@@ -145,12 +145,79 @@ pub fn start_ipc_server_with_options(
     let smoke_ack = Arc::new(Mutex::new(None));
     let on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
 
+    let players = PlayerManager::new();
+    let drop_paths = paths.clone();
+    players.set_drop_handler(Arc::new(move |ev| {
+        let host = ev
+            .host_uuid
+            .as_deref()
+            .and_then(|uuid| {
+                load_registry(&drop_paths)
+                    .ok()
+                    .and_then(|reg| reg.get_by_uuid(uuid).and_then(|r| r.preferred_address().map(str::to_owned)))
+            })
+            .unwrap_or_else(|| {
+                let raw = ev.endpoint.trim();
+                raw.rsplit_once(':')
+                    .filter(|(_, port)| port.parse::<u16>().is_ok())
+                    .map(|(h, _)| h.trim_matches(['[', ']']).to_owned())
+                    .unwrap_or_else(|| raw.to_owned())
+            });
+        if host.is_empty() || local_host::is_self_host_address(&host) {
+            return;
+        }
+        let Ok(identity) = gamestream::ClientIdentity::load_or_create(&drop_paths.identity_dir()) else {
+            return;
+        };
+        let host_uuid = ev.host_uuid.unwrap_or_else(|| host.clone());
+        for raw_path in ev.paths {
+            let local_path = PathBuf::from(&raw_path);
+            let mut store = files::FileTransferStore::load(&drop_paths.files_file()).unwrap_or_default();
+            let item_id = store.enqueue_send(&host_uuid, &local_path).ok().map(|item| {
+                store.mark_in_progress(&item.id);
+                let _ = store.save(&drop_paths.files_file());
+                item.id
+            });
+            match companion::upload_dropped_transfer_file(
+                &host,
+                DEFAULT_COMPANION_PORT,
+                &identity,
+                &local_path,
+                ev.drop_nx,
+                ev.drop_ny,
+                Duration::from_secs(15),
+            ) {
+                Ok(uploaded) => {
+                    if let Some(id) = item_id {
+                        store.mark_completed(&id, uploaded.size_bytes);
+                        let _ = store.save(&drop_paths.files_file());
+                    }
+                    crate::append_client_log(&format!(
+                        "drop-upload[{}] ok: {} ({} bytes)",
+                        ev.session_id, uploaded.file_name, uploaded.size_bytes
+                    ));
+                }
+                Err(err) => {
+                    if let Some(id) = item_id {
+                        store.mark_failed(&id, err.to_string());
+                        let _ = store.save(&drop_paths.files_file());
+                    }
+                    crate::append_client_log(&format!(
+                        "drop-upload[{}] failed for {}: {err}",
+                        ev.session_id,
+                        local_path.display()
+                    ));
+                }
+            }
+        }
+    }));
+
     let state = Arc::new(ServerState {
         paths,
         token: token.clone(),
         smoke_mode,
         verify_all_buttons,
-        players: PlayerManager::new(),
+        players,
         active_p2p_tunnels: Mutex::new(HashMap::new()),
         smoke_ack: smoke_ack.clone(),
         on_smoke_ack: on_smoke_ack.clone(),
@@ -1152,6 +1219,66 @@ fn dispatch_api(
                     Err(err)
                 }
             }
+        }
+        "files/drop-upload" => {
+            let paths: Vec<PathBuf> = body
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if paths.is_empty() {
+                anyhow::bail!("paths is required");
+            }
+            let drop_nx = body
+                .get("dropNx")
+                .and_then(Value::as_f64)
+                .map(|v| (v as f32).clamp(0.0, 1.0))
+                .unwrap_or(-1.0);
+            let drop_ny = body
+                .get("dropNy")
+                .and_then(Value::as_f64)
+                .map(|v| (v as f32).clamp(0.0, 1.0))
+                .unwrap_or(-1.0);
+            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+            let mut uploads = Vec::new();
+            for local_path in paths {
+                let item = store.enqueue_send(&host_uuid, &local_path)?;
+                store.mark_in_progress(&item.id);
+                let _ = store.save(&state.paths.files_file());
+                match companion::upload_dropped_transfer_file(
+                    &host,
+                    companion_port,
+                    &identity,
+                    &local_path,
+                    drop_nx,
+                    drop_ny,
+                    Duration::from_secs(15),
+                ) {
+                    Ok(uploaded) => {
+                        store.mark_completed(&item.id, uploaded.size_bytes);
+                        let _ = store.save(&state.paths.files_file());
+                        uploads.push(uploaded);
+                    }
+                    Err(err) => {
+                        store.mark_failed(&item.id, err.to_string());
+                        let _ = store.save(&state.paths.files_file());
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(json!({
+                "ok": true,
+                "uploads": uploads,
+            }))
         }
         "files/enqueue" => {
             let host_uuid = body["hostUuid"].as_str().unwrap_or("");

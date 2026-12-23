@@ -51,6 +51,7 @@ pub(crate) fn probe_port(address: &str, timeout: Duration) -> Result<Duration, S
     Ok(start.elapsed())
 }
 
+#[derive(Clone)]
 struct HostStatus {
     id: String,
     hostname: Option<String>,
@@ -134,6 +135,7 @@ impl From<NativeDisplay> for crate::commands::Display {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PairedHost {
     endpoint: Endpoint,
     peer: SocketAddr,

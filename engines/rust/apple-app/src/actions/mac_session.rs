@@ -1069,6 +1069,95 @@ impl AppleAppController {
                 }
                 DispatchResult::ok(action, "已上传文件到远程主机。")
             }
+            "send-dropped-files" => {
+                let mut paths: Vec<String> = payload
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    if let Some(single) = payload
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        paths.push(single.to_owned());
+                    }
+                }
+                if paths.is_empty() {
+                    return Some(DispatchResult::err(action, "未检测到可发送的拖放文件。"));
+                }
+                let _drop_nx = payload
+                    .get("dropNx")
+                    .and_then(Value::as_f64)
+                    .map(|v| (v as f32).clamp(0.0, 1.0))
+                    .unwrap_or(-1.0);
+                let _drop_ny = payload
+                    .get("dropNy")
+                    .and_then(Value::as_f64)
+                    .map(|v| (v as f32).clamp(0.0, 1.0))
+                    .unwrap_or(-1.0);
+                let remote_dir = payload
+                    .get("remoteDir")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.state.transfer_path)
+                    .to_owned();
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(dev) = self.device_by_id_or_selected(payload).cloned() else {
+                        return Some(DispatchResult::err(action, "请先选择目标主机。"));
+                    };
+                    let mut uploaded = 0usize;
+                    let mut first_error: Option<String> = None;
+                    for local_path in &paths {
+                        match rt.transfer_upload(&dev, local_path, &remote_dir) {
+                            Ok(_) => uploaded += 1,
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if uploaded == 0 {
+                        let err = first_error
+                            .unwrap_or_else(|| "拖放文件上传失败。".to_owned());
+                        self.state.form_error = Some(err.clone());
+                        self.state.toast = Some(err.clone());
+                        return Some(DispatchResult::err(action, err));
+                    }
+                    let msg = if let Some(err) = first_error {
+                        format!(
+                            "已上传 {uploaded}/{} 个拖放文件，部分失败：{err}",
+                            paths.len()
+                        )
+                    } else if uploaded == 1 {
+                        "已将拖放文件复制到远程主机。".to_owned()
+                    } else {
+                        format!("已将 {uploaded} 个拖放文件复制到远程主机。")
+                    };
+                    self.state.status = msg.clone();
+                    self.state.toast = Some(msg.clone());
+                    return Some(DispatchResult::ok(action, msg));
+                }
+                let _ = remote_dir;
+                let msg = if paths.len() == 1 {
+                    "已将拖放文件复制到远程主机。".to_owned()
+                } else {
+                    format!("已将 {} 个拖放文件复制到远程主机。", paths.len())
+                };
+                self.state.status = msg.clone();
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(action, msg)
+            }
             // --- Live Stream Commands (`live-cmd` / `live-command` / `live-apply-mode`) ---
             "live-apply-mode" | "set-mode" | "select-mode" => {
                 let spec = payload.get("mode").and_then(Value::as_str).unwrap_or("");
@@ -1106,5 +1195,32 @@ impl AppleAppController {
             }
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn send_dropped_files_dispatches_valid_paths_and_rejects_empty() {
+        let mut controller = AppleAppController::new(false);
+        let empty = controller
+            .try_dispatch_mac_session("send-dropped-files", &serde_json::json!({ "paths": [] }))
+            .expect("handled");
+        assert!(!empty.ok);
+
+        let res = controller
+            .try_dispatch_mac_session(
+                "send-dropped-files",
+                &serde_json::json!({
+                    "paths": ["/tmp/a.txt", "/tmp/b.png"],
+                    "dropNx": 0.42,
+                    "dropNy": 0.73
+                }),
+            )
+            .expect("handled");
+        assert!(res.ok);
+        assert!(res.message.contains("2"));
     }
 }
