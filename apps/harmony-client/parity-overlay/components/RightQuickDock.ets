@@ -158,7 +158,7 @@ export async function loadRightDockItems(): Promise<RightDockItem[]> {
       .filter((item) => {
         if (!item || typeof item.id !== 'string') return false;
         if (item.type === 'function') return typeof item.action === 'string';
-        if (item.type === 'shortcut') return Array.isArray(item.keyCodes);
+        if (item.type === 'shortcut') return Array.isArray(item.keyCodes) && item.keyCodes.length > 0;
         return false;
       })
       .map((item): RightDockItem => ({

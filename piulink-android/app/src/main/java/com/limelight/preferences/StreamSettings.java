@@ -756,8 +756,10 @@ public class StreamSettings extends ThemedActivity {
                                 new AccessibilityDisclosureController.Callback() {
                                     @Override
                                     public void onAccepted() {
-                                        keyboardInterceptorPref.setChecked(true);
-                                        if (!isAccessibilityServiceEnabled(activity)) {
+                                        if (isAccessibilityServiceEnabled(activity)) {
+                                            keyboardInterceptorPref.setChecked(true);
+                                        } else {
+                                            keyboardInterceptorPref.setChecked(false);
                                             openAccessibilitySettings();
                                         }
                                     }
@@ -821,7 +823,8 @@ public class StreamSettings extends ThemedActivity {
             PreferenceCategory category_gamepad_settings =
                     (PreferenceCategory) findPreference("category_gamepad_settings");
             // Remove the vibration options if the device can't vibrate
-            if (!((Vibrator)getActivity().getSystemService(Context.VIBRATOR_SERVICE)).hasVibrator()) {
+            Vibrator vibrator = (Vibrator) getActivity().getSystemService(Context.VIBRATOR_SERVICE);
+            if (vibrator == null || !vibrator.hasVibrator()) {
                 category_gamepad_settings.removePreference(findPreference("checkbox_vibrate_fallback"));
                 category_gamepad_settings.removePreference(findPreference("seekbar_vibrate_fallback_strength"));
                 // The entire OSC category may have already been removed by the touchscreen check above
@@ -831,7 +834,7 @@ public class StreamSettings extends ThemedActivity {
                 }
             }
             else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-                    !((Vibrator)getActivity().getSystemService(Context.VIBRATOR_SERVICE)).hasAmplitudeControl() ) {
+                    !vibrator.hasAmplitudeControl()) {
                 // Remove the vibration strength selector of the device doesn't have amplitude control
                 category_gamepad_settings.removePreference(findPreference("seekbar_vibrate_fallback_strength"));
             }

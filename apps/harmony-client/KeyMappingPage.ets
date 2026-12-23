@@ -25,6 +25,9 @@ struct KeyMappingPage {
     this.busy = true;
     loadKeyMappings().then((rows: KeyPair[]) => {
       this.rows = rows;
+    }).catch((err: Error) => {
+      this.error = `读取映射失败: ${err?.message ?? err}`;
+    }).finally(() => {
       this.busy = false;
     });
   }

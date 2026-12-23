@@ -2258,17 +2258,29 @@ struct StreamPage {
       case 'virtual_wasd':
         if (this.showVirtualWasd && this.wasdEditMode) {
           this.wasdEditMode = false;
-          saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+          saveVirtualWasdConfig(this.wasdConfig).catch((err: Error) => {
+            Logger.warn('StreamPage', `Failed to save virtual WASD config: ${err?.message ?? err}`);
+            ToastQueue.show({ message: '保存虚拟摇杆配置失败', duration: 1800 });
+          });
         }
         this.showVirtualWasd = !this.showVirtualWasd;
-        PreferencesUtil.put('piulink.virtualWasd.visible', this.showVirtualWasd).catch(() => {});
+        PreferencesUtil.put('piulink.virtualWasd.visible', this.showVirtualWasd).catch((err: Error) => {
+          Logger.warn('StreamPage', `Failed to save virtual WASD visibility: ${err?.message ?? err}`);
+          ToastQueue.show({ message: '保存虚拟摇杆开关失败', duration: 1800 });
+        });
         break;
       case 'edit_controls':
         this.showVirtualWasd = true;
-        PreferencesUtil.put('piulink.virtualWasd.visible', true).catch(() => {});
+        PreferencesUtil.put('piulink.virtualWasd.visible', true).catch((err: Error) => {
+          Logger.warn('StreamPage', `Failed to save virtual WASD visibility: ${err?.message ?? err}`);
+          ToastQueue.show({ message: '保存虚拟摇杆开关失败', duration: 1800 });
+        });
         this.wasdEditMode = !this.wasdEditMode;
         if (!this.wasdEditMode) {
-          saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+          saveVirtualWasdConfig(this.wasdConfig).catch((err: Error) => {
+            Logger.warn('StreamPage', `Failed to save virtual WASD config: ${err?.message ?? err}`);
+            ToastQueue.show({ message: '保存虚拟摇杆配置失败', duration: 1800 });
+          });
         } else {
           ToastQueue.show({ message: '已进入按键编辑模式：拖动摇杆调整位置、大小和透明度', duration: 2200 });
         }
@@ -2281,6 +2293,10 @@ struct StreamPage {
         break;
       case 'custom_keys':
         this.showCustomKeys = !this.showCustomKeys;
+        PreferencesUtil.put('piulink.customKeys.visible', this.showCustomKeys).catch((err: Error) => {
+          Logger.warn('StreamPage', `Failed to save custom keys visibility: ${err?.message ?? err}`);
+          ToastQueue.show({ message: '保存自定义按键开关失败', duration: 1800 });
+        });
         break;
       default:
         break;
@@ -2292,7 +2308,10 @@ struct StreamPage {
     if (visible) {
       this.bottomBarCollapsed = false;
     }
-    PreferencesUtil.put(BOTTOM_SHORTCUT_BAR_PREF_KEY, visible).catch(() => {});
+    PreferencesUtil.put(BOTTOM_SHORTCUT_BAR_PREF_KEY, visible).catch((err: Error) => {
+      Logger.warn('StreamPage', `Failed to save bottom shortcut bar visibility: ${err?.message ?? err}`);
+      ToastQueue.show({ message: '保存底部快捷栏开关失败', duration: 1800 });
+    });
   }
 
   private clearFloatingHandleIdleTimer(): void {
@@ -2611,7 +2630,10 @@ struct StreamPage {
         initialItems: this.rightDockItems,
         onSave: (items: RightDockItem[]): void => {
           this.rightDockItems = items;
-          saveRightDockItems(items).catch(() => {});
+          saveRightDockItems(items).catch((err: Error) => {
+            Logger.warn('StreamPage', `Failed to save right dock items: ${err?.message ?? err}`);
+            ToastQueue.show({ message: '保存右侧快捷坞失败', duration: 1800 });
+          });
         },
         onDismiss: (): void => {
           handleDismiss();
@@ -3273,6 +3295,7 @@ struct StreamPage {
       this.rightDockItems = await loadRightDockItems();
       this.wasdConfig = await loadVirtualWasdConfig();
       this.showVirtualWasd = await PreferencesUtil.get<boolean>('piulink.virtualWasd.visible', false);
+      this.showCustomKeys = await PreferencesUtil.get<boolean>('piulink.customKeys.visible', false);
       this.showBottomShortcutBar = await PreferencesUtil.get<boolean>(BOTTOM_SHORTCUT_BAR_PREF_KEY, false);
       this.bottomBarOffsetY = await PreferencesUtil.get<number>(BOTTOM_SHORTCUT_BAR_OFFSET_Y_PREF_KEY, 0);
       await this.loadCustomBottomShortcuts();

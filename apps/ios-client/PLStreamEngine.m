@@ -308,7 +308,7 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     if (bitrateMode == 1) {
         tuning = holdLossQuality ? 0 : 2;
     } else if (bitrateMode == 2) {
-        tuning = holdLossQuality ? 1 : 0;
+        tuning = 0;
     } else if (bitrateMode == 3) {
         tuning = 1;
     }

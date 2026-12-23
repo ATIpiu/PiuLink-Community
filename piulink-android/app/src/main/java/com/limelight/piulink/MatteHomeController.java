@@ -935,12 +935,41 @@ public final class MatteHomeController {
                         });
                     }
                     return;
-                case "list_resolution":
-                case "list_fps":
-                    editor.putString(key, val);
-                    editor.apply();
+                case "list_resolution": {
+                    String trimmed = val.trim();
+                    if (!"auto".equals(trimmed) && !"match_client".equals(trimmed)) {
+                        String[] parts = trimmed.split("x", -1);
+                        if (parts.length != 2) return;
+                        try {
+                            int w = Integer.parseInt(parts[0]);
+                            int h = Integer.parseInt(parts[1]);
+                            if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w % 2) != 0 || (h % 2) != 0) {
+                                return;
+                            }
+                        } catch (NumberFormatException ignored) {
+                            return;
+                        }
+                    }
+                    editor.putString(key, trimmed);
+                    val = trimmed;
                     PreferenceConfiguration.noteDisplaySettingsChanged(activity);
-                    return;
+                    break;
+                }
+                case "list_fps": {
+                    String trimmed = val.trim();
+                    try {
+                        int fps = Integer.parseInt(trimmed);
+                        if (fps < 24 || fps > 240) {
+                            return;
+                        }
+                    } catch (NumberFormatException ignored) {
+                        return;
+                    }
+                    editor.putString(key, trimmed);
+                    val = trimmed;
+                    PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+                    break;
+                }
                 case "video_format":
                     editor.putString(key, val);
                     break;
@@ -966,8 +995,11 @@ public final class MatteHomeController {
                         return;
                     }
                     break;
-                case "checkbox_auto_bitrate":
                 case "checkbox_smart_display":
+                    editor.putBoolean(key, Boolean.parseBoolean(val));
+                    PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+                    break;
+                case "checkbox_auto_bitrate":
                 case "checkbox_touchscreen_trackpad":
                 case "checkbox_absolute_mouse_mode":
                 case "checkbox_local_cursor":
@@ -984,6 +1016,7 @@ public final class MatteHomeController {
                     break;
                 case MonitorSelection.PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN:
                     MonitorSelection.setGlobalDefaultVirtualScreen(activity, Boolean.parseBoolean(val));
+                    break;
                 default:
                     return;
             }

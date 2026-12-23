@@ -120,6 +120,7 @@ interface SettingItem {
   value?: string | boolean | number;
   options?: string[];
   action?: () => void;
+  onToggleChange?: (isOn: boolean) => void;
   disabled?: boolean;  // 是否禁用
   isPro?: boolean;     // 是否为 Pro 功能（需要开发者模式）
   visible?: boolean;   // 是否可见（用于条件显示子选项，默认 true）
@@ -836,13 +837,15 @@ struct SettingsPageV2 {
     return normalizedValue;
   }
 
-  private async saveSetting(key: string, value: string | boolean | number): Promise<void> {
+  private async saveSetting(key: string, value: string | boolean | number): Promise<boolean> {
     try {
       await PreferencesUtil.put(key, value);
       SettingsBackupService.scheduleAutoSave();
+      return true;
     } catch (error) {
       Logger.error('SettingsPageV2', 'Failed to save setting:', error);
       this.showToast('保存设置失败');
+      return false;
     }
   }
   
@@ -3551,8 +3554,13 @@ struct SettingsPageV2 {
           Toggle({ type: ToggleType.Switch, isOn: item.value as boolean })
             .selectedColor('#3261E7')
             .enabled(!item.disabled)
-            .onChange(() => {
-              if (item.action && !item.disabled) {
+            .onChange((isOn: boolean) => {
+              if (item.disabled) {
+                return;
+              }
+              if (item.onToggleChange) {
+                item.onToggleChange(isOn);
+              } else if (item.action && isOn !== Boolean(item.value)) {
                 item.action();
               }
             })
@@ -3571,7 +3579,7 @@ struct SettingsPageV2 {
                 snapThreshold: item.snapThreshold,
                 formatValue: item.formatValue,
                 onChange: (value: number) => {
-                  if (item.onSliderChange) {
+                  if (!item.disabled && item.onSliderChange) {
                     item.onSliderChange(value);
                   }
                 }
@@ -3579,6 +3587,7 @@ struct SettingsPageV2 {
             })
           }
             .width(210)
+            .enabled(!item.disabled)
             .opacity(item.disabled ? 0.5 : 1.0)
         } else if (item.type === 'select' || item.type === 'action') {
           Image($r('app.media.ic_arrow_right'))
@@ -3994,7 +4003,7 @@ struct SettingsPageV2 {
             const appearance: OverlayAppearanceValues = { padding: 12, fontSize: 12 };
             await this.appearanceSettingsWriter.replacePreferences((): Promise<void> => PreferencesUtil.clear(context),
               appearance);
-            this.loadSettings();
+            await this.loadSettings();
             this.showToast('已还原默认设置');
           } catch (e) {
             this.appearanceSettingsReady = appearanceWasReady;

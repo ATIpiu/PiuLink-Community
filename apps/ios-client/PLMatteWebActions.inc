@@ -266,14 +266,21 @@
     else if ([key isEqualToString:@"checkbox_frame_pacing"]) prefs.useFramePacing = flag;
     else if ([key isEqualToString:@"checkbox_enable_perf_overlay"]) {
         prefs.statsOverlay = flag;
-        [defaults setObject:(flag ? @"simple" : @"off") forKey:@"PiuLink.HudMode"];
+        NSString *prevMode = [defaults stringForKey:@"PiuLink.HudMode"];
+        NSString *nextMode = flag ? (([prevMode isEqualToString:@"detailed"] || [prevMode isEqualToString:@"simple"]) ? prevMode : @"simple") : @"off";
+        [defaults setObject:nextMode forKey:@"PiuLink.HudMode"];
     } else if ([key isEqualToString:@"list_hud_mode"]) {
         NSString *mode = ([stringValue isEqualToString:@"detailed"] || [stringValue isEqualToString:@"simple"])
             ? stringValue : @"off";
         [defaults setObject:mode forKey:@"PiuLink.HudMode"];
         prefs.statsOverlay = ![mode isEqualToString:@"off"];
     }
-    else return;
+    else {
+#ifdef DEBUG
+        NSLog(@"PLMatteWeb: ignored unknown pref key %@", key);
+#endif
+        return;
+    }
 
     [data saveSettingsWithBitrate:prefs.bitrate.integerValue framerate:prefs.framerate.integerValue
         height:prefs.height.integerValue width:prefs.width.integerValue audioConfig:prefs.audioConfig.integerValue

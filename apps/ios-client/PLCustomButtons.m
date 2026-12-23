@@ -492,7 +492,9 @@ static const char PLCBModMeta  = 0x08;
                                ((p.model.modifiers & 4) ? PLCBModAlt   : 0) |
                                ((p.model.modifiers & 8) ? PLCBModMeta  : 0));
             if (mods != 0) {
-                if (pressed && strongSelf.onChordTap) {
+                if (strongSelf.onKeyEvent) {
+                    strongSelf.onKeyEvent((short)p.model.keyCode, mods, pressed);
+                } else if (pressed && strongSelf.onChordTap) {
                     strongSelf.onChordTap((short)p.model.keyCode, mods);
                 }
             } else if (strongSelf.onKeyEvent) {
@@ -685,9 +687,26 @@ static const char PLCBModMeta  = 0x08;
 }
 
 - (void)resetAllTapped {
-    [_models removeAllObjects];
-    [self saveModels];
-    [self rebuildPads];
+    if (_models.count == 0) return;
+    UIViewController *vc = self.presenter;
+    if (!vc) return;
+    while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+        vc = vc.presentedViewController;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"清空自定义按键"
+        message:@"确定移除全部自定义屏幕按键吗？此操作不可撤销。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"清空" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf->_models removeAllObjects];
+        [strongSelf saveModels];
+        [strongSelf rebuildPads];
+    }]];
+    [vc presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)doneEditingTapped {

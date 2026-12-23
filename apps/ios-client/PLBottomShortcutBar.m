@@ -202,8 +202,13 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
     NSArray *saved = [NSUserDefaults.standardUserDefaults arrayForKey:kPLBottomCustomShortcutsKey];
     if ([saved isKindOfClass:NSArray.class]) {
         for (id item in saved) {
-            if ([item isKindOfClass:NSDictionary.class] && [item[@"vk"] isKindOfClass:NSNumber.class]) {
-                [self.customShortcuts addObject:item];
+            if ([item isKindOfClass:NSDictionary.class] &&
+                [item[@"vk"] isKindOfClass:NSNumber.class] &&
+                [item[@"vk"] integerValue] > 0) {
+                NSMutableDictionary *copy = [item mutableCopy];
+                NSInteger rawMods = [item[@"mods"] isKindOfClass:NSNumber.class] ? [item[@"mods"] integerValue] : 0;
+                copy[@"mods"] = @(rawMods & 0x0F);
+                [self.customShortcuts addObject:copy];
             }
         }
     }
@@ -391,8 +396,12 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Delete", @"删除") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        if (idx < (NSInteger)self.customShortcuts.count) {
-            [self.customShortcuts removeObjectAtIndex:(NSUInteger)idx];
+        NSUInteger currentIdx = [self.customShortcuts indexOfObjectIdenticalTo:entry];
+        if (currentIdx == NSNotFound) {
+            currentIdx = [self.customShortcuts indexOfObject:entry];
+        }
+        if (currentIdx != NSNotFound) {
+            [self.customShortcuts removeObjectAtIndex:currentIdx];
             [self saveCustomShortcuts];
             [self reloadShortcuts];
         }

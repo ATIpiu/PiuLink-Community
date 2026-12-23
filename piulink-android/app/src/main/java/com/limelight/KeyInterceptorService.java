@@ -54,7 +54,7 @@ public class KeyInterceptorService extends AccessibilityService {
                 filteringEnabled = enable;
             }
         } catch (Exception e) {
-            // Safe catch
+            LimeLog.warning("KeyInterceptorService.updateKeyFiltering failed: " + e);
         }
     }
 
@@ -106,6 +106,7 @@ public class KeyInterceptorService extends AccessibilityService {
             }
         } catch (Exception e) {
             // Prevent accessibility service from crashing and disabling itself
+            LimeLog.warning("KeyInterceptorService.onKeyEvent failed: " + e);
         }
         return super.onKeyEvent(event);
     }
