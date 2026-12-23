@@ -139,17 +139,12 @@ final class GameShortcutRailController {
             case com.limelight.piulink.StreamRightDockConfig.FN_VIRTUAL_WASD:
                 if (game.virtualKeyOverlay != null) {
                     boolean next = !game.virtualKeyOverlay.isEnabled();
-                    game.virtualKeyOverlay.setEnabled(next);
-                    game.updateStreamMenuSettingStates();
-                    game.showStreamToast(game.getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
-                    game.refreshRightDock();
+                    game.setVirtualKeysEnabled(next);
                 }
                 break;
             case com.limelight.piulink.StreamRightDockConfig.FN_EDIT_CONTROLS:
                 if (game.virtualKeyOverlay != null) {
-                    game.virtualKeyOverlay.setEditMode(!game.virtualKeyOverlay.isEditMode());
-                    game.updateStreamMenuSettingStates();
-                    game.refreshRightDock();
+                    game.setVirtualKeysEditMode(!game.virtualKeyOverlay.isEditMode());
                 }
                 break;
             case com.limelight.piulink.StreamRightDockConfig.FN_MENU:
