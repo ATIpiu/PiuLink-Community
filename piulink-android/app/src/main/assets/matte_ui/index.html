@@ -1468,6 +1468,7 @@ const state = {
   modal: '',
   modalStack: [],
   modalNavDir: 'initial',
+  renderedModal: '',
   actionUuid: '',
   addressInput: '',
   addressError: '',
@@ -2161,6 +2162,7 @@ function closeModal() {
     native().cancelPairing();
   }
   state.modal = '';
+  state.renderedModal = '';
   state.modalStack = [];
   state.modalNavDir = 'initial';
   syncModalClasses();
@@ -2420,6 +2422,18 @@ function requestOwnerApproval() {
 function renderModal() {
   const overlay = document.getElementById('p-overlay');
   const modal = document.getElementById('p-modal');
+  const modalKind = state.modal;
+  const previousBody = modal.querySelector('.p-modal-body');
+  const restoreScroll = state.renderedModal === modalKind && previousBody
+    ? previousBody.scrollTop : 0;
+  state.renderedModal = modalKind;
+  if (restoreScroll > 0) {
+    requestAnimationFrame(function() {
+      if (state.modal !== modalKind) return;
+      const body = modal.querySelector('.p-modal-body');
+      if (body) body.scrollTop = restoreScroll;
+    });
+  }
   syncModalClasses();
   if (!state.modal) {
     overlay.classList.remove('p-centered-modal');

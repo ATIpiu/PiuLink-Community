@@ -18,6 +18,7 @@ import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Space;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -293,7 +294,10 @@ public final class VirtualControlsPresetManager {
         grid.setColumnCount(columns);
         grid.removeAllViews();
         activeCard = null;
-        int availableWidth = activity.getResources().getDisplayMetrics().widthPixels - dp(40);
+        int measuredGridWidth = grid.getWidth();
+        int availableWidth = measuredGridWidth > 0
+                ? measuredGridWidth
+                : activity.getResources().getDisplayMetrics().widthPixels - dp(40);
         int gap = dp(10);
         int cardWidth = Math.max(dp(108), (availableWidth - gap * (columns - 1)) / columns);
         int previewHeight = previewHeightFor(cardWidth - dp(18));
@@ -302,13 +306,31 @@ public final class VirtualControlsPresetManager {
             boolean selected = preset.id.equals(activeId);
             View card = buildCard(preset, selected, cardWidth, previewHeight);
             GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-            lp.width = cardWidth;
+            lp.width = 0;
             lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-            lp.columnSpec = GridLayout.spec(i % columns);
+            lp.columnSpec = GridLayout.spec(i % columns, 1, 1f);
             lp.rowSpec = GridLayout.spec(i / columns);
             lp.setMargins(i % columns == 0 ? 0 : gap, 0, 0, gap);
             grid.addView(card, lp);
             if (selected) activeCard = card;
+        }
+        if (presets.size() % columns != 0) {
+            // Keep the final lone card at the normal column width instead of letting
+            // GridLayout's weight stretch it across the whole row.
+            Space spacer = new Space(activity);
+            GridLayout.LayoutParams spacerLp = new GridLayout.LayoutParams();
+            spacerLp.width = 0;
+            spacerLp.height = 1;
+            spacerLp.columnSpec = GridLayout.spec(columns - 1, 1, 1f);
+            spacerLp.rowSpec = GridLayout.spec((presets.size() - 1) / columns);
+            grid.addView(spacer, spacerLp);
+        }
+        if (measuredGridWidth <= 0) {
+            grid.post(() -> {
+                if (isShowing() && grid.getWidth() > 0 && grid.getWidth() != availableWidth) {
+                    refresh(false);
+                }
+            });
         }
         if (scrollToActive && activeCard != null) {
             final View target = activeCard;
@@ -433,6 +455,7 @@ public final class VirtualControlsPresetManager {
         }
         final EditText input = new EditText(activity);
         input.setSingleLine(true);
+        input.setGravity(Gravity.CENTER);
         input.setHint("预设名称");
         input.setFilters(new InputFilter[]{
                 new InputFilter.LengthFilter(VirtualControlPresetStore.MAX_NAME_LENGTH)});
@@ -468,6 +491,7 @@ public final class VirtualControlsPresetManager {
         final String presetId = preset.id;
         final EditText input = new EditText(activity);
         input.setSingleLine(true);
+        input.setGravity(Gravity.CENTER);
         input.setText(preset.name);
         input.setSelection(input.getText().length());
         input.setFilters(new InputFilter[]{

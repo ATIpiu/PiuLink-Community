@@ -188,6 +188,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     boolean streamPageStopped;
     private boolean backgroundTransitionRequested;
     private String backgroundSession;
+    private boolean systemPickerInProgress;
     private boolean pipExited;
     private int displaySwitchGeneration;
     private boolean activityResumed;
@@ -1869,6 +1870,7 @@ PerformanceOverlayView performanceOverlayView;
         backgroundTransitionRequested = false;
         pipExited = false;
         streamPageStopped = false;
+        systemPickerInProgress = false;
         stopBackgroundStreamService();
 
         if (prefConfig.keyboardInterceptor && !KeyInterceptorService.isServiceRunning && !keyboardInterceptorWarningShown) {
@@ -1914,6 +1916,13 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     protected void onStop() {
         stopRemoteMicrophone();
+        if (systemPickerInProgress && (connected || connecting) && !leavingStream && !isFinishing()) {
+            // The system document picker temporarily covers Game, but it is part of
+            // the current session (preset import/export or in-stream file upload).
+            // Keep the host connection and display lease alive until we return.
+            super.onStop();
+            return;
+        }
         if (backgroundSession != null && !leavingStream && !isFinishing() && !pipExited) {
             // Background streaming is active; keep BackgroundStreamService and the remote
             // session alive until the user disconnects or returns to foreground.
@@ -5757,7 +5766,7 @@ PerformanceOverlayView performanceOverlayView;
             pick.setType("*/*");
             pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             try {
-                startActivityForResult(pick, REQUEST_IN_STREAM_UPLOAD_FILE);
+                startActivityForResultKeepingStream(pick, REQUEST_IN_STREAM_UPLOAD_FILE);
             } catch (Exception e) {
                 showStreamToast("无法打开系统文件选择器");
             }
@@ -5766,6 +5775,11 @@ PerformanceOverlayView performanceOverlayView;
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQUEST_IN_STREAM_UPLOAD_FILE ||
+                requestCode == REQUEST_VIRTUAL_PRESET_IMPORT ||
+                requestCode == REQUEST_VIRTUAL_PRESET_EXPORT) {
+            systemPickerInProgress = false;
+        }
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_VIRTUAL_PRESET_IMPORT) {
             handleVirtualPresetImportResult(resultCode, data);
@@ -7092,7 +7106,7 @@ private String hudModeKey(int mode) {
         intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
                 "application/json", "text/plain", "application/octet-stream"});
         try {
-            startActivityForResult(intent, REQUEST_VIRTUAL_PRESET_IMPORT);
+            startActivityForResultKeepingStream(intent, REQUEST_VIRTUAL_PRESET_IMPORT);
         } catch (Exception e) {
             pendingPresetImportKind = null;
             showStreamToast("无法打开系统文件选择器");
@@ -7123,7 +7137,7 @@ private String hudModeKey(int mode) {
         intent.putExtra(Intent.EXTRA_TITLE,
                 VirtualControlPresetStore.suggestedFileName(kind, name));
         try {
-            startActivityForResult(intent, REQUEST_VIRTUAL_PRESET_EXPORT);
+            startActivityForResultKeepingStream(intent, REQUEST_VIRTUAL_PRESET_EXPORT);
         } catch (Exception e) {
             clearPendingVirtualPresetExport();
             showStreamToast("无法打开系统文件保存器");
@@ -7134,6 +7148,16 @@ private String hudModeKey(int mode) {
         pendingPresetExportKind = null;
         pendingPresetExportName = null;
         pendingPresetExportJson = null;
+    }
+
+    private void startActivityForResultKeepingStream(Intent intent, int requestCode) {
+        systemPickerInProgress = (connected || connecting) && !leavingStream;
+        try {
+            startActivityForResult(intent, requestCode);
+        } catch (RuntimeException e) {
+            systemPickerInProgress = false;
+            throw e;
+        }
     }
 
     private void handleVirtualPresetImportResult(int resultCode, Intent data) {
@@ -8545,9 +8569,11 @@ private String hudModeKey(int mode) {
         surfaceCreated = false;
 
         if (attemptedConnection) {
-            if (backgroundSession != null && !leavingStream && !isFinishing() && !pipExited) {
-                // BackgroundStreamService keeps the session alive across Activity stop;
-                // detach the destroyed surface without tearing down NvConnection.
+            boolean keepAliveForPicker = systemPickerInProgress && (connected || connecting);
+            if ((backgroundSession != null || keepAliveForPicker) && !leavingStream && !isFinishing() && !pipExited) {
+                // BackgroundStreamService or the system document picker keeps the
+                // session alive across Activity stop; detach the destroyed surface
+                // without tearing down NvConnection.
                 com.limelight.piulink.PiuLinkRustBridge.nativeDetachStreamSurface();
                 decoderRenderer.setRenderTarget(null);
                 return;
