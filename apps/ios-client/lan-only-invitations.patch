@@ -35,13 +35,13 @@
 +#if !TARGET_OS_TV
 +    if ([self isLANOnly:link]) return @[];
 +#endif
-@@ -334,0 +353,5 @@
+@@ -335,0 +354,5 @@
 +#if !TARGET_OS_TV
 +    BOOL lanOnly = [PiuLinkInvite isLANOnly:invitation];
 +#else
 +    BOOL lanOnly = NO;
 +#endif
-@@ -339,0 +363,7 @@
+@@ -340,0 +364,7 @@
 +#if !TARGET_OS_TV
 +        if (!hostAddress && lanOnly) {
 +            callback(nil, PLClientText(@"The invited host did not respond at its local endpoints. Connect to the same network or ask for a new invitation.",
@@ -49,7 +49,7 @@
 +            return;
 +        }
 +#endif
-@@ -414,0 +445,8 @@
+@@ -415,0 +446,8 @@
 +        if (!invitation) {
 +            NSString *saved = [PiuLinkInvite savedLink:host.uuid];
 +            if ([PiuLinkInvite isLANOnly:saved] && ![[PiuLinkInvite localAddresses:saved] containsObject:hostAddress]) {
@@ -58,10 +58,10 @@
 +                return;
 +            }
 +        }
-@@ -457 +495 @@
+@@ -458 +496 @@
 -            else if (standardLanIPv4) {
 +            else if (standardLanIPv4 && !lanOnly) {
-@@ -562,0 +601,8 @@
+@@ -563,0 +602,8 @@
 +#if !TARGET_OS_TV
 +        NSString *saved = [PiuLinkInvite savedLink:existingHost.uuid];
 +        // An mDNS refresh must not replace an explicit invitation endpoint with
