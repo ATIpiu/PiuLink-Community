@@ -95,7 +95,7 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
 
 ---
 
-## Step 5 — 生成分块索引与离线 Ed25519 签名
+## Step 5 — 软件内更新索引（分块索引、离线 Ed25519 签名与线上回查）
 
 1. 使用 `update-release-catalog.py` 直接读取本地已校验产物目录，自动生成全部分块索引（`updates/maps/*.gz`）、更新 `updates/channels.json` 并用本机离线私钥（`~/.piulink-keys/update-signing-ed25519.pkcs8.b64`）签署 `updates/channels.json.sig`：
    ```powershell
@@ -105,27 +105,49 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
    ```powershell
    cargo test --manifest-path engines/rust/tunnel/Cargo.toml --lib real_channels_json_signature_is_valid
    ```
-3. 提交 `updates/` 目录变更。
+3. 提交 `updates/` 目录变更（`channels.json`、`channels.json.sig`、`maps/*.gz`）并同步推送至 `origin/main` 与 `community/main`：
+   ```powershell
+   git add updates/channels.json updates/channels.json.sig updates/maps
+   git commit -m "chore(updates): publish vX.Y.Z chunk maps and signed channels.json"
+   git push origin HEAD:main
+   git push community HEAD:main
+   ```
+4. 线上回查软件内更新索引，确认本次发版通道均已返回 `X.Y.Z`：
+   ```powershell
+   $c = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/channels.json'
+   $c.'win-suite'.version, $c.'android-client'.version, $c.'mac-arm64'.version, $c.'linux-suite'.version
+   ```
 
 ---
 
-## Step 6 — 同步官网、README、夸克网盘与客服知识库
+## Step 6 — 同步公告、官网、README、夸克网盘与客服知识库
 
-1. **官网（VPS + GitHub Pages）与 `README.md`**：
+1. **端内/官网发布公告（`sites/downloads/static/announcements.json`）**：
+   - 在 `items` 数组顶部新增一条 `vX.Y.Z` 公告，补齐默认简体中文、`locales.en` 与 `locales.zh-TW` 三语 `title` / `body`，写明本次更新平台、核心修复与暂未补发平台；
+   - 校验 JSON 合法性并单独提交推送该文件（`Publish-PublicSurfaces.ps1` 的自动暂存列表暂不包含 `announcements.json`）：
+     ```powershell
+     git add sites/downloads/static/announcements.json
+     git commit -m "chore(release): add vX.Y.Z announcement"
+     git push origin HEAD:main
+     git push community HEAD:main
+     ```
+2. **官网（VPS + GitHub Pages）与 `README.md`**：
    - 如需更新 `win-assist` 等条目，先在 `sites/downloads/src/catalog.js` 同步版本与链接；
    - 确认 `atipiu-vps` 根分区有充足可用空间后执行：
      ```powershell
      pwsh ./tools/Publish-PublicSurfaces.ps1 -SkipPull -ReleaseSlug vX.Y.Z
      ```
-   - 确认 `website.yml` 部署通过，且 `node sites/downloads/tools/check-live-seo.mjs` 在 `https://blog.atipiu.org/piulink/` 与 `https://atipiu.github.io/PiuLink-Community/` 双端均验证通过；
+   - 确认 `website.yml` 部署通过，`node sites/downloads/tools/check-live-seo.mjs` 在双端验证通过，并回查双端公告接口均返回 `vX.Y.Z`：
+     - `https://blog.atipiu.org/piulink/announcements.json`
+     - `https://atipiu.github.io/PiuLink-Community/announcements.json`
    - 将最终提交同步推至 `origin/main` 与 `community/main`。
-2. **夸克网盘归档**：
+3. **夸克网盘归档**：
    - 直接复用同批次统一命名目录（`work/release-run-X.Y.Z/unified-vX.Y.Z/`），运行：
      ```powershell
      node tools/archive-quark-release.cjs "work\release-run-X.Y.Z\unified-vX.Y.Z"
      ```
    - 脚本会自动将新版上传至「00 最新版本」，并将旧版安全迁移至「01 历史版本/<平台>」。
-3. **测试机运行态回查与知识库同步**：
+4. **测试机运行态回查与知识库同步**：
    - 确认本地测试机已更新并运行最新版本：
      - `mac`：核对 `/Applications/PiuLink.app` `CFBundleShortVersionString` 与 `PiuLinkHost` CPU 占用；
      - `atipiu-home-lan`：核对 `~/.local/bin/piulink-linux-host --version` 与 `piulink-host.service`；
