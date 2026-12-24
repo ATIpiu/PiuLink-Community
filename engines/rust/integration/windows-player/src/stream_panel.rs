@@ -63,6 +63,7 @@ pub struct PanelSnapshot {
     pub hud_mode: u8, // 0=Off, 1=Simple, 2=Detailed
     pub muted: bool,
     pub desktop_mouse: bool,
+    pub local_cursor_hidden: bool,
     pub compact: bool,
     pub view_only: bool,
     pub host_screen_off: bool,
@@ -110,6 +111,7 @@ pub enum PanelItem {
     HudDetailed,
     MouseDesktop,
     MouseLocked,
+    LocalCursor,
     Shortcut(usize),
     CustomShortcut(usize),
     CustomShortcutPage(i32),
@@ -164,6 +166,7 @@ impl PanelItem {
                 kind: SET_MOUSE_MODE,
                 value: 0,
             },
+            Self::LocalCursor => MenuAction { kind: 5, value: 0 },
             Self::Shortcut(idx) => MenuAction {
                 kind: stream_bar::SEND_SHORTCUT_PRESET,
                 value: idx as i32,
@@ -418,6 +421,9 @@ impl PanelLayout {
             PanelItem::SystemKeys,
             PanelItem::FileTransfer,
         ];
+        if snap.desktop_mouse {
+            tool_items.push(PanelItem::LocalCursor);
+        }
         if snap.mic_available {
             tool_items.push(PanelItem::Microphone);
         }
@@ -872,10 +878,8 @@ pub unsafe fn show_stream_panel(
     };
     let (mut x, mut y) = (pt.x - layout.width / 3, pt.y + scale(dpi, 4));
     if GetMonitorInfoW(monitor, &mut mi) != 0 {
-        let wa = mi.rcWork;
         let margin = scale(dpi, 8);
-        x = x.clamp(wa.left + margin, (wa.right - layout.width - margin).max(wa.left));
-        y = y.clamp(wa.top + margin, (wa.bottom - layout.height - margin).max(wa.top));
+        (x, y) = clamp_panel_origin(x, y, layout.width, layout.height, mi.rcWork, margin);
     }
 
     let instance = GetModuleHandleW(null());
@@ -1366,6 +1370,10 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
             PanelItem::SystemKeys => {
                 paint_toggle_pill(dc, state, r, "拦截系统键", snap.capture_system_keys, is_hover);
             }
+            PanelItem::LocalCursor => {
+                let shown = !snap.local_cursor_hidden;
+                paint_toggle_pill(dc, state, r, "本地光标", shown, is_hover);
+            }
             PanelItem::Microphone => {
                 paint_toggle_pill(dc, state, r, "麦克风回传", snap.mic_enabled, is_hover);
             }
@@ -1658,6 +1666,7 @@ mod tests {
             hud_mode: 1,
             muted: false,
             desktop_mouse: true,
+            local_cursor_hidden: false,
             compact: false,
             view_only: false,
             host_screen_off: false,
@@ -1739,6 +1748,7 @@ mod tests {
             hud_mode: 0,
             muted: false,
             desktop_mouse: true,
+            local_cursor_hidden: false,
             compact: false,
             view_only: false,
             host_screen_off: false,

@@ -96,7 +96,7 @@ bool ValidateInstallRoot(std::wstring& root, const Role& role) {
 }
 
 bool ConfirmDefaultFolder() {
-    const auto explanation = L"所选目录或其上级目录允许普通用户修改，无法安全安装。建议直接在目标盘新建专用目录（如 D:\\PiuLink），或改用默认安装位置：\n\n";
+    const auto explanation = L"所选目录或其上级目录允许普通用户修改（Windows 默认允许普通用户修改非系统盘根目录），无法用于系统服务的安全安装。请改用受保护的默认安装位置：\n\n";
     const auto message = std::wstring(explanation) + defaultInstallFolder;
     return MessageBoxW(setupWindow, message.c_str(), L"PiuLink Windows",
                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
@@ -138,9 +138,17 @@ void RemoveOwnedStartup() {
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                       0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
-    const wchar_t* valueNames[] = {L"PiuLink Host", L"PiuLinkHost", L"PiuLink"};
+    const wchar_t* valueNames[] = {
+        L"PiuLink Host",
+        L"PiuLinkHost",
+        L"PiuLink",
+        L"PiuLinkClient",
+        L"PiuLink Client"
+    };
     const auto hostQuoted = L"\"" + roles[0].path + L"\"";
     const auto clientQuoted = L"\"" + roles[1].path + L"\"";
+    const bool hostMissing = GetFileAttributesW(roles[0].path.c_str()) == INVALID_FILE_ATTRIBUTES;
+    const bool clientMissing = GetFileAttributesW(roles[1].path.c_str()) == INVALID_FILE_ATTRIBUTES;
     for (const wchar_t* valueName : valueNames) {
         wchar_t command[32768]{};
         DWORD bytes = sizeof(command);
@@ -152,7 +160,7 @@ void RemoveOwnedStartup() {
             const bool matchesClient =
                 !_wcsicmp(command, clientQuoted.c_str()) ||
                 !_wcsicmp(command, (clientQuoted + L" --silent").c_str());
-            if (matchesHost || matchesClient) {
+            if ((hostMissing && matchesHost) || (clientMissing && matchesClient)) {
                 RegDeleteValueW(key, valueName);
             }
         }
@@ -219,7 +227,7 @@ HRESULT DetectLocalHost() {
 std::vector<DWORD> CollectSessionPids(const Role& role) {
     std::vector<DWORD> pids;
     DWORD session = 0;
-    if (role.path.empty() || !ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session) return pids;
+    if (role.path.empty() || !ProcessIdToSessionId(GetCurrentProcessId(), &session)) return pids;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return pids;
     PROCESSENTRY32W entry{};
@@ -229,7 +237,10 @@ std::vector<DWORD> CollectSessionPids(const Role& role) {
         DWORD otherSession = 0;
         const bool legacyClient = &role == &roles[1] && _wcsicmp(entry.szExeFile, L"PiuLink.Client.exe") == 0;
         if ((!legacyClient && _wcsicmp(entry.szExeFile, role.executable) != 0) ||
-            !ProcessIdToSessionId(entry.th32ProcessID, &otherSession) || otherSession != session) continue;
+            !ProcessIdToSessionId(entry.th32ProcessID, &otherSession)) continue;
+        // When running in Session 0 (service/MSI context), inspect all non-zero interactive sessions;
+        // otherwise restrict to the caller's own desktop session.
+        if (session != 0 ? (otherSession != session) : (otherSession == 0)) continue;
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
         if (!process) continue;
         DWORD length = static_cast<DWORD>(path.size());
@@ -345,9 +356,21 @@ void CloseRunningRole(const Role& role) {
     }
 }
 
+struct ComApartmentGuard {
+    HRESULT init;
+    explicit ComApartmentGuard() : init(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
+    ~ComApartmentGuard() {
+        if (init == S_OK || init == S_FALSE) CoUninitialize();
+    }
+    ComApartmentGuard(const ComApartmentGuard&) = delete;
+    ComApartmentGuard& operator=(const ComApartmentGuard&) = delete;
+};
+
 // Ask the interactive desktop shell to launch the installed program. This also keeps
 // the tray application in the desktop user's context if Setup was started elevated.
 HRESULT LaunchFromDesktop(const Role& role) {
+    ComApartmentGuard comGuard;
+    if (FAILED(comGuard.init) && comGuard.init != RPC_E_CHANGED_MODE) return comGuard.init;
     ComPtr<IShellWindows> windows;
     HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&windows));
     if (FAILED(hr)) return hr;

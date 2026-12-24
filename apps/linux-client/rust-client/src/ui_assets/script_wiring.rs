@@ -425,13 +425,6 @@ pub(super) fn render_script_wiring() -> String {
     const resPresetEl = document.getElementById('pref-res-preset');
     const prefWEl = document.getElementById('pref-width');
     const prefHEl = document.getElementById('pref-height');
-    const syncResPreset = () => {{
-      if (!resPresetEl || !prefWEl || !prefHEl) return;
-      if (resPresetEl.value === 'match_client') return;
-      const val = `${{Number(prefWEl.value)}}x${{Number(prefHEl.value)}}`;
-      const matched = Array.from(resPresetEl.options).some(o => o.value === val);
-      resPresetEl.value = matched ? val : 'custom';
-    }};
     if (resPresetEl) {{
       resPresetEl.addEventListener('change', () => {{
         if (resPresetEl.value === 'match_client') {{

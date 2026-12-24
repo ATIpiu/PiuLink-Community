@@ -107,7 +107,7 @@ impl State {
             } else {
                 0
             },
-            requested_kbps: controls.requested_bitrate.load(Ordering::Relaxed),
+            requested_kbps: controls.requested_bitrate.load(Ordering::Relaxed).max(0),
             applied_kbps: controls.applied_bitrate.load(Ordering::Acquire),
             can_restore_auto: controls.can_restore_auto && bitrate_supported,
             auto_active: controls.auto_active.load(Ordering::Relaxed),
@@ -167,6 +167,7 @@ impl State {
             },
             muted: state.muted,
             desktop_mouse: state.local_cursor_available,
+            local_cursor_hidden: controls.cursor_hidden.load(Ordering::Relaxed),
             compact: compact.unwrap_or(false),
             view_only: view_only.unwrap_or(false),
             host_screen_off: host_screen_off.unwrap_or(false),

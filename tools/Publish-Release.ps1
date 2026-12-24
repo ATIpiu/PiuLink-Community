@@ -23,7 +23,7 @@ param(
     [string]$AndroidSigningDir,
     [string]$LinuxBuildHost = 'atipiu-home-lan',
     [string]$LinuxRemoteDir = '~/piulink-linux-pure-rust',
-    [string]$LinuxMaxGlibc = '',
+    [string]$LinuxMaxGlibc = '2.35',
     [string]$OutputDir,
     [string]$VpsHost = 'atipiu-vps',
     [string]$QuarkCli,

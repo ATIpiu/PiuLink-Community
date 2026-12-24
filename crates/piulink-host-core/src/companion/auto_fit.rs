@@ -254,7 +254,17 @@ pub(super) fn handle_auto_fit_stream(
     let aligned_h = (req_h & !1).clamp(360, 8192);
 
     if !target.is_virtual {
-        let _ = snapshot_physical_recovery_if_missing_checked(ctx.recovery.as_ref());
+        // Ticket #107: On physical monitors (especially mixed-resolution dual-monitor setups),
+        // client window maximize/fullscreen must not silently snap the physical monitor to a
+        // different resolution. Keep the physical display mode intact and let the client scale.
+        return Ok(AutoFitOutcome {
+            resize_kind: "physical-preserved",
+            active_override: None,
+            encoded_video: peer_fp.and_then(|fp| {
+                crate::stream_admin::live_video_mode(host_fp, session_id, fp, None).ok()
+            }),
+            applied_dpi_percent: None,
+        });
     }
 
     let (resize_kind, applied_mode) = apply_auto_fit_display_resize(
