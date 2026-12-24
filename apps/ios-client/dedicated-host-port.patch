@@ -57,17 +57,17 @@
 +            externalHttpPort = PLGameStreamLegacyHTTPPort;
 --- a/Limelight/Network/DiscoveryManager.m
 +++ b/Limelight/Network/DiscoveryManager.m
-@@ -89 +89,2 @@
+@@ -90 +90,2 @@
 -            if ([link isEqual:directHost]) return @"127.0.0.1";
 +            if ([link isEqual:directHost]) return [Utils addressAndPortToAddressPortString:@"127.0.0.1"
 +                port:PLGameStreamDedicatedHTTPPort];
-@@ -98 +99 @@
+@@ -99 +100 @@
 -        return directSession ? @"127.0.0.1" : nil;
 +        return directSession ? [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort] : nil;
-@@ -121 +122 @@
+@@ -122 +123 @@
 -            [addresses addObject:([hint hasPrefix:@"["] || [[hint componentsSeparatedByString:@":"] count] <= 2) ? hint : [NSString stringWithFormat:@"[%@]", hint]];
 +            [addresses addObjectsFromArray:[Utils gameStreamRoutesForAddress:(([hint hasPrefix:@"["] || [[hint componentsSeparatedByString:@":"] count] <= 2) ? hint : [NSString stringWithFormat:@"[%@]", hint]) preferLegacy:NO]];
-@@ -169 +170,7 @@
+@@ -170 +171,7 @@
 -            if ((n >> 24) != 127 && (n >> 24) != 0 && (n >> 24) < 224 && (n >> 16) != 0xa9fe) [result addObject:ip];
 +            if ((n >> 24) != 127 && (n >> 24) != 0 && (n >> 24) < 224 && (n >> 16) != 0xa9fe) {
 +#if !TARGET_OS_TV
@@ -76,16 +76,16 @@
 +                [result addObject:ip];
 +#endif
 +            }
-@@ -172 +179,4 @@
+@@ -173 +180,4 @@
 -                 ((v6.s6_addr[0] >> 5) == 1 || (v6.s6_addr[0] & 0xfe) == 0xfc))
 +                 ((v6.s6_addr[0] >> 5) == 1 || (v6.s6_addr[0] & 0xfe) == 0xfc)) {
 +#if !TARGET_OS_TV
 +            [result addObjectsFromArray:[Utils gameStreamRoutesForAddress:ip preferLegacy:NO]];
 +#else
-@@ -173,0 +184,2 @@
+@@ -174,0 +185,2 @@
 +#endif
 +        }
-@@ -367,0 +380,11 @@
+@@ -368,0 +381,11 @@
 +#if !TARGET_OS_TV
 +    if (!serverInfoResponse) {
 +        for (NSString *route in [Utils gameStreamRoutesForAddress:hostAddress preferLegacy:NO]) {
@@ -97,17 +97,17 @@
 +        }
 +    }
 +#endif
-@@ -370 +393,5 @@
+@@ -371 +394,5 @@
 -    BOOL standardLanIPv4 = port == 47989 && inet_pton(AF_INET, networkAddress.UTF8String, &numericAddress) == 1 &&
 +    BOOL standardPort = port == PLGameStreamLegacyHTTPPort;
 +#if !TARGET_OS_TV
 +    standardPort = standardPort || port == PLGameStreamDedicatedHTTPPort;
 +#endif
 +    BOOL standardLanIPv4 = standardPort && inet_pton(AF_INET, networkAddress.UTF8String, &numericAddress) == 1 &&
-@@ -382 +409 @@
+@@ -383 +410 @@
 -    if ([serverInfoResponse isStatusOk]) {
 +    if ([serverInfoResponse isStatusOk] && [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim].length) {
-@@ -441 +468 @@
+@@ -442 +469 @@
 -                        host.externalAddress = [NSString stringWithFormat: @"%s", addrStr];
 +                        host.externalAddress = [Utils addressAndPortToAddressPortString:@(addrStr) port:port];
 --- a/Limelight/Network/DiscoveryWorker.m
