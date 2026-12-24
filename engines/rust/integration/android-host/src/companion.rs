@@ -9,10 +9,35 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
+use x509_parser::parse_x509_certificate;
+
+const MAX_COMPANION_WORKERS: usize = 32;
+
+struct WorkerSlot(Arc<AtomicUsize>);
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_worker(counter: &Arc<AtomicUsize>, limit: usize) -> Option<WorkerSlot> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(WorkerSlot(Arc::clone(counter))),
+            Err(next) => cur = next,
+        }
+    }
+}
 
 pub const CMD_DEVICE_ACCESS: u8 = 0x01;
 pub const CMD_FINGERPRINT: u8 = 0x02;
@@ -51,6 +76,7 @@ pub fn spawn_companion_server(
     state: Arc<HostState>,
 ) -> Result<JoinHandle<()>> {
     let candidate_tls = state.identity.build_candidate_tls_server_config()?;
+    let active_workers = Arc::new(AtomicUsize::new(0));
     listener.set_nonblocking(true)?;
     let handle = thread::Builder::new()
         .name("piulink-android-companion".into())
@@ -58,11 +84,19 @@ pub fn spawn_companion_server(
             while !state.stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        let Some(slot) = try_acquire_worker(&active_workers, MAX_COMPANION_WORKERS)
+                        else {
+                            drop(stream);
+                            continue;
+                        };
                         let st = Arc::clone(&state);
                         let tls = Arc::clone(&candidate_tls);
-                        thread::spawn(move || {
-                            let _ = handle_companion_client(stream, &st, &tls);
-                        });
+                        let _ = thread::Builder::new()
+                            .name("piulink-android-companion-conn".into())
+                            .spawn(move || {
+                                let _slot = slot;
+                                let _ = handle_companion_client(stream, &st, &tls);
+                            });
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -335,7 +369,7 @@ fn handle_device_access_v1(
     };
 
     let pub_spki = match BASE64_STANDARD.decode(proof.key.trim()) {
-        Ok(b) if b.len() >= 65 => b,
+        Ok(b) if !b.is_empty() => b,
         _ => {
             let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
             return Ok(());
@@ -348,21 +382,40 @@ fn handle_device_access_v1(
             return Ok(());
         }
     };
-    let point = &pub_spki[pub_spki.len() - 65..];
+    let Ok((_, client_x509)) = parse_x509_certificate(&client_der) else {
+        let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
+        return Ok(());
+    };
+    let cert_spki = client_x509.tbs_certificate.subject_pki.raw;
+    let cert_key_bytes = client_x509
+        .tbs_certificate
+        .subject_pki
+        .subject_public_key
+        .data
+        .as_ref();
+    let spki_matches =
+        pub_spki.len() == cert_spki.len() && bool::from(pub_spki.ct_eq(cert_spki));
+    if !spki_matches {
+        let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
+        return Ok(());
+    }
     let transcript = format!(
         "piulink-device-access-v1\n{}\n{nonce}\n{client_fp}",
         state.identity.fingerprint
     );
     #[allow(deprecated)]
     let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
-    let verified = point[0] == 0x04
+    let verified = cert_key_bytes.len() == 65
+        && cert_key_bytes[0] == 0x04
         && algorithms
             .mapping
             .iter()
             .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
             .is_some_and(|(_, algs)| {
-                algs.iter()
-                    .any(|alg| alg.verify_signature(point, transcript.as_bytes(), &sig_bytes).is_ok())
+                algs.iter().any(|alg| {
+                    alg.verify_signature(cert_key_bytes, transcript.as_bytes(), &sig_bytes)
+                        .is_ok()
+                })
             });
     if !verified {
         let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));

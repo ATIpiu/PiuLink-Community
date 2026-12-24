@@ -327,7 +327,7 @@ public final class PhoneHostService extends Service {
 
         int resultCode = intent == null ? Activity.RESULT_CANCELED
                 : intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED);
-        Intent resultData = intent == null ? null : intent.getParcelableExtra(EXTRA_RESULT_DATA);
+        Intent resultData = intent == null ? null : getResultDataExtra(intent);
         boolean incomingProjection = resultCode == Activity.RESULT_OK && resultData != null;
 
         if (ACTION_ATTACH_PROJECTION.equals(action)) {
@@ -727,12 +727,27 @@ public final class PhoneHostService extends Service {
         pollThread.start();
     }
 
+    @SuppressWarnings("deprecation")
+    private static Intent getResultDataExtra(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent.class);
+        }
+        return intent.getParcelableExtra(EXTRA_RESULT_DATA);
+    }
+
     private void stopEventPollLoop() {
         pollActive.set(false);
         Thread t = pollThread;
         pollThread = null;
         if (t != null) {
             t.interrupt();
+            if (t != Thread.currentThread()) {
+                try {
+                    t.join(500L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 
@@ -989,7 +1004,12 @@ public final class PhoneHostService extends Service {
                             }
                         }
                 );
-                encoder.start();
+                if (!encoder.start()) {
+                    lastError = "启动屏幕编码器失败，请重试或重新授权屏幕共享";
+                    LimeLog.warning("PhoneHostService: encoder.start() returned false");
+                    stopCaptureLocked();
+                    return;
+                }
                 screenEncoder = encoder;
 
                 try {

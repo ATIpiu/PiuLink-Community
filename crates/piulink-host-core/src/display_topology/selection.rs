@@ -335,7 +335,18 @@ pub(super) fn apply_windows_mode_if_requested(
             return Ok(false);
         }
         if target.is_virtual {
-            let _ = ensure_vdd_custom_mode(width, height, req.refresh_rate);
+            let xml_changed = ensure_vdd_custom_mode(width, height, req.refresh_rate).unwrap_or(false);
+            let mode_visible = target
+                .modes
+                .iter()
+                .any(|m| m.width == width && m.height == height);
+            if xml_changed || !mode_visible {
+                let _ = crate::virtual_devices::refresh_and_verify_vdd_mode(
+                    &target.windows_name,
+                    width,
+                    height,
+                );
+            }
         }
         match apply_win32_display_mode(
             &target.windows_name,

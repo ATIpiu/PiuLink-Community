@@ -86,7 +86,7 @@ public final class AndroidAudioCapturer {
                 return false;
             }
 
-            AudioRecord record;
+            AudioRecord tempRecord = null;
             try {
                 AudioPlaybackCaptureConfiguration config =
                         new AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
@@ -107,22 +107,27 @@ public final class AndroidAudioCapturer {
                         AudioFormat.ENCODING_PCM_16BIT);
                 int bufferSize = Math.max(minBufSize, PCM_FRAME_BYTES * 4);
 
-                record = new AudioRecord.Builder()
+                tempRecord = new AudioRecord.Builder()
                         .setAudioFormat(audioFormat)
                         .setBufferSizeInBytes(bufferSize)
                         .setAudioPlaybackCaptureConfig(config)
                         .build();
 
-                if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+                if (tempRecord.getState() != AudioRecord.STATE_INITIALIZED) {
                     Log.w(TAG, "AudioRecord failed to initialize; degrading gracefully without audio");
-                    record.release();
+                    tempRecord.release();
+                    tempRecord = null;
                     return false;
                 }
-                record.startRecording();
+                tempRecord.startRecording();
             } catch (Throwable t) {
+                if (tempRecord != null) {
+                    try { tempRecord.release(); } catch (Throwable ignored) {}
+                }
                 Log.w(TAG, "AudioPlaybackCapture unavailable (permission or OS restriction); continuing without audio", t);
                 return false;
             }
+            final AudioRecord record = tempRecord;
 
             final MediaCodec encoder = opusCallback != null ? tryCreateOpusEncoder() : null;
 

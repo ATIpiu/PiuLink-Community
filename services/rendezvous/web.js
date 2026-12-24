@@ -18,7 +18,7 @@
   let pc, channel, stopped = false, frame, pendingImage = null, decoding = false;
   let cancelOffer, pendingRelease, sessionGen = 0, connectTimer = null;
   let grant = "", requestPending = false, voiceSender, microphone, callGeneration = 0;
-  let lastChat = -Infinity;
+  let lastChat = -Infinity, invalidFrames = 0;
   const screen = el("screen");
   function selectControl(token, pending = false) {
     if (grant !== token) pendingRelease = undefined;
@@ -112,14 +112,19 @@
     el("connect").disabled = false;
     el("code").textContent = ""; status(message);
   }
+  function clearRoomHash() {
+    try { sessionStorage.removeItem(SESSION_HASH_KEY); } catch {}
+  }
   async function receive(event) {
     if (stopped) return;
     if (typeof event.data === "string") {
       const head = JSON.parse(event.data);
       if (presentation && head.kind === "chat" && typeof head.value === "string") {
+        invalidFrames = 0;
         addChat("主机", head.value); return;
       }
       if (presentation && head.kind === "control" && (head.value === "" || /^[a-f0-9]{32}$/.test(head.value))) {
+        invalidFrames = 0;
         selectControl(head.value); return;
       }
       if (!Number.isInteger(head.size) || head.size < 1 || head.size > 524288) throw Error("画面数据无效。");
@@ -131,6 +136,7 @@
     frame.parts.push(event.data);
     if (frame.received !== frame.size) return;
     pendingImage = new Blob(frame.parts, {type:"image/jpeg"}); frame = null;
+    invalidFrames = 0;
     if (decoding) return;
     decoding = true;
     try {
@@ -147,9 +153,21 @@
       }
     } finally { decoding = false; }
   }
+  async function loadIceServers() {
+    const fallback = [{urls:["stun:" + location.hostname + ":3478", "stun:piulink.atipiu.org:3478"]}];
+    try {
+      const res = await fetch("./web/v1/ice", {cache:"no-store", redirect:"error", referrerPolicy:"no-referrer", signal:AbortSignal.timeout(3000)});
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) return data.iceServers;
+      }
+    } catch {}
+    return fallback;
+  }
   async function connect() {
     if (connectTimer !== null) { clearTimeout(connectTimer); connectTimer = null; }
     stopped = false;
+    invalidFrames = 0;
     pendingRelease = undefined;
     frame = null;
     pendingImage = null;
@@ -165,11 +183,15 @@
     async function signal(body) {
       const res=await fetch("./web/v1/connect",{method:"POST",cache:"no-store",redirect:"error",referrerPolicy:"no-referrer",
         headers:{"Authorization":"Bearer "+room,"Content-Type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
-      if (!res.ok) throw Error(res.status===404?"邀请已关闭或过期，请向 Host 索取新链接。":res.status===409?"该邀请已有请求，请让 Host 重新开启网页访问。":"打洞服务暂不可用。");
+      if (!res.ok) {
+        if (res.status === 404) clearRoomHash();
+        throw Error(res.status===404?"邀请已关闭或过期，请向 Host 索取新链接。":res.status===409?"该邀请已有请求，请让 Host 重新开启网页访问。":"打洞服务暂不可用。");
+      }
       return res.json();
     }
-    const stunHost = location.origin === "https://atipiu.org:8443" ? "172.245.182.117" : location.hostname;
-    const currentPc = new RTCPeerConnection({iceServers:[{urls:"stun:"+stunHost+":3478"}]});
+    const iceServers = await loadIceServers();
+    if (isStale()) return;
+    const currentPc = new RTCPeerConnection({iceServers});
     pc = currentPc;
     if (presentation) {
       voiceSender = currentPc.addTransceiver("audio", {direction:"sendrecv"}).sender;
@@ -185,7 +207,17 @@
     currentChannel.bufferedAmountLowThreshold = 32768;
     currentChannel.onbufferedamountlow = flushRelease;
     currentChannel.onopen=()=>{if(!isStale() && el("session").hidden) status("WebRTC 直连 · 已连接，正在等待首帧…");};
-    currentChannel.onmessage=e=>{if(!isStale()) return receive(e).catch(()=>end("接收到无效画面，请重新连接。"));};
+    currentChannel.onmessage=e=>{
+      if (isStale()) return;
+      return receive(e).catch(err => {
+        frame = null;
+        invalidFrames++;
+        console.warn("web-session dropped malformed frame:", err);
+        if (invalidFrames >= 5) {
+          end("连续收到无效画面数据，请重新连接。");
+        }
+      });
+    };
     currentChannel.onclose=()=>{if(!isStale()) end("网页访问已结束，请向 Host 索取新链接。");};
     currentPc.onconnectionstatechange=()=>{
       if (isStale()) return;
@@ -211,8 +243,21 @@
     el("code").textContent=id.slice(0,6).toUpperCase();
     status(presentation ? "等待主机核对确认码并允许观看…" : "等待 Host 确认此码并允许键鼠控制…");
     const deadline=Date.now()+65000;
+    let pollDelayMs = 900;
+    const waitPoll = () => new Promise(resolve => {
+      const waitMs = document.hidden ? Math.max(pollDelayMs, 2500) : pollDelayMs;
+      const timer = setTimeout(done, waitMs);
+      const onVis = () => { if (!document.hidden) done(); };
+      function done() {
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", onVis);
+        resolve();
+      }
+      document.addEventListener("visibilitychange", onVis);
+    });
     while (!isStale() && response.action==="waiting" && Date.now()<deadline) {
-      await pause(900);
+      await waitPoll();
+      pollDelayMs = Math.min(2400, Math.round(pollDelayMs * 1.25));
       if (!isStale()) response=await signal({action:"poll",id});
     }
     if (isStale()) return;
@@ -232,12 +277,22 @@
     const r=screen.getBoundingClientRect(), clamp=n=>Math.max(0,Math.min(1,n));
     sendInput({type,x:clamp((e.clientX-r.left)/r.width),y:clamp((e.clientY-r.top)/r.height),button:e.button});
   }
-  screen.onpointerdown=e=>{if(presentation&&!grant)return;e.preventDefault();screen.focus();screen.setPointerCapture(e.pointerId);pointer(e,"down");};
+  screen.onpointerdown=e=>{
+    if ((presentation&&!grant) || !e.isPrimary) return;
+    if (e.pointerType === "mouse") e.preventDefault();
+    const activeTag = document.activeElement?.tagName;
+    if (activeTag !== "INPUT" && activeTag !== "TEXTAREA") screen.focus();
+    try { screen.setPointerCapture(e.pointerId); } catch {}
+    pointer(e,"down");
+  };
   screen.onpointermove=e=>pointer(e,"move");screen.onpointerup=e=>pointer(e,"up");
   screen.onpointercancel=()=>sendInput({type:"release"});screen.oncontextmenu=e=>{if(!presentation||grant)e.preventDefault();};
   screen.addEventListener("wheel",e=>{if(presentation&&!grant)return;e.preventDefault();sendInput({type:"wheel",delta:Math.sign(-e.deltaY)});},{passive:false});
   for(const type of ["keydown","keyup"]) screen.addEventListener(type,e=>{
-    if((presentation&&!grant)||e.isComposing||e.key==="Process")return; e.preventDefault();sendInput({type,code:e.code});
+    const active = document.activeElement;
+    if (active && active !== screen && ["INPUT","TEXTAREA","BUTTON","SELECT"].includes(active.tagName)) return;
+    if((presentation&&!grant)||e.isComposing||e.key==="Process"||e.keyCode===229)return;
+    e.preventDefault();sendInput({type,code:e.code});
   });
   screen.onblur=()=>sendInput({type:"release"});window.addEventListener("blur",()=>sendInput({type:"release"}));
   el("textForm").onsubmit=e=>{
@@ -276,7 +331,12 @@
   el("cancelConnect").onclick=()=>{
     end("已取消连接。要再次连接，请向主机索取新链接。");
   };
-  el("disconnect").onclick=()=>end("你已断开连接。");window.addEventListener("pagehide",()=>end("已断开。"));
+  el("disconnect").onclick=()=>{
+    if (window.confirm("确认断开当前远程桌面连接吗？")) {
+      clearRoomHash();
+      end("你已断开连接。");
+    }
+  };window.addEventListener("pagehide",()=>end("已断开。"));
   if (!match || !window.isSecureContext || !window.RTCPeerConnection || !window.crypto?.subtle) {
     el("connect").disabled=true;status(match?"请使用支持 WebRTC 的现代 HTTPS 浏览器。":"请打开 Host 生成的完整网页访问链接。");
   } else el("connect").onclick=()=>connect().catch(e=>end(e?.message || "连接失败，请重试。"));

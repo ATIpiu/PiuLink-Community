@@ -525,6 +525,20 @@ fn play(
     }
 }
 
+fn normalize_fingerprint(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn fingerprint_matches_expected(expected: &str, actual: &str) -> bool {
+    let exp = normalize_fingerprint(expected);
+    let got = normalize_fingerprint(actual);
+    exp.len() == 64 && got.len() == 64 && got == exp
+}
+
 fn terminal_answer(
     prompt: Prompt,
     sender: mpsc::Sender<Answer>,
@@ -535,19 +549,10 @@ fn terminal_answer(
     let mut answer_password = None;
     let decision = match prompt.kind.as_str() {
         "compare" => {
-            let norm = |s: &str| {
-                s.chars()
-                    .filter(|c| c.is_ascii_hexdigit())
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect::<String>()
-            };
-            let got = norm(&prompt.fingerprint);
+            let got = normalize_fingerprint(&prompt.fingerprint);
             if std::env::var("PIULINK_CLI_TRUST_FINGERPRINT")
                 .ok()
-                .is_some_and(|expected| {
-                    let exp = norm(&expected);
-                    !exp.is_empty() && (got == exp || exp.starts_with(&got) || got.starts_with(&exp))
-                })
+                .is_some_and(|expected| fingerprint_matches_expected(&expected, &got))
             {
                 eprintln!("Verified Host fingerprint via PIULINK_CLI_TRUST_FINGERPRINT ({got}).");
                 "approve"
@@ -1307,5 +1312,28 @@ mod tests {
     fn probe_latency_uses_the_windows_cli_timespan_format() {
         assert_eq!(timespan(Duration::from_micros(35_921)), "00:00:00.0359210");
         assert_eq!(timespan(Duration::from_secs(2)), "00:00:02");
+    }
+
+    #[test]
+    fn trust_fingerprint_requires_exact_full_sha256() {
+        let full = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let full_lower_colon = full
+            .to_ascii_lowercase()
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(":");
+        let mut wrong = full.to_owned();
+        wrong.replace_range(63..64, "0");
+
+        assert!(fingerprint_matches_expected(full, full));
+        assert!(fingerprint_matches_expected(&full_lower_colon, full));
+        assert!(!fingerprint_matches_expected(&full[..8], full));
+        assert!(!fingerprint_matches_expected(&full[..16], full));
+        assert!(!fingerprint_matches_expected(&full[..63], full));
+        assert!(!fingerprint_matches_expected(full, &full[..32]));
+        assert!(!fingerprint_matches_expected("", full));
+        assert!(!fingerprint_matches_expected(&wrong, full));
     }
 }

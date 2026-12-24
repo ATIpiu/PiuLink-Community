@@ -3,7 +3,7 @@
 欢迎使用 **PiuLink**——跨平台远程桌面与游戏串流工具。你可以从手机、平板、电视或另一台电脑连接自己的电脑，远程使用桌面与应用，也可以用手柄、键鼠或触控板玩游戏；Windows 被控端还支持生成一次性网页链接（`/piulink/web`），供临时免安装控制或远程演示使用。
 
 > **官网下载**：[https://blog.atipiu.org/piulink/](https://blog.atipiu.org/piulink/) · **GitHub 发布页**：[ATIpiu/PiuLink-Community Releases](https://github.com/ATIpiu/PiuLink-Community/releases)  
-> **文档核验基线**：基于 PiuLink 主仓库最新全端纯 Rust 源码（`v0.7.3 (全平台统一版本)`）全端审阅校准。
+> **文档核验基线**：基于 PiuLink 主仓库最新全端纯 Rust 源码（`v0.7.3`；其中 Windows / macOS / Linux / Android 公开包为 `0.7.3`，iOS 为 `0.7.1`，HarmonyOS 为 `0.7.2`）全端审阅校准。
 
 ---
 

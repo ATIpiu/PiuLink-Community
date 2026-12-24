@@ -68,13 +68,27 @@ pub(super) fn render_script_wiring() -> String {
       document.getElementById('host-detail-panel').style.display = 'none';
     }});
     document.getElementById('btn-refresh-sessions').addEventListener('click', refreshSessions);
+    const SESSION_CTRL_STATE = new Map();
+    const getSessionCtrlState = (sid) => {{
+      if (!sid) return {{ mute: false, viewOnly: false }};
+      let st = SESSION_CTRL_STATE.get(sid);
+      if (!st) {{
+        st = {{ mute: false, viewOnly: false }};
+        SESSION_CTRL_STATE.set(sid, st);
+      }}
+      return st;
+    }};
+    const applySessionCtrlUi = (sid) => {{
+      const st = getSessionCtrlState(sid);
+      const muteBtn = document.getElementById('btn-ctrl-mute');
+      const voBtn = document.getElementById('btn-ctrl-view-only');
+      if (muteBtn) muteBtn.classList.toggle('p-primary', !!st.mute);
+      if (voBtn) voBtn.classList.toggle('p-primary', !!st.viewOnly);
+    }};
     const ctrlSel = document.getElementById('ctrl-session-select');
     if (ctrlSel) {{
       ctrlSel.addEventListener('change', () => {{
-        const muteBtn = document.getElementById('btn-ctrl-mute');
-        const voBtn = document.getElementById('btn-ctrl-view-only');
-        if (muteBtn) muteBtn.classList.remove('p-primary');
-        if (voBtn) voBtn.classList.remove('p-primary');
+        applySessionCtrlUi(activeControlSessionId());
       }});
     }}
     document.getElementById('ctrl-privacy-screen').addEventListener('change', async (e) => {{
@@ -122,8 +136,12 @@ pub(super) fn render_script_wiring() -> String {
         CURRENT_LANG.startsWith('zh') ? '已切换静音状态' : 'Toggled mute',
         targetSid
       );
-      if (ok && targetSid && activeControlSessionId() === targetSid) {{
-        btn.classList.toggle('p-primary');
+      if (ok && targetSid) {{
+        const st = getSessionCtrlState(targetSid);
+        st.mute = !st.mute;
+        if (activeControlSessionId() === targetSid) {{
+          btn.classList.toggle('p-primary', st.mute);
+        }}
       }}
     }});
     document.getElementById('btn-ctrl-view-only').addEventListener('click', async (e) => {{
@@ -134,8 +152,12 @@ pub(super) fn render_script_wiring() -> String {
         CURRENT_LANG.startsWith('zh') ? '已切换仅观看模式' : 'Toggled view-only mode',
         targetSid
       );
-      if (ok && targetSid && activeControlSessionId() === targetSid) {{
-        btn.classList.toggle('p-primary');
+      if (ok && targetSid) {{
+        const st = getSessionCtrlState(targetSid);
+        st.viewOnly = !st.viewOnly;
+        if (activeControlSessionId() === targetSid) {{
+          btn.classList.toggle('p-primary', st.viewOnly);
+        }}
       }}
     }});
     document.getElementById('btn-ctrl-stats').addEventListener('click', () => {{

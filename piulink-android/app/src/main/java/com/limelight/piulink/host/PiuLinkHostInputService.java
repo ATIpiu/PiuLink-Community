@@ -534,6 +534,9 @@ public final class PiuLinkHostInputService extends AccessibilityService {
     }
 
     private static char mapPrintableVk(int vkCode, boolean shift) {
+        if (vkCode == 0x20) {
+            return ' ';
+        }
         if (vkCode >= 'A' && vkCode <= 'Z') {
             return shift ? (char) vkCode : (char) (vkCode + ('a' - 'A'));
         }
@@ -555,7 +558,20 @@ public final class PiuLinkHostInputService extends AccessibilityService {
                 default: return (char) vkCode;
             }
         }
-        return (char) vkCode;
+        switch (vkCode) {
+            case 0xBA: return shift ? ':' : ';';
+            case 0xBB: return shift ? '+' : '=';
+            case 0xBC: return shift ? '<' : ',';
+            case 0xBD: return shift ? '_' : '-';
+            case 0xBE: return shift ? '>' : '.';
+            case 0xBF: return shift ? '?' : '/';
+            case 0xC0: return shift ? '~' : '`';
+            case 0xDB: return shift ? '{' : '[';
+            case 0xDC: return shift ? '|' : '\\';
+            case 0xDD: return shift ? '}' : ']';
+            case 0xDE: return shift ? '"' : '\'';
+            default: return 0;
+        }
     }
 
     private static float clamp(float value, float min, float max) {

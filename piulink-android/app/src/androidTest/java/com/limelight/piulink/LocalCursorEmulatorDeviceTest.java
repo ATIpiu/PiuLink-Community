@@ -25,6 +25,7 @@ import androidx.test.uiautomator.UiDevice;
 import androidx.test.uiautomator.Until;
 
 import com.limelight.Game;
+import com.limelight.HudPreferences;
 import com.limelight.R;
 import com.limelight.binding.crypto.AndroidCryptoProvider;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -59,10 +60,14 @@ public final class LocalCursorEmulatorDeviceTest {
         boolean oldTrackpad = prefs.getBoolean("checkbox_touchscreen_trackpad", false);
         boolean hadAutoKeyboard = prefs.contains("checkbox_auto_text_keyboard");
         boolean oldAutoKeyboard = prefs.getBoolean("checkbox_auto_text_keyboard", true);
-        final String performanceKey = "checkbox_enable_perf_overlay";
+        final String performanceKey = HudPreferences.KEY_ENABLE_PERF_OVERLAY;
+        final String hudModeKey = HudPreferences.KEY_HUD_MODE;
         boolean hadPerformance = prefs.contains(performanceKey);
         boolean oldPerformance = prefs.getBoolean(performanceKey, false);
+        boolean hadHudMode = prefs.contains(hudModeKey);
+        String oldHudMode = prefs.getString(hudModeKey, null);
         prefs.edit().putBoolean(performanceKey, false)
+                .putString(hudModeKey, HudPreferences.modeKey(HudPreferences.MODE_OFF))
                 .putBoolean("checkbox_auto_text_keyboard", true)
                 .putBoolean("checkbox_local_cursor", true)
                 .putBoolean("checkbox_touchscreen_trackpad", true).commit();
@@ -135,6 +140,8 @@ public final class LocalCursorEmulatorDeviceTest {
             else restore.remove("checkbox_auto_text_keyboard");
             if (hadPerformance) restore.putBoolean(performanceKey, oldPerformance);
             else restore.remove(performanceKey);
+            if (hadHudMode && oldHudMode != null) restore.putString(hudModeKey, oldHudMode);
+            else restore.remove(hudModeKey);
             restore.commit();
         }
     }
@@ -321,22 +328,25 @@ public final class LocalCursorEmulatorDeviceTest {
         handle.click();
         var connTab = device.wait(Until.findObject(By.text(stream.getString(R.string.stream_tab_connection))), 3_000);
         if (connTab != null) connTab.click();
-        var label = By.text(stream.getString(R.string.title_enable_perf_overlay));
-        var performance = device.wait(Until.findObject(label), 3_000);
-        assertNotNull("The performance switch should be visible in the left menu", performance);
-        assertEquals(false, performance.isChecked());
-        performance.click();
+        var offCard = device.wait(Until.findObject(By.text("关闭")), 3_000);
+        var simpleCard = device.wait(Until.findObject(By.text("简单")), 3_000);
+        assertNotNull("The HUD off option should be visible in the left menu", offCard);
+        assertNotNull("The HUD simple option should be visible in the left menu", simpleCard);
+        assertEquals(HudPreferences.MODE_OFF, HudPreferences.getMode(prefs));
+        simpleCard.click();
         assertTrue("The live overlay should display nonempty statistics",
                 await(() -> onMain(instrumentation, () -> overlay.isShown()
                         && overlay.hasRows()), 6_000));
-        assertTrue(device.findObject(label).isChecked());
         assertTrue(prefs.getBoolean(key, false));
+        assertEquals(HudPreferences.MODE_SIMPLE, HudPreferences.getMode(prefs));
 
-        device.findObject(label).click();
-        assertTrue("The overlay should hide as soon as the switch is turned off",
+        offCard = device.wait(Until.findObject(By.text("关闭")), 3_000);
+        assertNotNull(offCard);
+        offCard.click();
+        assertTrue("The overlay should hide as soon as HUD is turned off",
                 await(() -> onMain(instrumentation, () -> !overlay.isShown()), 2_000));
-        assertEquals(false, device.findObject(label).isChecked());
         assertEquals(false, prefs.getBoolean(key, true));
+        assertEquals(HudPreferences.MODE_OFF, HudPreferences.getMode(prefs));
     }
 
     private static NvApp findDesktop(NvHTTP host) throws Exception {

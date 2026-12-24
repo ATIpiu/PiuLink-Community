@@ -55,6 +55,14 @@ def update_package_block(catalog: str, pkg_id: str, entry: dict, portable: dict 
 
     head = replace_once(head, r'version:\s*"[^"]+"', f'version: "{entry["version"]}"', f"{pkg_id}.version")
     head = replace_once(head, r"bytes:\s*\d+", f'bytes: {entry["bytes"]}', f"{pkg_id}.bytes")
+    mib_label = f'{entry["bytes"] / (1024 * 1024):.2f} MiB'
+    head = re.sub(
+        r'(description:\s*"[^"]*?)\d+\.\d+\s*MiB([^"]*")',
+        lambda m: f"{m.group(1)}{mib_label}{m.group(2)}",
+        head,
+        count=1,
+        flags=re.S,
+    )
     head = replace_once(
         head,
         r'url:\s*published\("[^"]+",\s*"[^"]+"\)',

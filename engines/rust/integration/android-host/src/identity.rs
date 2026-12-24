@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 
@@ -250,6 +251,7 @@ pub struct HostIdentity {
     paired_path: PathBuf,
     peers: Mutex<Vec<PairedPeer>>,
     trusted_ders: Arc<RwLock<HashSet<Vec<u8>>>>,
+    password_backoff: Mutex<(u32, Option<Instant>)>,
 }
 
 impl HostIdentity {
@@ -341,14 +343,36 @@ impl HostIdentity {
             paired_path,
             peers: Mutex::new(peers),
             trusted_ders: Arc::new(RwLock::new(trusted)),
+            password_backoff: Mutex::new((0, None)),
         })
     }
 
     pub fn verify_access_password(&self, candidate: &str) -> bool {
         use subtle::ConstantTimeEq;
+        let now = Instant::now();
+        {
+            let guard = self.password_backoff.lock().unwrap();
+            if let Some(until) = guard.1 {
+                if now < until {
+                    return false;
+                }
+            }
+        }
         let a = self.access_password.trim().as_bytes();
         let b = candidate.trim().as_bytes();
-        !a.is_empty() && a.len() == b.len() && bool::from(a.ct_eq(b))
+        let ok = !a.is_empty() && a.len() == b.len() && bool::from(a.ct_eq(b));
+        let mut guard = self.password_backoff.lock().unwrap();
+        if ok {
+            *guard = (0, None);
+        } else {
+            guard.0 = guard.0.saturating_add(1);
+            if guard.0 >= 5 {
+                let shift = (guard.0 - 5).min(6);
+                let secs = (5u64 << shift).min(300);
+                guard.1 = Some(now + Duration::from_secs(secs));
+            }
+        }
+        ok
     }
 
     /// Builds a rustls `ServerConfig` accepting any valid client certificate so Companion
@@ -531,10 +555,21 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
     let bytes = serde_json::to_vec_pretty(value)?;
     fs::write(&tmp, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     if let Err(err) = fs::rename(&tmp, path) {
         // On Windows, rename fails if target exists; fall back to direct overwrite.
         let _ = fs::remove_file(&tmp);
-        fs::write(path, &bytes).with_context(|| format!("failed to persist {}: {err}", path.display()))?;
+        fs::write(path, &bytes)
+            .with_context(|| format!("failed to persist {}: {err}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
     }
     Ok(())
 }

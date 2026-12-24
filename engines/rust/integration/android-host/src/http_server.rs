@@ -16,13 +16,37 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use x509_parser::parse_x509_certificate;
 
+const MAX_HTTP_WORKERS: usize = 32;
+const MAX_PAIRING_SESSIONS: usize = 16;
+
 type Query = HashMap<String, String>;
+
+struct WorkerSlot(Arc<AtomicUsize>);
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_worker(counter: &Arc<AtomicUsize>, limit: usize) -> Option<WorkerSlot> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(WorkerSlot(Arc::clone(counter))),
+            Err(next) => cur = next,
+        }
+    }
+}
 
 struct PairingSession {
     pair: Pair,
@@ -57,6 +81,7 @@ pub fn spawn_http_servers(
     https_listener.set_nonblocking(true)?;
 
     let pairing_store = Arc::new(PairingStore::default());
+    let active_workers = Arc::new(AtomicUsize::new(0));
     let tls_config = state.identity.build_mtls_server_config()?;
 
     let mut handles = Vec::with_capacity(2);
@@ -65,11 +90,12 @@ pub fn spawn_http_servers(
     {
         let st = Arc::clone(&state);
         let ps = Arc::clone(&pairing_store);
+        let workers = Arc::clone(&active_workers);
         handles.push(
             thread::Builder::new()
                 .name("piulink-android-http".into())
                 .spawn(move || {
-                    accept_loop(http_listener, st, ps, None);
+                    accept_loop(http_listener, st, ps, workers, None);
                 })?,
         );
     }
@@ -78,11 +104,12 @@ pub fn spawn_http_servers(
     {
         let st = Arc::clone(&state);
         let ps = Arc::clone(&pairing_store);
+        let workers = Arc::clone(&active_workers);
         handles.push(
             thread::Builder::new()
                 .name("piulink-android-https".into())
                 .spawn(move || {
-                    accept_loop(https_listener, st, ps, Some(tls_config));
+                    accept_loop(https_listener, st, ps, workers, Some(tls_config));
                 })?,
         );
     }
@@ -94,17 +121,25 @@ fn accept_loop(
     listener: TcpListener,
     state: Arc<HostState>,
     pairing: Arc<PairingStore>,
+    active_workers: Arc<AtomicUsize>,
     tls_config: Option<Arc<rustls::ServerConfig>>,
 ) {
     while !state.stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((socket, _peer)) => {
+                let Some(slot) = try_acquire_worker(&active_workers, MAX_HTTP_WORKERS) else {
+                    drop(socket);
+                    continue;
+                };
                 let st = Arc::clone(&state);
                 let ps = Arc::clone(&pairing);
                 let tls = tls_config.clone();
-                thread::spawn(move || {
-                    let _ = serve_socket(socket, &st, &ps, tls);
-                });
+                let _ = thread::Builder::new()
+                    .name("piulink-android-http-conn".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let _ = serve_socket(socket, &st, &ps, tls);
+                    });
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10));
@@ -346,6 +381,9 @@ fn handle_pair_request(
         {
             let mut map = pairing.sessions.lock().unwrap();
             PairingStore::prune_expired(&mut map);
+            if map.len() >= MAX_PAIRING_SESSIONS && !map.contains_key(&unique_id) {
+                return pair_failed();
+            }
             map.insert(
                 unique_id,
                 PairingSession {
@@ -584,17 +622,19 @@ fn handle_http_request<S: Read + Write>(
     let (code, xml) = match path {
         "/serverinfo" => (200, build_server_info_xml(state, local.ip(), authenticated)),
         "/pair" => handle_pair_request(&q, authenticated, state, pairing),
-        "/unpair" => {
+        "/unpair" if authenticated => {
             if let Some(der) = owner_der {
                 let _ = state.identity.remove_peer_by_cert(der);
-            } else if let Some(uuid) = q.get("uuid") {
-                let _ = state.identity.remove_peer(uuid);
             }
             (
                 200,
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"/>".into(),
             )
         }
+        "/unpair" => (
+            403,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"403\"/>".into(),
+        ),
         "/applist" if authenticated => (
             200,
             "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><App><IsHdrSupported>0</IsHdrSupported><AppTitle>Phone Screen</AppTitle><ID>1</ID></App><App><IsHdrSupported>0</IsHdrSupported><AppTitle>Desktop</AppTitle><ID>2</ID></App></root>".into(),

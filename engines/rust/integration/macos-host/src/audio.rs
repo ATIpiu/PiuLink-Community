@@ -352,7 +352,10 @@ fn transmit(
         let elapsed_since_packet = last_packet_at.elapsed();
         let force_silence = !paced && elapsed_since_packet >= keepalive_threshold;
         let maybe_packet = if force_silence {
-            source.silence_packet()?
+            match source.silence_packet()? {
+                Some(silence) => Some(silence),
+                None => source.packet(wait_timeout)?,
+            }
         } else {
             source.packet(wait_timeout)?
         };

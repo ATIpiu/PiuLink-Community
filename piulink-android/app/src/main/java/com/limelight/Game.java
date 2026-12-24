@@ -286,7 +286,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         @Override
         public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                LimeLog.info("Audio becoming noisy (headphones unplugged or BT disconnected)");
+                LimeLog.info("Audio becoming noisy (headphones unplugged or BT disconnected); muting stream audio");
+                AndroidAudioRenderer.setNoisyMuted(true);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(Game.this, R.string.audio_noisy_muted_toast, Toast.LENGTH_LONG).show();
+                    }
+                });
             }
         }
     };
@@ -358,7 +364,10 @@ PerformanceOverlayView performanceOverlayView;
     private View streamMenuFooter;
     View streamMenuClose;
     private View streamMenuCompactClose;
+    private View streamMenuCompactSettings;
     private View streamMenuCompactExit;
+    private TextView zoomUnlockPill;
+    private TextView gameLookExitPill;
     View streamMenuExit;
     private TextView streamToastPill;
     private TextView streamQuickPerfTile;
@@ -927,6 +936,10 @@ PerformanceOverlayView performanceOverlayView;
         hudMode = HudPreferences.getMode(hudPrefs);
         HudPreferences.setMode(hudPrefs, hudMode);
         prefConfig.enablePerfOverlay = hudMode != HUD_MODE_OFF;
+        if (hudMode == HUD_MODE_DETAILED) {
+            LimeLog.infoEvent("stream.hud.detailed_log_started", "stream-hud",
+                    "高级 HUD 已恢复，自动开始记录串流详细日志", null, null);
+        }
         performanceOverlayView.setClickable(true);
         performanceOverlayView.setOnClickListener(v -> cyclePerformanceOverlayMode());
         if (hudMode != HUD_MODE_OFF) {
@@ -1829,6 +1842,7 @@ PerformanceOverlayView performanceOverlayView;
         dismissTvReconnect();
         cancelActiveTouches();
         gestureHintHandler.removeCallbacksAndMessages(null);
+        if (shortcutRailController != null) shortcutRailController.cancelPendingActions();
         if (streamView != null) streamView.removeCallbacks(panFrame);
         panFrameTime = 0;
         if (inputHints != null) { inputHints.close(); inputHints = null; }
@@ -3130,9 +3144,25 @@ PerformanceOverlayView performanceOverlayView;
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
-        lp.bottomMargin = dpToPixels(2);
+        lp.bottomMargin = computeBottomPillMargin(0);
         content.addView(pill, lp);
         bottomShortcutExpandPill = pill;
+    }
+
+    private int computeBottomPillMargin(int barLift) {
+        int navBottomInset = 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && keyboardLayoutRoot != null) {
+            android.view.WindowInsets insets = keyboardLayoutRoot.getRootWindowInsets();
+            if (insets != null) {
+                navBottomInset = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom;
+            }
+        } else if (keyboardLayoutRoot != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            android.view.WindowInsets insets = keyboardLayoutRoot.getRootWindowInsets();
+            if (insets != null) {
+                navBottomInset = insets.getStableInsetBottom();
+            }
+        }
+        return Math.max(navBottomInset + dpToPixels(6), barLift + dpToPixels(8));
     }
 
     SharedPreferences layoutPrefs;
@@ -3177,7 +3207,18 @@ PerformanceOverlayView performanceOverlayView;
             bottomShortcutBar.setVisibility(nextVisibility);
             if (barActive && bottomShortcutCollapsed) {
                 ensureBottomShortcutExpandPill();
-                if (bottomShortcutExpandPill != null) bottomShortcutExpandPill.setVisibility(View.VISIBLE);
+                if (bottomShortcutExpandPill != null) {
+                    ViewGroup.LayoutParams rawLp = bottomShortcutExpandPill.getLayoutParams();
+                    if (rawLp instanceof FrameLayout.LayoutParams) {
+                        int lift = (int) Math.max(0f, -bottomShortcutBar.getTranslationY());
+                        int desiredMargin = computeBottomPillMargin(lift);
+                        if (((FrameLayout.LayoutParams) rawLp).bottomMargin != desiredMargin) {
+                            ((FrameLayout.LayoutParams) rawLp).bottomMargin = desiredMargin;
+                            bottomShortcutExpandPill.setLayoutParams(rawLp);
+                        }
+                    }
+                    bottomShortcutExpandPill.setVisibility(View.VISIBLE);
+                }
             } else if (bottomShortcutExpandPill != null) {
                 bottomShortcutExpandPill.setVisibility(View.GONE);
             }
@@ -3384,29 +3425,35 @@ PerformanceOverlayView performanceOverlayView;
         if (!streamMenuOpen && !isHidingOverlays) {
             streamMenuHandle.setVisibility(StreamLayout.leftHandleHidden(layoutPrefs) ? View.GONE : View.VISIBLE);
         }
+        View dockContainer = rightDockContainer();
         LinearLayout dock = findViewById(R.id.streamQuickDock);
-        if (dock == null) return;
+        if (dock == null || dockContainer == null) return;
         int buttonHeight = StreamLayout.RIGHT_HEIGHT.read(layoutPrefs);
         int buttonWidth = StreamLayout.RIGHT_WIDTH.read(layoutPrefs);
         int itemCount = Math.max(1, dock.getChildCount());
         int totalHeight = buttonHeight * itemCount;
         int maxHeightDp = Math.max(buttonHeight, Math.round(height / getResources().getDisplayMetrics().density));
-        sizeEdgeControl(dock, buttonWidth, Math.min(totalHeight, maxHeightDp), StreamLayout.RIGHT_Y.read(layoutPrefs),
+        sizeEdgeControl(dockContainer, buttonWidth, Math.min(totalHeight, maxHeightDp), StreamLayout.RIGHT_Y.read(layoutPrefs),
                 StreamLayout.RIGHT_INSET.read(layoutPrefs), true, height);
         int padding = dpToPixels(Math.max(6, Math.min(buttonHeight, buttonWidth) / 4));
         for (int i = 0; i < dock.getChildCount(); i++) {
             View child = dock.getChildAt(i);
             child.setLayoutParams(new LinearLayout.LayoutParams(-1, dpToPixels(buttonHeight)));
             child.setPadding(padding, padding, padding, padding);
-            installRightDockChildDrag(child, dock);
+            installRightDockChildDrag(child, dockContainer);
         }
         scheduleEdgeHandleIdleDim();
+    }
+
+    View rightDockContainer() {
+        View scroll = findViewById(R.id.streamQuickDockScroll);
+        return scroll != null ? scroll : findViewById(R.id.streamQuickDock);
     }
 
     private void scheduleEdgeHandleIdleDim() {
         edgeDimHandler.removeCallbacks(edgeDimRunnable);
         if (streamMenuHandle != null) streamMenuHandle.animate().alpha(1f).setDuration(120).start();
-        View dock = findViewById(R.id.streamQuickDock);
+        View dock = rightDockContainer();
         if (dock != null) dock.animate().alpha(1f).setDuration(120).start();
         if (layoutPrefs != null && StreamLayout.handleAutoDim(layoutPrefs)) {
             edgeDimHandler.postDelayed(edgeDimRunnable, 4000);
@@ -3418,7 +3465,7 @@ PerformanceOverlayView performanceOverlayView;
         if (streamMenuHandle != null && streamMenuHandle.getVisibility() == View.VISIBLE) {
             streamMenuHandle.animate().alpha(0.35f).setDuration(260).start();
         }
-        View dock = findViewById(R.id.streamQuickDock);
+        View dock = rightDockContainer();
         if (dock != null && dock.getVisibility() == View.VISIBLE) {
             dock.animate().alpha(0.35f).setDuration(260).start();
         }
@@ -3582,6 +3629,9 @@ PerformanceOverlayView performanceOverlayView;
         }
         if (streamMenuFooter != null) {
             streamMenuFooter.setVisibility(compactPhoneLandscape ? View.GONE : View.VISIBLE);
+        }
+        if (streamMenuCompactSettings != null) {
+            streamMenuCompactSettings.setVisibility(compactPhoneLandscape ? View.VISIBLE : View.GONE);
         }
         if (streamMenuCompactExit != null) {
             streamMenuCompactExit.setVisibility(compactPhoneLandscape ? View.VISIBLE : View.GONE);
@@ -4783,6 +4833,64 @@ PerformanceOverlayView performanceOverlayView;
         }
     }
 
+    private TextView createFloatingStatusExitPill(String text, View.OnClickListener onClick) {
+        android.view.View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor == null || !(decor.findViewById(android.R.id.content) instanceof FrameLayout)) {
+            return null;
+        }
+        FrameLayout content = (FrameLayout) decor.findViewById(android.R.id.content);
+        TextView pill = new TextView(this);
+        pill.setText(text);
+        pill.setTextSize(12f);
+        pill.setTextColor(0xFFFFFFFF);
+        pill.setGravity(android.view.Gravity.CENTER);
+        pill.setPadding(dpToPixels(14), dpToPixels(6), dpToPixels(14), dpToPixels(6));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xCC0F172A);
+        bg.setCornerRadius(dpToPixels(999));
+        bg.setStroke(Math.max(1, dpToPixels(1)), 0x668EC5D0);
+        pill.setBackground(bg);
+        pill.setElevation(dpToPixels(12));
+        pill.setOnClickListener(onClick);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+        lp.topMargin = dpToPixels(12);
+        content.addView(pill, lp);
+        return pill;
+    }
+
+    private void updateFloatingModePills() {
+        if (gameLookMode) {
+            if (gameLookExitPill == null) {
+                gameLookExitPill = createFloatingStatusExitPill(
+                        getString(R.string.stream_tool_game_look) + " · " + getString(R.string.screen_close_panel),
+                        v -> setGameLookMode(false));
+            }
+            if (gameLookExitPill != null) {
+                gameLookExitPill.setVisibility(View.VISIBLE);
+            }
+        } else if (gameLookExitPill != null) {
+            gameLookExitPill.setVisibility(View.GONE);
+        }
+
+        if (zoomLocked) {
+            if (zoomUnlockPill == null) {
+                zoomUnlockPill = createFloatingStatusExitPill(
+                        getString(R.string.stream_toast_zoom_lock_on) + " · " + getString(R.string.screen_close_panel),
+                        v -> setZoomLocked(false));
+                if (zoomUnlockPill != null && zoomUnlockPill.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+                    ((FrameLayout.LayoutParams) zoomUnlockPill.getLayoutParams()).topMargin = dpToPixels(52);
+                }
+            }
+            if (zoomUnlockPill != null) {
+                zoomUnlockPill.setVisibility(View.VISIBLE);
+            }
+        } else if (zoomUnlockPill != null) {
+            zoomUnlockPill.setVisibility(View.GONE);
+        }
+    }
+
     void setGameLookMode(boolean enabled) {
         if (this.gameLookMode == enabled) return;
         this.gameLookMode = enabled;
@@ -4795,6 +4903,7 @@ PerformanceOverlayView performanceOverlayView;
             }
         }
         showStreamToast(getString(enabled ? R.string.stream_toast_game_look_on : R.string.stream_toast_game_look_off));
+        updateFloatingModePills();
         refreshRightDock();
         updateStreamMenuSettingStates();
     }
@@ -4804,7 +4913,9 @@ PerformanceOverlayView performanceOverlayView;
         this.zoomLocked = enabled;
         viewport.setZoomLocked(enabled);
         showStreamToast(getString(enabled ? R.string.stream_toast_zoom_lock_on : R.string.stream_toast_zoom_lock_off));
+        updateFloatingModePills();
         refreshRightDock();
+        updateStreamMenuSettingStates();
     }
 
     private boolean handleGameLookTouch(MotionEvent event) {
@@ -4846,8 +4957,12 @@ PerformanceOverlayView performanceOverlayView;
                 gameLookLastX = curX;
                 gameLookLastY = curY;
 
-                gameLookAccumX += totalDx * GAME_LOOK_SENSITIVITY;
-                gameLookAccumY += totalDy * GAME_LOOK_SENSITIVITY;
+                float userSpeed = prefConfig != null
+                        ? Math.max(0.2f, Math.min(3.0f, prefConfig.touchpadSpeedPercent / 100f))
+                        : 1f;
+                float sensitivity = GAME_LOOK_SENSITIVITY * userSpeed;
+                gameLookAccumX += totalDx * sensitivity;
+                gameLookAccumY += totalDy * sensitivity;
                 int sendX = Math.round(gameLookAccumX);
                 int sendY = Math.round(gameLookAccumY);
                 if ((sendX != 0 || sendY != 0) && conn != null) {
@@ -4877,15 +4992,16 @@ PerformanceOverlayView performanceOverlayView;
 
     void refreshRightDock() {
         LinearLayout dock = findViewById(R.id.streamQuickDock);
-        if (dock != null) {
+        View dockContainer = rightDockContainer();
+        if (dock != null && dockContainer != null) {
             populateRightDock(dock);
             boolean showRightDock = StreamLayout.rightDockEnabled(layoutPrefs);
             if (usesBottomShortcuts()) {
-                dock.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
+                dockContainer.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
             } else {
                 boolean railAvailable = prefConfig.shortcutRailEnabled
                         && !ShortcutRailConfiguration.orderedSelection(prefConfig.shortcutRailActions).isEmpty();
-                dock.setVisibility(showRightDock && railAvailable && !shortcutRailOpen ? View.VISIBLE : View.GONE);
+                dockContainer.setVisibility(showRightDock && railAvailable && !shortcutRailOpen ? View.VISIBLE : View.GONE);
             }
         }
     }
@@ -5042,7 +5158,7 @@ PerformanceOverlayView performanceOverlayView;
             if (pinchSpan > 0 && span > 0) {
                 viewport.pinch(span / pinchSpan, mx, my);
             }
-            if (!prefConfig.touchscreenTrackpad && viewport.isZoomed()) {
+            if (!prefConfig.touchscreenTrackpad && viewport.isZoomed() && !zoomLocked) {
                 viewport.pan(mx - pinchMidX, my - pinchMidY);
             }
             applyViewport();
@@ -5319,6 +5435,7 @@ PerformanceOverlayView performanceOverlayView;
         streamMenuFooter = findViewById(R.id.streamMenuFooter);
         streamMenuClose = findViewById(R.id.streamMenuClose);
         streamMenuCompactClose = findViewById(R.id.streamMenuCompactClose);
+        streamMenuCompactSettings = findViewById(R.id.streamMenuCompactSettings);
         streamMenuCompactExit = findViewById(R.id.streamMenuCompactExit);
         streamMenuHandle = findViewById(R.id.streamMenuHandle);
         streamToastPill = findViewById(R.id.streamToastPill);
@@ -5644,6 +5761,12 @@ PerformanceOverlayView performanceOverlayView;
             else disconnectFromStreamMenu();
         };
         streamMenuExit = addStreamFooterExitPill(findViewById(R.id.streamMenuFooter), exitListener);
+        if (streamMenuCompactSettings != null) {
+            streamMenuCompactSettings.setOnClickListener(view -> {
+                setStreamMenuOpen(false, false);
+                startActivity(new Intent(this, com.limelight.preferences.StreamSettings.class));
+            });
+        }
         if (streamMenuCompactExit != null) {
             android.graphics.drawable.GradientDrawable exitBg = new android.graphics.drawable.GradientDrawable();
             exitBg.setColor(0x2ECF5F55);
@@ -5896,35 +6019,53 @@ PerformanceOverlayView performanceOverlayView;
         showStreamToast("开始上传 " + uris.size() + " 个文件到电脑...");
         new Thread(() -> {
             int sent = 0;
+            int failed = 0;
+            String lastError = null;
             try (com.limelight.piulink.transfer.FileTransferClient client =
                          new com.limelight.piulink.transfer.FileTransferClient(this, hostAddr)) {
                 client.prepareForSending(computer, () -> runOnUiThread(() -> showStreamToast("请在电脑端确认文件传输授权")));
                 for (android.net.Uri uri : uris) {
-                    String name = "file.bin";
-                    long size = -1;
-                    try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
-                        if (c != null && c.moveToFirst()) {
-                            int nameIdx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
-                            int sizeIdx = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
-                            if (nameIdx >= 0 && !c.isNull(nameIdx)) name = c.getString(nameIdx);
-                            if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx);
+                    try {
+                        String name = "file.bin";
+                        long size = -1;
+                        try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                            if (c != null && c.moveToFirst()) {
+                                int nameIdx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                                int sizeIdx = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                                if (nameIdx >= 0 && !c.isNull(nameIdx)) name = c.getString(nameIdx);
+                                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx);
+                            }
                         }
-                    }
-                    if (size < 0) {
-                        try (android.content.res.AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
-                            if (afd != null) size = afd.getLength();
+                        if (size < 0) {
+                            try (android.content.res.AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                                if (afd != null) size = afd.getLength();
+                            }
                         }
+                        if (size < 0) throw new java.io.IOException("无法读取文件大小：" + name);
+                        final String fileName = name;
+                        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                            if (in == null) throw new java.io.IOException("无法读取文件：" + fileName);
+                            client.send(fileName, size, in, null);
+                        }
+                        sent++;
+                    } catch (Exception itemEx) {
+                        failed++;
+                        lastError = itemEx.getMessage();
                     }
-                    if (size < 0) throw new java.io.IOException("无法读取文件大小：" + name);
-                    final String fileName = name;
-                    try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
-                        if (in == null) throw new java.io.IOException("无法读取文件：" + fileName);
-                        client.send(fileName, size, in, null);
-                    }
-                    sent++;
                 }
                 final int totalSent = sent;
-                runOnUiThread(() -> showStreamToast("已发送 " + totalSent + " 个文件到电脑 Downloads/PiuLink"));
+                final int totalFailed = failed;
+                final String err = lastError;
+                runOnUiThread(() -> {
+                    if (totalFailed == 0) {
+                        showStreamToast("已发送 " + totalSent + " 个文件到电脑 Downloads/PiuLink");
+                    } else if (totalSent > 0) {
+                        showStreamToast("已发送 " + totalSent + " 个文件，" + totalFailed + " 个失败"
+                                + (err != null && !err.isEmpty() ? "：" + err : ""));
+                    } else {
+                        showStreamToast("文件上传失败" + (err != null && !err.isEmpty() ? "：" + err : ""));
+                    }
+                });
             } catch (Exception e) {
                 runOnUiThread(() -> showStreamToast("文件上传失败：" + e.getMessage()));
             }
@@ -7929,7 +8070,7 @@ private String hudModeKey(int mode) {
             } else if (touchLeftHandle) {
                 // Let streamMenuHandle's OnTouchListener handle both vertical drag and tap-to-open.
                 return super.dispatchTouchEvent(event);
-            } else if (streamMenuOpen && containsRawPoint(findViewById(R.id.streamQuickDock), event.getRawX(), event.getRawY())) {
+            } else if (streamMenuOpen && containsRawPoint(rightDockContainer(), event.getRawX(), event.getRawY())) {
                 // The visible dock remains actionable even while the opposite menu is open.
                 setStreamMenuOpen(false, false);
                 return super.dispatchTouchEvent(event);
@@ -8663,6 +8804,9 @@ private String hudModeKey(int mode) {
             com.limelight.piulink.PiuLinkRustBridge.setNdkFirstFrameListener(this::onFirstVideoFrameRendered);
             com.limelight.piulink.PiuLinkRustBridge.nativeAttachStreamSurface(holder.getSurface());
             decoderRenderer.setRenderTarget(holder);
+            if (streamView != null) {
+                streamView.post(this::updateSoftwareKeyboardState);
+            }
         }
     }
 

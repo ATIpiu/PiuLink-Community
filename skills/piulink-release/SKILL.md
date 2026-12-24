@@ -19,30 +19,26 @@ $env:PIULINK_RUST_CACHE_ROOT = "C:\Users\15227\Documents\Codex\PiuLink\work\.rus
 
 ---
 
-## Step 1 — 统一递增六端版本号（保持已发布 tag 不可变）
+## Step 1 — 一键统一递增六端版本号（保持已发布 tag 不可变）
 
-每次发布或重新打包时，统一递增语义化版本号（如 `0.7.0` → `0.7.1`），并同步更新以下各端版本配置，确保包内版本高于历史版本且与 Release 标签一致：
+每次发布或重新打包时，使用统一脚本原子递增语义化版本号（如 `0.7.3` → `0.7.4`），先用 `-DryRun` 预演再正式写入：
 
-| 平台 | 文件路径 | 同步字段 |
-| --- | --- | --- |
-| Windows Host | `apps/windows-host/rust-host/Cargo.toml` | `version = "X.Y.Z"` |
-| Windows Client | `apps/windows-client/rust-client/installer-version.txt`、`apps/windows-client/rust-client/Cargo.toml` | `X.Y.Z` / `version = "X.Y.Z"` |
-| Windows Host MSI 默认值 | `apps/windows-host/installers/PiuLink.Host.Setup/PiuLink.Host.Setup.wixproj` | `PiuLinkRustHostVersion` |
-| Android | `piulink-android/app/build.gradle` | `versionName "X.Y.Z"` 与递增的 `versionCode` |
-| Linux Suite | `apps/linux-suite/VERSION`、`apps/linux-host/rust-host/Cargo.toml`、`apps/linux-client/rust-client/Cargo.toml`、`apps/linux-suite/rust-suite/Cargo.toml` | `X.Y.Z` / `version = "X.Y.Z"` |
-| macOS | `apps/macos-client/VERSION`、`engines/rust/apple-app/Cargo.toml` | `X.Y.Z` / `version = "X.Y.Z"` |
-| iOS | `apps/ios-client/prepare.py` | `MARKETING_VERSION = X.Y.Z;` 与递增的 `CURRENT_PROJECT_VERSION` |
-| HarmonyOS | `apps/harmony-client/piulink.patch` | `"versionName": "X.Y.Z"` 与递增的 `"versionCode"` |
+```powershell
+pwsh ./tools/Bump-Version.ps1 -Version X.Y.Z -DryRun
+pwsh ./tools/Bump-Version.ps1 -Version X.Y.Z
+```
+
+脚本会一次性同步全部 14 处版本配置（含 Windows Host/Client/MSI、Linux Suite 4 处、macOS 2 处、Android `versionName` + `versionCode`、iOS `MARKETING_VERSION`、HarmonyOS `piulink.patch`）。如需单独指定 iOS 构建号，可附加 `-IosBuildNumber <N>`。
 
 ---
 
-## Step 2 — 本地预检与双仓推送
+## Step 2 — 本地预检、真机验收门禁与双仓推送
 
 1. 运行项目门禁：
    ```powershell
    pwsh ./tools/Check-Project.ps1
    ```
-2. 运行受改动模块的针对性校验（如 `cargo test`、补丁 `git apply --stat`、Android Gradle Release 单测）。
+2. 执行受改动模块的针对性编译与测试（Windows Client/Host、Android、macOS、Linux），并按 [`skills/piulink-device-verify/SKILL.md`](../piulink-device-verify/SKILL.md) 完成四端真机实测与联调（含 CPU 占用、崩溃日志、关键安全与功能回归验收）。
 3. 提交并同步推送至 `origin/main` 与 `community/main`：
    ```powershell
    git push origin main
@@ -60,13 +56,16 @@ $env:PIULINK_RUST_CACHE_ROOT = "C:\Users\15227\Documents\Codex\PiuLink\work\.rus
    - **Windows**：经 `Build-Client.ps1`（完整产出 `PiuLink.Client.Rust.exe`、`PiuLink-Stream-Rust.exe`、`piulink.exe`）与 `Build-WindowsSuite.ps1` 产出包含 Host MSI + Client MSI 的完整 WiX Burn 整合包 `PiuLink-Windows-X.Y.Z-win-x64.exe`（核验含 `.wixburn` 节、`FileDescription = 'PiuLink Windows'`、`ProductVersion = X.Y.Z`）。
    - **Android**：使用 JDK 21 产出正式签名的 `universal` 与 `arm64-v8a` APK。
    - **Linux**：在 `atipiu-home-lan` 产出包含全套 5 个纯 Rust 二进制的 `piulink-suite_X.Y.Z_amd64.deb`。
-2. **macOS / iOS（GitHub Actions 并行）**：
-   ```powershell
-   gh workflow run macos-preview.yml -R ATIpiu/PiuLink-Community --ref main
-   gh workflow run ios-preview.yml -R ATIpiu/PiuLink-Community --ref main
+2. **macOS（本机 M4 Mac mini 本地编译）**：
+   优先直接通过 `ssh mac`（`atipiu@192.168.1.46`，已配置 Xcode CLT 16.2 + Rust + `zstandard`）同步源码并本地编译打包：
+   ```bash
+   cd ~/piulink-build
+   python3 apps/macos-client/installers/build-bundle.py ~/piulink-build/out-mac --runtime osx-arm64
    ```
-   待构建完成后使用 `gh run download <RUN_ID> -R ATIpiu/PiuLink-Community -D <目录>` 下载 `macos-arm64`、`macos-x64` 与 `ios-arm64` 产物。
-3. **HarmonyOS 与远程诊断助手**：
+   完成后用 `scp` 拉回 `PiuLink-Mac-X.Y.Z-osx-arm64-unsigned.zip` 并按统一命名归集。如本机 Mac 暂不可用或需额外交叉构建 `x64`，再按需回退到 GitHub Actions `macos-preview.yml`。
+3. **iOS（优先本地构建，未接机时可跳过或按需走远端）**：
+   待本地 iOS 构建设备接入后同样优先在本地编译打包，减少远端 `ios-preview.yml` 队列等待与不稳定失败；若当期版本明确跳过 iOS，则在公告中说明即可。
+4. **HarmonyOS 与远程诊断助手**：
    - 归集最新验证的 HarmonyOS `.hap`；
    - 如远程协助助手有更新，归集 `../piulink-support/assist/client-rust/target/release/piulink-remote-assist.exe`。
 
@@ -121,10 +120,14 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
    - 确认 `website.yml` 部署通过，且 `node sites/downloads/tools/check-live-seo.mjs` 在 `https://blog.atipiu.org/piulink/` 与 `https://atipiu.github.io/PiuLink-Community/` 双端均验证通过；
    - 将最终提交同步推至 `origin/main` 与 `community/main`。
 2. **夸克网盘归档**：
-   - 将同批次产物按归档命名放入 `work/release-run-X.Y.Z/quark-vX.Y.Z/`（`PiuLink-Windows-X.Y.Z-win-x64.exe`、`PiuLink-Android-X.Y.Z-nonRoot-universal-release.apk`、`PiuLink-Android-X.Y.Z-nonRoot-arm64-v8a-release.apk`、`PiuLink-Mac-X.Y.Z-osx-arm64-unsigned.zip`、`PiuLink-Mac-X.Y.Z-osx-x64-unsigned.zip`、`PiuLink-iOS-X.Y.Z-arm64-unsigned.ipa`、`piulink-suite_X.Y.Z_amd64.deb`、`PiuLink-HarmonyOS-X.Y.Z-unsigned.hap` + `SHA256SUMS.txt`），运行：
+   - 直接复用同批次统一命名目录（`work/release-run-X.Y.Z/unified-vX.Y.Z/`），运行：
      ```powershell
-     node tools/archive-quark-release.cjs "work\release-run-X.Y.Z\quark-vX.Y.Z"
+     node tools/archive-quark-release.cjs "work\release-run-X.Y.Z\unified-vX.Y.Z"
      ```
    - 脚本会自动将新版上传至「00 最新版本」，并将旧版安全迁移至「01 历史版本/<平台>」。
-3. **用户文档与客服知识库**：
+3. **测试机运行态回查与知识库同步**：
+   - 确认本地测试机已更新并运行最新版本：
+     - `mac`：核对 `/Applications/PiuLink.app` `CFBundleShortVersionString` 与 `PiuLinkHost` CPU 占用；
+     - `atipiu-home-lan`：核对 `~/.local/bin/piulink-linux-host --version` 与 `piulink-host.service`；
+     - `M367FC`：核对已安装 APK `versionName`。
    - 如有功能或界面变化，同步更新 `docs/user-guide/` 与 `../piulink-support/knowledge/`，并部署最新知识库至 `192.168.1.30:~/piulink-support/knowledge/`。

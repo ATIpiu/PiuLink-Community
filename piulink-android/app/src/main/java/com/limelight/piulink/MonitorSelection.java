@@ -356,7 +356,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
             int fps = (savedFpsRevision == null || revision.equals(savedFpsRevision))
                     ? saved.getInt(key + "fps", prefs.fps) : prefs.fps;
             String savedRevision = saved.getString(key + "revision", null);
-            if (savedRevision == null || revision.equals(savedRevision) || saved.getBoolean(key + "explicit", false)) {
+            if (savedRevision == null || revision.equals(savedRevision)) {
                 int width = saved.getInt(key + "width", 0);
                 int height = saved.getInt(key + "height", 0);
                 if (width > 0 && height > 0) return new DisplayInventoryClient.Mode(width, height, fps);
@@ -526,7 +526,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
         String key = key(baseDisplayProfile(hostUuid)) + STREAM_RESOLUTION_SUFFIX;
         String revision = PreferenceConfiguration.displaySettingsRevision(activity);
         String savedRevision = saved.getString(key + "revision", null);
-        if (savedRevision != null && !revision.equals(savedRevision) && !saved.getBoolean(key + "explicit", false)) {
+        if (savedRevision != null && !revision.equals(savedRevision)) {
             return;
         }
         final PreferenceConfiguration initialPrefs = PreferenceConfiguration.readPreferences(activity);
@@ -1064,37 +1064,39 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
 
     private static DisplayInventoryClient.Mode preferredLiveSuperScreenMode(Activity activity, String superProfile,
             DisplayInventoryClient.Display virtual, StreamMode streamMode) {
+        PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(activity);
+        SharedPreferences saved = preferences(activity);
+        DisplayInventoryClient.Mode savedMode = parseSavedVirtualMode(saved, superProfile, superProfile, prefs.fps);
+        if (savedMode != null && (streamMode == null || streamMode.supports(savedMode.width, savedMode.height, savedMode.fps))) {
+            return savedMode;
+        }
+        if (prefs.smartDisplay) {
+            // Prefer the client panel's native landscape geometry when Smart Display / adaptive resolution is enabled.
+            Display defaultDisplay = activity.getWindowManager().getDefaultDisplay();
+            android.graphics.Point size = new android.graphics.Point();
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                Display.Mode current = defaultDisplay.getMode();
+                size.set(current.getPhysicalWidth(), current.getPhysicalHeight());
+            } else {
+                defaultDisplay.getRealSize(size);
+            }
+            int rawW = Math.max(size.x, size.y) & ~1;
+            int rawH = Math.min(size.x, size.y) & ~1;
+            int maxHz = maximumPanelFps(activity);
+            int targetFps = maxHz >= 120 ? 120 : (maxHz >= 90 ? 90 : 60);
+            if (rawW >= 1280 && rawH >= 720 && rawW <= 4096 && rawH <= 2560) {
+                if (streamMode == null || streamMode.supports(rawW, rawH, targetFps)) {
+                    return new DisplayInventoryClient.Mode(rawW, rawH, targetFps);
+                }
+                if (streamMode.supports(rawW, rawH, 60)) {
+                    return new DisplayInventoryClient.Mode(rawW, rawH, 60);
+                }
+            }
+        }
         List<DisplayInventoryClient.Mode> advertised = supportedModes(activity, virtual);
         if (!advertised.isEmpty()) {
             DisplayInventoryClient.Mode chosen = preferredMode(activity, superProfile, advertised);
             if (chosen != null) return chosen;
-        }
-        SharedPreferences saved = preferences(activity);
-        DisplayInventoryClient.Mode savedMode = parseSavedVirtualMode(saved, superProfile, superProfile,
-                PreferenceConfiguration.readPreferences(activity).fps);
-        if (savedMode != null && (streamMode == null || streamMode.supports(savedMode.width, savedMode.height, savedMode.fps))) {
-            return savedMode;
-        }
-        // Default to the client panel's native landscape geometry when entering Super Screen for the first time.
-        Display defaultDisplay = activity.getWindowManager().getDefaultDisplay();
-        android.graphics.Point size = new android.graphics.Point();
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-            Display.Mode current = defaultDisplay.getMode();
-            size.set(current.getPhysicalWidth(), current.getPhysicalHeight());
-        } else {
-            defaultDisplay.getRealSize(size);
-        }
-        int rawW = Math.max(size.x, size.y) & ~1;
-        int rawH = Math.min(size.x, size.y) & ~1;
-        int maxHz = maximumPanelFps(activity);
-        int targetFps = maxHz >= 120 ? 120 : (maxHz >= 90 ? 90 : 60);
-        if (rawW >= 1280 && rawH >= 720 && rawW <= 4096 && rawH <= 2560) {
-            if (streamMode == null || streamMode.supports(rawW, rawH, targetFps)) {
-                return new DisplayInventoryClient.Mode(rawW, rawH, targetFps);
-            }
-            if (streamMode.supports(rawW, rawH, 60)) {
-                return new DisplayInventoryClient.Mode(rawW, rawH, 60);
-            }
         }
         return new DisplayInventoryClient.Mode(1920, 1080, 60);
     }
@@ -2100,6 +2102,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                                     }
                                 });
                             } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
                             } catch (Exception error) {
                                 LimeLog.warning("Unified host approval password error host=" + hostAddress + ": "
                                         + error.getClass().getSimpleName() + ": " + error.getMessage());
@@ -2179,6 +2182,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                     }
                 }
             } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
             } catch (Exception error) {
                 if (!approvalCancel.isCanceled()) {
                     LimeLog.warning("Background host approval wait ended: " + error.getMessage());

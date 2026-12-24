@@ -246,10 +246,13 @@ public final class AndroidScreenEncoder {
     }
 
     private boolean startPipelineLocked() {
+        MediaCodec codec = null;
+        Surface surface = null;
+        VirtualDisplay display = null;
         try {
-            MediaCodec codec = createAndConfigureCodec(mimeType, encodedWidth, encodedHeight, fps, bitrateBps);
-            Surface surface = codec.createInputSurface();
-            VirtualDisplay display = mediaProjection.createVirtualDisplay(
+            codec = createAndConfigureCodec(mimeType, encodedWidth, encodedHeight, fps, bitrateBps);
+            surface = codec.createInputSurface();
+            display = mediaProjection.createVirtualDisplay(
                     "PiuLinkHostScreen",
                     encodedWidth,
                     encodedHeight,
@@ -271,7 +274,8 @@ public final class AndroidScreenEncoder {
             this.virtualDisplay = display;
             this.running = true;
 
-            Thread worker = new Thread(() -> drainLoop(codec), "PiuLink-VideoEncoder");
+            final MediaCodec startedCodec = codec;
+            Thread worker = new Thread(() -> drainLoop(startedCodec), "PiuLink-VideoEncoder");
             this.drainThread = worker;
             worker.start();
 
@@ -281,6 +285,16 @@ public final class AndroidScreenEncoder {
             return true;
         } catch (Throwable t) {
             Log.e(TAG, "Failed to start screen encoder pipeline", t);
+            if (display != null && this.virtualDisplay != display) {
+                try { display.release(); } catch (Throwable ignored) {}
+            }
+            if (surface != null && this.inputSurface != surface) {
+                try { surface.release(); } catch (Throwable ignored) {}
+            }
+            if (codec != null && this.mediaCodec != codec) {
+                try { codec.stop(); } catch (Throwable ignored) {}
+                try { codec.release(); } catch (Throwable ignored) {}
+            }
             releasePipelineLocked();
             return false;
         }
@@ -325,7 +339,7 @@ public final class AndroidScreenEncoder {
             @Override
             public void onStop() {
                 Log.i(TAG, "MediaProjection stopped by system");
-                stop();
+                new Thread(AndroidScreenEncoder.this::stop, "PiuLink-VideoEncoder-Stop").start();
             }
         };
         try {
@@ -407,23 +421,24 @@ public final class AndroidScreenEncoder {
         MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
         byte[] reusableBuf = new byte[256 * 1024];
 
-        while (running) {
-            int outputIndex;
-            try {
-                outputIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US);
-            } catch (IllegalStateException e) {
-                if (running) {
-                    Log.w(TAG, "dequeueOutputBuffer stopped: " + e.getMessage());
+        try {
+            while (running) {
+                int outputIndex;
+                try {
+                    outputIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US);
+                } catch (IllegalStateException e) {
+                    if (running) {
+                        Log.w(TAG, "dequeueOutputBuffer stopped: " + e.getMessage());
+                    }
+                    break;
+                } catch (Throwable t) {
+                    Log.e(TAG, "Unexpected error in dequeueOutputBuffer", t);
+                    break;
                 }
-                break;
-            } catch (Throwable t) {
-                Log.e(TAG, "Unexpected error in dequeueOutputBuffer", t);
-                break;
-            }
 
-            if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                continue;
-            }
+                if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    continue;
+                }
             if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 try {
                     cacheCodecConfigFromFormat(codec.getOutputFormat());
@@ -481,12 +496,15 @@ public final class AndroidScreenEncoder {
                 if (running) {
                     Log.w(TAG, "Error draining encoded video frame", t);
                 }
-            } finally {
-                try {
-                    codec.releaseOutputBuffer(outputIndex, false);
-                } catch (Throwable ignored) {
+                } finally {
+                    try {
+                        codec.releaseOutputBuffer(outputIndex, false);
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
+        } finally {
+            running = false;
         }
     }
 

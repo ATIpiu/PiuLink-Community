@@ -30,7 +30,10 @@ public class HelpActivity extends Activity {
         return lower.equals("atipiu.org") || lower.endsWith(".atipiu.org")
                 || lower.equals("piulink.org") || lower.endsWith(".piulink.org")
                 || lower.equals("piulink.com") || lower.endsWith(".piulink.com")
-                || lower.equals("github.com") || lower.endsWith(".github.io")
+                || lower.equals("atipiu.github.io")
+                || (lower.equals("github.com")
+                        && uri.getPath() != null
+                        && uri.getPath().toLowerCase(Locale.ROOT).startsWith("/atipiu/"))
                 || lower.equals("moonlight-stream.org") || lower.endsWith(".moonlight-stream.org");
     }
 
@@ -50,7 +53,7 @@ public class HelpActivity extends Activity {
                 public void onBackInvoked() {
                     // We should always be able to go back because we unregister our callback
                     // when we can't go back. Nonetheless, we will still check anyway.
-                    if (webView.canGoBack()) {
+                    if (webView != null && webView.canGoBack()) {
                         webView.goBack();
                     }
                 }
@@ -150,7 +153,7 @@ public class HelpActivity extends Activity {
     public void onBackPressed() {
         // Back goes back through the WebView history
         // until no more history remains
-        if (webView.canGoBack()) {
+        if (webView != null && webView.canGoBack()) {
             webView.goBack();
         }
         else {

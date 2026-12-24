@@ -543,7 +543,13 @@ public final class PhoneHostPanel extends ScrollView {
             String raw = HostNativeBridge.submitPin(pin);
             mainHandler.post(() -> {
                 pinInput.setText("");
-                boolean ok = raw != null && raw.contains("\"ok\":true");
+                boolean ok = false;
+                if (raw != null && !raw.isEmpty()) {
+                    try {
+                        ok = new JSONObject(raw).optBoolean("ok", false);
+                    } catch (Exception ignored) {
+                    }
+                }
                 Toast.makeText(activity, ok ? "已提交 PIN" : "PIN 提交失败", Toast.LENGTH_SHORT).show();
                 refreshPeersAsync();
             });

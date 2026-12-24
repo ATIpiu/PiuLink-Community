@@ -104,19 +104,29 @@ pub fn fetch_companion_displays(
     CompanionInventory::from_json(&raw)
 }
 
-/// Connects to a PiuLink Host Companion server over mTLS (`0x16` TLS ClientHello),
+fn fp_bytes_to_hex(fp: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in fp {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
+
+/// Connects to a PiuLink Host Companion server over pinned mTLS (`0x16` TLS ClientHello),
 /// sends HTTP `GET /v1/displays`, and decodes the `CompanionInventory` JSON body.
 pub fn fetch_companion_displays_http_mtls(
     host: &str,
     port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     timeout: Duration,
 ) -> Result<CompanionInventory> {
     let mut tcp = connect_with_timeout(host, port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 
-    let tls_cfg = identity.rustls_config(None)?;
+    let tls_cfg = identity.rustls_config(Some(pinned_fp))?;
     let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
         .context("create TLS server name")?;
     let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
@@ -171,19 +181,20 @@ pub fn fetch_companion_displays_http_mtls(
     CompanionInventory::from_json(&raw)
 }
 
-/// Connects to a PiuLink Host Companion server over mTLS (`0x16` TLS ClientHello),
+/// Connects to a PiuLink Host Companion server over pinned mTLS (`0x16` TLS ClientHello),
 /// sends Marker `0x03`, and decodes the 4-byte big-endian length-prefixed `CompanionInventory` JSON.
 pub fn fetch_companion_displays_mtls(
     host: &str,
     port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     timeout: Duration,
 ) -> Result<CompanionInventory> {
     let mut tcp = connect_with_timeout(host, port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 
-    let tls_cfg = identity.rustls_config(None)?;
+    let tls_cfg = identity.rustls_config(Some(pinned_fp))?;
     let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
         .context("create TLS server name")?;
     let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
@@ -207,24 +218,27 @@ pub fn fetch_companion_displays_mtls(
     CompanionInventory::from_json(&raw)
 }
 
-/// Calls Companion mTLS `POST /v1/displays/select` with `accessPermit` (aligned with
+/// Calls Companion pinned mTLS `POST /v1/displays/select` with `accessPermit` (aligned with
 /// Windows Client `stream/display.rs`) to prepare the host display and open the stream launch gate.
+/// Uses the locally persisted `pinned_fp` (never plaintext `probe_companion_fingerprint` or `0x03` fallback).
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_host_display_select(
     host: &str,
     companion_port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     device_key: &crate::device_access::DeviceKey,
     preferred_display_id: Option<&str>,
     smart_super_screen: bool,
     password: Option<&str>,
     timeout: Duration,
 ) -> Result<Option<String>> {
-    // 1. Obtain a fresh Marker 0x01 launchPermit (auto-authorized for already-paired certs or password)
-    let probe = probe_companion_fingerprint(host, companion_port, timeout)?;
+    // 1. Obtain a fresh Marker 0x01 launchPermit using the persisted host certificate fingerprint
+    let pinned_fp_hex = fp_bytes_to_hex(&pinned_fp);
     let access = crate::device_access::exchange_device_access(
         host,
         companion_port,
-        &probe.fingerprint,
+        &pinned_fp_hex,
         identity,
         device_key,
         password,
@@ -239,15 +253,11 @@ pub fn prepare_host_display_select(
         return Ok(None);
     };
 
-    // 2. Pick target display from Companion inventory (HTTP mTLS GET /v1/displays -> mTLS 0x03 -> plaintext 0x03 fallback)
-    let inv = fetch_companion_displays_http_mtls(host, companion_port, identity, timeout)
+    // 2. Pick target display from Companion inventory strictly over pinned mTLS (HTTP /v1/displays -> mTLS 0x03)
+    let inv = fetch_companion_displays_http_mtls(host, companion_port, identity, pinned_fp, timeout)
         .or_else(|err| {
             eprintln!("warn: GET /v1/displays failed on {host}:{companion_port}: {err:#}");
-            fetch_companion_displays_mtls(host, companion_port, identity, timeout)
-        })
-        .or_else(|err| {
-            eprintln!("warn: mTLS 0x03 displays failed on {host}:{companion_port}: {err:#}");
-            fetch_companion_displays(host, companion_port, timeout)
+            fetch_companion_displays_mtls(host, companion_port, identity, pinned_fp, timeout)
         })?;
     let chosen = preferred_display_id
         .and_then(|id| inv.displays.iter().find(|d| d.device_id == id))
@@ -268,11 +278,11 @@ pub fn prepare_host_display_select(
         "accessPermit": permit,
     }))?;
 
-    // 3. POST /v1/displays/select over Companion mTLS (48011)
+    // 3. POST /v1/displays/select over pinned Companion mTLS (48011)
     let mut tcp = connect_with_timeout(host, companion_port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
-    let tls_cfg = identity.rustls_config(None)?;
+    let tls_cfg = identity.rustls_config(Some(pinned_fp))?;
     let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
         .context("create TLS server name")?;
     let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
@@ -320,6 +330,40 @@ pub fn prepare_host_display_select(
         bail!("Companion /v1/displays/select rejected: {first_line}");
     }
     Ok(Some(request_id))
+}
+
+/// Switches active host display by capture index over pinned Companion mTLS `/v1/displays/select`.
+pub fn select_host_display_by_index(
+    host: &str,
+    companion_port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
+    device_key: &crate::device_access::DeviceKey,
+    display_index: i32,
+    timeout: Duration,
+) -> Result<String> {
+    let inv = fetch_companion_displays_http_mtls(host, companion_port, identity, pinned_fp, timeout)
+        .or_else(|_| fetch_companion_displays_mtls(host, companion_port, identity, pinned_fp, timeout))?;
+    let target = inv
+        .displays
+        .iter()
+        .find(|d| i32::try_from(d.capture_index).ok() == Some(display_index))
+        .or_else(|| usize::try_from(display_index).ok().and_then(|i| inv.displays.get(i)))
+        .ok_or_else(|| anyhow::anyhow!("remote display index {display_index} not found"))?;
+    let device_id = target.device_id.clone();
+    prepare_host_display_select(
+        host,
+        companion_port,
+        identity,
+        pinned_fp,
+        device_key,
+        Some(&device_id),
+        false,
+        None,
+        timeout,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("host did not authorize display switch"))?;
+    Ok(device_id)
 }
 
 // ===== Bidirectional File Transfer (Companion mTLS) =====
@@ -401,6 +445,7 @@ fn mtls_http_request(
     host: &str,
     port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     method: &str,
     path: &str,
     body: Option<&[u8]>,
@@ -410,7 +455,7 @@ fn mtls_http_request(
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 
-    let tls_cfg = identity.rustls_config(None)?;
+    let tls_cfg = identity.rustls_config(Some(pinned_fp))?;
     let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
         .context("create TLS server name")?;
     let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
@@ -574,17 +619,19 @@ fn local_device_display_name() -> String {
     }
 }
 
-/// Fetches browseable remote file transfer roots (`GET /v1/transfer/roots`) over Companion mTLS.
+/// Fetches browseable remote file transfer roots (`GET /v1/transfer/roots`) over pinned Companion mTLS.
 pub fn fetch_transfer_roots(
     host: &str,
     companion_port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     timeout: Duration,
 ) -> Result<Vec<RemoteRootEntry>> {
     let (status, headers, body) = mtls_http_request(
         host,
         companion_port,
         identity,
+        pinned_fp,
         "GET",
         "/v1/transfer/roots",
         None,
@@ -605,11 +652,12 @@ pub fn fetch_transfer_roots(
     Ok(parsed.roots)
 }
 
-/// Lists remote directory entries (`POST /v1/transfer/list`) over Companion mTLS.
+/// Lists remote directory entries (`POST /v1/transfer/list`) over pinned Companion mTLS.
 pub fn fetch_transfer_list(
     host: &str,
     companion_port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     path: &str,
     timeout: Duration,
 ) -> Result<RemoteListResult> {
@@ -618,6 +666,7 @@ pub fn fetch_transfer_list(
         host,
         companion_port,
         identity,
+        pinned_fp,
         "POST",
         "/v1/transfer/list",
         Some(&req_body),
@@ -631,12 +680,13 @@ pub fn fetch_transfer_list(
     serde_json::from_slice(&body).context("parse /v1/transfer/list response")
 }
 
-/// Downloads a remote file (`POST /v1/transfer/download`) over Companion mTLS, streaming directly
+/// Downloads a remote file (`POST /v1/transfer/download`) over pinned Companion mTLS, streaming directly
 /// into `dest_dir` without buffering the whole file in memory.
 pub fn download_transfer_file(
     host: &str,
     companion_port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     remote_path: &str,
     dest_dir: &Path,
     timeout: Duration,
@@ -647,7 +697,7 @@ pub fn download_transfer_file(
     tcp.set_read_timeout(Some(io_timeout))?;
     tcp.set_write_timeout(Some(io_timeout))?;
 
-    let tls_cfg = identity.rustls_config(None)?;
+    let tls_cfg = identity.rustls_config(Some(pinned_fp))?;
     let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
         .context("create TLS server name")?;
     let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
@@ -706,12 +756,27 @@ pub fn download_transfer_file(
 
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("create download directory {}", dest_dir.display()))?;
-    let dest_path = allocate_unique_dest_path(dest_dir, &file_name);
-    let mut out_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dest_path)
-        .with_context(|| format!("create download file {}", dest_path.display()))?;
+    let (dest_path, mut out_file) = {
+        let mut attempt = 0u32;
+        loop {
+            let candidate = allocate_unique_dest_path(dest_dir, &file_name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("create download file {}", candidate.display()));
+                }
+            }
+        }
+    };
 
     let mut written: u64 = 0;
     if !initial_body.is_empty() {
@@ -719,7 +784,11 @@ pub fn download_transfer_file(
             Some(total) => initial_body.len().min(total as usize),
             None => initial_body.len(),
         };
-        out_file.write_all(&initial_body[..to_write])?;
+        if let Err(err) = out_file.write_all(&initial_body[..to_write]) {
+            drop(out_file);
+            let _ = fs::remove_file(&dest_path);
+            return Err(err).context("write initial download body");
+        }
         written += to_write as u64;
     }
 
@@ -737,19 +806,29 @@ pub fn download_transfer_file(
         match tls.read(&mut buf[..max_read]) {
             Ok(0) => break,
             Ok(n) => {
-                out_file.write_all(&buf[..n])?;
+                if let Err(err) = out_file.write_all(&buf[..n]) {
+                    drop(out_file);
+                    let _ = fs::remove_file(&dest_path);
+                    return Err(err).context("write download body");
+                }
                 written += n as u64;
             }
             Err(err) => {
+                drop(out_file);
                 let _ = fs::remove_file(&dest_path);
                 return Err(err).context("stream download body from Companion");
             }
         }
     }
-    out_file.flush()?;
+    if let Err(err) = out_file.flush() {
+        drop(out_file);
+        let _ = fs::remove_file(&dest_path);
+        return Err(err).context("flush downloaded file");
+    }
 
     if let Some(total) = expected_len {
         if written < total {
+            drop(out_file);
             let _ = fs::remove_file(&dest_path);
             bail!("incomplete download: received {written} of {total} bytes");
         }
@@ -763,17 +842,21 @@ pub fn download_transfer_file(
     })
 }
 
-/// Uploads a local file to the remote host using Companion `POST /v1/transfer/pair` + mTLS
+/// Uploads a local file to the remote host using Companion `POST /v1/transfer/pair` + pinned mTLS
 /// `PIULINK1` binary transfer protocol (matching Windows/Android clients).
 pub fn upload_transfer_file(
     host: &str,
     companion_port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     local_path: &Path,
     timeout: Duration,
 ) -> Result<UploadTransferResult> {
-    let meta = fs::metadata(local_path)
+    let meta = fs::symlink_metadata(local_path)
         .with_context(|| format!("stat local file {}", local_path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing to upload symlink: {}", local_path.display());
+    }
     if !meta.is_file() {
         bail!("not a regular file: {}", local_path.display());
     }
@@ -802,6 +885,7 @@ pub fn upload_transfer_file(
         host,
         companion_port,
         identity,
+        pinned_fp,
         "POST",
         "/v1/transfer/pair",
         Some(&pair_req),
@@ -829,14 +913,14 @@ pub fn upload_transfer_file(
         bail!("host returned invalid tls-v2 transfer authorization");
     }
 
-    // 2. Connect via mTLS to host transfer port and transmit PIULINK1 header + payload
+    // 2. Connect via pinned mTLS to host transfer port and transmit PIULINK1 header + payload
     let header_bytes = encode_transfer_v1_header(&device_id, &reply.token, &file_name, size)?;
     let mut tcp = connect_with_timeout(host, reply.port, timeout)?;
     let io_timeout = timeout.max(Duration::from_secs(120));
     tcp.set_read_timeout(Some(io_timeout))?;
     tcp.set_write_timeout(Some(io_timeout))?;
 
-    let tls_cfg = identity.rustls_config(None)?;
+    let tls_cfg = identity.rustls_config(Some(pinned_fp))?;
     let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
         .context("create TLS server name")?;
     let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
@@ -923,10 +1007,12 @@ fn encode_transfer_v2_header(
 /// Uploads a dropped local file to the remote host using `PIULINK2` with normalized drop
 /// coordinates `(drop_nx, drop_ny)`, automatically falling back to `PIULINK1` when the host
 /// does not support V2 or coordinates are out of `[0.0, 1.0]`.
+#[allow(clippy::too_many_arguments)]
 pub fn upload_dropped_transfer_file(
     host: &str,
     companion_port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     local_path: &Path,
     drop_nx: f32,
     drop_ny: f32,
@@ -934,13 +1020,14 @@ pub fn upload_dropped_transfer_file(
 ) -> Result<UploadTransferResult> {
     let has_coords = (0.0..=1.0).contains(&drop_nx) && (0.0..=1.0).contains(&drop_ny);
     if !has_coords {
-        return upload_transfer_file(host, companion_port, identity, local_path, timeout);
+        return upload_transfer_file(host, companion_port, identity, pinned_fp, local_path, timeout);
     }
 
     match upload_transfer_file_v2(
         host,
         companion_port,
         identity,
+        pinned_fp,
         local_path,
         drop_nx,
         drop_ny,
@@ -951,22 +1038,27 @@ pub fn upload_dropped_transfer_file(
             crate::append_client_log(&format!(
                 "drop-upload PIULINK2 failed ({v2_err}), falling back to PIULINK1"
             ));
-            upload_transfer_file(host, companion_port, identity, local_path, timeout)
+            upload_transfer_file(host, companion_port, identity, pinned_fp, local_path, timeout)
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_transfer_file_v2(
     host: &str,
     companion_port: u16,
     identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
     local_path: &Path,
     drop_nx: f32,
     drop_ny: f32,
     timeout: Duration,
 ) -> Result<UploadTransferResult> {
-    let meta = fs::metadata(local_path)
+    let meta = fs::symlink_metadata(local_path)
         .with_context(|| format!("stat local file {}", local_path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing to upload symlink: {}", local_path.display());
+    }
     if !meta.is_file() {
         bail!("not a regular file: {}", local_path.display());
     }
@@ -994,6 +1086,7 @@ fn upload_transfer_file_v2(
         host,
         companion_port,
         identity,
+        pinned_fp,
         "POST",
         "/v1/transfer/pair",
         Some(&pair_req),
@@ -1036,7 +1129,7 @@ fn upload_transfer_file_v2(
     tcp.set_read_timeout(Some(io_timeout))?;
     tcp.set_write_timeout(Some(io_timeout))?;
 
-    let tls_cfg = identity.rustls_config(None)?;
+    let tls_cfg = identity.rustls_config(Some(pinned_fp))?;
     let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
         .context("create TLS server name")?;
     let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
