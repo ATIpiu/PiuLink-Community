@@ -668,7 +668,9 @@ public final class VirtualKeyOverlayController {
         builder.setView(wrapDialogInput(input));
         builder.setNegativeButton(android.R.string.cancel, null);
         builder.setPositiveButton(android.R.string.ok, (d, which) -> {
-            item.label = input.getText().toString().trim();
+            String newLabel = input.getText().toString().trim();
+            item.label = newLabel;
+            item.customLabel = !newLabel.isEmpty();
             VirtualKeyLayoutStore.saveLayout(activity, items);
             rebuildViews();
         });

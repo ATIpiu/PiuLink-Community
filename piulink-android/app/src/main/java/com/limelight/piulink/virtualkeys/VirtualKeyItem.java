@@ -17,6 +17,7 @@ public final class VirtualKeyItem {
     public static final String TYPE_KEY = "key";
     public static final String TYPE_MOUSE_BUTTON = "mouse_button";
     public static final String TYPE_MOUSE_SCROLL = "mouse_scroll";
+    public static final String TYPE_MOUSE_DRAG = "mouse_drag";
     public static final String TYPE_SCROLL_PAD = "scroll_pad";
 
     public static final int WHEEL_SLOT_COUNT = 8;
@@ -29,6 +30,7 @@ public final class VirtualKeyItem {
     public final String id;
     public final String type;
     public String label;
+    public boolean customLabel;
     public final int vk;
     public final byte modifiers;
     public final byte mouseButton;
@@ -128,7 +130,12 @@ public final class VirtualKeyItem {
         VirtualKeyItem copy = new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta,
                 xPercent, yPercent, sizeDp, toggle, wheelSlots);
         copy.holdUntilRelease = holdUntilRelease;
+        copy.customLabel = customLabel;
         return copy;
+    }
+
+    public boolean hasCustomLabel() {
+        return customLabel && label != null && !label.trim().isEmpty();
     }
 
     public void setPositionPercent(float x, float y) {
@@ -145,6 +152,7 @@ public final class VirtualKeyItem {
         obj.put("id", id);
         obj.put("type", type);
         obj.put("label", label);
+        if (customLabel) obj.put("customLabel", true);
         obj.put("vk", vk);
         if (modifiers != 0) obj.put("modifiers", (int) modifiers);
         obj.put("mouseButton", (int) mouseButton);
@@ -174,6 +182,15 @@ public final class VirtualKeyItem {
             return null;
         }
         String label = obj.optString("label", "");
+        if (TYPE_MOUSE_DRAG.equals(type) && "左键拖".equals(label)) {
+            // Keep older saved layouts in sync with the shorter drag-key caption;
+            // the button itself now draws the left-mouse glyph instead of text.
+            label = "左键";
+        }
+        boolean customLabel = obj.optBoolean("customLabel", false);
+        if (!obj.has("customLabel")) {
+            customLabel = hasLegacyCustomLabel(type, mouseButtonOf(obj), label);
+        }
         int vk = obj.optInt("vk", 0);
         byte modifiers = (byte) obj.optInt("modifiers", 0);
         byte mouseButton = (byte) obj.optInt("mouseButton", 0);
@@ -194,10 +211,36 @@ public final class VirtualKeyItem {
         }
         VirtualKeyItem item = new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta,
                 xPercent, yPercent, sizeDp, toggle, slots);
+        item.customLabel = customLabel;
         if (TYPE_CUSTOM_WHEEL.equals(type)) {
             item.holdUntilRelease = obj.optBoolean("holdUntilRelease", true);
         }
         return item;
+    }
+
+    private static byte mouseButtonOf(JSONObject obj) {
+        return (byte) obj.optInt("mouseButton", 0);
+    }
+
+    private static boolean hasLegacyCustomLabel(String type, byte mouseButton, String label) {
+        if (TYPE_MOUSE_BUTTON.equals(type)) {
+            String defaultLabel;
+            switch (mouseButton) {
+                case 0x01: defaultLabel = "左键"; break;
+                case 0x03: defaultLabel = "右键"; break;
+                case 0x02: defaultLabel = "中键"; break;
+                default: defaultLabel = ""; break;
+            }
+            return !defaultLabel.isEmpty() && !defaultLabel.equals(label);
+        }
+        if (TYPE_MOUSE_DRAG.equals(type)) {
+            return !"左键".equals(label);
+        }
+        if (TYPE_SCROLL_PAD.equals(type)) {
+            return !label.isEmpty() && !"滚轮".equals(label) && !"滾輪".equals(label)
+                    && !"Wheel".equalsIgnoreCase(label);
+        }
+        return false;
     }
 
     public static float defaultSizeDp(String type) {
@@ -210,6 +253,9 @@ public final class VirtualKeyItem {
         if (TYPE_SCROLL_PAD.equals(type)) {
             return 68.0f;
         }
+        if (TYPE_MOUSE_DRAG.equals(type)) {
+            return 84.0f;
+        }
         return 54.0f;
     }
 
@@ -220,6 +266,7 @@ public final class VirtualKeyItem {
                 || TYPE_KEY.equals(type)
                 || TYPE_MOUSE_BUTTON.equals(type)
                 || TYPE_MOUSE_SCROLL.equals(type)
+                || TYPE_MOUSE_DRAG.equals(type)
                 || TYPE_SCROLL_PAD.equals(type);
     }
 

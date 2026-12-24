@@ -466,15 +466,10 @@ public final class VirtualControlsPresetManager {
                     ? "虚拟手柄尚未初始化" : "虚拟按键尚未初始化", Toast.LENGTH_SHORT).show();
             return;
         }
-        final EditText input = new EditText(activity);
-        input.setSingleLine(true);
-        input.setGravity(Gravity.CENTER);
-        input.setHint("预设名称");
-        input.setFilters(new InputFilter[]{
-                new InputFilter.LengthFilter(VirtualControlPresetStore.MAX_NAME_LENGTH)});
+        final EditText input = createPresetNameInput("预设名称", null);
         final android.app.AlertDialog dialog = new TouchDialog(activity)
                 .setTitle("新建预设")
-                .setView(input)
+                .setView(wrapPresetNameInput(input))
                 .setPositiveButton("保存", null)
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
@@ -502,16 +497,10 @@ public final class VirtualControlsPresetManager {
     private void showRenameDialog(VirtualControlPresetStore.Preset preset) {
         if (preset == null) return;
         final String presetId = preset.id;
-        final EditText input = new EditText(activity);
-        input.setSingleLine(true);
-        input.setGravity(Gravity.CENTER);
-        input.setText(preset.name);
-        input.setSelection(input.getText().length());
-        input.setFilters(new InputFilter[]{
-                new InputFilter.LengthFilter(VirtualControlPresetStore.MAX_NAME_LENGTH)});
+        final EditText input = createPresetNameInput(null, preset.name);
         final android.app.AlertDialog dialog = new TouchDialog(activity)
                 .setTitle("重命名预设")
-                .setView(input)
+                .setView(wrapPresetNameInput(input))
                 .setPositiveButton("保存", null)
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
@@ -560,6 +549,28 @@ public final class VirtualControlsPresetManager {
                 })
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
+    }
+
+    private EditText createPresetNameInput(String hint, String initial) {
+        EditText input = new EditText(activity);
+        input.setSingleLine(true);
+        input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        input.setPadding(dp(14), dp(10), dp(14), dp(10));
+        if (hint != null) input.setHint(hint);
+        input.setText(initial != null ? initial : "");
+        input.setSelection(input.getText().length());
+        input.setFilters(new InputFilter[]{
+                new InputFilter.LengthFilter(VirtualControlPresetStore.MAX_NAME_LENGTH)});
+        return input;
+    }
+
+    private View wrapPresetNameInput(EditText input) {
+        FrameLayout wrapper = new FrameLayout(activity);
+        int padH = dp(22);
+        wrapper.setPadding(padH, dp(8), padH, 0);
+        wrapper.addView(input, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return wrapper;
     }
 
     private int dp(int value) {

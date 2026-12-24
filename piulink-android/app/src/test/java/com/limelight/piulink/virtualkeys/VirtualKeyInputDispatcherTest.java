@@ -30,6 +30,11 @@ public class VirtualKeyInputDispatcherTest {
         public void sendMouseScroll(byte clicks) {
             events.add("S:" + clicks);
         }
+
+        @Override
+        public void sendMouseMove(int deltaX, int deltaY) {
+            events.add("MM:" + deltaX + ":" + deltaY);
+        }
     }
 
     @Test
@@ -87,6 +92,26 @@ public class VirtualKeyInputDispatcherTest {
         assertEquals(2, sink.events.size());
         assertEquals("S:1", sink.events.get(0));
         assertEquals("S:-1", sink.events.get(1));
+    }
+
+    @Test
+    public void forwardsMouseDragMovementWhileLeftButtonIsHeld() {
+        RecordingSink sink = new RecordingSink();
+        VirtualKeyInputDispatcher dispatcher = new VirtualKeyInputDispatcher(sink);
+
+        dispatcher.setMouseButtonPressed(MouseButtonPacket.BUTTON_LEFT, true);
+        dispatcher.sendMouseMove(12, -7);
+        dispatcher.sendMouseMove(0, 0);
+        dispatcher.sendMouseMove(3, 4);
+        assertTrue(dispatcher.isMouseButtonHeld(MouseButtonPacket.BUTTON_LEFT));
+        dispatcher.setMouseButtonPressed(MouseButtonPacket.BUTTON_LEFT, false);
+
+        assertEquals(4, sink.events.size());
+        assertEquals("M:1:down", sink.events.get(0));
+        assertEquals("MM:12:-7", sink.events.get(1));
+        assertEquals("MM:3:4", sink.events.get(2));
+        assertEquals("M:1:up", sink.events.get(3));
+        assertFalse(dispatcher.isMouseButtonHeld(MouseButtonPacket.BUTTON_LEFT));
     }
 
     @Test

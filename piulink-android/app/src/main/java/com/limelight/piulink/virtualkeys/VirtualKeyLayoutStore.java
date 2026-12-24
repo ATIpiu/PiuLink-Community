@@ -369,6 +369,7 @@ public final class VirtualKeyLayoutStore {
 
         List<PresetEntry> mouse = new ArrayList<>();
         mouse.add(new PresetEntry("鼠标左键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "左键", 0, MouseButtonPacket.BUTTON_LEFT, (byte) 0, 68f, false));
+        mouse.add(new PresetEntry("鼠标左键（可拖动）", VirtualKeyItem.TYPE_MOUSE_DRAG, "左键", 0, MouseButtonPacket.BUTTON_LEFT, (byte) 0, 84f, false));
         mouse.add(new PresetEntry("鼠标右键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "右键", 0, MouseButtonPacket.BUTTON_RIGHT, (byte) 0, 60f, false));
         mouse.add(new PresetEntry("鼠标中键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "中键", 0, MouseButtonPacket.BUTTON_MIDDLE, (byte) 0, 54f, false));
         mouse.add(new PresetEntry("滚轮向上", VirtualKeyItem.TYPE_MOUSE_SCROLL, "滚轮↑", 0, (byte) 0, (byte) 1, 52f, false));
@@ -378,15 +379,11 @@ public final class VirtualKeyLayoutStore {
 
         List<PresetEntry> common = new ArrayList<>();
         common.add(keyPreset("Space (空格)", "Space", 0x20, 64f, false));
-        common.add(keyPreset("Shift", "Shift", 0xA0, 54f, false));
-        common.add(keyPreset("Shift (切换锁定)", "Shift", 0xA0, 54f, true));
-        common.add(keyPreset("Ctrl", "Ctrl", 0xA2, 54f, false));
-        common.add(keyPreset("Alt", "Alt", 0xA4, 52f, false));
         common.add(keyPreset("Tab", "Tab", 0x09, 52f, false));
         common.add(keyPreset("Esc", "Esc", 0x1B, 50f, false));
         common.add(keyPreset("Enter (回车)", "Enter", 0x0D, 56f, false));
         common.add(keyPreset("Backspace (退格)", "Back", 0x08, 54f, false));
-        common.add(keyPreset("Delete", "Del", 0x2E, 52f, false));
+        common.add(keyPreset("Menu (菜单键)", "Menu", 0x5D, 52f, false));
         common.add(keyPreset("↑ (上)", "↑", 0x26, 52f, false));
         common.add(keyPreset("↓ (下)", "↓", 0x28, 52f, false));
         common.add(keyPreset("← (左)", "←", 0x25, 52f, false));
@@ -407,12 +404,38 @@ public final class VirtualKeyLayoutStore {
         }
         categories.add(new PresetCategory("数字 0 - 9", numbers));
 
+        List<PresetEntry> modifiers = new ArrayList<>();
+        modifiers.add(keyPreset("左 Shift", "左Shift", 0xA0, 54f, false));
+        modifiers.add(keyPreset("左 Shift (切换锁定)", "Shift", 0xA0, 54f, true));
+        modifiers.add(keyPreset("右 Shift", "右Shift", 0xA1, 54f, false));
+        modifiers.add(keyPreset("左 Ctrl", "左Ctrl", 0xA2, 54f, false));
+        modifiers.add(keyPreset("右 Ctrl", "右Ctrl", 0xA3, 54f, false));
+        modifiers.add(keyPreset("左 Alt", "左Alt", 0xA4, 52f, false));
+        modifiers.add(keyPreset("右 Alt", "右Alt", 0xA5, 52f, false));
+        modifiers.add(keyPreset("左 Win", "左Win", 0x5B, 52f, false));
+        modifiers.add(keyPreset("右 Win", "右Win", 0x5C, 52f, false));
+        categories.add(new PresetCategory("修饰键（左右）", modifiers));
+
+        List<PresetEntry> editing = new ArrayList<>();
+        editing.add(keyPreset("Insert", "Ins", 0x2D, 52f, false));
+        editing.add(keyPreset("Delete", "Del", 0x2E, 52f, false));
+        editing.add(keyPreset("Home", "Home", 0x24, 52f, false));
+        editing.add(keyPreset("End", "End", 0x23, 52f, false));
+        editing.add(keyPreset("Page Up (上页)", "PgUp", 0x21, 52f, false));
+        editing.add(keyPreset("Page Down (下页)", "PgDn", 0x22, 52f, false));
+        categories.add(new PresetCategory("编辑键", editing));
+
         List<PresetEntry> fnKeys = new ArrayList<>();
         for (int i = 1; i <= 12; i++) {
             String s = "F" + i;
             fnKeys.add(keyPreset(s, s, 0x70 + (i - 1), 52f, false));
         }
-        categories.add(new PresetCategory("功能键 F1 - F12", fnKeys));
+        fnKeys.add(keyPreset("Print Screen (截屏)", "PrtSc", 0x2C, 52f, false));
+        fnKeys.add(keyPreset("Scroll Lock (滚动锁定)", "ScrLk", 0x91, 52f, false));
+        fnKeys.add(keyPreset("Pause (暂停)", "Pause", 0x13, 52f, false));
+        fnKeys.add(keyPreset("Caps Lock (大写锁定)", "Caps", 0x14, 54f, false));
+        fnKeys.add(keyPreset("Num Lock (数字锁定)", "NumLk", 0x90, 52f, false));
+        categories.add(new PresetCategory("功能键", fnKeys));
 
         return categories;
     }

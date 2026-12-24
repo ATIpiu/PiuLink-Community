@@ -1,5 +1,6 @@
 package com.limelight.piulink.virtualkeys;
 
+import org.json.JSONObject;
 import org.junit.Test;
 
 import java.util.HashSet;
@@ -97,6 +98,140 @@ public class VirtualKeyLayoutStoreTest {
             }
         }
         assertTrue(foundScrollPad);
+    }
+
+    @Test
+    public void catalogContainsMomentaryLeftMouseDragPreset() throws Exception {
+        boolean foundDrag = false;
+        for (VirtualKeyLayoutStore.PresetCategory category : VirtualKeyLayoutStore.catalogCategories()) {
+            for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
+                if (!VirtualKeyItem.TYPE_MOUSE_DRAG.equals(entry.type)) continue;
+                foundDrag = true;
+                assertEquals("鼠标左键（可拖动）", entry.title);
+                assertEquals("左键", entry.label);
+                assertEquals(1, entry.mouseButton);
+                assertFalse(entry.toggle);
+
+                VirtualKeyItem created = entry.instantiate(0.5f, 0.5f);
+                assertEquals(VirtualKeyItem.TYPE_MOUSE_DRAG, created.type);
+                assertEquals(1, created.mouseButton);
+                assertFalse(created.toggle);
+                List<VirtualKeyItem> restored = VirtualKeyLayoutStore.parseLayoutSnapshot(
+                        VirtualKeyLayoutStore.normalizeLayoutSnapshot(
+                                "[" + created.toJson().toString() + "]"));
+                assertEquals(1, restored.size());
+                assertEquals(VirtualKeyItem.TYPE_MOUSE_DRAG, restored.get(0).type);
+                assertEquals(1, restored.get(0).mouseButton);
+            }
+        }
+        assertTrue(foundDrag);
+    }
+
+    @Test
+    public void catalogCompletesModifierEditingAndFunctionKeys() {
+        VirtualKeyLayoutStore.PresetCategory common = findCategory("常用功能键");
+        assertTrue(common != null);
+        assertFalse(hasVk(common, 0x2E));
+        assertFalse(hasVk(common, 0xA0));
+        assertFalse(hasVk(common, 0xA2));
+        assertFalse(hasVk(common, 0xA4));
+
+        VirtualKeyLayoutStore.PresetCategory modifiers = findCategory("修饰键（左右）");
+        assertTrue(modifiers != null);
+        assertEquals(9, modifiers.entries.size());
+        for (int vk : new int[]{0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C}) {
+            assertTrue("missing modifier VK 0x" + Integer.toHexString(vk), hasVk(modifiers, vk));
+        }
+        boolean hasLockingLeftShift = false;
+        for (VirtualKeyLayoutStore.PresetEntry entry : modifiers.entries) {
+            if (entry.vk == 0xA0 && entry.toggle) {
+                hasLockingLeftShift = true;
+            }
+        }
+        assertTrue(hasLockingLeftShift);
+
+        VirtualKeyLayoutStore.PresetCategory editing = findCategory("编辑键");
+        assertTrue(editing != null);
+        assertEquals(6, editing.entries.size());
+        for (int vk : new int[]{0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22}) {
+            assertTrue("missing editing VK 0x" + Integer.toHexString(vk), hasVk(editing, vk));
+        }
+
+        VirtualKeyLayoutStore.PresetCategory fnKeys = findCategory("功能键");
+        assertTrue(fnKeys != null);
+        assertEquals(17, fnKeys.entries.size());
+        for (int vk = 0x70; vk <= 0x7B; vk++) {
+            assertTrue("missing function VK 0x" + Integer.toHexString(vk), hasVk(fnKeys, vk));
+        }
+        for (int vk : new int[]{0x2C, 0x91, 0x13, 0x14, 0x90}) {
+            assertTrue("missing function VK 0x" + Integer.toHexString(vk), hasVk(fnKeys, vk));
+        }
+    }
+
+    private VirtualKeyLayoutStore.PresetCategory findCategory(String name) {
+        for (VirtualKeyLayoutStore.PresetCategory category : VirtualKeyLayoutStore.catalogCategories()) {
+            if (name.equals(category.name)) return category;
+        }
+        return null;
+    }
+
+    private boolean hasVk(VirtualKeyLayoutStore.PresetCategory category, int vk) {
+        for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
+            if (entry.type.equals(VirtualKeyItem.TYPE_KEY) && entry.vk == vk) return true;
+        }
+        return false;
+    }
+
+    @Test
+    public void legacyMouseDragCaptionIsMigrated() throws Exception {
+        JSONObject legacy = new JSONObject();
+        legacy.put("id", "legacy-drag");
+        legacy.put("type", VirtualKeyItem.TYPE_MOUSE_DRAG);
+        legacy.put("label", "左键拖");
+        legacy.put("mouseButton", 1);
+        legacy.put("xPercent", 0.5);
+        legacy.put("yPercent", 0.5);
+        legacy.put("sizeDp", 84);
+
+        VirtualKeyItem restored = VirtualKeyItem.fromJson(legacy);
+
+        assertTrue(restored != null);
+        assertEquals("左键", restored.label);
+        assertEquals(VirtualKeyItem.TYPE_MOUSE_DRAG, restored.type);
+    }
+
+    @Test
+    public void customMouseLabelRoundTripsAndTakesPrecedence() throws Exception {
+        VirtualKeyItem mouse = new VirtualKeyItem("custom_lmb", VirtualKeyItem.TYPE_MOUSE_BUTTON,
+                "左键", 0, (byte) 0, (byte) 1, (byte) 0, 0.5f, 0.5f, 54f, false);
+        assertFalse(mouse.hasCustomLabel());
+
+        mouse.label = "开火";
+        mouse.customLabel = true;
+        List<VirtualKeyItem> restoredItems = VirtualKeyLayoutStore.deserialize(
+                VirtualKeyLayoutStore.serialize(java.util.Collections.singletonList(mouse)));
+        assertEquals(1, restoredItems.size());
+        VirtualKeyItem restored = restoredItems.get(0);
+        assertEquals("开火", restored.label);
+        assertTrue(restored.hasCustomLabel());
+        assertTrue(restored.copy().hasCustomLabel());
+    }
+
+    @Test
+    public void legacyRenamedMouseKeysAreTreatedAsCustom() throws Exception {
+        JSONObject legacy = new JSONObject();
+        legacy.put("id", "legacy-mouse");
+        legacy.put("type", VirtualKeyItem.TYPE_MOUSE_BUTTON);
+        legacy.put("label", "瞄准");
+        legacy.put("mouseButton", 3);
+        legacy.put("xPercent", 0.5);
+        legacy.put("yPercent", 0.5);
+        legacy.put("sizeDp", 54);
+
+        VirtualKeyItem restored = VirtualKeyItem.fromJson(legacy);
+        assertTrue(restored != null);
+        assertEquals("瞄准", restored.label);
+        assertTrue(restored.hasCustomLabel());
     }
 
     @Test
