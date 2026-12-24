@@ -155,6 +155,18 @@ public final class VirtualKeyButtonView extends View {
         fillPaint.setColor(active ? 0x9965B5F6 : 0x6E171B24);
         canvas.drawRoundRect(bounds, corner, corner, fillPaint);
 
+        if (isMouseButtonIcon()) {
+            if (editMode) {
+                editBorderPaint.setColor(selected ? 0xFFF4C77B : 0xAA7CC4FF);
+                canvas.drawRoundRect(bounds, corner, corner, editBorderPaint);
+            }
+            drawMouseButtonGlyph(canvas, w, h, active);
+            if (editMode && selected) {
+                drawResizeHandle(canvas, w, h);
+            }
+            return;
+        }
+
         if (editMode) {
             editBorderPaint.setColor(selected ? 0xFFF4C77B : 0xAA7CC4FF);
             canvas.drawRoundRect(bounds, corner, corner, editBorderPaint);
@@ -170,14 +182,6 @@ public final class VirtualKeyButtonView extends View {
 
         if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type) && scrollPadIcon != null) {
             drawScrollPadContent(canvas, w, h, active);
-            return;
-        }
-
-        if (isMouseButtonIcon()) {
-            drawMouseButtonGlyph(canvas, w, h, active);
-            if (editMode && selected) {
-                drawResizeHandle(canvas, w, h);
-            }
             return;
         }
 
@@ -241,7 +245,10 @@ public final class VirtualKeyButtonView extends View {
         borderPaint.setStrokeWidth(dp(1.2f));
         canvas.drawCircle(knobX, knobY, knobRadius, borderPaint);
 
-        drawMouseButtonIcon(canvas, knobX, knobY, knobRadius, active, MouseButtonPacket.BUTTON_LEFT);
+        float iconHeight = knobRadius * 1.18f;
+        float iconWidth = iconHeight * 0.64f;
+        drawMouseButtonIcon(canvas, knobX, knobY, iconWidth, iconHeight, active,
+                MouseButtonPacket.BUTTON_LEFT);
         borderPaint.setStrokeWidth(dp(1.5f));
     }
 
@@ -255,27 +262,20 @@ public final class VirtualKeyButtonView extends View {
     private void drawMouseButtonGlyph(Canvas canvas, float w, float h, boolean active) {
         float cx = w * 0.5f;
         float cy = h * 0.5f;
-        float knobRadius = Math.min(w, h) * 0.225f;
-
-        fillPaint.setColor(active ? 0xF25AA9F2 : 0xD2252C3A);
-        canvas.drawCircle(cx, cy, knobRadius, fillPaint);
-        borderPaint.setColor(active ? 0xFFEAF4FF : 0xA6D7E1EE);
-        borderPaint.setStrokeWidth(dp(1.2f));
-        canvas.drawCircle(cx, cy, knobRadius, borderPaint);
-
-        drawMouseButtonIcon(canvas, cx, cy, knobRadius, active, item.mouseButton);
+        float bodyHeight = Math.min(h * 0.92f, w * 0.86f / 0.78f);
+        float bodyWidth = bodyHeight * 0.78f;
+        drawMouseButtonIcon(canvas, cx, cy, bodyWidth, bodyHeight, active, item.mouseButton);
         borderPaint.setStrokeWidth(dp(1.5f));
     }
 
     private void drawMouseButtonIcon(Canvas canvas, float cx, float cy,
-                                     float knobRadius, boolean active, byte button) {
-        float bodyHeight = knobRadius * 1.18f;
-        float bodyWidth = bodyHeight * 0.64f;
+                                     float bodyWidth, float bodyHeight,
+                                     boolean active, byte button) {
         mouseBody.set(cx - bodyWidth * 0.5f, cy - bodyHeight * 0.5f,
                 cx + bodyWidth * 0.5f, cy + bodyHeight * 0.5f);
         float radius = bodyWidth * 0.46f;
         float separatorY = mouseBody.top + bodyHeight * 0.43f;
-        float strokeWidth = Math.max(dp(1.2f), knobRadius * 0.09f);
+        float strokeWidth = Math.max(dp(1.2f), bodyHeight * 0.07f);
         int color = active ? Color.WHITE : 0xFFEAF2FD;
 
         mouseClipPath.reset();
