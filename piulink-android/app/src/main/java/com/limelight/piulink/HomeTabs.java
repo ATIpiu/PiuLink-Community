@@ -12,12 +12,11 @@ import com.limelight.R;
 public final class HomeTabs {
     private final Activity activity;
     private final boolean touch;
-    private final View[] pages = new View[3];
+    private final View[] pages = new View[2];
     private final LinearLayout[] tabs = new LinearLayout[pages.length];
     private final ImageView[] icons = new ImageView[pages.length];
     private final TextView[] labels = new TextView[pages.length];
     public final SettingsPanel settings;
-    public final com.limelight.piulink.host.PhoneHostPanel phoneHost;
     private int selected = -1;
 
     public HomeTabs(Activity activity) {
@@ -35,8 +34,6 @@ public final class HomeTabs {
         FrameLayout deck = new FrameLayout(activity);
         settings = new SettingsPanel(activity);
         pages[1] = settings;
-        phoneHost = new com.limelight.piulink.host.PhoneHostPanel(activity);
-        pages[2] = phoneHost;
         for (View page : pages) deck.addView(page, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout bar = new LinearLayout(activity);
         bar.setOrientation(rail ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
@@ -62,8 +59,8 @@ public final class HomeTabs {
             bar.setElevation(dp(4));
         }
         bar.setBackgroundColor(ContextCompat.getColor(activity, R.color.piulink_rail));
-        int[] titles = {R.string.nav_computers, R.string.settings_label, R.string.nav_phone_host};
-        int[] images = {R.drawable.ic_computer, R.drawable.ic_settings, R.drawable.ic_computer};
+        int[] titles = {R.string.nav_computers, R.string.settings_label};
+        int[] images = {R.drawable.ic_computer, R.drawable.ic_settings};
         android.util.TypedValue ripple = new android.util.TypedValue();
         activity.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
         for (int i = 0; i < pages.length; i++) {
@@ -123,7 +120,6 @@ public final class HomeTabs {
             icons[i].setBackground(pill);
         }
         if (selected == 1) settings.refreshOverview();
-        if (selected == 2) phoneHost.onHostTabSelected();
         if (touch && previous >= 0) MobilePageMotion.enter(pages[selected], Integer.compare(selected, previous));
         if (selected == 0 && previous != 0 && activity instanceof com.limelight.PcView) {
             ((com.limelight.PcView) activity).refreshHomePreferences();
@@ -136,7 +132,6 @@ public final class HomeTabs {
     }
     public void refresh() {
         if (selected == 1) settings.reload();
-        if (selected == 2) phoneHost.refreshState();
     }
     private int dp(int value) { return Math.round(value * activity.getResources().getDisplayMetrics().density); }
 }

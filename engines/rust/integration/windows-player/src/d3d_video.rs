@@ -582,7 +582,6 @@ impl D3dVideo {
                 index,
                 Some(&src_box),
             );
-            self.context.Flush();
         }
         if let Err(err) = self.device.GetDeviceRemovedReason() {
             clear_shared_device_if(&self.device);

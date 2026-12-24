@@ -1990,6 +1990,10 @@ function noticesBannerHtml() {
 }
 
 function phoneHostCardHtml() {
+  return '';
+}
+
+function phoneHostCardHtmlDisabled() {
   const h = state.phoneHost || {};
   const running = !!h.running;
   const active = !!h.activeSession;
