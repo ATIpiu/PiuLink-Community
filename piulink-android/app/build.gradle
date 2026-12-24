@@ -258,6 +258,7 @@ def rustAndroid = tasks.register('buildPiuLinkRustCore', Exec) {
     inputs.file(rootProject.file('../Cargo.lock'))
     inputs.files(fileTree(rootProject.file('../crates/piulink-client-app')) { exclude 'target/**' })
     inputs.files(fileTree(new File(rustRoot, 'integration/android-core')) { exclude 'target/**' })
+    inputs.files(fileTree(new File(rustRoot, 'integration/android-host')) { exclude 'target/**' })
     inputs.files(fileTree(new File(rustRoot, 'integration/wire')) { exclude 'target/**' })
     inputs.files(fileTree(new File(rustRoot, 'client-core')) { exclude 'target/**' })
     inputs.files(fileTree(new File(rustRoot, 'client-engine')) { exclude 'target/**' })

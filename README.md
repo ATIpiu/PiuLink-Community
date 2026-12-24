@@ -37,7 +37,7 @@
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.7.2](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.2) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
 | HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.7.2](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.2) |
-| 远程诊断助手 | [Windows / macOS / Linux（官网各平台页）](https://blog.atipiu.org/piulink/#downloads) | [0.7.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.0) |
+| 远程诊断助手 | [Windows / macOS / Linux（官网各平台页）](https://blog.atipiu.org/piulink/#downloads) | [assist-0.1.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/assist-0.1.0) |
 
 > 提示：P2P 打洞直连在严格对称型 NAT 网络下可能受限；局域网直连、公网地址或自建组网（如 Tailscale）可独立稳定使用。
 

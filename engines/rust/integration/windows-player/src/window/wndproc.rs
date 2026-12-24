@@ -508,7 +508,7 @@ unsafe fn wndproc_inner(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | SYSTEM_KEY => {
             if wparam == VK_PROCESSKEY as usize {
-                return 0;
+                return DefWindowProcW(window, message, wparam, lparam);
             }
             if message == SYSTEM_KEY
                 && (!state.controls.focused.load(Ordering::Relaxed)

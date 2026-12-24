@@ -201,6 +201,9 @@ impl HostStreamProfile {
         if let Some(v) = &self.video {
             v.validate()?;
         }
+        if let Some(d) = &self.host_display_and_session {
+            d.validate()?;
+        }
         if let Some(a) = &self.audio {
             a.validate()?;
         }
@@ -212,6 +215,36 @@ impl HostStreamProfile {
         }
         Ok(())
     }
+}
+
+/// Validate a `<width>x<height>` resolution string (e.g. `"1920x1080"`).
+pub(crate) fn validate_resolution_str(field: &str, value: &str) -> Result<()> {
+    let Some((w_str, h_str)) = value.split_once('x') else {
+        return Err(SettingsError::Validation(format!(
+            "{field} '{value}' must be formatted as '<width>x<height>'"
+        )));
+    };
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(SettingsError::Validation(format!(
+            "{field} '{value}' must contain positive integer dimensions '<width>x<height>'"
+        )));
+    }
+    let width: u32 = w_str.parse().map_err(|_| {
+        SettingsError::Validation(format!("{field} '{value}' width out of range"))
+    })?;
+    let height: u32 = h_str.parse().map_err(|_| {
+        SettingsError::Validation(format!("{field} '{value}' height out of range"))
+    })?;
+    if !(320..=15_360).contains(&width) || !(240..=15_360).contains(&height) {
+        return Err(SettingsError::Validation(format!(
+            "{field} '{value}' dimensions out of range (width 320..=15360, height 240..=15360)"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -229,6 +262,11 @@ pub struct WanOverride {
 
 impl WanOverride {
     pub fn validate(&self) -> Result<()> {
+        if let Some(res) = &self.resolution {
+            if !res.is_empty() {
+                validate_resolution_str("video.wanOverride.resolution", res)?;
+            }
+        }
         if let Some(fps) = self.fps {
             if !(10..=480).contains(&fps) {
                 return Err(SettingsError::Validation(format!(
@@ -362,6 +400,14 @@ pub struct VideoProfile {
 
 impl VideoProfile {
     pub fn validate(&self) -> Result<()> {
+        if let Some(res) = &self.resolution {
+            validate_resolution_str("video.resolution", res)?;
+        }
+        if let Some(custom) = &self.custom_resolutions {
+            for (idx, res) in custom.iter().enumerate() {
+                validate_resolution_str(&format!("video.customResolutions[{idx}]"), res)?;
+            }
+        }
         if let Some(fps) = self.fps {
             if !(10..=480).contains(&fps) {
                 return Err(SettingsError::Validation(format!(
@@ -433,6 +479,34 @@ pub struct HostDisplayAndSessionProfile {
     pub lock_on_disconnect: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_unlock_on_connect: Option<bool>,
+}
+
+impl HostDisplayAndSessionProfile {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(res) = &self.virtual_resolution {
+            // Empty string is an explicit merge sentinel meaning "clear inherited virtualResolution".
+            if !res.is_empty() {
+                validate_resolution_str("hostDisplayAndSession.virtualResolution", res)?;
+            }
+        }
+        if let Some(hz) = self.virtual_refresh_rate {
+            if !(1..=480).contains(&hz) {
+                return Err(SettingsError::Validation(format!(
+                    "hostDisplayAndSession.virtualRefreshRate {} out of range 1..=480",
+                    hz
+                )));
+            }
+        }
+        if let Some(scale) = self.display_scale_percent {
+            if scale != 0 && !(50..=500).contains(&scale) {
+                return Err(SettingsError::Validation(format!(
+                    "hostDisplayAndSession.displayScalePercent {} must be 0 (host default) or 50..=500",
+                    scale
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

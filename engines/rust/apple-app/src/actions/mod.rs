@@ -59,6 +59,7 @@ pub struct AppleAppController {
     mac_rt: Option<crate::mac_runtime::MacRuntime>,
     pending_connect_app: Option<String>,
     pending_connect_device_id: Option<String>,
+    active_stream_device_id: Option<String>,
 }
 
 impl AppleAppController {
@@ -80,6 +81,7 @@ impl AppleAppController {
             mac_rt,
             pending_connect_app: None,
             pending_connect_device_id: None,
+            active_stream_device_id: None,
         }
     }
 
@@ -92,6 +94,7 @@ impl AppleAppController {
                 .and_then(|rt| rt.check_stream_exited())
             {
                 if self.state.live_stream.active || self.state.live_stream.available {
+                    self.active_stream_device_id = None;
                     self.state.live_stream.active = false;
                     self.state.live_stream.available = false;
                     if self.state.modal.as_deref() == Some("live-stream") {
@@ -133,17 +136,19 @@ impl AppleAppController {
                                     .as_deref()
                                     .and_then(|id| self.state.devices.iter().find(|d| d.id == id).cloned());
                                 if let Some(dev_clone) = target_dev {
+                                    let effective_stream = self.effective_stream_for(&dev_clone.id);
                                     if let Some(ref mut rt) = self.mac_rt {
                                         if let Err(err) = rt.launch_stream(
                                             &dev_clone,
                                             &app_name,
-                                            &self.state.stream,
+                                            &effective_stream,
                                             &self.state.rendezvous_servers,
                                             auth.launch_permit.as_deref(),
                                         ) {
                                             self.state.form_error = Some(err.clone());
                                             self.state.status = err;
                                         } else {
+                                            self.active_stream_device_id = Some(dev_clone.id.clone());
                                             self.state.live_stream.active = true;
                                             self.state.live_stream.available = true;
                                             self.state.connecting = false;
@@ -220,7 +225,13 @@ impl AppleAppController {
                     | "use-discovered"
             )
         {
-            crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream);
+            if let Err(err) = crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream) {
+                let msg = format!("保存配置失败：{err}");
+                self.state.form_error = Some(msg.clone());
+                self.state.status = msg.clone();
+                self.state.sync_projections();
+                return DispatchResult::err(action, msg);
+            }
         }
         res
     }

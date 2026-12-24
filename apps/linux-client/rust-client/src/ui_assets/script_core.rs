@@ -693,8 +693,8 @@ pub(super) fn render_script_core(
       return running ? running.sessionId : '';
     }}
 
-    async function sendStreamControl(payload, okMsg) {{
-      const sessionId = activeControlSessionId();
+    async function sendStreamControl(payload, okMsg, explicitSessionId) {{
+      const sessionId = explicitSessionId || activeControlSessionId();
       if (!sessionId) {{
         toast(CURRENT_LANG.startsWith('zh') ? '当前没有运行中的串流会话' : 'No active stream session', true);
         return false;

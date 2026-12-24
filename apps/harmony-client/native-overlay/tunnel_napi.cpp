@@ -248,7 +248,7 @@ struct SendFileAsyncContext {
     std::string filePath;
     int32_t taskId = 0;
     std::shared_ptr<std::atomic<bool>> cancelFlag;
-    uint64_t lastReportedBytes = 0;
+    std::atomic<uint64_t> lastReportedBytes{0};
     int32_t rc = -1;
     std::string errorMsg;
 };
@@ -287,11 +287,11 @@ void SendFileProgressCb(void* opaque, uint64_t sent, uint64_t total) {
         return;
     }
     constexpr uint64_t kMinStep = 65536;
-    if (sent > 0 && sent < total && sent >= ctx->lastReportedBytes &&
-        (sent - ctx->lastReportedBytes) < kMinStep) {
+    uint64_t prev = ctx->lastReportedBytes.load(std::memory_order_relaxed);
+    if (sent > 0 && sent < total && sent >= prev && (sent - prev) < kMinStep) {
         return;
     }
-    ctx->lastReportedBytes = sent;
+    ctx->lastReportedBytes.store(sent, std::memory_order_relaxed);
     auto* ev = new ProgressEvent{ sent, total };
     if (napi_call_threadsafe_function(ctx->progressTsfn, ev, napi_tsfn_nonblocking) != napi_ok) {
         delete ev;

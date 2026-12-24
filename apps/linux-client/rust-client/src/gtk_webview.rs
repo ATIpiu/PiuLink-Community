@@ -56,6 +56,7 @@ mod unix_impl {
 
     type GSourceFunc = unsafe extern "C" fn(*mut c_void) -> c_int;
     type GTimeoutAddFn = unsafe extern "C" fn(u32, GSourceFunc, *mut c_void) -> u32;
+    type GSourceRemoveFn = unsafe extern "C" fn(u32) -> c_int;
     type GIdleAddFn = unsafe extern "C" fn(GSourceFunc, *mut c_void) -> u32;
 
     type GdkAtomInternFn = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
@@ -174,6 +175,7 @@ mod unix_impl {
 
     struct SmokeWatch {
         done: Arc<AtomicBool>,
+        removed: AtomicBool,
         started: Instant,
         timeout_ms: u64,
     }
@@ -186,6 +188,7 @@ mod unix_impl {
         if watch.done.load(Ordering::Acquire)
             || watch.started.elapsed().as_millis() as u64 >= watch.timeout_ms
         {
+            watch.removed.store(true, Ordering::Release);
             let raw = GTK_QUIT_FN.load(Ordering::Acquire);
             if raw != 0 {
                 let quit: GtkMainQuitFn = std::mem::transmute(raw as usize);
@@ -251,6 +254,7 @@ mod unix_impl {
             let g_signal_connect_data: GSignalConnectDataFn =
                 gobject.sym("g_signal_connect_data")?;
             let g_timeout_add: GTimeoutAddFn = glib.sym("g_timeout_add")?;
+            let g_source_remove: Option<GSourceRemoveFn> = glib.sym("g_source_remove").ok();
             if let Ok(idle_fn) = glib.sym::<GIdleAddFn>("g_idle_add") {
                 G_IDLE_ADD_FN.store(idle_fn as usize as u64, Ordering::Release);
             }
@@ -318,16 +322,17 @@ mod unix_impl {
             gtk_container_add(window, webview);
             gtk_widget_show_all(window);
 
-            let _watch_box = if opts.smoke_mode {
+            let watch_state = if opts.smoke_mode {
                 if let Some(done) = smoke_done {
                     let watch = Box::new(SmokeWatch {
                         done,
+                        removed: AtomicBool::new(false),
                         started: Instant::now(),
                         timeout_ms: opts.smoke_timeout_ms.max(1500),
                     });
                     let ptr_watch = Box::into_raw(watch);
-                    g_timeout_add(100, on_smoke_poll, ptr_watch as *mut c_void);
-                    Some(ptr_watch)
+                    let source_id = g_timeout_add(100, on_smoke_poll, ptr_watch as *mut c_void);
+                    Some((ptr_watch, source_id))
                 } else {
                     None
                 }
@@ -337,7 +342,12 @@ mod unix_impl {
 
             gtk_main();
 
-            if let Some(ptr_watch) = _watch_box {
+            if let Some((ptr_watch, source_id)) = watch_state {
+                if source_id != 0 && !(*ptr_watch).removed.load(Ordering::Acquire) {
+                    if let Some(remove_fn) = g_source_remove {
+                        remove_fn(source_id);
+                    }
+                }
                 drop(Box::from_raw(ptr_watch));
             }
         }

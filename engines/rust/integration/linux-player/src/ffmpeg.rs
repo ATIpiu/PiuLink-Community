@@ -385,9 +385,17 @@ unsafe fn extract_frame(
             let ys = usize::try_from(f.linesize[0]).ok()?;
             let us = usize::try_from(f.linesize[1]).ok()?;
             let vs = usize::try_from(f.linesize[2]).ok()?;
-            let y_slice = std::slice::from_raw_parts(f.data[0], ys * height);
-            let u_slice = std::slice::from_raw_parts(f.data[1], us * height.div_ceil(2));
-            let v_slice = std::slice::from_raw_parts(f.data[2], vs * height.div_ceil(2));
+            let chroma_w = width.div_ceil(2);
+            let chroma_h = height.div_ceil(2);
+            if ys < width || us < chroma_w || vs < chroma_w {
+                return None;
+            }
+            let y_len = ys.checked_mul(height)?;
+            let u_len = us.checked_mul(chroma_h)?;
+            let v_len = vs.checked_mul(chroma_h)?;
+            let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
+            let u_slice = std::slice::from_raw_parts(f.data[1], u_len);
+            let v_slice = std::slice::from_raw_parts(f.data[2], v_len);
             yuv420p_to_bgrx(
                 y_slice,
                 u_slice,
@@ -407,8 +415,15 @@ unsafe fn extract_frame(
             }
             let ys = usize::try_from(f.linesize[0]).ok()?;
             let uvs = usize::try_from(f.linesize[1]).ok()?;
-            let y_slice = std::slice::from_raw_parts(f.data[0], ys * height);
-            let uv_slice = std::slice::from_raw_parts(f.data[1], uvs * height.div_ceil(2));
+            let uv_min = width.div_ceil(2).checked_mul(2)?;
+            let chroma_h = height.div_ceil(2);
+            if ys < width || uvs < uv_min {
+                return None;
+            }
+            let y_len = ys.checked_mul(height)?;
+            let uv_len = uvs.checked_mul(chroma_h)?;
+            let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
+            let uv_slice = std::slice::from_raw_parts(f.data[1], uv_len);
             nv12_to_bgrx(y_slice, uv_slice, ys, uvs, width, height, bgrx);
         }
         PixelFormat::Yuv444p => {
@@ -418,9 +433,15 @@ unsafe fn extract_frame(
             let ys = usize::try_from(f.linesize[0]).ok()?;
             let us = usize::try_from(f.linesize[1]).ok()?;
             let vs = usize::try_from(f.linesize[2]).ok()?;
-            let y_slice = std::slice::from_raw_parts(f.data[0], ys * height);
-            let u_slice = std::slice::from_raw_parts(f.data[1], us * height);
-            let v_slice = std::slice::from_raw_parts(f.data[2], vs * height);
+            if ys < width || us < width || vs < width {
+                return None;
+            }
+            let y_len = ys.checked_mul(height)?;
+            let u_len = us.checked_mul(height)?;
+            let v_len = vs.checked_mul(height)?;
+            let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
+            let u_slice = std::slice::from_raw_parts(f.data[1], u_len);
+            let v_slice = std::slice::from_raw_parts(f.data[2], v_len);
             yuv444p_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
         }
         PixelFormat::Yuv420p10le => {
@@ -430,9 +451,18 @@ unsafe fn extract_frame(
             let ys = usize::try_from(f.linesize[0]).ok()?;
             let us = usize::try_from(f.linesize[1]).ok()?;
             let vs = usize::try_from(f.linesize[2]).ok()?;
-            let y_slice = std::slice::from_raw_parts(f.data[0], ys * height);
-            let u_slice = std::slice::from_raw_parts(f.data[1], us * height.div_ceil(2));
-            let v_slice = std::slice::from_raw_parts(f.data[2], vs * height.div_ceil(2));
+            let y_min = width.checked_mul(2)?;
+            let chroma_min = width.div_ceil(2).checked_mul(2)?;
+            let chroma_h = height.div_ceil(2);
+            if ys < y_min || us < chroma_min || vs < chroma_min {
+                return None;
+            }
+            let y_len = ys.checked_mul(height)?;
+            let u_len = us.checked_mul(chroma_h)?;
+            let v_len = vs.checked_mul(chroma_h)?;
+            let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
+            let u_slice = std::slice::from_raw_parts(f.data[1], u_len);
+            let v_slice = std::slice::from_raw_parts(f.data[2], v_len);
             yuv420p10le_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
         }
     }

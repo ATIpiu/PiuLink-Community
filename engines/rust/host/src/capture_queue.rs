@@ -130,7 +130,13 @@ impl Producer {
 
 impl Drop for Producer {
     fn drop(&mut self) {
-        self.0.queue.lock().unwrap().producer_open = false;
+        let mut queue = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.producer_open = false;
+        drop(queue);
         self.0.available.notify_one();
     }
 }
@@ -175,7 +181,12 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.0.queue.lock().unwrap().receiver_open = false;
+        let mut queue = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.receiver_open = false;
     }
 }
 

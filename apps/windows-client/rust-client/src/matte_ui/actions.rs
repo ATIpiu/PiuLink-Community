@@ -388,7 +388,10 @@ pub(super) fn start_stream_inner(
     }
     let dev = s.devices.iter().find(|d| d.target() == target).cloned();
     let has_settings_override = settings_override.is_some();
-    let had_saved_settings = dev.as_ref().is_some_and(|d| d.stream_settings.is_some());
+    let had_saved_settings = dev
+        .as_ref()
+        .and_then(|d| d.stream_settings.as_ref())
+        .is_some_and(|stgs| !stgs.display_uninitialized);
     let mut settings = settings_override.unwrap_or_else(|| {
         dev.as_ref()
             .and_then(|d| d.stream_settings.clone())
@@ -543,6 +546,7 @@ pub(super) fn start_stream_inner(
         let prompt_tx = tx.clone();
         let status_tx = tx.clone();
         let activity_tx = tx.clone();
+        let sync_target = target.clone();
         let result = Backend::call_with_status(
             Action::Stream {
                 target,
@@ -568,23 +572,23 @@ pub(super) fn start_stream_inner(
         );
         if !matches!(result, Ok(Reply::StreamReadyToReconfigure(_))) {
             if let Some(profile_id) = saved_profile_uuid {
-                let display_changed =
-                    crate::devices::sync_player_display_mode(profile_id).is_some();
-                let hud_changed = crate::devices::sync_player_hud_mode(profile_id).is_some();
-                if display_changed || hud_changed {
-                    let save_cancel = AtomicBool::new(false);
-                    if let Ok(Reply::Devices(devices)) =
-                        crate::devices::handle(Action::LoadDevices, &save_cancel)
-                    {
-                        let _ = tx.send(UiEvent::DevicesLoaded(Ok(devices)));
-                    }
+                let display_mode = crate::devices::sync_player_display_mode(profile_id);
+                let hud_mode = crate::devices::sync_player_hud_mode(profile_id);
+                if display_mode.is_some() || hud_mode.is_some() {
+                    let _ = tx.send(UiEvent::PlayerPrefsSynced {
+                        target: sync_target,
+                        device_id: profile_id.to_string(),
+                        display_mode,
+                        hud_mode,
+                    });
                 }
             } else {
                 // No saved profile: the player persists HUD changes into
-                // default-stream-settings.json, so reload the selected unsaved/discovered
-                // device's draft without replacing the device list (which only holds
-                // saved profiles and would drop the active discovered host).
-                let _ = tx.send(UiEvent::RefreshSelectedDraft);
+                // default-stream-settings.json, so reload only the targeted unsaved/discovered
+                // device's draft without replacing the device list or clobbering dirty drafts.
+                let _ = tx.send(UiEvent::RefreshSelectedDraft {
+                    target: sync_target,
+                });
             }
         }
         settings::record_event(if result.is_err() { "app.error" } else { "app.event" });

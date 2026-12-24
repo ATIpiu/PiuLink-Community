@@ -407,6 +407,21 @@ impl Default for EffectiveBoundPresetsProfile {
     }
 }
 
+/// Merge an optional string field from a sparse layer into an effective `Option<String>`.
+///
+/// - `None`: inherit the lower layer's value unchanged.
+/// - `Some("")`: explicitly clear any inherited value back to `None`.
+/// - `Some(non_empty)`: override with `Some(non_empty)`.
+fn apply_optional_string(target: &mut Option<String>, src: &Option<String>) {
+    if let Some(v) = src {
+        if v.is_empty() {
+            *target = None;
+        } else {
+            *target = Some(v.clone());
+        }
+    }
+}
+
 /// Apply a sparse [`HostStreamProfile`] layer onto an [`EffectiveHostStreamProfile`].
 pub fn apply_profile_layer(target: &mut EffectiveHostStreamProfile, layer: &HostStreamProfile) {
     if let Some(v) = &layer.video {
@@ -476,9 +491,7 @@ fn apply_video_layer(t: &mut EffectiveVideoProfile, s: &VideoProfile) {
         if let Some(v) = w.enabled {
             t.wan_override.enabled = v;
         }
-        if let Some(v) = &w.resolution {
-            t.wan_override.resolution = Some(v.clone());
-        }
+        apply_optional_string(&mut t.wan_override.resolution, &w.resolution);
         if let Some(v) = w.fps {
             t.wan_override.fps = Some(v);
         }
@@ -568,9 +581,7 @@ fn apply_display_layer(
     t: &mut EffectiveHostDisplayAndSessionProfile,
     s: &HostDisplayAndSessionProfile,
 ) {
-    if let Some(v) = &s.target_display_id {
-        t.target_display_id = Some(v.clone());
-    }
+    apply_optional_string(&mut t.target_display_id, &s.target_display_id);
     if let Some(v) = s.prefer_display_mode {
         t.prefer_display_mode = v;
     }
@@ -580,9 +591,7 @@ fn apply_display_layer(
     if let Some(v) = s.exclusive_display {
         t.exclusive_display = v;
     }
-    if let Some(v) = &s.virtual_resolution {
-        t.virtual_resolution = Some(v.clone());
-    }
+    apply_optional_string(&mut t.virtual_resolution, &s.virtual_resolution);
     if let Some(v) = s.virtual_refresh_rate {
         t.virtual_refresh_rate = Some(v);
     }
@@ -760,18 +769,12 @@ fn apply_collab_layer(
         t.stream_orientation = v;
     }
     if let Some(ssh) = &s.ssh {
-        if let Some(v) = &ssh.host {
-            t.ssh.host = Some(v.clone());
-        }
+        apply_optional_string(&mut t.ssh.host, &ssh.host);
         if let Some(v) = ssh.port {
             t.ssh.port = v;
         }
-        if let Some(v) = &ssh.user {
-            t.ssh.user = Some(v.clone());
-        }
-        if let Some(v) = &ssh.platform {
-            t.ssh.platform = Some(v.clone());
-        }
+        apply_optional_string(&mut t.ssh.user, &ssh.user);
+        apply_optional_string(&mut t.ssh.platform, &ssh.platform);
     }
 }
 
@@ -816,6 +819,8 @@ pub fn resolve_effective_profile(
     if route.is_wan_like() && effective.video.wan_override.enabled {
         if let Some(res) = effective.video.wan_override.resolution.clone() {
             effective.video.resolution = res;
+            // A fixed WAN resolution override supersedes MatchClient/MatchHost/SmartDisplay.
+            effective.video.resolution_mode = ResolutionMode::Fixed;
         }
         if let Some(fps) = effective.video.wan_override.fps {
             effective.video.fps = fps;

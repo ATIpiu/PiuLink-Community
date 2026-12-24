@@ -16,6 +16,10 @@ pub(super) struct ActiveStream {
 }
 
 impl ActiveStream {
+    pub(super) fn target(&self) -> &str {
+        &self.destination.target
+    }
+
     pub(super) fn matches_profile(&self, selected_id: Option<&str>) -> bool {
         selected_id == Some(self.destination.target.as_str())
     }

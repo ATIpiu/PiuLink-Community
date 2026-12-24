@@ -802,6 +802,7 @@ pub fn negotiate_stream_launch_with_client_size(
         desktop_mouse_mode: true,
         app_version: info.as_ref().and_then(|s| s.app_version.clone()),
         hdr: prefs.hdr_enabled,
+        color_range: "auto".to_string(),
         show_performance_overlay: false,
         title: format!("PiuLink — {app_title} ({host})"),
     })

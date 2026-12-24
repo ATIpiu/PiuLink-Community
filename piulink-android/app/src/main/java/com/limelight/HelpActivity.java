@@ -2,6 +2,7 @@ package com.limelight;
 
 import android.app.Activity;
 import android.graphics.Bitmap;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebView;
@@ -15,7 +16,23 @@ import android.widget.ProgressBar;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 
+import java.util.Locale;
+
 public class HelpActivity extends Activity {
+
+    private static boolean isAllowedHelpUri(Uri uri) {
+        if (uri == null) return false;
+        String scheme = uri.getScheme();
+        if (scheme == null || !"https".equalsIgnoreCase(scheme)) return false;
+        String host = uri.getHost();
+        if (host == null || host.isEmpty()) return false;
+        String lower = host.toLowerCase(Locale.ROOT);
+        return lower.equals("atipiu.org") || lower.endsWith(".atipiu.org")
+                || lower.equals("piulink.org") || lower.endsWith(".piulink.org")
+                || lower.equals("piulink.com") || lower.endsWith(".piulink.com")
+                || lower.equals("github.com") || lower.endsWith(".github.io")
+                || lower.equals("moonlight-stream.org") || lower.endsWith(".moonlight-stream.org");
+    }
 
     private ProgressBar progress;
     private WebView webView;
@@ -59,8 +76,20 @@ public class HelpActivity extends Activity {
 
         // This allows the links to places on the same page to work
         webView.getSettings().setJavaScriptEnabled(true);
+        webView.getSettings().setAllowFileAccess(false);
+        webView.getSettings().setAllowContentAccess(false);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return request == null || !isAllowedHelpUri(request.getUrl());
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return url == null || !isAllowedHelpUri(Uri.parse(url));
+            }
+
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 progress.setVisibility(View.VISIBLE);
@@ -78,11 +107,12 @@ public class HelpActivity extends Activity {
             }
         });
 
-        if (getIntent() == null || getIntent().getData() == null) {
+        Uri targetUri = getIntent() != null ? getIntent().getData() : null;
+        if (!isAllowedHelpUri(targetUri)) {
             finish();
             return;
         }
-        webView.loadUrl(getIntent().getData().toString());
+        webView.loadUrl(targetUri.toString());
     }
 
     private void refreshBackDispatchState() {

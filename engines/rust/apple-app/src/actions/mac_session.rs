@@ -77,10 +77,11 @@ impl AppleAppController {
                             return Some(DispatchResult::err(action, msg));
                         }
                     };
+                    let effective_stream = self.effective_stream_for(&dev_clone.id);
                     if let Err(err) = rt.launch_stream(
                         &dev_clone,
                         &app_name,
-                        &self.state.stream,
+                        &effective_stream,
                         &self.state.rendezvous_servers,
                         permit.as_deref(),
                     ) {
@@ -108,6 +109,7 @@ impl AppleAppController {
                 if self.state.history.len() > 20 {
                     self.state.history.truncate(20);
                 }
+                self.active_stream_device_id = Some(dev_clone.id.clone());
                 self.state.live_stream.active = true;
                 self.state.live_stream.available = true;
                 self.state.connecting = false;
@@ -121,6 +123,7 @@ impl AppleAppController {
                 if let Some(ref mut rt) = self.mac_rt {
                     rt.stop_stream();
                 }
+                self.active_stream_device_id = None;
                 self.state.live_stream.active = false;
                 self.state.live_stream.available = false;
                 if self.state.modal.as_deref() == Some("live-stream") {
@@ -138,6 +141,7 @@ impl AppleAppController {
                 }
                 self.pending_connect_app = None;
                 self.pending_connect_device_id = None;
+                self.active_stream_device_id = None;
                 self.state.live_stream.active = false;
                 self.state.live_stream.available = false;
                 self.state.p2p_connected = false;
@@ -201,11 +205,12 @@ impl AppleAppController {
                             self.state.modal = None;
                             self.state.prompt = None;
                             self.state.form_error = None;
+                            let effective_stream = self.effective_stream_for(&dev_clone.id);
                             if let Some(ref mut rt) = self.mac_rt {
                                 if let Err(err) = rt.launch_stream(
                                     &dev_clone,
                                     &app_name,
-                                    &self.state.stream,
+                                    &effective_stream,
                                     &self.state.rendezvous_servers,
                                     auth.launch_permit.as_deref(),
                                 ) {
@@ -214,6 +219,7 @@ impl AppleAppController {
                                     return Some(DispatchResult::err(action, err));
                                 }
                             }
+                            self.active_stream_device_id = Some(dev_clone.id.clone());
                             self.state.live_stream.active = true;
                             self.state.live_stream.available = true;
                             self.state.connecting = false;
@@ -280,11 +286,12 @@ impl AppleAppController {
                             self.state.modal = None;
                             self.state.prompt = None;
                             self.state.form_error = None;
+                            let effective_stream = self.effective_stream_for(&dev_clone.id);
                             if let Some(ref mut rt) = self.mac_rt {
                                 if let Err(err) = rt.launch_stream(
                                     &dev_clone,
                                     &app_name,
-                                    &self.state.stream,
+                                    &effective_stream,
                                     &self.state.rendezvous_servers,
                                     auth.launch_permit.as_deref(),
                                 ) {
@@ -293,6 +300,7 @@ impl AppleAppController {
                                     return Some(DispatchResult::err(action, err));
                                 }
                             }
+                            self.active_stream_device_id = Some(dev_clone.id.clone());
                             self.state.live_stream.active = true;
                             self.state.live_stream.available = true;
                             self.state.connecting = false;
@@ -525,6 +533,8 @@ impl AppleAppController {
 
                     // Resolve target scope: "__global__" (or omitted) writes global stream defaults;
                     // a matching device ID writes that device's isolated stream_override.
+                    // Unknown non-empty device IDs return an explicit error instead of silently
+                    // overwriting global defaults.
                     let scope = payload
                         .get("scope")
                         .and_then(Value::as_str)
@@ -532,7 +542,15 @@ impl AppleAppController {
                         .filter(|s| !s.is_empty());
                     let scoped_device_idx = match scope {
                         Some("__global__") | None => None,
-                        Some(dev_id) => self.state.devices.iter().position(|d| d.id == dev_id),
+                        Some(dev_id) => {
+                            let Some(idx) = self.state.devices.iter().position(|d| d.id == dev_id) else {
+                                let msg = format!("目标设备不存在（{dev_id}），无法保存设备专属设置。");
+                                self.state.form_error = Some(msg.clone());
+                                self.state.status = msg.clone();
+                                return Some(DispatchResult::err(action, msg));
+                            };
+                            Some(idx)
+                        }
                     };
                     if let Some(p) = read_str("enginePath") {
                         self.state.engine_path = p.clone();
@@ -704,41 +722,72 @@ impl AppleAppController {
             }
             "apply-live-reconfigure" => {
                 if payload.get("draft").is_some() {
-                    let _ = self.try_dispatch_mac_session("save-settings", payload);
+                    if let Some(save_res) = self.try_dispatch_mac_session("save-settings", payload) {
+                        if !save_res.ok {
+                            return Some(DispatchResult::err(action, save_res.message));
+                        }
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 if self.mac_rt.is_some() {
-                    crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream);
+                    if let Err(err) = crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream) {
+                        let msg = format!("保存配置失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        self.state.status = msg.clone();
+                        return Some(DispatchResult::err(action, msg));
+                    }
                 }
                 if self.state.live_stream.active {
-                    let Some(dev_clone) = self.selected_device().cloned() else {
-                        return Some(DispatchResult::err(action, "未选中活跃串流主机。"));
+                    let active_dev = self
+                        .active_stream_device_id
+                        .as_deref()
+                        .and_then(|id| self.state.devices.iter().find(|d| d.id == id).cloned())
+                        .or_else(|| self.selected_device().cloned());
+                    let Some(dev_clone) = active_dev else {
+                        return Some(DispatchResult::err(action, "未找到活跃串流主机。"));
                     };
-                    #[cfg(target_os = "macos")]
-                    if let Some(ref mut rt) = self.mac_rt {
-                        let app_name = rt
-                            .active_stream_app()
-                            .unwrap_or_else(|| "Desktop".into());
-                        let permit = rt
-                            .authorize_stream_host(&dev_clone, None, false)
-                            .ok()
-                            .and_then(|a| {
-                                (a.status == "Authorized")
-                                    .then_some(a.launch_permit)
-                                    .flatten()
-                            });
-                        if let Err(err) = rt.launch_stream(
-                            &dev_clone,
-                            &app_name,
-                            &self.state.stream,
-                            &self.state.rendezvous_servers,
-                            permit.as_deref(),
-                        ) {
-                            self.state.form_error = Some(err.clone());
-                            self.state.status = err.clone();
-                            return Some(DispatchResult::err(action, err));
+                    let edited_scope = payload
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(scope_id) = edited_scope {
+                        if scope_id != "__global__" && scope_id != dev_clone.id {
+                            let msg = "已保存该设备设置；当前正在串流其他设备，未中断当前会话。".to_owned();
+                            self.state.status = msg.clone();
+                            self.state.toast = Some(msg.clone());
+                            return Some(DispatchResult::ok(action, msg));
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let effective_stream = self.effective_stream_for(&dev_clone.id);
+                        if let Some(ref mut rt) = self.mac_rt {
+                            let app_name = rt
+                                .active_stream_app()
+                                .unwrap_or_else(|| "Desktop".into());
+                            let permit = rt
+                                .authorize_stream_host(&dev_clone, None, false)
+                                .ok()
+                                .and_then(|a| {
+                                    (a.status == "Authorized")
+                                        .then_some(a.launch_permit)
+                                        .flatten()
+                                });
+                            if let Err(err) = rt.launch_stream(
+                                &dev_clone,
+                                &app_name,
+                                &effective_stream,
+                                &self.state.rendezvous_servers,
+                                permit.as_deref(),
+                            ) {
+                                self.state.form_error = Some(err.clone());
+                                self.state.status = err.clone();
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        }
+                    }
+                    self.active_stream_device_id = Some(dev_clone.id.clone());
                     let msg = "已应用新设置并重新连接串流。".to_owned();
                     self.state.status = msg.clone();
                     self.state.toast = Some(msg.clone());

@@ -359,7 +359,7 @@ def main():
     _gameLookPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleGameLookPan:)];
     _gameLookPan.minimumNumberOfTouches = 1;
     _gameLookPan.maximumNumberOfTouches = 1;
-    _gameLookPan.cancelsTouchesInView = NO;
+    _gameLookPan.cancelsTouchesInView = YES;
     [_gameLookOverlay addGestureRecognizer:_gameLookPan];
     [self.view insertSubview:_gameLookOverlay belowSubview:_streamMenuHandle];
 
@@ -438,26 +438,41 @@ def main():
         [_bottomShortcutBar.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24],""",
                 1,
             )
+            def replace_checked(text, old, new, label):
+                if old not in text:
+                    raise ValueError(f"Missing expected anchor in StreamFrameViewController.m: {label}")
+                return text.replace(old, new)
+
             # Keep visibility synced with _streamMenuHandle
-            vc_text = vc_text.replace(
+            vc_text = replace_checked(
+                vc_text,
                 "    _streamMenuHandle.hidden = YES;\n",
                 "    _streamMenuHandle.hidden = YES;\n    [_streamHandleDimTimer invalidate];\n    _streamHandleDimTimer = nil;\n    _rightDockView.hidden = YES;\n    _bottomShortcutBar.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n",
+                "hide _streamMenuHandle",
             )
-            vc_text = vc_text.replace(
+            vc_text = replace_checked(
+                vc_text,
                 "    _streamMenuHandle.hidden = !_streamMenuReady;",
                 "    _streamMenuHandle.hidden = !_streamMenuReady || [self isLeftHandleHidden];\n    _rightDockView.hidden = !_streamMenuReady || ![self isRightDockVisible];\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    if (_streamMenuReady) [self wakeStreamHandleAndScheduleDim];",
+                "sync _streamMenuHandle with _streamMenuReady",
             )
-            vc_text = vc_text.replace(
+            vc_text = replace_checked(
+                vc_text,
                 "        strongSelf->_streamMenuHandle.hidden = NO;",
                 "        strongSelf->_streamMenuHandle.hidden = [strongSelf isLeftHandleHidden];\n        strongSelf->_rightDockView.hidden = ![strongSelf isRightDockVisible];\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        [strongSelf wakeStreamHandleAndScheduleDim];",
+                "show strongSelf->_streamMenuHandle",
             )
-            vc_text = vc_text.replace(
+            vc_text = replace_checked(
+                vc_text,
                 "[_streamView releaseAllStreamInput];",
                 "[_streamView releaseAllStreamInput]; [_virtualWasdView releaseAllKeys];",
+                "releaseAllStreamInput",
             )
-            vc_text = vc_text.replace(
+            vc_text = replace_checked(
+                vc_text,
                 "[self->_streamView releaseAllStreamInput];",
                 "[self->_streamView releaseAllStreamInput]; [self->_virtualWasdView releaseAllKeys];",
+                "self->_streamView releaseAllStreamInput",
             )
             helper_anchor = "- (void)openStreamMenu {"
             if helper_anchor not in vc_text:

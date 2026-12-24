@@ -61,4 +61,25 @@ public class VirtualControllerLayoutPresetsTest {
         assertEquals(VirtualControllerLayoutPresets.count(),
                 VirtualControllerLayoutPresets.names().length);
     }
+
+    @Test
+    public void tinySafeAreaClampsBoxDimensionsBeforeCoordinates() {
+        VirtualControllerLayoutPresets.Box compactBox =
+                new VirtualControllerLayoutPresets.Box(1, 50, 50, 120, 80);
+        VirtualControllerLayoutPresets.apply(VirtualControllerLayoutPresets.PRESET_COMPACT,
+                Arrays.asList(compactBox), 10, 15, 12);
+        assertTrue(compactBox.width <= 15);
+        assertTrue(compactBox.height <= 12);
+        assertTrue(compactBox.left >= 10 && compactBox.left + compactBox.width <= 25);
+        assertTrue(compactBox.top >= 0 && compactBox.top + compactBox.height <= 12);
+
+        VirtualControllerLayoutPresets.Box mirrorBox =
+                new VirtualControllerLayoutPresets.Box(2, 50, 50, 120, 80);
+        VirtualControllerLayoutPresets.apply(VirtualControllerLayoutPresets.PRESET_LEFT_HANDED,
+                Arrays.asList(mirrorBox), 10, 15, 12);
+        assertTrue(mirrorBox.width <= 15);
+        assertTrue(mirrorBox.height <= 12);
+        assertTrue(mirrorBox.left >= 10 && mirrorBox.left + mirrorBox.width <= 25);
+        assertTrue(mirrorBox.top >= 0 && mirrorBox.top + mirrorBox.height <= 12);
+    }
 }

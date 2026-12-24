@@ -212,7 +212,7 @@ fn build_punch_packet(secret: &[u8; 32], kind: u8, role: Role, nonce: u64) -> [u
     buf
 }
 
-fn parse_punch_packet(secret: &[u8; 32], data: &[u8], expected_peer_role: Role) -> Option<u8> {
+fn parse_punch_packet(secret: &[u8; 32], data: &[u8], expected_peer_role: Role) -> Option<(u8, u64)> {
     if data.len() != PUNCH_FRAME_LEN || &data[..8] != PUNCH_MAGIC {
         return None;
     }
@@ -229,31 +229,47 @@ fn parse_punch_packet(secret: &[u8; 32], data: &[u8], expected_peer_role: Role) 
     if subtle::ConstantTimeEq::ct_eq(&tag[..16], &data[18..34]).unwrap_u8() != 1 {
         return None;
     }
-    Some(data[8])
+    let nonce = u64::from_be_bytes(data[10..18].try_into().ok()?);
+    Some((data[8], nonce))
 }
+
+const MAX_EXPANDED_CANDIDATES: usize = 96;
 
 fn expand_candidates(raw: &[String]) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut public_bases = Vec::new();
     for item in raw {
         if let Ok(addr) = item.trim().parse::<SocketAddr>() {
             if seen.insert(addr) {
                 out.push(addr);
             }
             if !is_rfc1918(addr.ip()) {
-                // Symmetric/CGNAT port allocations frequently drift upward by 4..32+
-                // ports between the STUN probe and the direct peer destination.
-                for delta in -16i32..=48i32 {
-                    if delta == 0 {
-                        continue;
-                    }
-                    let p = addr.port() as i32 + delta;
-                    if (1024..=65535).contains(&p) {
-                        let extra = SocketAddr::new(addr.ip(), p as u16);
-                        if seen.insert(extra) {
-                            out.push(extra);
-                        }
-                    }
+                public_bases.push(addr);
+            }
+        }
+    }
+    // Symmetric/CGNAT port allocations frequently drift upward by 4..32+
+    // ports between the STUN probe and the direct peer destination.
+    // Interleave by increasing distance from base port and cap total candidates
+    // to prevent probe storms when multiple public addresses are present.
+    let mut deltas = Vec::with_capacity(64);
+    for step in 1i32..=48i32 {
+        deltas.push(step);
+        if step <= 16 {
+            deltas.push(-step);
+        }
+    }
+    'outer: for delta in deltas {
+        for &addr in &public_bases {
+            if out.len() >= MAX_EXPANDED_CANDIDATES {
+                break 'outer;
+            }
+            let p = addr.port() as i32 + delta;
+            if (1024..=65535).contains(&p) {
+                let extra = SocketAddr::new(addr.ip(), p as u16);
+                if seen.insert(extra) {
+                    out.push(extra);
                 }
             }
         }
@@ -458,6 +474,7 @@ async fn run_p2p_session(
 
     let punch_deadline = Instant::now() + Duration::from_secs(5);
     let mut nonce: u64 = 1;
+    let mut seen_nonces: HashSet<(u8, u64)> = HashSet::new();
     let mut peer_addr: Option<SocketAddr> = None;
     let mut got_ack = false;
     let mut buf = vec![0u8; 2048];
@@ -487,7 +504,10 @@ async fn run_p2p_session(
             }
             recv = sock.recv_from(&mut buf) => {
                 if let Ok((n, from)) = recv {
-                    if let Some(kind) = parse_punch_packet(&secret, &buf[..n], peer_role) {
+                    if let Some((kind, peer_nonce)) = parse_punch_packet(&secret, &buf[..n], peer_role) {
+                        if !seen_nonces.insert((kind, peer_nonce)) {
+                            continue;
+                        }
                         peer_addr = Some(from);
                         let ack = build_punch_packet(&secret, KIND_ACK, role, nonce);
                         let _ = sock.send_to(&ack, from).await;

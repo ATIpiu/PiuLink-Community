@@ -377,6 +377,7 @@ fn legacy_migration_all_sources_and_secret_extraction() {
     let sources = LegacyConfigSources {
         hosts_json: Some(hosts_path.clone()),
         default_stream_settings_json: Some(default_stream_path),
+        linux_stream_prefs_json: None,
         host_prefs_json: Some(host_prefs_path),
         ui_prefs_json: Some(ui_prefs_path),
     };
@@ -455,7 +456,14 @@ fn legacy_migration_all_sources_and_secret_extraction() {
     let h2 = client.find_host("shared-host-2").unwrap();
     assert_eq!(h2.pair_state, PairState::Paired);
     assert_eq!(h2.remark, "Office");
-    assert!(h2.vault_refs.pinned_server_cert_sha256.is_some());
+    let fp = h2
+        .vault_refs
+        .pinned_server_cert_sha256
+        .as_deref()
+        .expect("valid PEM must produce real DER SHA-256 hex");
+    assert_eq!(fp.len(), 64);
+    assert!(fp.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+    assert!(!fp.contains("piulink.host."));
 
     // G-Host migrated from host-prefs.json + warning for exclusiveDisplay
     let host = doc.host.as_ref().unwrap();
@@ -537,5 +545,426 @@ fn resolve_unknown_host_and_duplicate_client_policy_validation() {
         host_doc.validate(),
         Err(SettingsError::Validation(_))
     ));
+}
+
+#[test]
+fn migrate_b316_match_host_surround_and_pem_sha256_fingerprint() {
+    // "YWJj" is base64("abc"), whose NIST SHA-256 is ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.
+    let hosts_raw = r#"[
+        {
+            "uuid": "h-good-pem",
+            "name": "Good PEM Host",
+            "serverCertPem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----",
+            "streamSettings": {
+                "resolution": "match_host",
+                "audioConfiguration": "5.1-surround"
+            }
+        },
+        {
+            "uuid": "h-bad-pem",
+            "name": "Bad PEM Host",
+            "serverCertPem": "not-a-valid-certificate",
+            "streamSettings": {
+                "resolution": "1920x1080",
+                "audioConfiguration": "7.1-surround"
+            }
+        }
+    ]"#;
+
+    let mut doc = SettingsDocument::new_client_only();
+    let mut report = MigrationReport::default();
+    migrate_legacy_hosts_json(hosts_raw, &mut doc, &mut report).expect("migrate hosts");
+    doc.validate().expect("migrated doc must validate");
+
+    let client = doc.client_ref().unwrap();
+    let h_good = client.find_host("h-good-pem").unwrap();
+    assert_eq!(
+        h_good.vault_refs.pinned_server_cert_sha256.as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert_eq!(
+        h_good.settings.video.as_ref().unwrap().resolution_mode,
+        Some(ResolutionMode::MatchHost)
+    );
+    assert!(h_good.settings.video.as_ref().unwrap().resolution.is_none());
+    assert_eq!(
+        h_good.settings.audio.as_ref().unwrap().channels,
+        Some(AudioChannels::Surround51)
+    );
+
+    let h_bad = client.find_host("h-bad-pem").unwrap();
+    assert!(h_bad.vault_refs.pinned_server_cert_sha256.is_none());
+    assert_eq!(
+        h_bad.settings.audio.as_ref().unwrap().channels,
+        Some(AudioChannels::Surround71)
+    );
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| w.contains("h-bad-pem") && w.contains("serverCertPem")));
+}
+
+#[test]
+fn migrate_b316_windows_stream_extras_and_warnings() {
+    let default_raw = r#"{
+        "resolution": "1920x1080",
+        "showPerformanceOverlay": true,
+        "hudMode": "detailed",
+        "lastActiveHudMode": "simple",
+        "contentAdaptive": true,
+        "muteOnFocusLoss": true,
+        "clipboardPrivacyFilter": false,
+        "showVirtualGamepad": true
+    }"#;
+
+    let mut doc = SettingsDocument::new_client_only();
+    let mut report = MigrationReport::default();
+    migrate_legacy_default_stream_settings_json(default_raw, &mut doc, &mut report).unwrap();
+    doc.validate().unwrap();
+
+    let client = doc.client_ref().unwrap();
+    assert_eq!(client.global.hud_mode, HudMode::Detailed);
+    assert!(client.global.mute_on_focus_loss);
+    assert!(!client.global.clipboard_privacy_filter);
+    assert_eq!(
+        client
+            .defaults
+            .bound_presets
+            .as_ref()
+            .unwrap()
+            .show_onscreen_controls,
+        Some(true)
+    );
+    assert!(report.warnings.iter().any(|w| w.contains("lastActiveHudMode")));
+    assert!(report.warnings.iter().any(|w| w.contains("contentAdaptive")));
+
+    // Per-host streamSettings with global-only StreamExtras must emit warnings rather than silently dropping.
+    let hosts_raw = r#"[{
+        "id": "h-extras",
+        "name": "Extras Host",
+        "streamSettings": {
+            "showPerformanceOverlay": true,
+            "muteOnFocusLoss": true,
+            "showVirtualGamepad": true
+        }
+    }]"#;
+    let mut host_report = MigrationReport::default();
+    migrate_legacy_hosts_json(hosts_raw, &mut doc, &mut host_report).unwrap();
+    assert_eq!(
+        doc.client_ref()
+            .unwrap()
+            .find_host("h-extras")
+            .unwrap()
+            .settings
+            .bound_presets
+            .as_ref()
+            .unwrap()
+            .show_onscreen_controls,
+        Some(true)
+    );
+    assert!(host_report
+        .warnings
+        .iter()
+        .any(|w| w.contains("hudMode/showPerformanceOverlay")));
+    assert!(host_report
+        .warnings
+        .iter()
+        .any(|w| w.contains("muteOnFocusLoss")));
+}
+
+#[test]
+fn migrate_b316_linux_stream_prefs_json() {
+    let dir = TempDir::new().unwrap();
+    let stream_prefs_path = dir.path().join("stream-prefs.json");
+    fs::write(
+        &stream_prefs_path,
+        r#"{
+            "width": 2560,
+            "height": 1440,
+            "resolutionMode": "match_host",
+            "fps": 120,
+            "bitrateKbps": 40000,
+            "codec": "av1",
+            "audioConfig": "surround51",
+            "framePacing": "smoothest_video",
+            "hdrEnabled": true,
+            "playAudioOnHost": true,
+            "optimizeGameSettings": false,
+            "stretchVideo": false,
+            "enablePip": true,
+            "preferredDisplayId": "DP-1"
+        }"#,
+    )
+    .unwrap();
+
+    let ui_prefs_path = dir.path().join("ui-prefs.json");
+    fs::write(&ui_prefs_path, r#"{"privacyScreen": true}"#).unwrap();
+
+    let sources = LegacyConfigSources {
+        linux_stream_prefs_json: Some(stream_prefs_path),
+        ui_prefs_json: Some(ui_prefs_path),
+        ..Default::default()
+    };
+
+    let (doc, report) = migrate_legacy_files(&sources).expect("linux migration must succeed");
+    assert_eq!(report.migrated_sources.len(), 2);
+
+    let defaults = &doc.client_ref().unwrap().defaults;
+    let video = defaults.video.as_ref().unwrap();
+    assert_eq!(video.resolution.as_deref(), Some("2560x1440"));
+    assert_eq!(video.resolution_mode, Some(ResolutionMode::MatchHost));
+    assert_eq!(video.fps, Some(120));
+    assert_eq!(video.bitrate_kbps, Some(40_000));
+    assert_eq!(video.codec, Some(VideoCodec::Av1));
+    assert_eq!(video.frame_pacing, Some(FramePacing::Smoothest));
+    assert_eq!(video.enable_hdr, Some(true));
+    assert_eq!(video.stretch_video, Some(false));
+
+    let audio = defaults.audio.as_ref().unwrap();
+    assert_eq!(audio.channels, Some(AudioChannels::Surround51));
+    assert_eq!(audio.play_audio_on_host, Some(true));
+
+    let display = defaults.host_display_and_session.as_ref().unwrap();
+    assert_eq!(display.optimize_game_settings_sops, Some(false));
+    assert_eq!(display.target_display_id.as_deref(), Some("DP-1"));
+    // Preserved alongside ui-prefs.json
+    assert_eq!(display.privacy_screen_off, Some(true));
+
+    let collab = defaults.collaboration_and_lifecycle.as_ref().unwrap();
+    assert_eq!(collab.enable_pip, Some(true));
+}
+
+#[test]
+fn store_b316_unsupported_schema_backup_error_and_transactional_save_cas() {
+    let dir = TempDir::new().unwrap();
+    let primary = dir.path().join("settings.json");
+    let store = SettingsStore::at_path(PrivilegeScope::UserClient, primary.clone());
+
+    // Create valid rev 1 and rev 2 so `.bak` holds valid rev 1.
+    let mut doc = SettingsDocument::new_client_only();
+    store.save_cas(&mut doc, 0).unwrap();
+    store.save_cas(&mut doc, 1).unwrap();
+    assert!(store.paths().backup.exists());
+
+    // Overwrite primary with a future v3 schema containing unknown fields.
+    fs::write(
+        &primary,
+        br#"{"schemaVersion": 3, "revision": 10, "futureFeature": true}"#,
+    )
+    .unwrap();
+
+    // Load MUST return UnsupportedSchemaVersion, NOT silently fall back to `.bak`.
+    let load_err = store.load_with_status().unwrap_err();
+    assert!(matches!(
+        load_err,
+        SettingsError::UnsupportedSchemaVersion {
+            found: 3,
+            expected: 2
+        }
+    ));
+
+    // save_cas MUST also refuse to overwrite v3 as rev 0, AND must not pollute `doc.revision` / `doc.updated_at`.
+    let orig_rev = doc.revision;
+    let orig_updated_at = doc.updated_at.clone();
+    let save_err = store.save_cas(&mut doc, 0).unwrap_err();
+    assert!(matches!(
+        save_err,
+        SettingsError::UnsupportedSchemaVersion {
+            found: 3,
+            expected: 2
+        }
+    ));
+    assert_eq!(doc.revision, orig_rev);
+    assert_eq!(doc.updated_at, orig_updated_at);
+
+    // Primary missing + corrupt `.bak` MUST return an error, NOT `InitializedDefault`.
+    fs::remove_file(&primary).unwrap();
+    fs::write(&store.paths().backup, b"{corrupt backup json").unwrap();
+    assert!(store.load_with_status().is_err());
+
+    // Failure during atomic replace (primary path is a directory) MUST NOT mutate caller's doc.
+    let dir_target = dir.path().join("as_dir_settings.json");
+    fs::create_dir(&dir_target).unwrap();
+    let bad_store = SettingsStore::at_path(PrivilegeScope::UserClient, dir_target);
+    let mut clean_doc = SettingsDocument::new_client_only();
+    assert_eq!(clean_doc.revision, 0);
+    assert!(clean_doc.updated_at.is_none());
+    assert!(bad_store.save_cas(&mut clean_doc, 0).is_err());
+    assert_eq!(clean_doc.revision, 0);
+    assert!(clean_doc.updated_at.is_none());
+}
+
+#[test]
+fn b321_schema_contract_validation_patch_rollback_and_merge_semantics() {
+    // 1. JSON Schema contract checks
+    let schema: serde_json::Value = serde_json::from_str(SCHEMA_V2_JSON).unwrap();
+    assert_eq!(schema["properties"]["revision"]["maximum"], u64::MAX);
+    assert!(schema["$defs"]["ClientNamespace"].get("required").is_none());
+    assert_eq!(
+        schema["$defs"]["ControlledHostEntry"]["required"],
+        json!(["hostUuid", "name"])
+    );
+    assert_eq!(
+        schema["$defs"]["ControlledHostEntry"]["properties"]["hostUuid"]["minLength"],
+        1
+    );
+    let wan_props = &schema["$defs"]["HostStreamProfile"]["properties"]["video"]["properties"]
+        ["wanOverride"]["properties"];
+    assert_eq!(wan_props["fps"]["minimum"], 10);
+    assert_eq!(wan_props["fps"]["maximum"], 480);
+    assert_eq!(wan_props["bitrateKbps"]["minimum"], 500);
+    assert_eq!(wan_props["bitrateKbps"]["maximum"], 500000);
+    assert_eq!(
+        schema["$defs"]["ClientPresetPools"]["properties"]["keyMappings"]["items"]["type"],
+        "object"
+    );
+
+    // 2. Profile & Host display validation bounds
+    let bad_res = HostStreamProfile {
+        video: Some(VideoProfile {
+            resolution: Some("not-a-res".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(bad_res.validate().is_err());
+
+    let bad_custom_res = HostStreamProfile {
+        video: Some(VideoProfile {
+            custom_resolutions: Some(vec!["1920x1080".into(), "100x100".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(bad_custom_res.validate().is_err());
+
+    let bad_vrr_zero = HostStreamProfile {
+        host_display_and_session: Some(HostDisplayAndSessionProfile {
+            virtual_refresh_rate: Some(0),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(bad_vrr_zero.validate().is_err());
+
+    let bad_scale = HostStreamProfile {
+        host_display_and_session: Some(HostDisplayAndSessionProfile {
+            display_scale_percent: Some(49),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(bad_scale.validate().is_err());
+
+    let ok_scale_zero_and_clear = HostStreamProfile {
+        host_display_and_session: Some(HostDisplayAndSessionProfile {
+            virtual_resolution: Some(String::new()),
+            virtual_refresh_rate: Some(120),
+            display_scale_percent: Some(0),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(ok_scale_zero_and_clear.validate().is_ok());
+
+    let mut bad_host_doc = SettingsDocument::new_host_only();
+    bad_host_doc
+        .host
+        .as_mut()
+        .unwrap()
+        .client_policies
+        .push(ClientPolicyEntry {
+            client_uuid: "c1".into(),
+            cert_fingerprint: "fp".into(),
+            name: "Tab".into(),
+            trusted: true,
+            last_connected: None,
+            permissions: ClientPermissions::default(),
+            remembered_virtual_display: RememberedVirtualDisplay {
+                width: 1920,
+                height: 1080,
+                fps: 0,
+                scale_percent: 100,
+                prefer_super_screen: false,
+            },
+        });
+    assert!(bad_host_doc.validate().is_err());
+
+    // 3. Presets must be JSON objects
+    let mut bad_preset_doc = SettingsDocument::new_client_only();
+    bad_preset_doc
+        .client
+        .as_mut()
+        .unwrap()
+        .presets
+        .key_mappings
+        .push(json!("not-an-object"));
+    assert!(bad_preset_doc.validate().is_err());
+
+    // 4. patch_host_settings rolls back cleanly on validation failure
+    let mut doc = SettingsDocument::new_client_only();
+    let client = doc.client.as_mut().unwrap();
+    let mut h = ControlledHostEntry::new("h-atomic", "Atomic PC");
+    h.settings.video = Some(VideoProfile {
+        fps: Some(60),
+        ..Default::default()
+    });
+    client.hosts.push(h);
+
+    let err = client
+        .patch_host_settings("h-atomic", |s| {
+            s.video.get_or_insert_with(Default::default).fps = Some(9999);
+        })
+        .unwrap_err();
+    assert!(matches!(err, SettingsError::Validation(_)));
+    assert_eq!(
+        client
+            .find_host("h-atomic")
+            .unwrap()
+            .settings
+            .video
+            .as_ref()
+            .unwrap()
+            .fps,
+        Some(60)
+    );
+
+    // 5. Merge: WAN override with fixed resolution forces ResolutionMode::Fixed,
+    //    and Some("") clears inherited optional strings back to None.
+    let defaults = HostStreamProfile {
+        video: Some(VideoProfile {
+            resolution_mode: Some(ResolutionMode::MatchClient),
+            wan_override: Some(WanOverride {
+                enabled: Some(true),
+                resolution: Some("1280x720".into()),
+                fps: Some(30),
+                bitrate_kbps: Some(6_000),
+            }),
+            ..Default::default()
+        }),
+        host_display_and_session: Some(HostDisplayAndSessionProfile {
+            target_display_id: Some("\\\\.\\DISPLAY1".into()),
+            virtual_resolution: Some("2560x1440".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let host_override = HostStreamProfile {
+        host_display_and_session: Some(HostDisplayAndSessionProfile {
+            target_display_id: Some(String::new()),
+            virtual_resolution: Some(String::new()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let eff_lan = resolve_effective_profile(&defaults, &host_override, NetworkRouteKind::Lan);
+    assert_eq!(eff_lan.video.resolution_mode, ResolutionMode::MatchClient);
+    assert_eq!(eff_lan.host_display_and_session.target_display_id, None);
+    assert_eq!(eff_lan.host_display_and_session.virtual_resolution, None);
+
+    let eff_wan = resolve_effective_profile(&defaults, &host_override, NetworkRouteKind::Wan);
+    assert_eq!(eff_wan.video.resolution, "1280x720");
+    assert_eq!(eff_wan.video.resolution_mode, ResolutionMode::Fixed);
 }
 

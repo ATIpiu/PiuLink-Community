@@ -166,7 +166,19 @@ export struct InStreamTransferDialog {
         // already exists
       }
       const safeName = sanitizeFileName(entry.name);
-      const destPath = `${downloadDir}/${safeName}`;
+      let destPath = `${downloadDir}/${safeName}`;
+      if (fileIo.accessSync(destPath)) {
+        const dotIdx = safeName.lastIndexOf('.');
+        const stem = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
+        const ext = dotIdx > 0 ? safeName.slice(dotIdx) : '';
+        for (let idx = 1; idx < 1000; idx++) {
+          const candidate = `${downloadDir}/${stem} (${idx})${ext}`;
+          if (!fileIo.accessSync(candidate)) {
+            destPath = candidate;
+            break;
+          }
+        }
+      }
       const result = await HostCompanionService.downloadTransferFile(
         this.host,
         this.companionPort,

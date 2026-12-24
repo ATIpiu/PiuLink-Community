@@ -17,8 +17,10 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     private final Context context;
     private final boolean enableAudioFx;
+    private final Object trackLock = new Object();
 
     private AudioTrack track;
+    private volatile boolean released;
     private java.nio.ByteBuffer legacyWriteBuffer;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
@@ -176,9 +178,12 @@ public class AndroidAudioRenderer implements AudioRenderer {
             }
         }
 
-        if (track == null) {
-            // Couldn't create any audio track for playback
-            return -2;
+        synchronized (trackLock) {
+            released = false;
+            if (track == null) {
+                // Couldn't create any audio track for playback
+                return -2;
+            }
         }
 
         return 0;
@@ -186,19 +191,35 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void playDecodedAudio(short[] audioData) {
+        if (released || audioData == null || audioData.length == 0) {
+            return;
+        }
         // This callback runs on the native UDP receive worker. Leave excess audio behind
         // when the device buffer is full so subsequent network packets remain current.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             int offset = 0;
             int remaining = audioData.length;
             for (int attempt = 0; attempt < 4 && remaining > 0; attempt++) {
-                int written = track.write(audioData, offset, remaining, AudioTrack.WRITE_NON_BLOCKING);
+                int written;
+                synchronized (trackLock) {
+                    if (released || track == null) {
+                        return;
+                    }
+                    try {
+                        written = track.write(audioData, offset, remaining, AudioTrack.WRITE_NON_BLOCKING);
+                    } catch (IllegalStateException e) {
+                        return;
+                    }
+                }
                 if (written < 0) {
                     break;
                 }
                 offset += written;
                 remaining -= written;
                 if (remaining > 0 && attempt < 3) {
+                    if (released) {
+                        return;
+                    }
                     try {
                         Thread.sleep(2);
                     } catch (InterruptedException ignored) {
@@ -209,21 +230,36 @@ public class AndroidAudioRenderer implements AudioRenderer {
             }
         } else {
             int bytes = audioData.length * 2;
-            if (legacyWriteBuffer == null || legacyWriteBuffer.capacity() < bytes) {
-                legacyWriteBuffer = java.nio.ByteBuffer.allocateDirect(bytes).order(java.nio.ByteOrder.nativeOrder());
+            synchronized (trackLock) {
+                if (released || track == null) {
+                    return;
+                }
+                if (legacyWriteBuffer == null || legacyWriteBuffer.capacity() < bytes) {
+                    legacyWriteBuffer = java.nio.ByteBuffer.allocateDirect(bytes).order(java.nio.ByteOrder.nativeOrder());
+                }
+                legacyWriteBuffer.clear();
+                legacyWriteBuffer.asShortBuffer().put(audioData);
+                try {
+                    track.write(legacyWriteBuffer, bytes, AudioTrack.WRITE_NON_BLOCKING);
+                } catch (IllegalStateException ignored) {
+                }
             }
-            legacyWriteBuffer.clear();
-            legacyWriteBuffer.asShortBuffer().put(audioData);
-            track.write(legacyWriteBuffer, bytes, AudioTrack.WRITE_NON_BLOCKING);
         }
     }
 
     @Override
     public void start() {
         if (enableAudioFx) {
+            int sessionId;
+            synchronized (trackLock) {
+                if (released || track == null) {
+                    return;
+                }
+                sessionId = track.getAudioSessionId();
+            }
             // Open an audio effect control session to allow equalizers to apply audio effects
             Intent i = new Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION);
-            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, track.getAudioSessionId());
+            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId);
             i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
             i.putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_GAME);
             context.sendBroadcast(i);
@@ -233,9 +269,16 @@ public class AndroidAudioRenderer implements AudioRenderer {
     @Override
     public void stop() {
         if (enableAudioFx) {
+            int sessionId;
+            synchronized (trackLock) {
+                if (released || track == null) {
+                    return;
+                }
+                sessionId = track.getAudioSessionId();
+            }
             // Close our audio effect control session when we're stopping
             Intent i = new Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
-            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, track.getAudioSessionId());
+            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId);
             i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
             context.sendBroadcast(i);
         }
@@ -243,10 +286,21 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void cleanup() {
-        // Immediately drop all pending data
-        track.pause();
-        track.flush();
-
-        track.release();
+        released = true;
+        synchronized (trackLock) {
+            if (track != null) {
+                // Immediately drop all pending data
+                try {
+                    track.pause();
+                    track.flush();
+                } catch (IllegalStateException ignored) {
+                }
+                try {
+                    track.release();
+                } catch (Exception ignored) {
+                }
+                track = null;
+            }
+        }
     }
 }

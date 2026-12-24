@@ -78,7 +78,10 @@ pub(super) fn save_display_mode_preference(mode: &str) {
     }
 }
 
-pub(super) fn save_hud_mode_preference(mode: piulink_client_app::HudMode) {
+pub(super) fn save_hud_mode_preference(
+    mode: piulink_client_app::HudMode,
+    last_active: Option<piulink_client_app::HudMode>,
+) {
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
         return;
     };
@@ -91,10 +94,10 @@ pub(super) fn save_hud_mode_preference(mode: piulink_client_app::HudMode) {
         .filter(|value| !value.is_empty());
     if let Some(profile_id) = profile_id {
         let path = client_dir.join("player-hud-modes.json");
-        save_profile_hud_mode_to_path(&path, &profile_id, mode);
+        save_profile_hud_mode_to_path(&path, &profile_id, mode, last_active);
     } else {
         let path = client_dir.join("default-stream-settings.json");
-        save_default_hud_mode_to_path(&path, mode);
+        save_default_hud_mode_to_path(&path, mode, last_active);
     }
 }
 
@@ -146,6 +149,7 @@ fn save_profile_hud_mode_to_path(
     path: &std::path::Path,
     profile_id: &str,
     mode: piulink_client_app::HudMode,
+    last_active: Option<piulink_client_app::HudMode>,
 ) {
     let key = profile_id.trim().to_ascii_lowercase();
     if key.is_empty() {
@@ -166,10 +170,42 @@ fn save_profile_hud_mode_to_path(
         .filter(|v| v.is_object())
         .unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            key,
+        let prev_last_active = obj.get(&key).and_then(|existing| match existing {
+            serde_json::Value::String(s) if matches!(s.as_str(), "simple" | "detailed") => {
+                Some(s.clone())
+            }
+            serde_json::Value::Object(map) => map
+                .get("lastActiveHudMode")
+                .and_then(|v| v.as_str())
+                .filter(|s| matches!(*s, "simple" | "detailed"))
+                .or_else(|| {
+                    map.get("hudMode")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| matches!(*s, "simple" | "detailed"))
+                })
+                .map(str::to_owned),
+            _ => None,
+        });
+        let resolved_last_active = if mode.is_visible() {
+            Some(mode.as_str().to_string())
+        } else {
+            last_active
+                .filter(|m| m.is_visible())
+                .map(|m| m.as_str().to_string())
+                .or(prev_last_active)
+        };
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "hudMode".to_string(),
             serde_json::Value::String(mode.as_str().to_string()),
         );
+        if let Some(last) = resolved_last_active {
+            entry.insert(
+                "lastActiveHudMode".to_string(),
+                serde_json::Value::String(last),
+            );
+        }
+        obj.insert(key, serde_json::Value::Object(entry));
         let Ok(updated) = serde_json::to_string_pretty(&value) else {
             return;
         };
@@ -185,7 +221,11 @@ fn save_profile_hud_mode_to_path(
     }
 }
 
-fn save_default_hud_mode_to_path(path: &std::path::Path, mode: piulink_client_app::HudMode) {
+fn save_default_hud_mode_to_path(
+    path: &std::path::Path,
+    mode: piulink_client_app::HudMode,
+    last_active: Option<piulink_client_app::HudMode>,
+) {
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             return;
@@ -201,10 +241,34 @@ fn save_default_hud_mode_to_path(path: &std::path::Path, mode: piulink_client_ap
         .filter(|v| v.is_object())
         .unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
+        let prev_active = obj
+            .get("hudMode")
+            .and_then(|v| v.as_str())
+            .filter(|s| matches!(*s, "simple" | "detailed"))
+            .or_else(|| {
+                obj.get("lastActiveHudMode")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| matches!(*s, "simple" | "detailed"))
+            })
+            .map(str::to_owned);
+        let resolved_last_active = if mode.is_visible() {
+            Some(mode.as_str().to_string())
+        } else {
+            last_active
+                .filter(|m| m.is_visible())
+                .map(|m| m.as_str().to_string())
+                .or(prev_active)
+        };
         obj.insert(
             "hudMode".to_string(),
             serde_json::Value::String(mode.as_str().to_string()),
         );
+        if let Some(last) = resolved_last_active {
+            obj.insert(
+                "lastActiveHudMode".to_string(),
+                serde_json::Value::String(last),
+            );
+        }
         obj.insert(
             "showPerformanceOverlay".to_string(),
             serde_json::Value::Bool(mode.is_visible()),
@@ -247,7 +311,13 @@ fn save_profile_display_mode_to_path(
             return;
         }
     }
-    let _lock = JsonFileLock::acquire(path);
+    let Some(_lock) = JsonFileLock::acquire(path) else {
+        eprintln!(
+            "WARN: skipped saving profile display mode (lock timeout): {}",
+            path.display()
+        );
+        return;
+    };
     let mut value = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -443,7 +513,7 @@ pub(super) struct Picture {
     pub(super) bytes: Vec<u8>,
     pub(super) gpu_frame: Option<GpuFrame>,
     pub(super) format: PictureFormat,
-    pub(super) bitmap: OnceLock<Bitmap>,
+    pub(super) bitmap: OnceLock<Option<Bitmap>>,
 }
 
 impl FrameBytes for Picture {
@@ -559,6 +629,7 @@ pub(super) struct Controls {
     pub(super) muted: AtomicBool,
     pub(super) view_only: AtomicBool,
     pub(super) hud_mode: AtomicU8,
+    pub(super) last_active_hud_mode: AtomicU8,
     pub(super) persist_hud_mode: AtomicBool,
     pub(super) last_hud_log_ms: AtomicU64,
     pub(super) cursor_hidden: AtomicBool,
@@ -600,10 +671,25 @@ impl Controls {
 
     pub(super) fn set_hud_mode(&self, code: u8) -> piulink_client_app::HudMode {
         let clamped = code.min(2);
-        self.hud_mode.store(clamped, std::sync::atomic::Ordering::Relaxed);
+        let prev = self.hud_mode.swap(clamped, std::sync::atomic::Ordering::Relaxed);
+        if clamped == 1 || clamped == 2 {
+            self.last_active_hud_mode
+                .store(clamped, std::sync::atomic::Ordering::Relaxed);
+        } else if prev == 1 || prev == 2 {
+            self.last_active_hud_mode
+                .store(prev, std::sync::atomic::Ordering::Relaxed);
+        }
         let next = self.hud_mode_value();
+        let last_active = match self
+            .last_active_hud_mode
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            1 => Some(piulink_client_app::HudMode::Simple),
+            2 => Some(piulink_client_app::HudMode::Detailed),
+            _ => None,
+        };
         if self.persist_hud_mode.load(std::sync::atomic::Ordering::Relaxed) {
-            save_hud_mode_preference(next);
+            save_hud_mode_preference(next, last_active);
         }
         next
     }
@@ -643,6 +729,22 @@ impl State {
     }
 }
 
+pub(super) fn detect_macos_host(
+    remote_os: Option<&str>,
+    display_id: Option<&str>,
+    gfe_version: Option<&str>,
+    app_version: Option<&str>,
+) -> bool {
+    if let Some(os) = remote_os.map(str::trim).filter(|s| !s.is_empty()) {
+        return os.eq_ignore_ascii_case("macos")
+            || os.eq_ignore_ascii_case("darwin")
+            || os.eq_ignore_ascii_case("osx");
+    }
+    display_id.is_some_and(|id| id.starts_with("macos:"))
+        || gfe_version.is_some_and(|v| v.to_ascii_lowercase().contains("mac"))
+        || app_version.is_some_and(|v| v.to_ascii_lowercase().contains("mac"))
+}
+
 pub(super) fn new_state(
     config: &Config,
     input: mpsc::Sender<Input>,
@@ -655,26 +757,33 @@ pub(super) fn new_state(
         piulink_client_app::HudMode::Simple => 1,
         piulink_client_app::HudMode::Detailed => 2,
     };
+    let initial_last_active_hud_code = if initial_hud_code != 0 {
+        initial_hud_code
+    } else if config
+        .last_active_hud_mode
+        .trim()
+        .eq_ignore_ascii_case("detailed")
+    {
+        2
+    } else if config
+        .last_active_hud_mode
+        .trim()
+        .eq_ignore_ascii_case("simple")
+    {
+        1
+    } else {
+        0
+    };
     let ceiling = config
         .bitrate_ceiling_kbps
         .unwrap_or(config.bitrate_kbps)
         .min(150_000);
-    let is_macos_host = config
-        .remote_os
-        .as_deref()
-        .is_some_and(|os| os.eq_ignore_ascii_case("macos"))
-        || config
-            .display_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("macos:"))
-        || config
-            .gfe_version
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains("mac"))
-        || config
-            .app_version
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains("mac"));
+    let is_macos_host = detect_macos_host(
+        config.remote_os.as_deref(),
+        config.display_id.as_deref(),
+        config.gfe_version.as_deref(),
+        config.app_version.as_deref(),
+    );
     let controls = Arc::new(Controls {
         live_display: std::env::var_os("PIULINK_SESSION_DISPLAY_CONTROL")
             .is_some_and(|value| value == "1"),
@@ -694,6 +803,7 @@ pub(super) fn new_state(
         muted: AtomicBool::new(false),
         view_only: AtomicBool::new(false),
         hud_mode: AtomicU8::new(initial_hud_code),
+        last_active_hud_mode: AtomicU8::new(initial_last_active_hud_code),
         persist_hud_mode: AtomicBool::new(true),
         last_hud_log_ms: AtomicU64::new(0),
         cursor_hidden: AtomicBool::new(false),
@@ -790,9 +900,10 @@ pub(super) fn new_state(
 #[cfg(test)]
 mod tests {
     use super::{
-        load_bool_setting_at, save_bool_setting_at, save_default_hud_mode_to_path,
-        save_display_mode_preference_to_path, save_profile_display_mode_to_path,
-        save_profile_hud_mode_to_path, HOST_SCREEN_OFF_VALUE, LOCK_ON_DISCONNECT_VALUE,
+        detect_macos_host, load_bool_setting_at, save_bool_setting_at,
+        save_default_hud_mode_to_path, save_display_mode_preference_to_path,
+        save_profile_display_mode_to_path, save_profile_hud_mode_to_path, HOST_SCREEN_OFF_VALUE,
+        LOCK_ON_DISCONNECT_VALUE,
     };
     use piulink_client_app::HudMode;
     use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
@@ -883,24 +994,26 @@ mod tests {
         )
         .unwrap();
 
-        save_default_hud_mode_to_path(&path, HudMode::Detailed);
+        save_default_hud_mode_to_path(&path, HudMode::Detailed, Some(HudMode::Detailed));
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed["resolution"], "2560x1440");
         assert_eq!(parsed["hudMode"], "detailed");
+        assert_eq!(parsed["lastActiveHudMode"], "detailed");
         assert_eq!(parsed["showPerformanceOverlay"], true);
 
-        save_default_hud_mode_to_path(&path, HudMode::Off);
+        save_default_hud_mode_to_path(&path, HudMode::Off, Some(HudMode::Detailed));
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed["hudMode"], "off");
+        assert_eq!(parsed["lastActiveHudMode"], "detailed");
         assert_eq!(parsed["showPerformanceOverlay"], false);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn save_profile_hud_mode_isolates_profiles() {
+    fn save_profile_hud_mode_isolates_profiles_and_preserves_history() {
         let dir = std::env::temp_dir().join(format!(
             "piulink-player-hud-prof-{}-{}",
             std::process::id(),
@@ -911,15 +1024,55 @@ mod tests {
         ));
         let path = dir.join("Client").join("player-hud-modes.json");
 
-        save_profile_hud_mode_to_path(&path, "11111111-1111-1111-1111-111111111111", HudMode::Detailed);
-        save_profile_hud_mode_to_path(&path, "22222222-2222-2222-2222-222222222222", HudMode::Off);
+        save_profile_hud_mode_to_path(
+            &path,
+            "11111111-1111-1111-1111-111111111111",
+            HudMode::Detailed,
+            Some(HudMode::Detailed),
+        );
+        save_profile_hud_mode_to_path(
+            &path,
+            "11111111-1111-1111-1111-111111111111",
+            HudMode::Off,
+            Some(HudMode::Detailed),
+        );
+        save_profile_hud_mode_to_path(
+            &path,
+            "22222222-2222-2222-2222-222222222222",
+            HudMode::Off,
+            None,
+        );
 
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(parsed["11111111-1111-1111-1111-111111111111"], "detailed");
-        assert_eq!(parsed["22222222-2222-2222-2222-222222222222"], "off");
+        assert_eq!(
+            parsed["11111111-1111-1111-1111-111111111111"]["hudMode"],
+            "off"
+        );
+        assert_eq!(
+            parsed["11111111-1111-1111-1111-111111111111"]["lastActiveHudMode"],
+            "detailed"
+        );
+        assert_eq!(
+            parsed["22222222-2222-2222-2222-222222222222"]["hudMode"],
+            "off"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_macos_host_prefers_explicit_remote_os() {
+        assert!(detect_macos_host(Some("macos"), None, None, None));
+        assert!(detect_macos_host(Some("Darwin"), Some(""), None, None));
+        assert!(!detect_macos_host(
+            Some("windows"),
+            Some("macos:1"),
+            Some("mac"),
+            None
+        ));
+        assert!(detect_macos_host(None, Some("macos:display-1"), None, None));
+        assert!(!detect_macos_host(None, Some(""), None, None));
     }
 
     #[test]

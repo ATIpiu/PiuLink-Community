@@ -503,6 +503,7 @@ pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObje
                         return true;
                     }
                 }
+                NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
                 return false;
             }
             if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
@@ -510,7 +511,12 @@ pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObje
             }
             true
         }
-        Err(_) => false,
+        Err(_) => {
+            if NDK_SURFACE_DETACHED.load(Ordering::Acquire) {
+                NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+            }
+            false
+        }
     }
 }
 

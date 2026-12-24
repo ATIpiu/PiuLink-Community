@@ -163,7 +163,12 @@ impl AppleAppController {
         self.state.stream.fps = target_fps.to_string();
         #[cfg(target_os = "macos")]
         if self.mac_rt.is_some() {
-            crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream);
+            if let Err(err) = crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream) {
+                let msg = format!("已切换串流模式，但保存配置失败：{err}");
+                self.state.form_error = Some(msg.clone());
+                self.state.status = msg.clone();
+                return DispatchResult::err(cmd, msg);
+            }
         }
         DispatchResult::ok(
             cmd,

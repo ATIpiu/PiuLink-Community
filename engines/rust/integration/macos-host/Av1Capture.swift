@@ -84,7 +84,9 @@ final class Av1Encoder {
             let pixels = 1280 * 720
             let frame = [UInt8](repeating: 128, count: pixels + pixels / 2)
             let unit = try frame.withUnsafeBufferPointer { buffer in
-                let y = buffer.baseAddress!
+                guard let y = buffer.baseAddress else {
+                    throw CaptureFailure("Unable to access AV1 probe frame buffer.")
+                }
                 return try encoder.encode(y, yStride: 1280, y + pixels, uvStride: 1280, keyframe: true)
             }
             try encoder.finish { _ in }
@@ -120,12 +122,15 @@ final class Av1Encoder {
             for row in 0..<height {
                 let block = (row / 24 + index / 3) % 14
                 frame.withUnsafeMutableBufferPointer { buffer in
-                    _ = memset(buffer.baseAddress! + row * width, 25 + Int32(block) * 14, width)
+                    guard let base = buffer.baseAddress else { return }
+                    _ = memset(base + row * width, 25 + Int32(block) * 14, width)
                 }
             }
             let requested = keyframe.wait(timeout: .now()) == .success
             let unit = try frame.withUnsafeBufferPointer { buffer in
-                let y = buffer.baseAddress!
+                guard let y = buffer.baseAddress else {
+                    throw CaptureFailure("Unable to access AV1 fixture frame buffer.")
+                }
                 return try encoder.encode(y, yStride: width, y + pixels, uvStride: width,
                                           keyframe: index == 0 || requested)
             }

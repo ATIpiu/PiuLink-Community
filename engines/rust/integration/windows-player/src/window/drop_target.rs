@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
@@ -431,8 +431,67 @@ fn read_file_group_descriptors(data_obj: &IDataObject) -> Option<Vec<VirtualDrop
     (!parsed.is_empty()).then_some(parsed)
 }
 
-fn copy_istream_to_file(stream: &IStream, dest: &Path) -> std::io::Result<()> {
-    let mut file = File::create(dest)?;
+fn open_unique_new_file(dest: &Path) -> std::io::Result<(File, PathBuf)> {
+    match OpenOptions::new().write(true).create_new(true).open(dest) {
+        Ok(file) => return Ok((file, dest.to_path_buf())),
+        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+        Err(_) => {}
+    }
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "file".to_owned());
+    let ext = dest
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .filter(|e| !e.is_empty());
+    for attempt in 1u32..=1024 {
+        let candidate_name = match &ext {
+            Some(ext) => format!("{stem} ({attempt}).{ext}"),
+            None => format!("{stem} ({attempt})"),
+        };
+        let candidate = parent.join(candidate_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to allocate unique staging file name",
+    ))
+}
+
+fn create_unique_staging_root() -> Option<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = STAGING_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        // Mix PID, monotonic sequence, and high-resolution clock to avoid predictable paths.
+        let entropy = (nanos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq.rotate_left(17);
+        let candidate = base.join(format!("piulink-drop-stage-{pid}-{seq}-{entropy:016x}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Some(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn copy_istream_to_file(stream: &IStream, dest: &Path) -> std::io::Result<PathBuf> {
+    let (mut file, actual_path) = open_unique_new_file(dest)?;
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
@@ -449,11 +508,18 @@ fn copy_istream_to_file(stream: &IStream, dest: &Path) -> std::io::Result<()> {
         }
         total = total.saturating_add(read as u64);
         if total > MAX_VIRTUAL_FILE_BYTES {
+            drop(file);
+            let _ = fs::remove_file(&actual_path);
             return Err(std::io::Error::other("virtual file exceeds 2 GiB limit"));
         }
-        file.write_all(&buf[..read as usize])?;
+        if let Err(err) = file.write_all(&buf[..read as usize]) {
+            drop(file);
+            let _ = fs::remove_file(&actual_path);
+            return Err(err);
+        }
     }
-    file.flush()
+    file.flush()?;
+    Ok(actual_path)
 }
 
 /// Deduplicates staged paths so if both a folder and its children were extracted into
@@ -482,14 +548,9 @@ fn extract_virtual_files_to_staging(data_obj: &IDataObject) -> Vec<String> {
     if contents_cf == 0 {
         return Vec::new();
     }
-    let seq = STAGING_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_root = std::env::temp_dir().join(format!(
-        "piulink-drop-stage-{}-{seq}",
-        std::process::id()
-    ));
-    if fs::create_dir_all(&staging_root).is_err() {
+    let Some(staging_root) = create_unique_staging_root() else {
         return Vec::new();
-    }
+    };
 
     let mut staged_rel = Vec::new();
     for (index, desc) in descriptors.iter().enumerate() {
@@ -518,34 +579,45 @@ fn extract_virtual_files_to_staging(data_obj: &IDataObject) -> Vec<String> {
         let Ok(mut medium) = (unsafe { data_obj.GetData(&fmt) }) else {
             continue;
         };
-        let wrote = unsafe {
-            let ok = if medium.tymed == TYMED_ISTREAM.0 as u32 {
+        let written_path = unsafe {
+            let res = if medium.tymed == TYMED_ISTREAM.0 as u32 {
                 medium
                     .u
                     .pstm
                     .as_ref()
-                    .is_some_and(|stream| copy_istream_to_file(stream, &dest).is_ok())
+                    .and_then(|stream| copy_istream_to_file(stream, &dest).ok())
             } else if medium.tymed == TYMED_HGLOBAL.0 as u32 {
                 let handle = medium.u.hGlobal;
                 let size = GlobalSize(handle);
                 let ptr = GlobalLock(handle) as *const u8;
                 let res = if !ptr.is_null() {
                     let slice = std::slice::from_raw_parts(ptr, size);
-                    let r = fs::write(&dest, slice).is_ok();
+                    let written = open_unique_new_file(&dest).and_then(|(mut f, actual)| {
+                        if let Err(err) = f.write_all(slice).and_then(|()| f.flush()) {
+                            drop(f);
+                            let _ = fs::remove_file(&actual);
+                            return Err(err);
+                        }
+                        Ok(actual)
+                    }).ok();
                     let _ = GlobalUnlock(handle);
-                    r
+                    written
                 } else {
-                    false
+                    None
                 };
                 res
             } else {
-                false
+                None
             };
             ReleaseStgMedium(&mut medium);
-            ok
+            res
         };
-        if wrote {
-            staged_rel.push(rel_path);
+        if let Some(actual_dest) = written_path {
+            let actual_rel = actual_dest
+                .strip_prefix(&staging_root)
+                .map(Path::to_path_buf)
+                .unwrap_or(rel_path);
+            staged_rel.push(actual_rel);
         }
     }
 

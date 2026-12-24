@@ -130,18 +130,28 @@ public final class VirtualControllerLayoutSnapshot {
     }
 
     private static int resolveBottomClearance(Context context) {
-        int clearance = 0;
+        int safeBottom = 0;
+        DisplayCutout cutout = displayCutout(context);
+        if (cutout != null) safeBottom = cutout.getSafeInsetBottom();
+
+        int barClearance = 0;
         if (context instanceof Activity) {
             View bar = ((Activity) context).findViewById(R.id.bottomShortcutBar);
             if (bar != null && bar.getVisibility() == View.VISIBLE) {
-                clearance = bar.getHeight() > 0
-                        ? bar.getHeight()
-                        : Math.round(56f * context.getResources().getDisplayMetrics().density);
+                View stage = streamStage(context);
+                float density = context.getResources().getDisplayMetrics().density;
+                if (stage != null && stage.getHeight() > 0) {
+                    // Match VirtualController.getEffectiveBottomClearance(): streamVideoStage
+                    // already sits above bottomShortcutBar, so only reserve a small 8dp breathing clearance.
+                    barClearance = Math.round(8f * density);
+                } else {
+                    barClearance = bar.getHeight() > 0
+                            ? bar.getHeight()
+                            : Math.round(56f * density);
+                }
             }
         }
-        DisplayCutout cutout = displayCutout(context);
-        if (cutout != null) clearance = Math.max(clearance, cutout.getSafeInsetBottom());
-        return clearance;
+        return Math.max(safeBottom, barClearance);
     }
 
     public static String capture(VirtualController controller) throws JSONException {

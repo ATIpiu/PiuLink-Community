@@ -175,7 +175,29 @@ impl<'a> Coordinator<'a> {
         }
         if let Some((desktop, encoded)) = live_desktop(&state) {
             let mut modes = modes(desktop);
-            modes.sort_by_key(|mode| *mode != desktop.current);
+            // Put the active mode first, then prioritize common high-res presets
+            // (5K/4K/2K/1080p/900p/720p) descending so 4K is always consistently
+            // visible on the first page instead of buried behind 800x600 modes.
+            let priority = |m: &Mode| -> u8 {
+                match (m.width, m.height) {
+                    (5120, 2880) => 1,
+                    (3840, 2160) => 2,
+                    (2560, 1600) | (2560, 1440) => 3,
+                    (1920, 1200) | (1920, 1080) => 4,
+                    (1600, 900) => 5,
+                    (1280, 720) => 6,
+                    _ => 7,
+                }
+            };
+            modes.sort_by_key(|mode| {
+                (
+                    *mode != desktop.current,
+                    priority(mode),
+                    std::cmp::Reverse(u64::from(mode.width) * u64::from(mode.height)),
+                    mode.fps != desktop.current.fps,
+                    mode.fps,
+                )
+            });
             for mode in modes.into_iter().take(96) {
                 let active = mode == desktop.current && same_size(mode, encoded);
                 let title = if mode.fps == 0 {
@@ -478,7 +500,7 @@ fn stream_mode(current: Mode, value: i32) -> Result<Mode, String> {
             fps: value as u16,
             ..current
         },
-        -1280 | -1920 | -2560 | -3840 => {
+        -1280 | -1920 | -2560 | -3840 | -5120 | -7680 => {
             let scale = f64::from(-value) / f64::from(current.width.max(current.height));
             Mode {
                 width: 2 * (f64::from(current.width) * scale / 2.0).round() as u32,
@@ -606,20 +628,39 @@ fn live_desktop(state: &State) -> Option<(&Desktop, Mode)> {
 }
 
 fn modes(desktop: &Desktop) -> Vec<Mode> {
-    desktop
-        .modes
-        .iter()
-        .copied()
-        .filter(|mode| {
-            (320..=8192).contains(&mode.width)
-                && (240..=8192).contains(&mode.height)
-                && mode.width % 2 == 0
-                && mode.height % 2 == 0
-                && mode.fps == desktop.current.fps
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    // Keep one representative mode per (width, height) preferring the current
+    // refresh rate, falling back to 60 Hz or the highest available rate.
+    // Do NOT hard-filter all other refresh rates away so switching frame rate
+    // (e.g. 60 Hz vs 120 Hz) works consistently across macOS & Windows hosts.
+    let mut best: std::collections::BTreeMap<(u32, u32), Mode> = std::collections::BTreeMap::new();
+    for mode in desktop.modes.iter().copied() {
+        if !(320..=8192).contains(&mode.width)
+            || !(240..=8192).contains(&mode.height)
+            || mode.width % 2 != 0
+            || mode.height % 2 != 0
+        {
+            continue;
+        }
+        let key = (mode.width, mode.height);
+        let replace = match best.get(&key) {
+            None => true,
+            Some(existing) => {
+                let score = |m: Mode| {
+                    (
+                        m == desktop.current,
+                        m.fps == desktop.current.fps,
+                        m.fps == 60,
+                        m.fps,
+                    )
+                };
+                score(mode) > score(*existing)
+            }
+        };
+        if replace {
+            best.insert(key, mode);
+        }
+    }
+    best.into_values().collect()
 }
 
 fn selectable_device_id(value: &str) -> bool {

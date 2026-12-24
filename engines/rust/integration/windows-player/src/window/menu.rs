@@ -358,23 +358,19 @@ impl State {
                 }
             }
             stream_bar::TOGGLE_SYSTEM_KEYS => {
-                use crate::system_keys::Policy as SystemKeyPolicy;
-                let current = self.key_policy.get();
-                let active = current.captures(self.windowed.get().is_some());
-                if active {
-                    if !matches!(current, SystemKeyPolicy::Never) {
-                        self.prev_active_key_policy.set(current);
-                    }
-                    self.key_policy.set(SystemKeyPolicy::Never);
-                    stream_bar::push_hot_apply_toast("完全发送本机按键 · 已关闭");
+                let fullscreen = self.windowed.get().is_some();
+                let (next_policy, next_prev, enabled) = toggle_system_key_policy(
+                    self.key_policy.get(),
+                    self.prev_active_key_policy.get(),
+                    fullscreen,
+                );
+                self.prev_active_key_policy.set(next_prev);
+                self.key_policy.set(next_policy);
+                stream_bar::push_hot_apply_toast(if enabled {
+                    "完全发送本机按键 · 已开启"
                 } else {
-                    let restored = match self.prev_active_key_policy.get() {
-                        SystemKeyPolicy::Never => SystemKeyPolicy::Always,
-                        policy => policy,
-                    };
-                    self.key_policy.set(restored);
-                    stream_bar::push_hot_apply_toast("完全发送本机按键 · 已开启");
-                }
+                    "完全发送本机按键 · 已关闭"
+                });
                 self.update_system_keys(window);
             }
             _ => {}
@@ -483,5 +479,56 @@ impl State {
             }
             _ => {}
         }
+    }
+}
+
+fn toggle_system_key_policy(
+    current: crate::system_keys::Policy,
+    prev_active: crate::system_keys::Policy,
+    fullscreen: bool,
+) -> (crate::system_keys::Policy, crate::system_keys::Policy, bool) {
+    use crate::system_keys::Policy as SystemKeyPolicy;
+    if current.captures(fullscreen) {
+        let saved_prev = if matches!(current, SystemKeyPolicy::Never) {
+            prev_active
+        } else {
+            current
+        };
+        (SystemKeyPolicy::Never, saved_prev, false)
+    } else {
+        let candidate = match prev_active {
+            SystemKeyPolicy::Never => SystemKeyPolicy::Always,
+            policy => policy,
+        };
+        let next = if candidate.captures(fullscreen) {
+            candidate
+        } else {
+            SystemKeyPolicy::Always
+        };
+        (next, next, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toggle_system_key_policy;
+    use crate::system_keys::Policy as SystemKeyPolicy;
+
+    #[test]
+    fn windowed_enable_system_keys_upgrades_fullscreen_policy_to_always() {
+        let (next, prev, enabled) = toggle_system_key_policy(
+            SystemKeyPolicy::Fullscreen,
+            SystemKeyPolicy::Fullscreen,
+            false,
+        );
+        assert!(enabled);
+        assert!(next == SystemKeyPolicy::Always);
+        assert!(prev == SystemKeyPolicy::Always);
+        assert!(next.captures(false));
+
+        let (off, saved_prev, enabled_off) = toggle_system_key_policy(next, prev, false);
+        assert!(!enabled_off);
+        assert!(off == SystemKeyPolicy::Never);
+        assert!(saved_prev == SystemKeyPolicy::Always);
     }
 }

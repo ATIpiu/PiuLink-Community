@@ -37,21 +37,80 @@ pub(super) fn handle_ui_event(
                                 spawn_load_host_languages(state);
                             }
                         }
-                        UiEvent::RefreshSelectedDraft => {
+                        UiEvent::RefreshSelectedDraft { target } => {
                             let mut s = state.write();
-                            if s.selected_device()
-                                .is_some_and(|device| device.stream_settings.is_none())
+                            if !s.draft_dirty
+                                && s.selected_device().is_some_and(|device| {
+                                    device.target() == target && device.stream_settings.is_none()
+                                })
                             {
-                                s.sync_draft_from_selected();
+                                let defaults = crate::devices::load_default_stream_settings();
+                                s.draft_settings.display_mode = defaults.display_mode;
+                                s.draft_settings.extras.last_active_hud_mode =
+                                    defaults.extras.last_active_hud_mode.clone();
+                                s.draft_settings
+                                    .extras
+                                    .set_hud_mode(defaults.extras.effective_hud_mode());
+                            }
+                        }
+                        UiEvent::PlayerPrefsSynced {
+                            target,
+                            device_id,
+                            display_mode,
+                            hud_mode,
+                        } => {
+                            let mut s = state.write();
+                            if let Some(entry) = s
+                                .devices
+                                .iter_mut()
+                                .find(|d| d.id.as_deref() == Some(device_id.as_str()))
+                            {
+                                if let Some(ref mut stgs) = entry.stream_settings {
+                                    if let Some(ref dm) = display_mode {
+                                        stgs.display_mode = dm.clone();
+                                    }
+                                    if let Some(ref hm) = hud_mode {
+                                        stgs.extras.set_hud_mode(hm);
+                                    }
+                                } else {
+                                    let mut stgs = crate::devices::load_default_stream_settings();
+                                    stgs.display_uninitialized = true;
+                                    if let Some(ref dm) = display_mode {
+                                        stgs.display_mode = dm.clone();
+                                    }
+                                    if let Some(ref hm) = hud_mode {
+                                        stgs.extras.set_hud_mode(hm);
+                                    }
+                                    entry.stream_settings = Some(stgs);
+                                }
+                            }
+                            let is_selected = s.selected_device().is_some_and(|d| {
+                                d.target() == target || d.id.as_deref() == Some(device_id.as_str())
+                            });
+                            if is_selected && !s.draft_dirty {
+                                if let Some(dm) = display_mode {
+                                    s.draft_settings.display_mode = dm;
+                                }
+                                if let Some(hm) = hud_mode {
+                                    s.draft_settings.extras.set_hud_mode(&hm);
+                                }
                             }
                         }
                         UiEvent::DevicesLoaded(res) => match res {
-                            Ok(devices) => {
+                            Ok(mut devices) => {
                                 let first_target = devices
                                     .first()
                                     .map(|d| (d.target().to_owned(), d.name.clone()));
                                 {
                                     let mut s = state.write();
+                                    // Preserve any unsaved/discovered devices currently in the list.
+                                    for existing in &s.devices {
+                                        if existing.id.is_none()
+                                            && !devices.iter().any(|d| d.target() == existing.target())
+                                        {
+                                            devices.push(existing.clone());
+                                        }
+                                    }
                                     s.devices = devices;
                                     if s.selected_id.is_empty()
                                         || !s.devices.iter().any(|d| d.target() == s.selected_id)
@@ -62,7 +121,7 @@ pub(super) fn handle_ui_event(
                                             .map(|d| d.target().to_owned())
                                             .unwrap_or_default();
                                     }
-                                    s.sync_draft_from_selected();
+                                    s.sync_draft_if_clean_or_device_changed();
                                 }
                                 let placeholder_targets: Vec<(String, String)> = {
                                     let s = state.read();

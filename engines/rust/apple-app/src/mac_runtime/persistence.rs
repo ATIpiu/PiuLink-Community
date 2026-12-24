@@ -506,9 +506,7 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
         if let Ok(Value::Object(ss)) = serde_json::from_str::<Value>(&raw_global) {
             apply_stream_settings_json(&mut state.stream, &ss);
             if let Some(did) = ss.get("displayId").and_then(Value::as_str) {
-                if !did.is_empty() {
-                    state.stream.display_id = did.to_owned();
-                }
+                state.stream.display_id = did.to_owned();
             }
             restored_stream = true;
         }
@@ -659,9 +657,7 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
                 let mut dev_stream = state.stream.clone();
                 apply_stream_settings_json(&mut dev_stream, ss);
                 if let Some(did) = obj.get("displayId").and_then(Value::as_str) {
-                    if !did.is_empty() {
-                        dev_stream.display_id = did.to_owned();
-                    }
+                    dev_stream.display_id = did.to_owned();
                 }
                 Some(dev_stream)
             } else {
@@ -748,12 +744,15 @@ pub(crate) fn deduplicate_loaded_devices(devices: Vec<DeviceEntry>) -> Vec<Devic
     deduped
 }
 
-pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
+pub fn save_hosts_json(
+    devices: &[DeviceEntry],
+    stream: &StreamSettingsState,
+) -> Result<(), String> {
     let path = hosts_json_path();
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let _ = fs::create_dir_all(parent);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "hosts.json 路径缺少父目录".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
 
     let existing_by_id: BTreeMap<String, Map<String, Value>> = fs::read_to_string(&path)
         .ok()
@@ -823,11 +822,9 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
         );
         if let Some(dev_override) = dev.stream_override.as_ref() {
             obj.insert("hasStreamOverride".into(), json!(true));
-            if !dev_override.display_id.is_empty() {
-                obj.insert("displayId".into(), json!(dev_override.display_id));
-            } else {
-                obj.remove("displayId");
-            }
+            // Always serialize displayId (including explicit empty string "") so clearing
+            // a global display selection at the per-device level survives restart.
+            obj.insert("displayId".into(), json!(dev_override.display_id));
             obj.insert("streamSettings".into(), stream_settings_to_json(dev_override));
         } else {
             obj.insert("hasStreamOverride".into(), json!(false));
@@ -837,20 +834,22 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
         out_arr.push(Value::Object(obj));
     }
 
-    if let Ok(global_serialized) = serde_json::to_string_pretty(&stream_settings_to_json(stream)) {
-        if let Err(err) = atomic_write_private(&global_stream_settings_path(), global_serialized.as_bytes()) {
-            eprintln!("[piulink-mac] failed to save stream-settings.json: {err}");
-        }
-    }
+    let global_serialized = serde_json::to_string_pretty(&stream_settings_to_json(stream))
+        .map_err(|e| format!("序列化全局串流配置失败：{e}"))?;
+    atomic_write_private(&global_stream_settings_path(), global_serialized.as_bytes())
+        .map_err(|err| format!("写入 stream-settings.json 失败：{err}"))?;
 
-    if let Ok(serialized) = serde_json::to_string_pretty(&Value::Array(out_arr)) {
-        if let Err(err) = atomic_write_private(&path, serialized.as_bytes()) {
-            eprintln!("[piulink-mac] failed to save hosts.json: {err}");
-        }
-    }
+    let serialized = serde_json::to_string_pretty(&Value::Array(out_arr))
+        .map_err(|e| format!("序列化设备配置失败：{e}"))?;
+    atomic_write_private(&path, serialized.as_bytes())
+        .map_err(|err| format!("写入 hosts.json 失败：{err}"))?;
+    Ok(())
 }
 
 fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String, Value>) {
+    if let Some(v) = ss.get("displayId").and_then(Value::as_str) {
+        stream.display_id = v.to_owned();
+    }
     if let Some(v) = ss.get("resolution").and_then(Value::as_str) {
         if !v.is_empty() {
             stream.resolution = v.to_owned();

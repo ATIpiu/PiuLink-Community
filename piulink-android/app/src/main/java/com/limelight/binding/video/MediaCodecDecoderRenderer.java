@@ -1488,7 +1488,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Wait for the Choreographer looper to shut down (if we have one)
         if (choreographerHandlerThread != null) {
             try {
-                choreographerHandlerThread.join();
+                choreographerHandlerThread.join(1500);
             } catch (InterruptedException e) {
                 e.printStackTrace();
 
@@ -1499,10 +1499,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
 
-        // Wait for the renderer thread to shut down
+        // Wait for the renderer thread to shut down (bounded to prevent ANR)
         try {
             if (rendererThread != null) {
-                rendererThread.join();
+                rendererThread.join(1500);
+                if (rendererThread.isAlive()) {
+                    LimeLog.warning("Renderer thread did not exit within 1500ms; interrupting");
+                    rendererThread.interrupt();
+                }
             }
         } catch (InterruptedException e) {
             e.printStackTrace();

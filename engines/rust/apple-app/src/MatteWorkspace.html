@@ -1307,6 +1307,29 @@ function renderHostSettingsBody() {
   const errBanner = hs.error ? '<div class="p-banner p-error" role="alert" style="margin-bottom:14px">' + glyph('CircleAlert') + '<span>' + esc(hs.error) + '</span></div>' : '';
   return errBanner + selfCheckBanner + tabContent;
 }
+function resolveSettingsScope(srcState) {
+  const st = srcState || state || {};
+  const list = st.devices || [];
+  const raw = window.__settingsDeviceScope || '__global__';
+  if (raw === '__global__') {
+    window.__settingsDeviceScope = '__global__';
+    return '__global__';
+  }
+  if (list.some(d => d.id === raw)) {
+    return raw;
+  }
+  window.__settingsDeviceScope = '__global__';
+  return '__global__';
+}
+function draftForScope(srcState, targetScope) {
+  const st = srcState || state || {};
+  const sc = targetScope || resolveSettingsScope(st);
+  if (sc === '__global__') {
+    return { ...(st.stream || {}) };
+  }
+  const dev = (st.devices || []).find(d => d.id === sc);
+  return { ...((dev && dev.streamOverride) || st.stream || {}) };
+}
 function settings() {
   const defaultPort = state.defaultPort || 48989;
   const hostPortDisplay = (state.hostSettings && state.hostSettings.port) ? state.hostSettings.port : defaultPort;
@@ -1349,7 +1372,7 @@ function settings() {
   '</div>';
 
   const devices = state.devices || [];
-  const activeScope = $('#p-settings-device-scope')?.value || (window.__settingsDeviceScope || '__global__');
+  const activeScope = resolveSettingsScope(state);
   const deviceScopeSelect = '<select class="p-field" id="p-settings-device-scope" aria-label="当前配置设备作用域" style="min-width:140px;max-width:200px;height:34px;min-height:34px;padding:4px 24px 4px 10px">' +
       '<option value="__global__"' + (activeScope === '__global__' ? ' selected' : '') + '>全局默认</option>' +
       devices.map(d => '<option value="' + esc(d.id) + '"' + (activeScope === d.id ? ' selected' : '') + '>' + esc(d.name) + '</option>').join('') +
@@ -1543,9 +1566,10 @@ function settings() {
   }
 
   const showSaveBtn = ['stream','input'].includes(activeTab);
+  const isGlobalScope = activeScope === '__global__';
   const footerActions = showSaveBtn
     ? (isStreaming ? withAction('apply-live-reconfigure','串流中应用并重连','RefreshCw','p-btn p-secondary',disabled(state.busy)) : '') +
-      withAction('save-settings','保存并应用',null,'p-btn p-primary',disabled(!state.selected||state.busy))
+      withAction('save-settings','保存并应用',null,'p-btn p-primary',disabled((!isGlobalScope && !scopedDevice) || state.busy))
     : activeTab === 'appearance'
       ? withAction('export-skill','导出诊断 Skill','ArrowDownToLine','p-btn p-secondary') + withAction('about','关于 PiuLink')
       : '';
@@ -2190,7 +2214,8 @@ window.PiuLinkRender = next => {
       tab=normalizeClientTab(next.settingsTab||'stream');
       hostTab=normalizeHostTab(next.hostTab||'overview');
       topView=(scope==='host'&&!next.appStore)?'host':'settings';
-      streamDraft={...next.stream};
+      const syncedScope = resolveSettingsScope(next);
+      streamDraft=draftForScope(next, syncedScope);
       customPortEnabled=!!next.customPort;
       customPortDraft=String(next.customPort||next.defaultPort||48989);
       hostPortCustom=!!next.hostSettings?.customPortEnabled;
@@ -2351,7 +2376,8 @@ document.addEventListener('click', event => {
     } else if (target === 'settings') {
       topView = 'settings';
       scope = 'client';
-      if (!streamDraft) streamDraft = { ...(state.stream || {}) };
+      const syncedScope = resolveSettingsScope(state);
+      streamDraft = draftForScope(state, syncedScope);
       msg('settings');
     }
     paintTitlebar();
@@ -2380,7 +2406,8 @@ document.addEventListener('click', event => {
       if (!streamDraft) streamDraft = { ...(state.stream || {}) };
       streamDraft[key] = val;
       if (state.liveStream?.active || state.liveStream?.available) streamSettingsDirty = true;
-      if (state.selected && !state.busy) msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
+      const curScope = resolveSettingsScope(state);
+      if ((curScope === '__global__' || state.selected) && !state.busy) msg('save-settings', { draft: streamDraft, scope: curScope });
       paintWorkspace();
     }
     return;
@@ -2468,10 +2495,14 @@ document.addEventListener('click', event => {
     return;
   }
   if(action==='apply-live-reconfigure') {
-    if (!streamDraft) streamDraft = { ...(state.stream || {}) };
+    const curScope = resolveSettingsScope(state);
+    if (!streamDraft) streamDraft = draftForScope(state, curScope);
     streamSettingsDirty = false;
-    msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
-    msg('apply-live-reconfigure', { draft: streamDraft });
+    msg('apply-live-reconfigure', {
+      draft: streamDraft,
+      scope: curScope,
+      ...(curScope !== '__global__' ? { deviceId: curScope } : {})
+    });
     toast('正在应用新设置并重连串流…');
     paintWorkspace();
     return;
@@ -2742,14 +2773,12 @@ document.addEventListener('change', event => {
     return;
   }
   if(event.target.id==='p-settings-device-scope') {
-    const scope = event.target.value || '__global__';
-    window.__settingsDeviceScope = scope;
-    if (scope === '__global__') {
-      streamDraft = { ...(state.stream || {}) };
-    } else {
-      const dev = (state.devices || []).find(d => d.id === scope);
-      streamDraft = { ...((dev && dev.streamOverride) || state.stream || {}) };
-      msg('select', { id: scope });
+    const nextScope = event.target.value || '__global__';
+    window.__settingsDeviceScope = nextScope;
+    const syncedScope = resolveSettingsScope(state);
+    streamDraft = draftForScope(state, syncedScope);
+    if (syncedScope !== '__global__') {
+      msg('select', { id: syncedScope });
     }
     streamSettingsDirty = false;
     paintWorkspace();
@@ -2765,7 +2794,8 @@ document.addEventListener('change', event => {
       streamSettingsDirty = true;
       paintWorkspace();
     }
-    if (state.selected && !state.busy) msg('save-settings', { draft: streamDraft, scope: window.__settingsDeviceScope || '__global__' });
+    const curScope = resolveSettingsScope(state);
+    if ((curScope === '__global__' || state.selected) && !state.busy) msg('save-settings', { draft: streamDraft, scope: curScope });
     return;
   }
   if(event.target.id==='p-transfer-host') {
@@ -2838,7 +2868,8 @@ document.addEventListener('change', event => {
       streamSettingsDirty = true;
       paintWorkspace();
     }
-    if(state.selected && !state.busy) msg('save-settings',{draft:streamDraft,scope:window.__settingsDeviceScope||'__global__'});
+    const curScope = resolveSettingsScope(state);
+    if((curScope === '__global__' || state.selected) && !state.busy) msg('save-settings',{draft:streamDraft,scope:curScope});
   }
 });
 document.addEventListener('input', event => {

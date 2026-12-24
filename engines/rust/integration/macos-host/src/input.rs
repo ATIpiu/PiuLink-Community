@@ -494,8 +494,9 @@ impl Clicks {
     }
 
     fn release(&mut self, button: u32, at: Point, now: Instant) -> i64 {
-        // The caller filters out button-up packets without a matching press.
-        let press = self.held.remove(&button).unwrap();
+        let Some(press) = self.held.remove(&button) else {
+            return 0;
+        };
         let count = press.count;
         self.previous = (press.eligible
             && now.saturating_duration_since(press.started) <= self.interval

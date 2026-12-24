@@ -62,6 +62,8 @@ pub struct PlayerConfig {
     pub color_range: String,
     #[serde(default)]
     pub content_adaptive: bool,
+    #[serde(skip)]
+    pub content_adaptive_explicit: Option<bool>,
     #[serde(default)]
     pub show_performance_overlay: bool,
     #[serde(default)]
@@ -171,6 +173,7 @@ impl Default for PlayerConfig {
             enable_yuv444: false,
             color_range: default_color_range(),
             content_adaptive: false,
+            content_adaptive_explicit: None,
             show_performance_overlay: false,
             title: None,
             headless: false,
@@ -353,13 +356,19 @@ impl PlayerConfig {
             }
             self.color_range = normalized;
         }
-        if !self.content_adaptive {
-            if let Ok(env_adapt) = std::env::var("PIULINK_CONTENT_ADAPTIVE") {
-                let v = env_adapt.trim().to_ascii_lowercase();
-                if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
-                    self.content_adaptive = true;
+        match self.content_adaptive_explicit {
+            Some(explicit) => {
+                self.content_adaptive = explicit;
+            }
+            None if !self.content_adaptive => {
+                if let Ok(env_adapt) = std::env::var("PIULINK_CONTENT_ADAPTIVE") {
+                    let v = env_adapt.trim().to_ascii_lowercase();
+                    if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+                        self.content_adaptive = true;
+                    }
                 }
             }
+            None => {}
         }
         let normalized_capture_keys = self.capture_system_keys.trim().to_ascii_lowercase();
         self.capture_system_keys = match normalized_capture_keys.as_str() {
@@ -799,8 +808,14 @@ fn parse_direct_flags(args: &[String]) -> Result<CliAction, String> {
                     .ok_or("--color-range requires auto|limited|full")?
                     .to_string();
             }
-            "--content-adaptive" => cfg.content_adaptive = true,
-            "--no-content-adaptive" => cfg.content_adaptive = false,
+            "--content-adaptive" => {
+                cfg.content_adaptive = true;
+                cfg.content_adaptive_explicit = Some(true);
+            }
+            "--no-content-adaptive" => {
+                cfg.content_adaptive = false;
+                cfg.content_adaptive_explicit = Some(false);
+            }
             "--game-optimization" => cfg.game_optimization = true,
             "--no-game-optimization" => cfg.game_optimization = false,
             "--vsync" => cfg.vsync = true,

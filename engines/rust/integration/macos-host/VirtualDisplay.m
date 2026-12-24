@@ -161,7 +161,7 @@ static size_t display_modes(Geometry initial, BOOL multi, Geometry modes[kModeCa
     if (!multi) return 1;
     static const Geometry choices[] = {
         {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160},
-        {5120, 2880}, {6016, 3384}, {1440, 900}, {1920, 1200}, {2560, 1600},
+        {5120, 2880}, {6016, 3384}, {7680, 4320}, {1440, 900}, {1920, 1200}, {2560, 1600},
     };
     size_t count = 1;
     for (size_t i = 0; i < sizeof(choices) / sizeof(*choices) && count < kModeCapacity; ++i) {
@@ -210,15 +210,15 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
         if (geometries[i].width > maximum.width) maximum.width = geometries[i].width;
         if (geometries[i].height > maximum.height) maximum.height = geometries[i].height;
     }
-    // Pre-allocate a dynamic pixel envelope based on requested modes and HiDPI
-    // headroom (up to 2x for 2K/4K HiDPI resizes such as 5120x2880 / 7680x4320)
-    // so in-place applySettings: resizes never hit a hard 3840px ceiling.
+    // Pre-allocate a symmetric 7680x7680 pixel envelope so landscape 8K
+    // (7680x4320), portrait 8K (4320x7680), and 4K+ portrait HiDPI resizes
+    // never get truncated by a 4320px vertical ceiling.
     unsigned max_pixels_w = hidpi ? (maximum.width * 2u) : maximum.width;
     unsigned max_pixels_h = hidpi ? (maximum.height * 2u) : maximum.height;
     if (max_pixels_w < 7680u) max_pixels_w = 7680u;
-    if (max_pixels_h < 4320u) max_pixels_h = 4320u;
+    if (max_pixels_h < 7680u) max_pixels_h = 7680u;
     if (max_pixels_w > 7680u) max_pixels_w = 7680u;
-    if (max_pixels_h > 4320u) max_pixels_h = 4320u;
+    if (max_pixels_h > 7680u) max_pixels_h = 7680u;
     [descriptor setMaxPixelsWide:max_pixels_w];
     [descriptor setMaxPixelsHigh:max_pixels_h];
     [descriptor setSizeInMillimeters:CGSizeMake(geometries[0].width * 25.4 / 110.0,
@@ -276,7 +276,10 @@ static BOOL matches_mode(CGDisplayModeRef mode, Geometry geometry, unsigned fps)
     BOOL size_ok = (w == geometry.width && h == geometry.height)
         && ((pw == geometry.width && ph == geometry.height)
             || (pw == (size_t)geometry.width * 2 && ph == (size_t)geometry.height * 2));
-    BOOL refresh_ok = refresh <= 0.01 || fabs(refresh - (double)fps) <= 1.0;
+    // macOS WindowServer often activates the highest registered refresh rate
+    // (e.g. 120 Hz) even when the descriptor listed 60 Hz first; treat 0 Hz,
+    // requested fps, or any registered refresh rate as valid.
+    BOOL refresh_ok = fps == 0 || refresh <= 0.01 || fabs(refresh - (double)fps) <= 1.0;
     return size_ok && refresh_ok;
 }
 
@@ -292,17 +295,21 @@ static BOOL mode_id_matches(CFArrayRef modes, int32_t id, Geometry geometry, uns
 }
 
 static BOOL verified_catalog(CGDirectDisplayID display, Geometry initial, unsigned fps) {
+    (void)fps;
     if (!desktop_available() || CGDisplayIsActive(display) != 1 || CGDisplayIsInMirrorSet(display)) return NO;
     CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
     if (current == NULL) return NO;
-    BOOL matches = matches_mode(current, initial, fps);
+    // WindowServer on Apple Silicon may automatically select 120 Hz when both
+    // 60 Hz and 120 Hz are registered; verify the geometry matches rather than
+    // rejecting the entire multi-mode virtual display over refresh-rate choice.
+    BOOL matches = matches_mode(current, initial, 0);
     int32_t current_id = CGDisplayModeGetIODisplayModeID(current);
     CGDisplayModeRelease(current);
     if (!matches) return NO;
 
     CFArrayRef observed = CGDisplayCopyAllDisplayModes(display, NULL);
     if (observed == NULL) return NO;
-    if (CFArrayGetCount(observed) > 256 || !mode_id_matches(observed, current_id, initial, fps)) {
+    if (CFArrayGetCount(observed) > 256 || !mode_id_matches(observed, current_id, initial, 0)) {
         CFRelease(observed);
         return NO;
     }
@@ -314,7 +321,7 @@ static BOOL verified_catalog(CGDirectDisplayID display, Geometry initial, unsign
         int32_t candidate_id = CGDisplayModeGetIODisplayModeID(candidate);
         if (candidate_id == current_id) continue;
         for (size_t j = 1; j < count; ++j) {
-            if (matches_mode(candidate, choices[j], fps) && mode_id_matches(observed, candidate_id, choices[j], fps)) {
+            if (matches_mode(candidate, choices[j], 0) && mode_id_matches(observed, candidate_id, choices[j], 0)) {
                 alternate = YES;
                 break;
             }

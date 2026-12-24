@@ -73,6 +73,22 @@ public class VirtualControlPresetStoreTest {
     }
 
     @Test
+    public void keysEmptyLayoutArrayRoundTrips() throws Exception {
+        String normalized = VirtualKeyLayoutStore.normalizeLayoutSnapshot("[]");
+        assertEquals("[]", normalized);
+        assertTrue(VirtualKeyLayoutStore.deserialize("[]").isEmpty());
+        assertFalse(VirtualKeyLayoutStore.deserialize(null).isEmpty());
+        assertFalse(VirtualKeyLayoutStore.deserialize("").isEmpty());
+
+        String json = VirtualControlPresetStore.exportJson(
+                VirtualControlPresetStore.Kind.KEYS, "空白按键", "[]");
+        List<VirtualControlPresetStore.ImportPreset> imported =
+                VirtualControlPresetStore.parseImportJson(VirtualControlPresetStore.Kind.KEYS, json);
+        assertEquals(1, imported.size());
+        assertEquals("[]", imported.get(0).data);
+    }
+
+    @Test
     public void keysExportUsesStrictLayoutSnapshot() throws Exception {
         String keys = VirtualKeyLayoutStore.serialize(VirtualKeyLayoutStore.defaultGamingLayout());
         String json = VirtualControlPresetStore.exportJson(

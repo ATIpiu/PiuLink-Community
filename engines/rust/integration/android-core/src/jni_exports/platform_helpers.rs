@@ -42,17 +42,15 @@ pub extern "system" fn Java_com_limelight_binding_crypto_AndroidCryptoProvider_n
         )
     };
     let out = if ok {
+        let pem_len = bytes.pem_len.min(bytes.pem.len());
+        let pkcs8_len = bytes.pkcs8_len.min(bytes.pkcs8.len());
         (|| {
             let byte_arr_cls = env.find_class("[B").ok()?;
             let pair = env
                 .new_object_array(2, &byte_arr_cls, JObject::null())
                 .ok()?;
-            let pem_arr = env
-                .byte_array_from_slice(&bytes.pem[..bytes.pem_len])
-                .ok()?;
-            let key_arr = env
-                .byte_array_from_slice(&bytes.pkcs8[..bytes.pkcs8_len])
-                .ok()?;
+            let pem_arr = env.byte_array_from_slice(&bytes.pem[..pem_len]).ok()?;
+            let key_arr = env.byte_array_from_slice(&bytes.pkcs8[..pkcs8_len]).ok()?;
             env.set_object_array_element(&pair, 0, pem_arr).ok()?;
             env.set_object_array_element(&pair, 1, key_arr).ok()?;
             Some(pair)
@@ -61,6 +59,9 @@ pub extern "system" fn Java_com_limelight_binding_crypto_AndroidCryptoProvider_n
         None
     };
     bytes.pkcs8.zeroize();
+    if out.is_none() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
     out.unwrap_or_else(|| JObject::null().into())
 }
 
@@ -77,6 +78,7 @@ pub extern "system" fn Java_com_limelight_nvstream_http_HostXml_nativeParse<'loc
         return JObject::null().into();
     }
     let Ok(xml_bytes) = env.convert_byte_array(&xml) else {
+        let _ = env.exception_clear();
         return JObject::null().into();
     };
     let field_bytes = if field.is_null() {
@@ -84,7 +86,10 @@ pub extern "system" fn Java_com_limelight_nvstream_http_HostXml_nativeParse<'loc
     } else {
         match env.convert_byte_array(&field) {
             Ok(b) => b,
-            Err(_) => return JObject::null().into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                return JObject::null().into();
+            }
         }
     };
     let res = unsafe {
@@ -125,16 +130,28 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_AndroidSessionDisplayPoli
     video_height: jint,
     candidates: JIntArray<'local>,
 ) -> JIntArray<'local> {
-    let len = env.get_array_length(&candidates).unwrap_or(0) as usize;
+    let raw_len = if candidates.is_null() {
+        0
+    } else {
+        env.get_array_length(&candidates).unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            0
+        })
+    };
+    let len = raw_len.max(0) as usize;
     if len == 0 {
         let Ok(res) = env.new_int_array(1) else {
+            let _ = env.exception_clear();
             return JObject::null().into();
         };
-        let _ = env.set_int_array_region(&res, 0, &[-1]);
+        if env.set_int_array_region(&res, 0, &[-1]).is_err() {
+            let _ = env.exception_clear();
+        }
         return res;
     }
     let mut input = vec![0i32; len];
     if env.get_int_array_region(&candidates, 0, &mut input).is_err() {
+        let _ = env.exception_clear();
         return JObject::null().into();
     }
     let count = len / 4;
@@ -151,10 +168,14 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_AndroidSessionDisplayPoli
             output.as_mut_ptr(),
         )
     };
+    let written = (written.max(0) as usize).min(output.len());
     let Ok(res) = env.new_int_array(written as i32) else {
+        let _ = env.exception_clear();
         return JObject::null().into();
     };
-    let _ = env.set_int_array_region(&res, 0, &output[..written]);
+    if written > 0 && env.set_int_array_region(&res, 0, &output[..written]).is_err() {
+        let _ = env.exception_clear();
+    }
     res
 }
 

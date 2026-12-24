@@ -694,6 +694,7 @@ export class HostCompanionService {
             const lines = headerText.split('\r\n');
             const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})/.exec(lines[0] || '');
             statusCode = statusMatch ? parseInt(statusMatch[1], 10) : 0;
+            let transferEncoding = '';
             for (let i = 1; i < lines.length; i++) {
               const colon = lines[i].indexOf(':');
               if (colon < 1) continue;
@@ -704,6 +705,8 @@ export class HostCompanionService {
                 if (!isNaN(parsedLen) && parsedLen >= 0) {
                   expectedLength = parsedLen;
                 }
+              } else if (k === 'transfer-encoding') {
+                transferEncoding = v.toLowerCase();
               } else if (k === 'x-file-name') {
                 try {
                   fileName = decodeURIComponent(v);
@@ -730,8 +733,13 @@ export class HostCompanionService {
               return;
             }
 
+            if (transferEncoding.includes('chunked')) {
+              finish('不支持分块传输编码 (Transfer-Encoding: chunked)');
+              return;
+            }
+
             outFile = fileIo.openSync(
-              destPath,
+              `${destPath}.part`,
               fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
             );
             if (expectedLength === 0) {
@@ -804,9 +812,26 @@ export class HostCompanionService {
 
       await donePromise;
 
+      const tmpPath = `${destPath}.part`;
+      if (outFile) {
+        try {
+          fileIo.closeSync(outFile);
+        } catch (_e) {
+          // ignore
+        }
+        outFile = null;
+      }
+
       if (streamError) {
+        try {
+          fileIo.unlinkSync(tmpPath);
+        } catch (_e) {
+          // ignore
+        }
         return { ok: false, error: streamError };
       }
+
+      fileIo.renameSync(tmpPath, destPath);
       return {
         ok: true,
         fileName: fileName || remotePath.split(/[\\/]/).pop() || 'download.bin',

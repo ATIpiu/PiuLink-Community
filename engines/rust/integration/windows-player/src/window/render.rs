@@ -494,7 +494,8 @@ impl State {
                     && frame
                         .bitmap
                         .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
-                        .draw(dc, target));
+                        .as_ref()
+                        .is_some_and(|bitmap| bitmap.draw(dc, target)));
             if !on_gpu && presenting && painted && frame.serial != self.presented.replace(frame.serial) {
                 self.controls.first_presented.store(true, Ordering::Release);
                 if let Ok(mut render) = self.controls.render_measurement.lock() {
@@ -607,10 +608,17 @@ impl Bitmap {
         ) > 0
     }
 
-    fn from_frame(frame: &Picture, full_range: bool) -> Self {
+    fn from_frame(frame: &Picture, full_range: bool) -> Option<Self> {
+        if frame.format.hdr() {
+            return None;
+        }
         let width = frame.width as usize;
         let height = frame.height as usize;
-        let mut pixels = Vec::with_capacity(width * height);
+        let total_pixels = width.checked_mul(height)?;
+        if total_pixels == 0 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(total_pixels);
         let (offset, gain, red, green_cb, green_cr, blue) = if full_range {
             (0, 256, 403, 48, 120, 475)
         } else {
@@ -628,7 +636,7 @@ impl Bitmap {
         };
         match frame.format {
             PictureFormat::Nv12 => {
-                let y_len = width.saturating_mul(height);
+                let y_len = width.checked_mul(height)?;
                 if frame.bytes.len() >= y_len {
                     let (y, uv) = frame.bytes.split_at(y_len);
                     let chroma_rows = if width > 0 { uv.len() / width } else { 0 };
@@ -651,13 +659,15 @@ impl Bitmap {
                         .map(|ayuv| convert(ayuv[2], ayuv[1], ayuv[0])),
                 );
             }
-            _ => unreachable!("HDR frames are drawn with D3D11"),
+            PictureFormat::P010 | PictureFormat::Chroma444(Packed444Format::Y410) => {
+                return None;
+            }
         }
-        Self {
+        Some(Self {
             width: frame.width as i32,
             height: frame.height as i32,
             pixels,
-        }
+        })
     }
 }
 
@@ -794,7 +804,18 @@ mod render_tests {
             bitmap: std::sync::OnceLock::new(),
         };
         let bitmap = Bitmap::from_frame(&zero_copy_picture, false);
-        assert!(!bitmap.has_complete_pixels());
+        assert!(bitmap.as_ref().is_none_or(|b| !b.has_complete_pixels()));
+
+        let hdr_picture = Picture {
+            width: 1920,
+            height: 1080,
+            bytes: Vec::new(),
+            gpu_frame: None,
+            serial: 2,
+            format: PictureFormat::P010,
+            bitmap: std::sync::OnceLock::new(),
+        };
+        assert!(Bitmap::from_frame(&hdr_picture, false).is_none());
     }
 
     #[test]

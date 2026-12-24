@@ -3857,6 +3857,7 @@ dependencies = [
  "getifs",
  "jni",
  "libc",
+ "piulink-android-host",
  "piulink-client-app",
  "piulink-client-core",
  "piulink-client-engine",
@@ -4748,6 +4749,37 @@ dependencies = [
  "atomic-waker",
  "fastrand",
  "futures-io",
+]
+
+[[package]]
+name = "piulink-android-host"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "anyhow",
+ "base64 0.22.1",
+ "cbc 0.1.2",
+ "form_urlencoded",
+ "hex",
+ "httparse",
+ "piulink-client-core",
+ "piulink-wire",
+ "rand 0.8.8",
+ "roxmltree",
+ "rsa 0.9.10",
+ "rustls",
+ "rustls-pemfile",
+ "rusty_enet",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "socket2 0.6.5",
+ "subtle",
+ "tempfile",
+ "uuid",
+ "x509-parser 0.18.1",
+ "zeroize",
 ]
 
 [[package]]

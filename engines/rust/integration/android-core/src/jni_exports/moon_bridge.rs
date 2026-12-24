@@ -48,10 +48,15 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_startConnectio
     };
     let rtsp_url = jstr_opt(&mut env, &rtsp_session_url);
 
+    if ri_aes_key.is_null() || ri_aes_iv.is_null() {
+        return -1;
+    }
     let Ok(key_vec) = env.convert_byte_array(&ri_aes_key) else {
+        let _ = env.exception_clear();
         return -1;
     };
     let Ok(iv_vec) = env.convert_byte_array(&ri_aes_iv) else {
+        let _ = env.exception_clear();
         return -1;
     };
     if key_vec.len() < 16 || iv_vec.len() < 4 {
@@ -343,8 +348,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_sendUtf8TextBy
     if text.is_null() {
         return;
     }
-    if let Ok(bytes) = env.convert_byte_array(&text) {
-        session::send_utf8_text(&bytes);
+    match env.convert_byte_array(&text) {
+        Ok(bytes) => session::send_utf8_text(&bytes),
+        Err(_) => {
+            let _ = env.exception_clear();
+        }
     }
 }
 
@@ -410,12 +418,21 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_readVideoFrame
     let Some((observed, complete)) = session::video_frame_progress() else {
         return JNI_FALSE;
     };
-    if env.get_array_length(&counts).ok() != Some(2) {
+    if counts.is_null() {
         return JNI_FALSE;
+    }
+    match env.get_array_length(&counts) {
+        Ok(2) => {}
+        Ok(_) => return JNI_FALSE,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return JNI_FALSE;
+        }
     }
     if env.set_long_array_region(&counts, 0, &[observed as jlong, complete as jlong]).is_ok() {
         JNI_TRUE
     } else {
+        let _ = env.exception_clear();
         JNI_FALSE
     }
 }

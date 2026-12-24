@@ -16,7 +16,7 @@ use crate::schema::{HostStreamProfile, SettingsDocument, SCHEMA_VERSION};
 use chrono::Utc;
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -125,31 +125,36 @@ impl SettingsStore {
     }
 
     fn load_unlocked(&self) -> Result<(SettingsDocument, LoadStatus)> {
-        if self.paths.primary.exists() {
-            match read_and_validate_document(&self.paths.primary) {
-                Ok(doc) => return Ok((doc, LoadStatus::LoadedPrimary)),
-                Err(primary_err) => {
-                    if self.paths.backup.exists() {
-                        if let Ok(bak_doc) = read_and_validate_document(&self.paths.backup) {
-                            return Ok((bak_doc, LoadStatus::RecoveredFromBackup));
-                        }
+        match read_and_validate_document(&self.paths.primary) {
+            Ok(doc) => Ok((doc, LoadStatus::LoadedPrimary)),
+            Err(SettingsError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                // Primary is absent: check rolling `.bak`. Only return `InitializedDefault`
+                // if `.bak` is also absent (`NotFound`); any unreadable/corrupt/unsupported `.bak`
+                // must surface its error rather than silently resetting to defaults.
+                match read_and_validate_document(&self.paths.backup) {
+                    Ok(bak_doc) => Ok((bak_doc, LoadStatus::RecoveredFromBackup)),
+                    Err(SettingsError::Io { source, .. })
+                        if source.kind() == ErrorKind::NotFound =>
+                    {
+                        let default_doc = match self.paths.scope {
+                            PrivilegeScope::UserClient => SettingsDocument::new_client_only(),
+                            PrivilegeScope::ServiceHost => SettingsDocument::new_host_only(),
+                        };
+                        Ok((default_doc, LoadStatus::InitializedDefault))
                     }
-                    return Err(primary_err);
+                    Err(bak_err) => Err(bak_err),
                 }
             }
+            // Never fall back to `.bak` on unsupported schema version or non-NotFound I/O errors.
+            Err(err @ SettingsError::UnsupportedSchemaVersion { .. }) => Err(err),
+            Err(err @ SettingsError::Io { .. }) => Err(err),
+            // Primary content is corrupt (JSON or validation error): try rolling `.bak`.
+            Err(primary_err) => match read_and_validate_document(&self.paths.backup) {
+                Ok(bak_doc) => Ok((bak_doc, LoadStatus::RecoveredFromBackup)),
+                Err(err @ SettingsError::UnsupportedSchemaVersion { .. }) => Err(err),
+                Err(_) => Err(primary_err),
+            },
         }
-
-        if self.paths.backup.exists() {
-            if let Ok(bak_doc) = read_and_validate_document(&self.paths.backup) {
-                return Ok((bak_doc, LoadStatus::RecoveredFromBackup));
-            }
-        }
-
-        let default_doc = match self.paths.scope {
-            PrivilegeScope::UserClient => SettingsDocument::new_client_only(),
-            PrivilegeScope::ServiceHost => SettingsDocument::new_host_only(),
-        };
-        Ok((default_doc, LoadStatus::InitializedDefault))
     }
 
     fn save_cas_unlocked(
@@ -168,11 +173,16 @@ impl SettingsStore {
             });
         }
 
-        let next_revision = expected_revision.checked_add(1).unwrap_or(u64::MAX);
-        doc.revision = next_revision;
-        doc.updated_at = Some(Utc::now().to_rfc3339());
+        let next_revision = expected_revision.checked_add(1).ok_or_else(|| {
+            SettingsError::Validation("settings revision counter overflow".into())
+        })?;
+        // Mutate a staged clone so that any serialization or persistence failure leaves the
+        // caller's `&mut SettingsDocument` (`revision` / `updated_at`) completely untouched.
+        let mut staged = doc.clone();
+        staged.revision = next_revision;
+        staged.updated_at = Some(Utc::now().to_rfc3339());
 
-        let serialized = serde_json::to_vec_pretty(doc)?;
+        let serialized = serde_json::to_vec_pretty(&staged)?;
 
         // Ensure parent directory exists.
         if let Some(parent) = self.paths.primary.parent() {
@@ -194,12 +204,23 @@ impl SettingsStore {
         // Step 4: Rolling `.bak` backup ONLY if current primary parsed as valid v2 JSON.
         if let Some(valid_bytes) = current_primary_valid_bytes {
             let bak_tmp = unique_temp_path(&self.paths.backup);
-            if write_private_synced(&bak_tmp, &valid_bytes).is_ok() {
-                if atomic_replace_file(&bak_tmp, &self.paths.backup).is_err() {
+            match write_private_synced(&bak_tmp, &valid_bytes) {
+                Ok(()) => {
+                    if let Err(err) = atomic_replace_file(&bak_tmp, &self.paths.backup) {
+                        eprintln!(
+                            "[piulink-settings] WARN: failed to replace backup {}: {err}",
+                            self.paths.backup.display()
+                        );
+                        let _ = fs::remove_file(&bak_tmp);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-settings] WARN: failed to write backup temp file {}: {err}",
+                        bak_tmp.display()
+                    );
                     let _ = fs::remove_file(&bak_tmp);
                 }
-            } else {
-                let _ = fs::remove_file(&bak_tmp);
             }
         }
 
@@ -209,33 +230,51 @@ impl SettingsStore {
             return Err(err);
         }
 
+        // Only update the caller's in-memory document after atomic persistence succeeds.
+        doc.revision = staged.revision;
+        doc.updated_at = staged.updated_at;
+
         Ok(next_revision)
     }
 
     fn inspect_existing_for_cas(&self) -> Result<(u64, Option<Vec<u8>>)> {
-        if self.paths.primary.exists() {
-            if let Ok(bytes) = fs::read(&self.paths.primary) {
-                if let Ok(existing) = parse_and_validate_bytes(&bytes) {
-                    return Ok((existing.revision, Some(bytes)));
+        match fs::read(&self.paths.primary) {
+            Ok(bytes) => match parse_and_validate_bytes(&bytes) {
+                Ok(existing) => Ok((existing.revision, Some(bytes))),
+                // Never treat an unsupported schema version as corrupt or revision 0.
+                Err(err @ SettingsError::UnsupportedSchemaVersion { .. }) => Err(err),
+                // Primary exists but is corrupt; check `.bak` for revision continuity,
+                // and do NOT return primary bytes so `.bak` is never poisoned.
+                Err(_) => match read_and_validate_document(&self.paths.backup) {
+                    Ok(bak_doc) => Ok((bak_doc.revision, None)),
+                    Err(SettingsError::Io { source, .. })
+                        if source.kind() == ErrorKind::NotFound =>
+                    {
+                        Ok((0, None))
+                    }
+                    Err(err @ SettingsError::UnsupportedSchemaVersion { .. }) => Err(err),
+                    Err(err @ SettingsError::Io { .. }) => Err(err),
+                    Err(_) => Ok((0, None)),
+                },
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                match read_and_validate_document(&self.paths.backup) {
+                    Ok(bak_doc) => Ok((bak_doc.revision, None)),
+                    Err(SettingsError::Io { source, .. })
+                        if source.kind() == ErrorKind::NotFound =>
+                    {
+                        Ok((0, None))
+                    }
+                    Err(err @ SettingsError::UnsupportedSchemaVersion { .. }) => Err(err),
+                    Err(err @ SettingsError::Io { .. }) => Err(err),
+                    Err(_) => Ok((0, None)),
                 }
             }
-            // Primary exists but is corrupt; check `.bak` for revision continuity,
-            // and do NOT return primary bytes so `.bak` is never poisoned.
-            if self.paths.backup.exists() {
-                if let Ok(bak_doc) = read_and_validate_document(&self.paths.backup) {
-                    return Ok((bak_doc.revision, None));
-                }
-            }
-            return Ok((0, None));
+            Err(source) => Err(SettingsError::Io {
+                path: self.paths.primary.clone(),
+                source,
+            }),
         }
-
-        if self.paths.backup.exists() {
-            if let Ok(bak_doc) = read_and_validate_document(&self.paths.backup) {
-                return Ok((bak_doc.revision, None));
-            }
-        }
-
-        Ok((0, None))
     }
 
     fn acquire_process_lock(&self) -> Result<ProcessLockGuard> {
@@ -275,7 +314,19 @@ fn read_and_validate_document(path: &Path) -> Result<SettingsDocument> {
 }
 
 fn parse_and_validate_bytes(bytes: &[u8]) -> Result<SettingsDocument> {
-    let doc: SettingsDocument = serde_json::from_slice(bytes)?;
+    // Inspect `schemaVersion` before strict `SettingsDocument` deserialization so that
+    // future schema versions (which may contain unknown fields rejected by `deny_unknown_fields`)
+    // deterministically return `UnsupportedSchemaVersion` rather than a generic JSON error.
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    if let Some(ver) = raw.get("schemaVersion").and_then(serde_json::Value::as_u64) {
+        if ver != SCHEMA_VERSION as u64 {
+            return Err(SettingsError::UnsupportedSchemaVersion {
+                found: ver.min(u32::MAX as u64) as u32,
+                expected: SCHEMA_VERSION,
+            });
+        }
+    }
+    let doc: SettingsDocument = serde_json::from_value(raw)?;
     if doc.schema_version != SCHEMA_VERSION {
         return Err(SettingsError::UnsupportedSchemaVersion {
             found: doc.schema_version,
@@ -374,8 +425,21 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
     })?;
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
+            match File::open(parent) {
+                Ok(dir) => {
+                    if let Err(err) = dir.sync_all() {
+                        eprintln!(
+                            "[piulink-settings] WARN: failed to sync parent directory {}: {err}",
+                            parent.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-settings] WARN: failed to open parent directory {} for sync: {err}",
+                        parent.display()
+                    );
+                }
             }
         }
     }

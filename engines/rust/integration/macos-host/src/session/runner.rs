@@ -98,18 +98,24 @@ impl Session {
         } else {
             AudioInput::SystemCapture(self.capture.with_file_name("PiuLinkAudioCapture"))
         };
-        let _audio = match Audio::start(
-            input,
-            self.audio.take().expect("audio endpoint"),
-            *self.key,
-            self.key_id,
-            offer.audio_ms,
-            offer.audio,
-            self.stop.clone(),
-        ) {
-            Ok(audio) => Some(audio),
-            Err(error) => {
-                eprintln!("System audio unavailable (continuing without host audio): {error:#}");
+        let _audio = match self.audio.take() {
+            Some(endpoint) => match Audio::start(
+                input,
+                endpoint,
+                *self.key,
+                self.key_id,
+                offer.audio_ms,
+                offer.audio,
+                self.stop.clone(),
+            ) {
+                Ok(audio) => Some(audio),
+                Err(error) => {
+                    eprintln!("System audio unavailable (continuing without host audio): {error:#}");
+                    None
+                }
+            },
+            None => {
+                eprintln!("Audio endpoint unavailable (continuing without host audio)");
                 None
             }
         };
@@ -204,16 +210,17 @@ impl Session {
                 }
                 "SETUP" if described => {
                     let channel = match SetupChannel::from_target(request.target.as_bytes()) {
-                        Some(SetupChannel::Audio) => Some((
-                            1,
-                            self.audio
-                                .as_ref()
-                                .expect("audio endpoint")
-                                .socket()
-                                .local_addr()?
-                                .port(),
-                            format!("X-SS-Ping-Payload: {}", self.ping),
-                        )),
+                        Some(SetupChannel::Audio) => {
+                            if let Some(audio) = self.audio.as_ref() {
+                                Some((
+                                    1,
+                                    audio.socket().local_addr()?.port(),
+                                    format!("X-SS-Ping-Payload: {}", self.ping),
+                                ))
+                            } else {
+                                None
+                            }
+                        }
                         Some(SetupChannel::Video) => Some((
                             2,
                             self.video.socket().local_addr()?.port(),

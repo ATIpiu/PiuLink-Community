@@ -488,9 +488,8 @@ impl Encoder {
 
         let library = unsafe {
             LoadLibraryExW(w!("amfrt64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-                .or_else(|_| LoadLibraryW(w!("amfrt64.dll")))
         }
-        .context("loading amfrt64.dll")?;
+        .context("loading amfrt64.dll from System32")?;
         let mut encoder = Self {
             library,
             context: null_mut(),

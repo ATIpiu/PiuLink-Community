@@ -3,15 +3,15 @@
   "items": [
     {
       "title": "PiuLink v0.7.2 已发布（含 macOS 与音频爆音修复）",
-      "body": "Windows、macOS、Android、Linux、HarmonyOS（x86_64 模拟器构建）及 Windows 远程协助助手已更新至 0.7.2：修复关闭 Mac 窗口直接退出未驻留菜单栏、Mac 虚拟屏多分辨率切换失败及 4K/5K/8K 分辨率支持；Windows 串流控制中心新增深色「画质与切屏」子面板并自动切换 macOS 专属快捷键；修复新版音频爆音回归（恢复 Android AAudio NONE 共享混音并补齐 WASAPI 半帧淡出）；修复 NVENC 双遍默认值标注。iOS 将在后续单独补发。可前往官网或 GitHub Releases 下载更新。",
+      "body": "Windows、macOS（Apple Silicon，Intel 暂保持 0.7.1）、Android、Linux、HarmonyOS（x86_64 模拟器构建）及 Windows 远程协助助手已更新至 0.7.2：修复关闭 Mac 窗口直接退出未驻留菜单栏、Mac 虚拟屏多分辨率切换失败及 4K/5K/8K 分辨率支持；Windows 串流控制中心新增深色「画质与切屏」子面板并自动切换 macOS 专属快捷键；修复新版音频爆音回归（恢复 Android AAudio NONE 共享混音并补齐 WASAPI 半帧淡出）；修复 NVENC 双遍默认值标注。iOS 与 Intel Mac 将在后续单独补发。可前往官网或 GitHub Releases 下载更新。",
       "locales": {
         "en": {
           "title": "PiuLink v0.7.2 Released (macOS & Audio Fixes)",
-          "body": "Windows, macOS, Android, Linux, HarmonyOS (x86_64 simulator build), and Windows Remote Assist are updated to 0.7.2: keeps macOS running in the menu bar when closing the window, fixes macOS virtual display multi-mode verification and expands resolution support up to 4K/5K/8K, adds an inline dark Quality & Display panel in the Windows stream control center with automatic macOS shortcuts, fixes audio crackling (restores AAudio NONE shared mixer and WASAPI partial-frame fade-out), and corrects the NVENC two-pass default label. iOS will follow separately. Download from the official site or GitHub Releases."
+          "body": "Windows, macOS (Apple Silicon; Intel remains on 0.7.1), Android, Linux, HarmonyOS (x86_64 simulator build), and Windows Remote Assist are updated to 0.7.2: keeps macOS running in the menu bar when closing the window, fixes macOS virtual display multi-mode verification and expands resolution support up to 4K/5K/8K, adds an inline dark Quality & Display panel in the Windows stream control center with automatic macOS shortcuts, fixes audio crackling (restores AAudio NONE shared mixer and WASAPI partial-frame fade-out), and corrects the NVENC two-pass default label. iOS and Intel Mac builds will follow separately. Download from the official site or GitHub Releases."
         },
         "zh-TW": {
           "title": "PiuLink v0.7.2 已發布（含 macOS 與音訊爆音修復）",
-          "body": "Windows、macOS、Android、Linux、HarmonyOS（x86_64 模擬器建置）及 Windows 遠端協助助手已更新至 0.7.2：修復關閉 Mac 視窗直接退出未駐留選單列、Mac 虛擬螢幕多解析度切換失敗及 4K/5K/8K 解析度支援；Windows 串流控制中心新增深色「畫質與切屏」子面板並自動切換 macOS 專屬快捷鍵；修復新版音訊爆音回歸（恢復 Android AAudio NONE 共享混音並補齊 WASAPI 半影格淡出）；修復 NVENC 雙遍預設值標註。iOS 將於後續單獨補發。可前往官網或 GitHub Releases 下載更新。"
+          "body": "Windows、macOS（Apple Silicon，Intel 暫保持 0.7.1）、Android、Linux、HarmonyOS（x86_64 模擬器建置）及 Windows 遠端協助助手已更新至 0.7.2：修復關閉 Mac 視窗直接退出未駐留選單列、Mac 虛擬螢幕多解析度切換失敗及 4K/5K/8K 解析度支援；Windows 串流控制中心新增深色「畫質與切屏」子面板並自動切換 macOS 專屬快捷鍵；修復新版音訊爆音回歸（恢復 Android AAudio NONE 共享混音並補齊 WASAPI 半影格淡出）；修復 NVENC 雙遍預設值標註。iOS 與 Intel Mac 將於後續單獨補發。可前往官網或 GitHub Releases 下載更新。"
         }
       }
     }

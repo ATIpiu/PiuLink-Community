@@ -4,7 +4,7 @@ use crate::error::{Result, SettingsError};
 use crate::schema::client::{
     DEFAULT_COMPANION_PORT, DEFAULT_FILE_TRANSFER_PORT, DEFAULT_HTTP_PORT,
 };
-use crate::schema::profile::HostGamepad;
+use crate::schema::profile::{validate_resolution_str, HostGamepad};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -130,6 +130,14 @@ impl HostNamespace {
                 return Err(SettingsError::Validation(format!(
                     "duplicate clientUuid '{}' in host.clientPolicies",
                     policy.client_uuid
+                )));
+            }
+            policy.validate()?;
+        }
+        for (idx, app) in self.apps.iter().enumerate() {
+            if !app.is_object() {
+                return Err(SettingsError::Validation(format!(
+                    "host.apps[{idx}] must be a JSON object"
                 )));
             }
         }
@@ -353,6 +361,18 @@ impl Default for HostCaptureAndDisplaySettings {
             vdd_preset_resolutions: Vec::new(),
             vdd_custom_edid: false,
         }
+    }
+}
+
+impl HostCaptureAndDisplaySettings {
+    pub fn validate(&self) -> Result<()> {
+        for (idx, res) in self.vdd_preset_resolutions.iter().enumerate() {
+            validate_resolution_str(
+                &format!("host.global.captureAndDisplay.vddPresetResolutions[{idx}]"),
+                res,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -694,6 +714,7 @@ impl HostGlobalSettings {
                 self.ping_timeout_ms
             )));
         }
+        self.capture_and_display.validate()?;
         self.encoder.validate()?;
         self.file_transfer.validate()?;
         Ok(())
@@ -762,6 +783,36 @@ impl Default for RememberedVirtualDisplay {
     }
 }
 
+impl RememberedVirtualDisplay {
+    pub fn validate(&self) -> Result<()> {
+        if !(320..=15_360).contains(&self.width) {
+            return Err(SettingsError::Validation(format!(
+                "rememberedVirtualDisplay.width {} out of range 320..=15360",
+                self.width
+            )));
+        }
+        if !(240..=15_360).contains(&self.height) {
+            return Err(SettingsError::Validation(format!(
+                "rememberedVirtualDisplay.height {} out of range 240..=15360",
+                self.height
+            )));
+        }
+        if !(1..=480).contains(&self.fps) {
+            return Err(SettingsError::Validation(format!(
+                "rememberedVirtualDisplay.fps {} out of range 1..=480",
+                self.fps
+            )));
+        }
+        if !(50..=500).contains(&self.scale_percent) {
+            return Err(SettingsError::Validation(format!(
+                "rememberedVirtualDisplay.scalePercent {} out of range 50..=500",
+                self.scale_percent
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Tier `C-Policy`: Per-controlling-client isolated permissions and remembered display geometry on this Host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -777,4 +828,11 @@ pub struct ClientPolicyEntry {
     pub permissions: ClientPermissions,
     #[serde(default)]
     pub remembered_virtual_display: RememberedVirtualDisplay,
+}
+
+impl ClientPolicyEntry {
+    pub fn validate(&self) -> Result<()> {
+        self.remembered_virtual_display.validate()?;
+        Ok(())
+    }
 }

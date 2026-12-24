@@ -82,16 +82,24 @@ public final class VirtualControllerLayoutPresets {
     }
 
     private static void compact(Box box, int minLeft, int maxRight, int maxBottom) {
+        int availWidth = Math.max(1, maxRight - minLeft);
+        int availHeight = Math.max(1, maxBottom);
         int centerX = box.left + box.width / 2;
         int centerY = box.top + box.height / 2;
-        box.width = Math.max(20, Math.round(box.width * COMPACT_SCALE));
-        box.height = Math.max(20, Math.round(box.height * COMPACT_SCALE));
+        int minW = Math.min(20, availWidth);
+        int minH = Math.min(20, availHeight);
+        box.width = Math.max(minW, Math.min(availWidth, Math.round(box.width * COMPACT_SCALE)));
+        box.height = Math.max(minH, Math.min(availHeight, Math.round(box.height * COMPACT_SCALE)));
         box.left = clamp(centerX - box.width / 2, minLeft, maxRight - box.width);
         box.top = clamp(centerY - box.height / 2, 0, maxBottom - box.height);
     }
 
     private static void mirror(Box box, int minLeft, int maxRight, int maxBottom) {
-        int mirroredLeft = minLeft + (maxRight - minLeft) - (box.left - minLeft) - box.width;
+        int availWidth = Math.max(1, maxRight - minLeft);
+        int availHeight = Math.max(1, maxBottom);
+        box.width = Math.max(1, Math.min(box.width, availWidth));
+        box.height = Math.max(1, Math.min(box.height, availHeight));
+        int mirroredLeft = minLeft + availWidth - (box.left - minLeft) - box.width;
         box.left = clamp(mirroredLeft, minLeft, maxRight - box.width);
         box.top = clamp(box.top, 0, maxBottom - box.height);
     }

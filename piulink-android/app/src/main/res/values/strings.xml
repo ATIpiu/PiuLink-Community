@@ -12,6 +12,8 @@
     <string name="add_host">Add a host</string>
     <string name="app_running">Running</string>
     <string name="settings_label">Settings</string>
+    <string name="nav_phone_host">Phone Host</string>
+    <string name="phone_host_accessibility_desc">Allows paired PiuLink controllers to inject touch, mouse, and keyboard input on this Android device.</string>
     <string name="view_logs_title">View logs</string>
     <string name="view_logs_summary">Review connection and streaming diagnostics stored on this device</string>
     <string name="scan_from_gallery">Choose from gallery</string>

@@ -392,34 +392,48 @@ impl Window {
     }
 
     /// Pulls HUD (and other player-persisted) preferences back into the legacy
-    /// native window after a stream ends so an immediate reconnect cannot reuse
-    /// the stale in-memory extras captured when the stream started.
-    pub(super) unsafe fn sync_player_preferences_after_stream(&mut self) {
-        let Some(device) = self.selected().cloned() else {
-            return;
-        };
-        let profile_id = device
-            .id
-            .as_deref()
-            .and_then(|id| id.parse::<Uuid>().ok());
-        if let Some(profile_id) = profile_id {
-            let Some(hud_mode) = crate::devices::sync_player_hud_mode(profile_id) else {
+    /// native window after a stream ends, scoped to the stream's bound target
+    /// so unrelated background errors or switching selection cannot corrupt state.
+    pub(super) unsafe fn sync_player_preferences_after_stream(&mut self, stream_target: &str) {
+        let selected_matches = self
+            .selected()
+            .is_some_and(|device| device.target() == stream_target);
+        if let Ok(profile_id) = stream_target.parse::<Uuid>() {
+            let display_mode = crate::devices::sync_player_display_mode(profile_id);
+            let hud_mode = crate::devices::sync_player_hud_mode(profile_id);
+            if display_mode.is_none() && hud_mode.is_none() {
                 return;
-            };
-            self.profile_extras.set_hud_mode(&hud_mode);
+            }
             let id = profile_id.to_string();
             for entry in self.saved.iter_mut().chain(self.visible.iter_mut()) {
                 if entry.id.as_deref() == Some(id.as_str()) {
                     if let Some(ref mut stgs) = entry.stream_settings {
-                        stgs.extras.set_hud_mode(&hud_mode);
+                        if let Some(ref dm) = display_mode {
+                            stgs.display_mode = dm.clone();
+                        }
+                        if let Some(ref hm) = hud_mode {
+                            stgs.extras.set_hud_mode(hm);
+                        }
                     }
                 }
             }
-        } else {
-            let hud_mode = crate::devices::load_default_stream_settings()
-                .extras
-                .effective_hud_mode();
+            if selected_matches {
+                if let Some(ref hm) = hud_mode {
+                    self.profile_extras.set_hud_mode(hm);
+                }
+                if let Some(ref dm) = display_mode {
+                    choose(
+                        self.controls.mode,
+                        choice(dm, &["fullscreen", "windowed", "borderless"]),
+                    );
+                }
+            }
+        } else if selected_matches {
+            let defaults = crate::devices::load_default_stream_settings();
+            let hud_mode = defaults.extras.effective_hud_mode();
             if self.profile_extras.effective_hud_mode() != hud_mode {
+                self.profile_extras.last_active_hud_mode =
+                    defaults.extras.last_active_hud_mode.clone();
                 self.profile_extras.set_hud_mode(hud_mode);
             }
         }
@@ -570,6 +584,7 @@ impl Window {
             play_audio_on_host: checked(controls.play_audio_on_host),
             enable_vsync: checked(controls.vsync),
             share_clipboard: checked(controls.share_clipboard),
+            display_uninitialized: false,
             extras: self.profile_extras.clone(),
         };
         Ok((settings, self.selected_display()))

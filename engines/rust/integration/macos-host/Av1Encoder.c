@@ -81,6 +81,9 @@ PiuAv1Encoder *piu_av1_open(int width, int height, int fps, int bitrate)
 bool piu_av1_submit(PiuAv1Encoder *encoder, const uint8_t *y, int y_stride,
                     const uint8_t *uv, int uv_stride, bool keyframe)
 {
+    if (!encoder || !encoder->codec || !y || !uv) {
+        return false;
+    }
     int width = encoder->width;
     int height = encoder->height;
     if (encoder->flushing || y_stride < width || uv_stride < width) {
@@ -111,6 +114,9 @@ bool piu_av1_submit(PiuAv1Encoder *encoder, const uint8_t *y, int y_stride,
 
 bool piu_av1_flush(PiuAv1Encoder *encoder)
 {
+    if (!encoder || !encoder->codec) {
+        return false;
+    }
     if (encoder->flushing) {
         return true;
     }
@@ -121,6 +127,9 @@ bool piu_av1_flush(PiuAv1Encoder *encoder)
 
 int piu_av1_receive(PiuAv1Encoder *encoder, const uint8_t **bytes, uint32_t *size)
 {
+    if (!encoder || !encoder->codec || !bytes || !size) {
+        return -1;
+    }
     if (encoder->packet) {
         svt_av1_enc_release_out_buffer(&encoder->packet);
     }

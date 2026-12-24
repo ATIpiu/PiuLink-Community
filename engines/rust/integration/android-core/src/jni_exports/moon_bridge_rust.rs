@@ -91,31 +91,40 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustCrashFrame
         return JObject::null().into();
     }
     let Ok(len) = env.get_array_length(&tombstone) else {
+        let _ = env.exception_clear();
         return JObject::null().into();
     };
-    if len > 2 * 1024 * 1024 {
-        return env.new_long_array(0).unwrap_or_default();
+    if len <= 0 || len > 2 * 1024 * 1024 {
+        return env.new_long_array(0).unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            JObject::null().into()
+        });
     }
     let Ok(data) = env.convert_byte_array(&tombstone) else {
+        let _ = env.exception_clear();
         return JObject::null().into();
     };
     let mut frames = [0u64; 16];
-    let count = unsafe {
+    let raw_count = unsafe {
         piulink_wire::android_crash_frames::pl_android_crash_frames(
             data.as_ptr(),
             data.len(),
             &mut frames,
         )
     };
-    let Ok(arr) = env.new_long_array(count) else {
+    let count = (raw_count.max(0) as usize).min(frames.len());
+    let Ok(arr) = env.new_long_array(count as i32) else {
+        let _ = env.exception_clear();
         return JObject::null().into();
     };
     if count > 0 {
         let mut vals = [0i64; 16];
-        for i in 0..(count as usize) {
+        for i in 0..count {
             vals[i] = frames[i] as i64;
         }
-        let _ = env.set_long_array_region(&arr, 0, &vals[..count as usize]);
+        if env.set_long_array_region(&arr, 0, &vals[..count]).is_err() {
+            let _ = env.exception_clear();
+        }
     }
     arr
 }
@@ -158,7 +167,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustStreamMode
         height: 0,
         fps: 0,
     }; 12];
-    let count = unsafe {
+    let raw_count = unsafe {
         piulink_wire::android_stream_settings::pl_android_stream_mode_choices(
             width,
             height,
@@ -166,8 +175,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustStreamMode
             frame_rates == JNI_TRUE,
             &mut modes,
         )
-    } as usize;
+    };
+    let count = (raw_count.max(0) as usize).min(modes.len());
     let Ok(arr) = env.new_int_array((count * 3) as i32) else {
+        let _ = env.exception_clear();
         return JObject::null().into();
     };
     if count > 0 {
@@ -177,7 +188,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustStreamMode
             flat[i * 3 + 1] = modes[i].height;
             flat[i * 3 + 2] = modes[i].fps;
         }
-        let _ = env.set_int_array_region(&arr, 0, &flat[..count * 3]);
+        if env.set_int_array_region(&arr, 0, &flat[..count * 3]).is_err() {
+            let _ = env.exception_clear();
+        }
     }
     arr
 }
@@ -360,6 +373,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustCodec<'loc
             let cls = env.get_object_class(&backend).ok()?;
             env.get_method_id(&cls, "step", "(II)I").ok()
         });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
     let Some(method) = method else {
         return i32::MIN;
     };
@@ -533,6 +549,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustPresentLat
     let new_pts = ctx.pts;
     if !env.exception_check().unwrap_or(true) {
         let _ = env.set_field_unchecked(&info, pts_field, JValue::Long(new_pts));
+    }
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
     }
     result
 }

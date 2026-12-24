@@ -33,6 +33,10 @@ fn default_frame_pacing() -> String {
     "balanced".to_string()
 }
 
+fn default_color_range() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerLaunchConfig {
@@ -74,6 +78,8 @@ pub struct PlayerLaunchConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
     pub hdr: bool,
+    #[serde(default = "default_color_range")]
+    pub color_range: String,
     pub show_performance_overlay: bool,
     pub title: String,
 }
@@ -250,6 +256,10 @@ impl PlayerManager {
         let mut cmd = Command::new(&player_bin);
         cmd.arg("--stdin-config")
             .env("PIULINK_SESSION_ID", &session_id);
+        let normalized_range = config.color_range.trim().to_ascii_lowercase();
+        if matches!(normalized_range.as_str(), "auto" | "limited" | "full") {
+            cmd.env("PIULINK_COLOR_RANGE", &normalized_range);
+        }
 
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let telemetry_slot: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));

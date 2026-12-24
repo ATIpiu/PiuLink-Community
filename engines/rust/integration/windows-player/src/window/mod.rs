@@ -5,7 +5,9 @@ use crate::{
     pads::Pads,
     virtual_pad::VirtualPad,
 };
-use piulink_windows_player::{play, BitrateController, Input, VideoColor, VideoSurface};
+use piulink_windows_player::{
+    play, AutoBitratePreference, BitrateController, Input, VideoColor, VideoSurface,
+};
 use std::{
     io,
     os::windows::ffi::OsStrExt,
@@ -262,12 +264,13 @@ pub fn run() -> io::Result<()> {
             mute_on_focus_loss: config.mute_on_focus_loss,
             hdr_ready,
             sequence: 0,
-            rate: BitrateController::new(
+            rate: BitrateController::new_with_preference(
                 config.auto_bitrate,
                 config.bitrate_kbps,
                 ceiling,
                 u32::from(config.fps),
                 config.hold_quality_on_loss,
+                AutoBitratePreference::from_str_loose(&config.auto_bitrate_preference),
             ),
             rate_started: Instant::now(),
             rate_sampled: Instant::now(),
