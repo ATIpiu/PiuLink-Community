@@ -324,8 +324,8 @@ impl PlayerConfig {
     pub fn supported_video_formats(&self) -> u32 {
         let codec = self.codec.trim().to_ascii_lowercase();
         let mut mask = match codec.as_str() {
-            "h264" | "avc" => VIDEO_FORMAT_H264,
-            "hevc" | "h265" => {
+            "h264" | "h.264" | "avc" => VIDEO_FORMAT_H264,
+            "hevc" | "h265" | "h.265" => {
                 let mut m = VIDEO_FORMAT_H265;
                 if self.hdr {
                     m |= VIDEO_FORMAT_H265_MAIN10;

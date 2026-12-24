@@ -12,7 +12,26 @@ use windows_sys::Win32::{
     },
 };
 
-pub struct Timer(OwnedHandle);
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+pub struct Timer {
+    handle: OwnedHandle,
+    winmm_1ms: bool,
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if self.winmm_1ms {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
 
 const MAX_TIMER_WAIT: Duration = Duration::from_secs(5);
 
@@ -27,7 +46,11 @@ impl Timer {
                 CreateWaitableTimerExW(ptr::null(), ptr::null(), flags, TIMER_ALL_ACCESS)
             };
             if !handle.is_null() {
-                return Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }));
+                let winmm_1ms = flags == 0 && unsafe { timeBeginPeriod(1) } == 0;
+                return Ok(Self {
+                    handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+                    winmm_1ms,
+                });
             }
         }
         Err(io::Error::last_os_error())
@@ -43,7 +66,7 @@ impl Timer {
         if ticks == 0 {
             return Ok(false);
         }
-        if unsafe { SetWaitableTimer(self.0.as_raw_handle(), &-ticks, 0, None, ptr::null(), 0) }
+        if unsafe { SetWaitableTimer(self.handle.as_raw_handle(), &-ticks, 0, None, ptr::null(), 0) }
             == 0
         {
             return Err(io::Error::last_os_error());
@@ -53,7 +76,7 @@ impl Timer {
 
     pub fn wait_until(&self, deadline: Instant) -> io::Result<()> {
         if self.arm(deadline)?
-            && unsafe { WaitForSingleObject(self.0.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
+            && unsafe { WaitForSingleObject(self.handle.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
         {
             return Err(io::Error::last_os_error());
         }
@@ -65,7 +88,7 @@ impl Timer {
             return Ok(false);
         }
         // Give the deadline priority when both objects are already signaled.
-        let handles = [self.0.as_raw_handle(), event.as_raw_handle()];
+        let handles = [self.handle.as_raw_handle(), event.as_raw_handle()];
         match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
             WAIT_OBJECT_0 => Ok(false),
             wait if wait == WAIT_OBJECT_0 + 1 => Ok(true),

@@ -88,6 +88,7 @@ enum PlaybackEnd {
     RouteUnavailable(String),
     Interrupted(RecoveryPeer),
     Reconfigure(RecoveryPeer),
+    FallbackH264,
 }
 
 /// The controller can request a single handoff after the first frame of each attempt.
@@ -281,7 +282,7 @@ pub(crate) fn run(
         return Ok(Reply::Cancelled);
     }
     match result {
-        Ok(PlaybackEnd::Closed) => Ok(Reply::StreamClosed),
+        Ok(PlaybackEnd::Closed | PlaybackEnd::FallbackH264) => Ok(Reply::StreamClosed),
         Ok(PlaybackEnd::RouteUnavailable(error)) => Ok(Reply::StreamRouteUnavailable(error)),
         Ok(PlaybackEnd::Interrupted(peer)) => Ok(Reply::StreamInterrupted(peer)),
         Ok(PlaybackEnd::Reconfigure(peer)) => Ok(Reply::StreamReadyToReconfigure(peer)),
@@ -529,6 +530,78 @@ fn run_stream(
         started,
     );
     let released = lease.finish();
+    if matches!(outcome, Ok(PlaybackEnd::FallbackH264)) {
+        let mut h264_settings = request.settings.clone();
+        h264_settings.video_codec = "H.264".into();
+        h264_settings.enable_hdr = false;
+        h264_settings.extras.enable_yuv444 = false;
+        let fallback_request = StreamRequest {
+            address: request.address,
+            app: request.app,
+            app_id: request.app_id,
+            display: request.display,
+            settings: &h264_settings,
+            privacy: request.privacy,
+            label: request.label,
+            unlock_profile: request.unlock_profile,
+            invite: request.invite,
+            auto_reconnect: request.auto_reconnect,
+            report_route_failure: request.report_route_failure,
+            reconnect_to: request.reconnect_to,
+            expected_host: request.expected_host,
+            paired_route: request.paired_route,
+            reconfigure: request.reconfigure,
+            reconfigure_app_id: request.reconfigure_app_id,
+            on_progress: request.on_progress,
+            on_frame: request.on_frame,
+        };
+        let renewed_permit = authorize()?;
+        let fallback_lease = Lease::prepare(
+            host,
+            port,
+            &inventory,
+            fallback_request.display,
+            mode,
+            fallback_request.settings,
+            fallback_request.privacy,
+            renewed_permit.as_deref().map(String::as_str),
+            cancel,
+        )
+        .map_err(PrepareError::message)
+        .inspect_err(|err| {
+            log_session_failure(
+                cancel,
+                &session_id,
+                started,
+                "connect.control",
+                format!("stage=lease_prepare_h264 lease_prepare: {err}"),
+            )
+        })?;
+        drop(renewed_permit);
+        let fallback_outcome = playback(
+            &player,
+            &fallback_lease,
+            &address,
+            app,
+            &fallback_request,
+            mode,
+            label,
+            inventory.live(),
+            prompts,
+            cancel,
+            &session_id,
+            started,
+        );
+        let fallback_released = fallback_lease.finish();
+        return match (fallback_outcome, fallback_released) {
+            (Ok(PlaybackEnd::Closed | PlaybackEnd::Reconfigure(_)), Err(err)) => {
+                log_session_failure(cancel, &session_id, started, "connect.control", format!("lease_finish: {err}"));
+                Err("串流已结束，未能确认主机恢复了显示器设置。".into())
+            }
+            (Ok(PlaybackEnd::FallbackH264), _) => Ok(PlaybackEnd::Closed),
+            (outcome, _) => outcome,
+        };
+    }
     match (outcome, released) {
         (Ok(PlaybackEnd::Closed | PlaybackEnd::Reconfigure(_)), Err(err)) => {
             log_session_failure(cancel, &session_id, started, "connect.control", format!("lease_finish: {err}"));
@@ -603,44 +676,9 @@ fn playback(
                 format!("codec_fallback_h264: {err}"),
             );
             (request.on_progress)("当前电脑缺少该编码解码器，正在自动切换 H.264 重连…");
-            let mut h264_settings = settings.clone();
-            h264_settings.video_codec = "H.264".into();
-            h264_settings.enable_hdr = false;
-            h264_settings.extras.enable_yuv444 = false;
-            let fallback_request = StreamRequest {
-                address: request.address,
-                app: request.app,
-                app_id: request.app_id,
-                display: request.display,
-                settings: &h264_settings,
-                privacy: request.privacy,
-                label: request.label,
-                unlock_profile: request.unlock_profile,
-                invite: request.invite,
-                auto_reconnect: request.auto_reconnect,
-                report_route_failure: request.report_route_failure,
-                reconnect_to: request.reconnect_to,
-                expected_host: request.expected_host,
-                paired_route: request.paired_route,
-                reconfigure: request.reconfigure,
-                reconfigure_app_id: request.reconfigure_app_id,
-                on_progress: request.on_progress,
-                on_frame: request.on_frame,
-            };
-            return playback(
-                player,
-                lease,
-                endpoint,
-                app,
-                &fallback_request,
-                mode,
-                label,
-                live,
-                prompts,
-                cancel,
-                session_id,
-                started,
-            );
+            drop(foundation);
+            drop(session);
+            return Ok(PlaybackEnd::FallbackH264);
         }
         Err(err) => {
             log_session_failure(

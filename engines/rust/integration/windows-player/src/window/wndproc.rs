@@ -478,6 +478,7 @@ unsafe fn wndproc_inner(
             {
                 if state.relative_mouse.active()
                     || state.controls.cursor_hidden.load(Ordering::Relaxed)
+                    || !state.controls.remote_cursor_hidden_acked.load(Ordering::Acquire)
                 {
                     SetCursor(null_mut());
                     return 1;

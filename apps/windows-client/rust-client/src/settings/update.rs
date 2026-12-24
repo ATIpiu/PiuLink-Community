@@ -15,6 +15,7 @@ use std::{
 use ureq::{http::Uri, Agent, Body};
 
 const OFFICIAL: &str = "https://piulink.atipiu.org:8443/updates/";
+const OFFICIAL_IP: &str = "https://47.93.41.226:8443/updates/";
 const RAW: &str = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/";
 const RELEASE: &str = "https://github.com/ATIpiu/PiuLink-Community/releases/download/";
 const CDN: &str = "https://gh-proxy.org/";
@@ -62,7 +63,7 @@ pub(super) fn check(
 ) -> Result<Option<Release>, String> {
     let installed = version(&installation.version).ok_or("整合版版本记录无效，请检查安装。")?;
     // Never fetch update metadata (`channels.json` / `.sig`) through third-party proxies.
-    fallback_chain(&[OFFICIAL, RAW], |origin| {
+    fallback_chain(&[OFFICIAL, OFFICIAL_IP, RAW], |origin| {
         let data = metadata(&format!("{origin}channels.json"), 256 << 10, cancelled)?;
         let sig = metadata(&format!("{origin}channels.json.sig"), 256, cancelled)?;
         piulink_tunnel::updates::verify_catalog_signature(&data, &sig)
@@ -95,7 +96,7 @@ pub(super) fn prepare(
             release,
         });
     }
-    let blocks = fallback_chain(&[OFFICIAL, RAW], |origin| {
+    let blocks = fallback_chain(&[OFFICIAL, OFFICIAL_IP, RAW], |origin| {
         let data = metadata(
             &format!("{origin}maps/{}.gz", release.map_sha256),
             2 << 20,
@@ -112,8 +113,9 @@ pub(super) fn prepare(
     if cancelled.load(Ordering::Acquire) {
         return Err("操作已取消。".into());
     }
-    // Prefer official GitHub release origin first; only fall back to proxy CDN if enabled/needed.
-    fallback(&release.address(), &release.cdn_url(), |address| {
+    // Binary blocks are strictly SHA-256 verified against the signed chunk map, so
+    // prefer the fast CDN proxy first and fall back to direct GitHub Release origin.
+    fallback(&release.cdn_url(), &release.address(), |address| {
         assemble(
             &target,
             release.clone(),

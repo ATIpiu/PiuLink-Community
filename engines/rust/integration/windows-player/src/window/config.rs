@@ -188,7 +188,8 @@ pub(super) fn resolve_video_codec(
     enable_yuv444: bool,
     hevc_hw: bool,
 ) -> io::Result<Codec> {
-    match requested {
+    let normalized = requested.trim().to_ascii_lowercase();
+    match normalized.as_str() {
         "auto" if enable_yuv444 => server_codec_modes
             .and_then(|modes| VideoProfile::preferred_444_codec(modes, hdr))
             .ok_or_else(|| {
@@ -208,8 +209,8 @@ pub(super) fn resolve_video_codec(
         "auto" if server_codec_modes.is_some_and(|modes| modes & 0x0100 != 0) && hevc_hw => {
             Ok(Codec::Hevc)
         }
-        "auto" | "H.264" => Ok(Codec::H264),
-        "HEVC" => {
+        "auto" | "h.264" | "h264" | "avc" => Ok(Codec::H264),
+        "hevc" | "h265" | "h.265" => {
             if !hdr
                 && !enable_yuv444
                 && server_codec_modes.is_some_and(|modes| modes & 0x0100 == 0)
@@ -219,7 +220,7 @@ pub(super) fn resolve_video_codec(
                 Ok(Codec::Hevc)
             }
         }
-        "AV1" => {
+        "av1" => {
             let av1_mask = match (hdr, enable_yuv444) {
                 (false, false) => 0x010000,
                 (true, false) => 0x020000,

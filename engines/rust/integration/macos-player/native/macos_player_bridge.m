@@ -1932,6 +1932,9 @@ static void pl_vt_reset_session(PLVtDecoder *dec) {
         CFRelease(dec->fmt_desc);
         dec->fmt_desc = NULL;
     }
+    atomic_store_explicit(&dec->async_error_status, noErr, memory_order_release);
+    atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
+    atomic_store_explicit(&dec->last_decode_ok, false, memory_order_release);
 }
 
 static bool pl_vt_ensure_session(PLVtDecoder *dec) {
@@ -2127,6 +2130,7 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
 
         size_t pos = 0;
         size_t sc_len = 0;
+        bool is_keyframe = false;
         size_t first = pl_find_start_code(data, len, 0, &sc_len);
         if (first < len) {
             pos = first + sc_len;
@@ -2136,18 +2140,22 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
                 size_t nalu_len = next - pos;
                 if (nalu_len > 0) {
                     const uint8_t *nalu = data + pos;
-                    bool is_ps = false;
+                    bool skip_nalu = false;
                     if (dec->codec == PL_CODEC_H264) {
                         uint8_t ntype = nalu[0] & 0x1F;
-                        if (ntype == 7) { if (pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
-                        else if (ntype == 8) { if (pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
+                        if (ntype == 7) { if (pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len)) pl_vt_reset_session(dec); skip_nalu = true; }
+                        else if (ntype == 8) { if (pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len)) pl_vt_reset_session(dec); skip_nalu = true; }
+                        else if (ntype == 6 || ntype == 9 || ntype == 10 || ntype == 11) { skip_nalu = true; }
+                        else if (ntype == 5) { is_keyframe = true; }
                     } else if (dec->codec == PL_CODEC_HEVC) {
                         uint8_t ntype = (nalu[0] >> 1) & 0x3F;
-                        if (ntype == 32) { if (pl_replace_buf(&dec->vps, &dec->vps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
-                        else if (ntype == 33) { if (pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
-                        else if (ntype == 34) { if (pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
+                        if (ntype == 32) { if (pl_replace_buf(&dec->vps, &dec->vps_len, nalu, nalu_len)) pl_vt_reset_session(dec); skip_nalu = true; }
+                        else if (ntype == 33) { if (pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len)) pl_vt_reset_session(dec); skip_nalu = true; }
+                        else if (ntype == 34) { if (pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len)) pl_vt_reset_session(dec); skip_nalu = true; }
+                        else if (ntype == 35 || ntype == 36 || ntype == 37 || ntype == 38 || ntype == 39 || ntype == 40) { skip_nalu = true; }
+                        else if (ntype >= 16 && ntype <= 21) { is_keyframe = true; }
                     }
-                    if (!is_ps) {
+                    if (!skip_nalu) {
                         if (avcc_len + 4 + nalu_len > cap) {
                             cap = (avcc_len + 4 + nalu_len) * 2;
                             uint8_t *grown = (uint8_t *)realloc(avcc_buf, cap);
@@ -2165,10 +2173,32 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
             }
         } else {
             // No start code: treat as single NALU
+            if (dec->codec == PL_CODEC_H264 && (data[0] & 0x1F) == 5) {
+                is_keyframe = true;
+            } else if (dec->codec == PL_CODEC_HEVC) {
+                uint8_t ntype = (data[0] >> 1) & 0x3F;
+                if (ntype >= 16 && ntype <= 21) is_keyframe = true;
+            }
             uint32_t be_len = CFSwapInt32HostToBig((uint32_t)len);
             memcpy(avcc_buf, &be_len, 4);
             memcpy(avcc_buf + 4, data, len);
             avcc_len = 4 + len;
+        }
+        if (avcc_len > 0) {
+            OSStatus prev_async_err = atomic_exchange_explicit(&dec->async_error_status, noErr, memory_order_acq_rel);
+            if (prev_async_err != noErr) {
+                if (prev_async_err == kVTInvalidSessionErr || prev_async_err == kVTVideoDecoderMalfunctionErr) {
+                    pl_vt_reset_session(dec);
+                }
+                if (!is_keyframe) {
+                    free(avcc_buf);
+                    fprintf(stderr, "PiuLinkStream: VideoToolbox async decode failed (codec=%d st=%d), requesting IDR\n",
+                            dec->codec, (int)prev_async_err);
+                    return (int32_t)prev_async_err;
+                }
+                fprintf(stderr, "PiuLinkStream: VideoToolbox recovering from async err %d on incoming keyframe (codec=%d)\n",
+                        (int)prev_async_err, dec->codec);
+            }
         }
     }
 
@@ -2178,14 +2208,6 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
             *out_decoded_total = atomic_load_explicit(&dec->decoded_frames, memory_order_acquire);
         }
         return 0;
-    }
-
-    OSStatus prev_async_err = atomic_exchange_explicit(&dec->async_error_status, noErr, memory_order_acq_rel);
-    if (prev_async_err != noErr) {
-        free(avcc_buf);
-        fprintf(stderr, "PiuLinkStream: VideoToolbox async decode failed (codec=%d st=%d), requesting IDR\n",
-                dec->codec, (int)prev_async_err);
-        return (int32_t)prev_async_err;
     }
 
     if (!pl_vt_ensure_session(dec)) {
@@ -2237,15 +2259,27 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
     if (st != noErr) {
         fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame failed (codec=%d st=%d)\n",
                 dec->codec, (int)st);
-        return -1;
+        if (st == kVTInvalidSessionErr || st == kVTVideoDecoderMalfunctionErr) {
+            pl_vt_reset_session(dec);
+        } else {
+            atomic_store_explicit(&dec->async_error_status, noErr, memory_order_release);
+        }
+        return (int32_t)st;
     }
     if (!(flags_out & kVTDecodeInfo_Asynchronous) &&
         !(flags_out & kVTDecodeInfo_FrameDropped) &&
         !atomic_load_explicit(&dec->last_decode_ok, memory_order_acquire)) {
         OSStatus cb_st = atomic_load_explicit(&dec->last_cb_status, memory_order_acquire);
-        fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame callback failed (codec=%d cb_st=%d flags=0x%x)\n",
-                dec->codec, (int)cb_st, (unsigned)flags_out);
-        return cb_st != noErr ? (int32_t)cb_st : -1;
+        if (cb_st != noErr) {
+            fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame callback failed (codec=%d cb_st=%d flags=0x%x)\n",
+                    dec->codec, (int)cb_st, (unsigned)flags_out);
+            if (cb_st == kVTInvalidSessionErr || cb_st == kVTVideoDecoderMalfunctionErr) {
+                pl_vt_reset_session(dec);
+            } else {
+                atomic_store_explicit(&dec->async_error_status, noErr, memory_order_release);
+            }
+            return (int32_t)cb_st;
+        }
     }
 
     if (out_decoded_total) {
@@ -2259,6 +2293,8 @@ void pl_vt_flush(PLVtDecoder *dec) {
     if (dec->session) {
         VTDecompressionSessionWaitForAsynchronousFrames(dec->session);
     }
+    atomic_store_explicit(&dec->async_error_status, noErr, memory_order_release);
+    atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
 }
 
 void pl_vt_destroy(PLVtDecoder *dec) {

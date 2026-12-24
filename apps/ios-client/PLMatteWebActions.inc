@@ -488,13 +488,10 @@
     BOOL smartDisplayEnabled = [NSUserDefaults.standardUserDefaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil ||
         [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"];
     if (smartDisplayEnabled && pairedHost && !hostBusy) {
-        if (![self plCanChooseDisplayForHost:host]) {
-            [self plFinishWebConnection];
-            [_plMatteWeb toast:@"当前无法开启隔离隐私桌面。请检查主机能力或结束现有串流。"];
+        if ([self plCanChooseDisplayForHost:host]) {
+            [self plShowPrivacyScreenForHost:host source:_plMatteWeb];
             return;
         }
-        [self plShowPrivacyScreenForHost:host source:_plMatteWeb];
-        return;
     }
     [self hostClicked:host view:_plMatteWeb];
 }

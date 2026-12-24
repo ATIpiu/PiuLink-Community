@@ -186,14 +186,19 @@ impl Capture {
         }
         let mut target = crate::display::capture_target(output, adapter)?;
         let wake_delay = Duration::from_millis(500);
-        if target.is_none()
-            && wake_idle_desktop
-            && deadline.is_none_or(|until| Instant::now() + wake_delay < until)
-        {
-            crate::display_power::wake();
-            let _ = crate::secure_input_client::wake_display();
-            thread::sleep(wake_delay);
-            target = crate::display::capture_target(output, adapter)?;
+        if target.is_none() && wake_idle_desktop {
+            for _ in 0..6 {
+                if !deadline.is_none_or(|until| Instant::now() + wake_delay < until) {
+                    break;
+                }
+                crate::display_power::wake();
+                let _ = crate::secure_input_client::wake_display();
+                thread::sleep(wake_delay);
+                target = crate::display::capture_target(output, adapter)?;
+                if target.is_some() {
+                    break;
+                }
+            }
         }
         let (index, selected) = target.context("no active output matches the capture selection")?;
         let desc = selected.desc;

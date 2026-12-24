@@ -1841,8 +1841,8 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                         long selectStarted = android.os.SystemClock.elapsedRealtime();
                         DisplayInventoryClient.select(activity, uuid, hostAddress,
                                 display == null ? null : display.deviceId, exclusive,
-                                display != null && exclusive ? activeWidth : 0,
-                                display != null && exclusive ? activeHeight : 0,
+                                display != null && display.virtual && exclusive ? activeWidth : 0,
+                                display != null && display.virtual && exclusive ? activeHeight : 0,
                                 display != null && !display.virtual && !exclusive &&
                                         desiredGather(activity, hostId, selected), scalePercent, activeFps, lease.requestId, permit);
                         LimeLog.info("PiuLink display select ready in " +

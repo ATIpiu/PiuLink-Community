@@ -178,9 +178,13 @@ impl CaptureFeeds {
         wake: bool,
         deadline: Instant,
     ) -> Result<Arc<Publisher>> {
-        self.acquire_with(output, deadline, |deadline| {
+        let publisher = self.acquire_with(output, deadline, |deadline| {
             Publisher::start(helper, output, cursor, wake, deadline)
-        })
+        })?;
+        // Ensure a reused publisher immediately syncs its cursor visibility to the
+        // current session state so remote & local cursors never ghost together.
+        let _ = publisher.set_cursor(cursor);
+        Ok(publisher)
     }
 
     fn acquire_with<F>(

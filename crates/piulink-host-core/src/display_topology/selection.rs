@@ -244,6 +244,31 @@ pub fn apply_display_selection(
         disable_other_virtual_displays_after_exclusive_focus(None, &target);
     }
 
+    #[cfg(windows)]
+    if req.exclusive_display == Some(true)
+        && !target.is_virtual
+        && target.device_id != "headless-fallback"
+        && target.width > 0
+        && target.height > 0
+    {
+        let after_displays = enumerate_displays();
+        if let Some(cur) = after_displays
+            .iter()
+            .find(|d| d.device_id == target.device_id || d.windows_name == target.windows_name)
+        {
+            if cur.width != target.width || cur.height != target.height {
+                let hz = (target.refresh_rate > 0).then_some(target.refresh_rate);
+                let _ = apply_win32_display_mode(
+                    &cur.windows_name,
+                    target.width,
+                    target.height,
+                    hz,
+                    false,
+                );
+            }
+        }
+    }
+
     let applied_mode = apply_windows_mode_if_requested(&target, req)?;
     let applied_scale_percent = if let Some(scale) = req.scale_percent {
         if target.device_id != "headless-fallback" && set_display_scale(&target.windows_name, scale)? {
@@ -332,6 +357,12 @@ pub(super) fn apply_windows_mode_if_requested(
     #[cfg(windows)]
     {
         if target.device_id == "headless-fallback" {
+            return Ok(false);
+        }
+        // Physical displays keep their Windows desktop mode during exclusive selection;
+        // guard against legacy mobile clients that mistakenly send a stale per-host
+        // resolution (e.g. 1366x768 from another monitor) on exclusive physical select.
+        if !target.is_virtual && req.exclusive_display == Some(true) {
             return Ok(false);
         }
         if target.is_virtual {

@@ -254,7 +254,7 @@ impl VideoSink for MacVideoSink {
         data: &[u8],
         unit_type: i32,
         _frame_number: i32,
-        _frame_type: i32,
+        frame_type: i32,
         host_latency_100us: u16,
         _receive_time_ms: i64,
         _enqueue_time_ms: i64,
@@ -300,6 +300,9 @@ impl VideoSink for MacVideoSink {
                         let elapsed_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
                         self.decode_time_us.store(elapsed_us, Ordering::Relaxed);
                         let prev = self.frames_decoded.swap(total, Ordering::AcqRel);
+                        if total > prev {
+                            self.idr_backoff.reset();
+                        }
                         let emit_marker = self.headless
                             || std::env::var_os("PIULINK_TEST_HEADLESS_LOOPBACK").is_some();
                         if should_emit_headless_first_frame_marker(prev, total, emit_marker) {
@@ -311,7 +314,9 @@ impl VideoSink for MacVideoSink {
                     Err(code) => {
                         self.decode_errors.fetch_add(1, Ordering::Relaxed);
                         self.decoder.flush();
-                        if self.idr_backoff.should_request(std::time::Instant::now()) {
+                        // Never report a failed IDR (frame_type == 1) as success, otherwise
+                        // client-engine clears wait_idr and feeds P-frames with no reference.
+                        if frame_type == 1 || self.idr_backoff.should_request(std::time::Instant::now()) {
                             eprintln!("PiuLinkStream: VideoToolbox decode error {code}, requesting IDR");
                             -1
                         } else {

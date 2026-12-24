@@ -656,7 +656,11 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                     class: "p-btn p-tint v6-sm",
                                                     disabled: upd_busy,
                                                     onclick: move |_| {
-                                                        state.write().update_busy = true;
+                                                        {
+                                                            let mut st = state.write();
+                                                            st.update_busy = true;
+                                                            st.update_status = "正在下载并校验增量更新，请稍候…".to_string();
+                                                        }
                                                         let exe = exe_dl.clone();
                                                         let rel_c = rel.clone();
                                                         let tx = state.read().tx.clone();

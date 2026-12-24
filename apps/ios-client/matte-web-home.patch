@@ -517,7 +517,7 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
                  Log(LOG_I, @"Protected Host display inventory received on companion port %u", (unsigned)companionPort);
              }
              if (!inventory || error) {
-+                if (webAttempt) { [owner plFinishWebConnection]; [owner->_plMatteWeb toast:@"无法读取主机屏幕，隔离隐私桌面未启动。"]; return; }
++                if (webAttempt) { owner->_plPrivacyDisplayID = nil; [owner hostClicked:host view:source]; return; }
                  UIAlertController *notice = [UIAlertController alertControllerWithTitle:
                      PLClientText(@"Host displays", @"主机屏幕")
                      message:PLClientText(@"The host did not return display information. Check the connection and try again.",
@@ -525,7 +525,7 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
                      [owner hostClicked:host view:source];
                      return;
                  }
-+                if (webAttempt) { [owner plFinishWebConnection]; [owner->_plMatteWeb toast:@"主机没有可用的隔离隐私桌面。"]; return; }
++                if (webAttempt) { owner->_plPrivacyDisplayID = nil; [owner hostClicked:host view:source]; return; }
                  UIAlertController *notice = [UIAlertController alertControllerWithTitle:
                      PLClientText(@"Privacy screen", @"隐私屏")
                      message:hostBusy ? PLClientText(@"End the current session before opening the privacy screen.", @"请结束当前串流后再打开隐私屏。")

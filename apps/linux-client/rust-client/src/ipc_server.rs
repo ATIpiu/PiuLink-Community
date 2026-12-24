@@ -1855,9 +1855,9 @@ fn dispatch_api(
                 prefs.hdr_enabled = v;
             }
             if let Some(v) = body.get("codec").and_then(Value::as_str) {
-                prefs.codec = match v.to_ascii_lowercase().as_str() {
-                    "h264" => VideoCodecPref::H264,
-                    "hevc" | "h265" => VideoCodecPref::Hevc,
+                prefs.codec = match v.trim().to_ascii_lowercase().as_str() {
+                    "h264" | "h.264" | "avc" => VideoCodecPref::H264,
+                    "hevc" | "h265" | "h.265" => VideoCodecPref::Hevc,
                     "av1" => VideoCodecPref::Av1,
                     _ => VideoCodecPref::Auto,
                 };

@@ -647,7 +647,10 @@ fn transmit(
         preferred_sink,
         move || output.restore_stream_output(),
     );
-    let event_timeout_ms = if continuous { ms.clamp(1, 60) } else { 50 };
+    // Shared-mode WASAPI loopback delivers in 10 ms device periods (480 frames = 2x 5 ms).
+    // Keep the event wait timeout safely above one device period so WaitForSingleObjectEx
+    // never times out between normal callbacks and injects 100 Hz silence holes.
+    let event_timeout_ms = if continuous { ms.max(30).clamp(30, 60) } else { 50 };
     eprintln!("Audio: WASAPI rendering endpoint (event-driven single-clock), 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
     send_frames_event_driven(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
         capture.read_event_driven(pcm, event_timeout_ms, || Ok(false))

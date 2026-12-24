@@ -371,6 +371,22 @@ impl PlaybackHooks for Hooks {
             self.controls
                 .rate_supported
                 .store(value & 1 != 0, Ordering::Release);
+        } else if operation == 4 {
+            let acked = value == 1;
+            let prev = self
+                .controls
+                .remote_cursor_hidden_acked
+                .swap(acked, Ordering::AcqRel);
+            if prev != acked {
+                unsafe {
+                    PostMessageW(
+                        self.window as HWND,
+                        WM_SETCURSOR,
+                        self.window,
+                        HTCLIENT as isize,
+                    );
+                }
+            }
         } else if operation == 5 {
             let next_shape = value.max(0) as u32;
             let prev = self
