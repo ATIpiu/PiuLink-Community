@@ -14,7 +14,7 @@ index 49c4417..0b6a9ad 100644
  #import "CryptoManager.h"
  #import "HttpManager.h"
  #import "Utils.h"
-@@ -33,9 +38,39 @@
+@@ -33,7 +38,37 @@
      if (room.length != 64 ||
          [room rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet].location != NSNotFound) return nil;
      return [[NSUUID alloc] initWithUUIDString:parts[1]].UUIDString;
@@ -51,9 +51,7 @@ index 49c4417..0b6a9ad 100644
 +}
  - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task willPerformHTTPRedirection:(NSHTTPURLResponse*)response
            newRequest:(NSURLRequest*)request completionHandler:(void (^)(NSURLRequest*))completionHandler { completionHandler(nil); }
-     request.HTTPMethod = @"POST";
-     request.timeoutInterval = 5;
-     [request setValue:[@"Bearer " stringByAppendingString:room] forHTTPHeaderField:@"Authorization"];
+ + (NSArray<NSString*>*)addresses:(NSString*)link errorText:(NSString**)message {
 @@ -198,7 +233,6 @@
      if (expected) {
          NSString* error = nil;

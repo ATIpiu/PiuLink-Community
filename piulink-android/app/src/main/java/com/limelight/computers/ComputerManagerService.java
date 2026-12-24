@@ -725,10 +725,11 @@ public class ComputerManagerService extends Service {
                 if (lan != null) queue.add(address);
             }
             List<ComputerDetails.AddressTuple> preferredLan = vpn ? new ArrayList<>(queue) : java.util.Collections.emptyList();
+            boolean hasLocalLan = !queue.isEmpty();
             // Cellular and unrelated Wi-Fi have no local address worth waiting for.
             boolean lastUsedInvite = invite != null && !history.routes.isEmpty() &&
                     history.routes.get(0).lastUsed > 0 && accepted.equals(history.routes.get(0).value);
-            int lanHeadStart = queue.isEmpty() || lastUsedInvite ? 0 : DIRECT_LAN_PREFERENCE_WINDOW_MS;
+            int lanHeadStart = !hasLocalLan || lastUsedInvite ? 0 : DIRECT_LAN_PREFERENCE_WINDOW_MS;
             addresses.removeAll(queue);
             queue.addAll(addresses);
             LimeLog.warning("[route-probe] start host=" + saved.name +
@@ -737,9 +738,12 @@ public class ComputerManagerService extends Service {
                     " hasInvite=" + (invite != null) +
                     " lanHeadStartMs=" + lanHeadStart +
                     " vpn=" + vpn);
+            // When on cellular/remote network with no local LAN match and no P2P invite,
+            // fail fast (4s instead of 10s) so the user reaches the route picker promptly.
+            int probeTimeoutMs = invite != null ? invitationTimeoutMs : (hasLocalLan ? 10_000 : 4_000);
             return DesktopRouteSelector.firstVerified(queue, preferredLan, address -> verifyDesktopEndpoint(saved, address),
                     invite == null ? null : () -> verifyInvitation(saved, invite, false, progress),
-                    lanHeadStart, invite == null ? 10_000 : invitationTimeoutMs);
+                    lanHeadStart, probeTimeoutMs);
         }
 
         private ComputerDetails verifyInvitation(ComputerDetails saved, HostInvite invite, boolean explicit,

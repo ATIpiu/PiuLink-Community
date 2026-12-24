@@ -1855,18 +1855,20 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                     } catch (DisplayInventoryClient.StreamActiveException busy) {
                         if (!busy.retrySamePermit) permit = null;
                         if (!busy.recovering && guarded.takeover != null && !guarded.takeoverOffered) {
-                            guarded.takeoverOffered = true;
                             com.limelight.nvstream.http.NvHTTP http = guarded.takeover.call();
                             int running = http.getPairedCurrentGame();
-                            if (running > 0 && confirmTakeover(activity, selected)) {
-                                if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 30_000) {
-                                    permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
-                                            hostAddress, accessPassword, askOwner);
-                                    permitIssued = android.os.SystemClock.elapsedRealtime();
+                            if (running > 0) {
+                                guarded.takeoverOffered = true;
+                                if (confirmTakeover(activity, selected)) {
+                                    if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 30_000) {
+                                        permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
+                                                hostAddress, accessPassword, askOwner);
+                                        permitIssued = android.os.SystemClock.elapsedRealtime();
+                                    }
+                                    endExistingStream(activity, selected, preparing, http, running);
+                                    busySince = 0;
+                                    continue;
                                 }
-                                endExistingStream(activity, selected, preparing, http, running);
-                                busySince = 0;
-                                continue;
                             }
                         }
                         int reason = busy.recovering ? R.string.screen_wait_restore : R.string.screen_wait_active;

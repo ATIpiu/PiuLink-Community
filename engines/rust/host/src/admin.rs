@@ -153,7 +153,9 @@ impl Gate {
         let ready = obj["ready"]
             .as_bool()
             .context("missing display readiness")?;
-        let expires = now + Duration::from_secs(60);
+        // Keep unconsumed pre-launch display leases short (20s instead of 60s) so a
+        // disconnected/monitor-off client never blocks reconnects with stale 409 lockouts.
+        let expires = now + Duration::from_secs(20);
         let shared = obj["shared"] == true && output.is_none();
         grants.display = Some(DisplayLease {
             output: output.map(str::to_owned),

@@ -30,7 +30,7 @@ final class DisplayInventoryClient {
         }
     }
     private static final int MAX_RESPONSE_BYTES = 128 * 1024;
-    private static final int PEER_CONNECT_TIMEOUT_MS = 3000;
+    private static final int PEER_CONNECT_TIMEOUT_MS = 6000;
     private static final int PEER_RETRY_DELAY_MS = 250;
     // Device IDs and capture indices are stable for a running Host. Failed preparation
     // invalidates this cache, so normal launches avoid a second control round-trip.
