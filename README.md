@@ -32,7 +32,7 @@
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
 | Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.7.2](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.2) |
-| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
+| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.7.2](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.2) |
 | Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.7.2](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.2) |
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.7.2](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.2) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |

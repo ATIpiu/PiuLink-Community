@@ -2,12 +2,12 @@
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/assist-0.1.0/PiuLink-RemoteAssist-0.1.0-linux-x64.tar.gz": "sha256-IgM1tD+3CkAAWm/ZAMrRjlyuEHyd3pN1n9SGi4xmKAg=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/assist-0.1.0/PiuLink-RemoteAssist-0.1.0-macos-universal.zip": "sha256-yVcN8Bk5Wx1ZhZEKsR30gPkdyxnQks7kmcNw7SAHWJw=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.1/PiuLink-v0.7.1-ios-arm64-unsigned.ipa": "sha256-Pa8bPjA2kMp1K+Xnh51SD/CEw2+UHPFyL4i5zoPikMc=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.1/PiuLink-v0.7.1-macos-arm64-unsigned.zip": "sha256-Cjyh+0eMx6ZhcWLkTeBdNEqUFMK9LwkHGnBAqQLHB+o=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.1/PiuLink-v0.7.1-macos-x64-unsigned.zip": "sha256-JcOSLukE3MW6Gt2qoCU0j8h83p8Di2szA5vYy6NZ0O4=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-android-arm64-v8a.apk": "sha256-U4JDMBR0xfGDYhSiLqIKVrJwNOo1vUiEjQRqW5bKNoM=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-android-universal.apk": "sha256-eobeDBb4v+nLxLEN3C9zG2VRmBw4nYoyF2cM8TRVJhM=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-assist-win-x64.exe": "sha256-8VkY12gtYP++SqDxuQqBihqRUwjrKkGHvnIHAFyK3DQ=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-harmonyos-unsigned.hap": "sha256-SLJfIFVmmumCPwcwngBElBeRxmwMeDDoqpTjQ+dMOQw=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-linux-amd64.deb": "sha256-+hj4JltkWfO9yzMDsbzugHTErZRaCVRqtwnBDEQo0VU=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-win-x64.exe": "sha256-kwVDmVVpnakIk7zAVvynM0DKNtGtVesk25Hrx9NgPFE="
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-macos-arm64-unsigned.zip": "sha256-pH9ycmvUOMiUwJ+Xjg1+lcx278Sr3nf/VSVme4+Kdr4=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-win-x64.exe": "sha256-mX+m5bdccU9MNii0Psn2yPKbjY3U1ROcNrrhs0UY6DA="
 }
