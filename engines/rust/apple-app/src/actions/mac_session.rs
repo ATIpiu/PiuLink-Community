@@ -21,6 +21,8 @@ impl AppleAppController {
                     return Some(DispatchResult::err(action, "请先选择要连接的设备。"));
                 };
                 #[cfg(target_os = "macos")]
+                let effective_stream = self.effective_stream_for(&dev_clone.id);
+                #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
                     let check_target = dev_clone
                         .routes
@@ -77,7 +79,6 @@ impl AppleAppController {
                             return Some(DispatchResult::err(action, msg));
                         }
                     };
-                    let effective_stream = self.effective_stream_for(&dev_clone.id);
                     if let Err(err) = rt.launch_stream(
                         &dev_clone,
                         &app_name,
