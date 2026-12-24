@@ -101,8 +101,7 @@ fn find_adapter_luid_for_monitor(target_monitor: usize) -> Option<(i32, u32)> {
                 out_idx += 1;
                 if let Ok(out_desc) = output.GetDesc() {
                     if out_desc.Monitor.0 as usize == target_monitor {
-                        return Some((desc.AdapterLuid.LowPart as i32, desc.AdapterLuid.HighPart as u32))
-                            .map(|_| (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
+                        return Some((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
                     }
                 }
             }
@@ -228,10 +227,6 @@ fn get_cached_shared_device_entry() -> Option<(ID3D11Device, ID3D11DeviceContext
             e.epoch,
         )
     })
-}
-
-fn get_cached_shared_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-    get_cached_shared_device_entry().map(|(d, c, _, _)| (d, c))
 }
 
 fn cache_shared_device(
@@ -489,6 +484,18 @@ impl D3dVideo {
 
     pub(crate) fn shared_device_epoch_mismatch(&self) -> bool {
         self.device_epoch != shared_device_epoch()
+    }
+
+    pub(crate) unsafe fn surface_dimensions(buffer: &IMFDXGIBuffer) -> Option<(u32, u32)> {
+        let mut raw = ptr::null_mut();
+        buffer.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let texture = ID3D11Texture2D::from_raw(raw);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        Some((desc.Width, desc.Height))
     }
 
     pub(crate) unsafe fn copy_gpu_frame(

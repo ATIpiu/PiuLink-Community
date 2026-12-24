@@ -361,11 +361,27 @@ public final class FileTransferClient implements AutoCloseable {
             ExecutorService probePool = Executors.newFixedThreadPool(Math.min(4, candidates.size()));
             CompletionService<Socket> cs = new ExecutorCompletionService<>(probePool);
             java.util.List<Future<Socket>> futures = new java.util.ArrayList<>(candidates.size());
+            final Object raceLock = new Object();
+            final java.util.List<Socket> openedSockets = new java.util.ArrayList<>();
+            final boolean[] raceClosed = {false};
+            Socket winner = null;
             try {
                 for (String address : candidates) {
                     futures.add(cs.submit(() -> {
                         ensureOpen();
-                        return connectVerified(address, port, 2500);
+                        Socket s = connectVerified(address, port, 2500);
+                        boolean shouldClose;
+                        synchronized (raceLock) {
+                            shouldClose = raceClosed[0];
+                            if (!shouldClose) {
+                                openedSockets.add(s);
+                            }
+                        }
+                        if (shouldClose) {
+                            try { s.close(); } catch (IOException ignored) { }
+                            return null;
+                        }
+                        return s;
                     }));
                 }
                 long deadline = android.os.SystemClock.elapsedRealtime() + 4000;
@@ -376,7 +392,10 @@ public final class FileTransferClient implements AutoCloseable {
                     Future<Socket> done = cs.poll(rem, TimeUnit.MILLISECONDS);
                     if (done == null) break;
                     try {
-                        Socket winner = done.get();
+                        Socket candidate = done.get();
+                        if (candidate == null) continue;
+                        winner = candidate;
+                        activeSocket = winner;
                         for (Future<Socket> f : futures) {
                             if (f != done) f.cancel(true);
                         }
@@ -390,6 +409,17 @@ public final class FileTransferClient implements AutoCloseable {
                     }
                 }
             } finally {
+                java.util.List<Socket> toClose;
+                synchronized (raceLock) {
+                    raceClosed[0] = true;
+                    toClose = new java.util.ArrayList<>(openedSockets);
+                    openedSockets.clear();
+                }
+                for (Socket s : toClose) {
+                    if (s != winner) {
+                        try { s.close(); } catch (IOException ignored) { }
+                    }
+                }
                 for (Future<Socket> f : futures) f.cancel(true);
                 probePool.shutdownNow();
             }

@@ -45,8 +45,10 @@ const HELP: &str = "PiuLink Client CLI for Windows
     piulink upload-logs [--json] [--dry-run] [--yes] [--description TEXT]
                                              Preview and upload app-only diagnostics with consent
     piulink status [--json]                  Show client version, saved host count, and port config
+    piulink doctor [--json]                  One-shot stateless client diagnostic summary
     piulink tunnel [--json]                  Check local UDP bind and STUN/ICE reachability
     piulink stream-stats [--json]            Show recent stream/decoder diagnostic events
+    piulink hud-log [--lines N] [--json]     Show recent stream HUD telemetry and latest summary
     piulink trace <on|off|status> [--json]   Toggle detailed per-second stream trace logging
     piulink logs [--lines N] [--json]        Show recent local client diagnostic events
     piulink version [--json]                 Show client CLI version and platform info
@@ -268,11 +270,17 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
         ["status"] => {
             status_cmd(json_output)?;
         }
+        ["doctor"] => {
+            doctor_cmd(json_output)?;
+        }
         ["tunnel"] => {
             return tunnel_cmd(json_output);
         }
         ["stream-stats"] => {
             stream_stats_cmd(json_output)?;
+        }
+        ["hud-log", options @ ..] => {
+            hud_log_cmd(options, json_output)?;
         }
         ["logs", options @ ..] => {
             logs_cmd(options, json_output)?;
@@ -1014,19 +1022,7 @@ fn tunnel_cmd(json_output: bool) -> Result<u8, Error> {
 }
 
 fn stream_stats_cmd(json_output: bool) -> Result<(), Error> {
-    let all = settings::diagnostic_events_json();
-    let stream_events: Vec<_> = all
-        .into_iter()
-        .filter(|ev| {
-            let s = ev.to_string().to_ascii_lowercase();
-            s.contains("stream") || s.contains("decode") || s.contains("fps") || s.contains("bitrate")
-        })
-        .rev()
-        .take(20)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let stream_events = filter_stream_events(&settings::diagnostic_events_json(), 20);
     if json_output {
         print_json(&json!({
             "count": stream_events.len(),
@@ -1037,6 +1033,283 @@ fn stream_stats_cmd(json_output: bool) -> Result<(), Error> {
     } else {
         for ev in stream_events {
             outln(format_args!("{ev}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn filter_stream_events(all: &[serde_json::Value], max_count: usize) -> Vec<serde_json::Value> {
+    all.iter()
+        .filter(|ev| {
+            let s = ev.to_string().to_ascii_lowercase();
+            s.contains("stream") || s.contains("decode") || s.contains("fps") || s.contains("bitrate")
+        })
+        .rev()
+        .take(max_count)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+fn filter_error_warn_events(all: &[serde_json::Value], max_count: usize) -> Vec<serde_json::Value> {
+    all.iter()
+        .filter(|ev| {
+            ev.get("level")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|level| {
+                    matches!(
+                        level.to_ascii_lowercase().as_str(),
+                        "error" | "err" | "warn" | "warning"
+                    )
+                })
+        })
+        .rev()
+        .take(max_count)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+fn client_local_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        PathBuf::from(base)
+            .join("ATIPiu Labs")
+            .join("PiuLink Client")
+    })
+}
+
+fn hud_log_path() -> Option<PathBuf> {
+    client_local_data_dir().map(|base| base.join("logs").join("stream-hud.jsonl"))
+}
+
+struct HudLogData {
+    exists: bool,
+    records: Vec<serde_json::Value>,
+    latest: Option<serde_json::Value>,
+}
+
+fn hud_latest_summary(record: &serde_json::Value) -> serde_json::Value {
+    let mut summary = json!({
+        "width": record.get("width").cloned().unwrap_or(serde_json::Value::Null),
+        "height": record.get("height").cloned().unwrap_or(serde_json::Value::Null),
+        "codec": record.get("codec").cloned().unwrap_or(serde_json::Value::Null),
+        "received_fps": record.get("received_fps").cloned().unwrap_or(serde_json::Value::Null),
+        "rendered_fps": record.get("rendered_fps").cloned().unwrap_or(serde_json::Value::Null),
+        "bitrate_mbps": record.get("bitrate_mbps").cloned().unwrap_or(serde_json::Value::Null),
+        "rtt_ms": record.get("rtt_ms").cloned().unwrap_or(serde_json::Value::Null),
+        "host_encode_ms": record.get("host_encode_ms").cloned().unwrap_or(serde_json::Value::Null),
+        "avg_decode_ms": record.get("avg_decode_ms").cloned().unwrap_or(serde_json::Value::Null),
+        "queue_render_ms": record.get("queue_render_ms").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    if let Some(ts_ms) = record.get("ts_ms") {
+        summary["ts_ms"] = ts_ms.clone();
+    }
+    summary
+}
+
+fn read_hud_log_file(path: &std::path::Path, max_lines: usize) -> HudLogData {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return HudLogData {
+            exists: false,
+            records: Vec::new(),
+            latest: None,
+        };
+    };
+    let tail: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let records: Vec<serde_json::Value> = tail
+        .into_iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    let latest = records.last().map(hud_latest_summary);
+    HudLogData {
+        exists: true,
+        records,
+        latest,
+    }
+}
+
+fn format_hud_summary_line(latest: &serde_json::Value) -> String {
+    let w = latest["width"].as_u64().unwrap_or(0);
+    let h = latest["height"].as_u64().unwrap_or(0);
+    let codec = latest["codec"].as_str().unwrap_or("unknown");
+    let recv_fps = latest["received_fps"].as_f64().unwrap_or(0.0);
+    let render_fps = latest["rendered_fps"].as_f64().unwrap_or(0.0);
+    let bitrate = latest["bitrate_mbps"].as_f64().unwrap_or(0.0);
+    let rtt = latest["rtt_ms"].as_u64().unwrap_or(0);
+    let enc = latest["host_encode_ms"].as_f64().unwrap_or(0.0);
+    let dec = latest["avg_decode_ms"].as_f64().unwrap_or(0.0);
+    let q = latest["queue_render_ms"].as_f64().unwrap_or(0.0);
+    format!(
+        "{w}x{h} {codec} | recv={recv_fps:.1}fps render={render_fps:.1}fps | {bitrate:.2} Mbps | rtt={rtt}ms enc={enc:.2}ms dec={dec:.2}ms q={q:.2}ms"
+    )
+}
+
+fn hud_log_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
+    let mut lines: usize = 20;
+    let mut i = 0;
+    while i < options.len() {
+        if options[i] == "--lines" {
+            let Some(val) = options.get(i + 1) else {
+                return Err(Error::Usage("Option --lines requires a positive integer.".into()));
+            };
+            lines = val
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(|n| n.min(200))
+                .ok_or_else(|| Error::Usage("Option --lines requires a positive integer.".into()))?;
+            i += 2;
+        } else if options[i] == "--json" {
+            i += 1;
+        } else {
+            return Err(Error::Usage(USAGE.into()));
+        }
+    }
+
+    let path = hud_log_path();
+    let data = match path.as_deref() {
+        Some(p) => read_hud_log_file(p, lines),
+        None => HudLogData {
+            exists: false,
+            records: Vec::new(),
+            latest: None,
+        },
+    };
+    let path_str = path.as_ref().map(|p| p.display().to_string());
+    if json_output {
+        print_json(&json!({
+            "path": path_str,
+            "exists": data.exists,
+            "count": data.records.len(),
+            "latest": data.latest,
+            "records": data.records,
+        }))
+    } else if !data.exists {
+        outln(format_args!(
+            "No stream HUD log found ({}).",
+            path_str.as_deref().unwrap_or("LOCALAPPDATA unavailable")
+        ))
+    } else if let Some(latest) = &data.latest {
+        outln(format_args!(
+            "Latest HUD ({} records): {}",
+            data.records.len(),
+            format_hud_summary_line(latest)
+        ))
+    } else {
+        outln(format_args!("Stream HUD log exists but has no valid JSONL records."))
+    }
+}
+
+fn trace_status_json() -> serde_json::Value {
+    let env_enabled = std::env::var("PIULINK_STREAM_TRACE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+    let Some(base) = client_local_data_dir() else {
+        return json!({
+            "enabled": env_enabled,
+            "envOverride": env_enabled,
+            "flagExists": false,
+            "flagPath": serde_json::Value::Null,
+            "logPath": serde_json::Value::Null,
+            "logBytes": 0,
+        });
+    };
+    let flag_path = base.join("debug-trace.flag");
+    let log_path = base.join("logs").join("stream-trace.jsonl");
+    let flag_exists = flag_path.exists();
+    let bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    json!({
+        "enabled": flag_exists || env_enabled,
+        "envOverride": env_enabled,
+        "flagExists": flag_exists,
+        "flagPath": flag_path.display().to_string(),
+        "logPath": log_path.display().to_string(),
+        "logBytes": bytes,
+    })
+}
+
+fn doctor_cmd(json_output: bool) -> Result<(), Error> {
+    let exe = exe_path();
+    let version = settings::installed_version_label(&exe);
+    let env = settings::diagnostic_env_summary();
+    let saved_count = profiles::hosts().map(|list| list.len()).unwrap_or(0);
+    let custom_port = crate::devices::custom_port();
+    let all_events = settings::diagnostic_events_json();
+    let stream_events = filter_stream_events(&all_events, 10);
+    let error_warn_events = filter_error_warn_events(&all_events, 20);
+    let hud_path = hud_log_path();
+    let hud_data = match hud_path.as_deref() {
+        Some(p) => read_hud_log_file(p, 20),
+        None => HudLogData {
+            exists: false,
+            records: Vec::new(),
+            latest: None,
+        },
+    };
+    let trace = trace_status_json();
+
+    if json_output {
+        print_json(&json!({
+            "version": version,
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "env": env,
+            "savedHostCount": saved_count,
+            "customPort": custom_port,
+            "hud": {
+                "exists": hud_data.exists,
+                "path": hud_path.as_ref().map(|p| p.display().to_string()),
+                "latest": hud_data.latest,
+            },
+            "streamStats": {
+                "count": stream_events.len(),
+                "events": stream_events,
+            },
+            "errorWarnEvents": {
+                "count": error_warn_events.len(),
+                "events": error_warn_events,
+            },
+            "trace": trace,
+        }))
+    } else {
+        outln(format_args!("=== PiuLink Client Doctor ==="))?;
+        outln(format_args!(
+            "Version: {} ({}/{}) | Saved hosts: {} | Custom port: {} | Trace: {}",
+            version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            saved_count,
+            custom_port.map_or_else(|| "default (48989)".to_string(), |p| p.to_string()),
+            if trace["enabled"].as_bool().unwrap_or(false) {
+                "ON"
+            } else {
+                "OFF"
+            }
+        ))?;
+        match &hud_data.latest {
+            Some(latest) => outln(format_args!("Latest HUD: {}", format_hud_summary_line(latest)))?,
+            None => outln(format_args!("Latest HUD: none (exists={})", hud_data.exists))?,
+        }
+        outln(format_args!(
+            "Recent stream events: {} | ERROR/WARN events: {}",
+            stream_events.len(),
+            error_warn_events.len()
+        ))?;
+        for ev in &error_warn_events {
+            outln(format_args!("  {ev}"))?;
         }
         Ok(())
     }
@@ -1338,5 +1611,54 @@ mod tests {
         assert!(!fingerprint_matches_expected(full, &full[..32]));
         assert!(!fingerprint_matches_expected("", full));
         assert!(!fingerprint_matches_expected(&wrong, full));
+    }
+
+    #[test]
+    fn hud_log_reads_missing_and_valid_jsonl_with_latest_summary() {
+        let dir = std::env::temp_dir().join(format!("piulink-hud-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.jsonl");
+        let absent = read_hud_log_file(&missing, 20);
+        assert!(!absent.exists);
+        assert!(absent.records.is_empty());
+        assert!(absent.latest.is_none());
+
+        let log_file = dir.join("stream-hud.jsonl");
+        let content = concat!(
+            "{\"ts_ms\":1000,\"width\":1920,\"height\":1080,\"codec\":\"H.264\",\"received_fps\":60.0,\"rendered_fps\":59.8,\"bitrate_mbps\":12.5,\"rtt_ms\":4,\"host_encode_ms\":2.1,\"avg_decode_ms\":1.4,\"queue_render_ms\":0.8}\n",
+            "not valid json\n",
+            "{\"ts_ms\":2000,\"width\":2560,\"height\":1440,\"codec\":\"HEVC\",\"received_fps\":119.5,\"rendered_fps\":119.2,\"bitrate_mbps\":35.4,\"rtt_ms\":2,\"host_encode_ms\":1.8,\"avg_decode_ms\":1.1,\"queue_render_ms\":0.5}\n"
+        );
+        std::fs::write(&log_file, content).unwrap();
+
+        let data = read_hud_log_file(&log_file, 20);
+        assert!(data.exists);
+        assert_eq!(data.records.len(), 2);
+        let latest = data.latest.expect("latest summary");
+        assert_eq!(latest["width"], 2560);
+        assert_eq!(latest["height"], 1440);
+        assert_eq!(latest["codec"], "HEVC");
+        assert_eq!(latest["received_fps"], 119.5);
+        assert_eq!(latest["rendered_fps"], 119.2);
+        assert_eq!(latest["bitrate_mbps"], 35.4);
+        assert_eq!(latest["rtt_ms"], 2);
+        assert_eq!(latest["host_encode_ms"], 1.8);
+        assert_eq!(latest["avg_decode_ms"], 1.1);
+        assert_eq!(latest["queue_render_ms"], 0.5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_warn_event_filter_keeps_only_errors_and_warnings_capped() {
+        let mut events = Vec::new();
+        for i in 0..30 {
+            events.push(json!({ "time": i, "level": "info", "code": "stream.ok" }));
+            events.push(json!({ "time": i, "level": if i % 2 == 0 { "error" } else { "warning" }, "code": "connect.failed" }));
+        }
+        let filtered = filter_error_warn_events(&events, 20);
+        assert_eq!(filtered.len(), 20);
+        assert_eq!(filtered.first().unwrap()["time"], 10);
+        assert_eq!(filtered.last().unwrap()["time"], 29);
     }
 }

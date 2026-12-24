@@ -107,15 +107,26 @@ pub fn control_packet(
     seq: u32,
     wire: &mut [u8],
 ) -> bool {
+    let allow_legacy = !modern && std::env::var_os("PIULINK_ALLOW_LEGACY_CONTROL").is_some();
+    control_packet_inner(key, modern, allow_legacy, host, encrypt, seq, wire)
+}
+
+fn control_packet_inner(
+    key: &[u8],
+    modern: bool,
+    allow_legacy: bool,
+    host: bool,
+    encrypt: bool,
+    seq: u32,
+    wire: &mut [u8],
+) -> bool {
     if !(28..=65539).contains(&wire.len()) {
         return false;
     }
-    if !modern {
+    if !modern && !allow_legacy {
         // Legacy pre-7.1.431 GFE control encryption (16-byte nonce) is disabled by default;
         // require explicit opt-in via PIULINK_ALLOW_LEGACY_CONTROL matching pair_client.rs.
-        if std::env::var_os("PIULINK_ALLOW_LEGACY_CONTROL").is_none() {
-            return false;
-        }
+        return false;
     }
     let length = (wire.len() - 4) as u16;
     let (hdr, body) = wire.split_at_mut(24);
@@ -144,7 +155,7 @@ pub fn control_packet(
     } else {
         use aes_gcm::{aead::generic_array::typenum::U16, AesGcm};
         let mut nonce = [0; 16];
-        nonce[0] = seq as u8;
+        nonce[..4].copy_from_slice(&seq.to_le_bytes());
         let Ok(aes) = AesGcm::<aes::Aes128, U16>::new_from_slice(key) else {
             return false;
         };
@@ -517,6 +528,36 @@ mod tests {
         wire.extend_from_slice(&[0, 2, 2, 0, 4, 0]);
         assert!(!control_packet(&[0x65; 16], false, false, true, 0, &mut wire));
         assert!(!control_packet(&[0x65; 16], false, true, false, 0, &mut wire));
+    }
+
+    #[test]
+    fn legacy_control_mode_does_not_truncate_seq_or_reuse_nonce_at_256() {
+        let key = [0x65; 16];
+        let payload = [0, 2, 2, 0, 4, 0];
+
+        let mut wire0 = vec![0; 24];
+        wire0.extend_from_slice(&payload);
+        assert!(control_packet_inner(&key, false, true, false, true, 0, &mut wire0));
+
+        let mut wire256 = vec![0; 24];
+        wire256.extend_from_slice(&payload);
+        assert!(control_packet_inner(&key, false, true, false, true, 256, &mut wire256));
+
+        // Full 4-byte little-endian seq in nonce ensures seq=0 and seq=256 produce distinct
+        // ciphertexts and authentication tags (no 1-byte nonce truncation / reuse).
+        assert_ne!(&wire0[8..24], &wire256[8..24]);
+        assert_ne!(&wire0[24..], &wire256[24..]);
+
+        // Tampering seq header from 256 -> 0 must fail authentication.
+        let mut forged = wire256.clone();
+        forged[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!control_packet_inner(&key, false, true, false, false, 0, &mut forged));
+
+        // Legitimate decryption of both seq=0 and seq=256 succeeds.
+        assert!(control_packet_inner(&key, false, true, false, false, 0, &mut wire0));
+        assert_eq!(&wire0[24..], &payload);
+        assert!(control_packet_inner(&key, false, true, false, false, 0, &mut wire256));
+        assert_eq!(&wire256[24..], &payload);
     }
 
     #[test]

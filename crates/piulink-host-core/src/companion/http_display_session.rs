@@ -412,9 +412,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 } else {
                     cmd.fps
                 };
+                let mut hold_guard = (cmd.action != "resize")
+                    .then(|| acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000));
                 match resize_display_mode(&target.windows_name, w, h, display_hz) {
                     Ok(applied) => active_override = Some(applied),
                     Err(_) => {
+                        if let Some(g) = hold_guard.as_mut() {
+                            g.release_now();
+                        }
                         return write_json_response(
                             reader.into_inner(),
                             409,
@@ -433,8 +438,18 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             fp,
                             Some((w, h, target_fps)),
                         ) {
-                            Ok(v) => encoded_video = Some(v),
-                            Err(_) => {
+                            Ok(v) => {
+                                diag(&format!(
+                                    "RESIZE_VIDEO_OK session={} target={} ({}) requested={}x{}@{} encoded={v:?}",
+                                    cmd.session_id, target.device_id, target.windows_name, w, h, target_fps
+                                ));
+                                encoded_video = Some(v);
+                            }
+                            Err(err) => {
+                                diag(&format!(
+                                    "RESIZE_VIDEO_ERR session={} target={} ({}) requested={}x{}@{} err={err:#}",
+                                    cmd.session_id, target.device_id, target.windows_name, w, h, target_fps
+                                ));
                                 let mut rollback_failed = false;
                                 if let Err(rb_err) = resize_display_mode(
                                     &target.windows_name,
@@ -462,6 +477,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                         Some(pv),
                                     );
                                 }
+                                if let Some(g) = hold_guard.as_mut() {
+                                    g.release_now();
+                                }
                                 return write_json_response(
                                     reader.into_inner(),
                                     409,
@@ -473,6 +491,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             }
                         }
                     }
+                }
+                if let Some(g) = hold_guard.as_mut() {
+                    g.release_now();
                 }
             }
             "capture" => {
@@ -491,12 +512,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     );
                 };
                 if let Some(fp) = peer_fp {
+                    let desired_mode =
+                        resolve_capture_switch_encode_mode(target.width, target.height);
                     match crate::stream_admin::live_switch_capture(
                         host_fp,
                         &cmd.session_id,
                         fp,
                         &target.device_id,
-                        None,
+                        desired_mode,
                     ) {
                         Ok(v) => {
                             *ctx.selected_display_id
@@ -1780,10 +1803,24 @@ pub(crate) fn resolve_physical_switch_encode_mode(
     (even_w, even_h, fps)
 }
 
+/// Resolves the optional `(width, height, fps)` encode mode when switching capture to a
+/// specific display via `action=capture`. Matches the target display's active resolution
+/// (aligned to even dimensions, preserving session fps via `0`) so switching from a
+/// higher-resolution super-screen (e.g. 4K) to a 2K physical display does not keep
+/// upscaling to the old resolution.
+pub(crate) fn resolve_capture_switch_encode_mode(
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32)> {
+    let (even_w, even_h, fps) = resolve_physical_switch_encode_mode(width, height, None);
+    ((320..=8192).contains(&even_w) && (240..=8192).contains(&even_h)).then_some((even_w, even_h, fps))
+}
+
 #[cfg(test)]
 mod virtual_extension_state_tests {
     use super::{
-        compute_virtual_extension_flags, resolve_physical_switch_encode_mode, TopologyHoldGuard,
+        compute_virtual_extension_flags, resolve_capture_switch_encode_mode,
+        resolve_physical_switch_encode_mode, TopologyHoldGuard,
     };
 
     #[test]
@@ -1860,5 +1897,14 @@ mod virtual_extension_state_tests {
             resolve_physical_switch_encode_mode(1920, 1080, Some(0)),
             (1920, 1080, 0)
         );
+        assert_eq!(
+            resolve_capture_switch_encode_mode(2560, 1440),
+            Some((2560, 1440, 0))
+        );
+        assert_eq!(
+            resolve_capture_switch_encode_mode(2561, 1441),
+            Some((2560, 1440, 0))
+        );
+        assert_eq!(resolve_capture_switch_encode_mode(0, 0), None);
     }
 }

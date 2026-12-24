@@ -408,6 +408,11 @@ impl PlayerConfig {
     }
 
     pub fn supported_video_formats(&self) -> u32 {
+        let caps = crate::native::probe_native_capabilities();
+        self.supported_video_formats_with_av1(caps.av1_hw)
+    }
+
+    pub fn supported_video_formats_with_av1(&self, av1_hw: bool) -> u32 {
         let codec = self.codec.trim().to_ascii_lowercase();
         let mut mask = match codec.as_str() {
             "h264" | "h.264" | "avc" => VIDEO_FORMAT_H264,
@@ -418,16 +423,26 @@ impl PlayerConfig {
                 }
                 m
             }
-            "av1" => {
+            "av1" if av1_hw => {
                 let mut m = VIDEO_FORMAT_AV1_MAIN8;
                 if self.hdr {
                     m |= VIDEO_FORMAT_AV1_MAIN10;
                 }
                 m
             }
+            "av1" => {
+                eprintln!(
+                    "PiuLinkStream: AV1 hardware decode is not supported on this Mac; falling back to HEVC/H.264"
+                );
+                let mut m = VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265;
+                if self.hdr {
+                    m |= VIDEO_FORMAT_H265_MAIN10;
+                }
+                m
+            }
             _ => {
                 // Default auto to H.265/H.264 for rock-solid VideoToolbox hardware decode;
-                // users can still explicitly select "av1".
+                // users can still explicitly select "av1" on Macs with AV1 hardware decode.
                 let mut m = VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265;
                 if self.hdr {
                     m |= VIDEO_FORMAT_H265_MAIN10;
@@ -1145,5 +1160,26 @@ mod tests {
                 pin: Some("1234".into()),
             }
         );
+    }
+
+    #[test]
+    fn av1_codec_respects_hardware_capability_and_falls_back() {
+        let mut cfg = PlayerConfig::default();
+        cfg.codec = "av1".into();
+        cfg.hdr = true;
+        cfg.enable_yuv444 = true;
+
+        let with_hw = cfg.supported_video_formats_with_av1(true);
+        assert_ne!(with_hw & VIDEO_FORMAT_AV1_MAIN8, 0);
+        assert_ne!(with_hw & VIDEO_FORMAT_AV1_MAIN10, 0);
+        assert_ne!(with_hw & VIDEO_FORMAT_AV1_HIGH8_444, 0);
+        assert_ne!(with_hw & VIDEO_FORMAT_AV1_HIGH10_444, 0);
+        assert_eq!(with_hw & (VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265), 0);
+
+        let without_hw = cfg.supported_video_formats_with_av1(false);
+        assert_eq!(without_hw & 0xF000, 0);
+        assert_ne!(without_hw & VIDEO_FORMAT_H265, 0);
+        assert_ne!(without_hw & VIDEO_FORMAT_H265_MAIN10, 0);
+        assert_ne!(without_hw & VIDEO_FORMAT_H264, 0);
     }
 }

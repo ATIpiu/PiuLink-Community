@@ -194,7 +194,9 @@ pub(super) fn handle_ui_event(
                                             s.sync_draft_from_selected();
                                         }
                                     }
-                                    if s.can_reconfigure_active_stream() {
+                                    if target.as_ref().is_some_and(|t| s.selected_id == *t)
+                                        && s.can_reconfigure_active_stream()
+                                    {
                                         s.draft_settings.video_codec = next_codec.clone();
                                         true
                                     } else {

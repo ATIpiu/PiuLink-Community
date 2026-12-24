@@ -185,12 +185,14 @@ fn init_crash_log() {
         return;
     }
     let path = dir.join("service-crash.log");
-    if let Ok(file) = open_regular_file_no_reparse(
+    let sddl = is_system_or_elevated_admin().then_some(ADMIN_SYSTEM_FILE_SDDL);
+    if let Ok(file) = open_regular_file_no_reparse_with_sddl(
         &path,
         FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         OPEN_ALWAYS,
+        sddl,
     ) {
-        if is_system_or_elevated_admin() {
+        if sddl.is_some() {
             let _ = harden_file_admin_system_only(&path);
         }
         use std::os::windows::io::IntoRawHandle;
@@ -440,16 +442,18 @@ fn write_prelogin_profile_if_changed(record: &Path, content: &str) -> io::Result
         let base = parent.parent().unwrap_or(parent);
         ensure_programdata_piulink_dir(base, parent)?;
     }
-    let mut file = open_regular_file_no_reparse(
+    let sddl = is_system_or_elevated_admin().then_some(ADMIN_SYSTEM_FILE_SDDL);
+    let mut file = open_regular_file_no_reparse_with_sddl(
         record,
         FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         CREATE_ALWAYS,
+        sddl,
     )?;
     use std::io::Write;
     file.write_all(content.as_bytes())?;
     file.flush()?;
     drop(file);
-    if is_system_or_elevated_admin() {
+    if sddl.is_some() {
         let _ = harden_file_admin_system_only(record);
     }
     Ok(true)
@@ -732,18 +736,62 @@ fn ensure_programdata_piulink_dir(program_data: &Path, piulink_dir: &Path) -> io
 }
 
 #[cfg(windows)]
+const ADMIN_SYSTEM_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+#[cfg(windows)]
 fn open_regular_file_no_reparse(
     path: &Path,
     desired_access: u32,
     creation_disposition: u32,
 ) -> io::Result<std::fs::File> {
+    open_regular_file_no_reparse_with_sddl(path, desired_access, creation_disposition, None)
+}
+
+#[cfg(windows)]
+fn open_regular_file_no_reparse_with_sddl(
+    path: &Path,
+    desired_access: u32,
+    creation_disposition: u32,
+    sddl_str: Option<&str>,
+) -> io::Result<std::fs::File> {
     let w = wide(path.as_os_str());
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0.cast()) };
+            }
+        }
+    }
+    let mut sd_guard = SdGuard(null_mut());
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 0,
+    };
+    let sa_ptr = if let Some(sddl) = sddl_str {
+        let sddl_w = wide(OsStr::new(sddl));
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        checked(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1 as u32,
+                &mut sd,
+                null_mut(),
+            )
+        })?;
+        sd_guard.0 = sd;
+        sa.lpSecurityDescriptor = sd;
+        &sa as *const SECURITY_ATTRIBUTES
+    } else {
+        null()
+    };
     let handle = unsafe {
         CreateFileW(
             w.as_ptr(),
             desired_access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
+            sa_ptr,
             creation_disposition,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             null_mut(),

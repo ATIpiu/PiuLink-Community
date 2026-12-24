@@ -71,7 +71,7 @@ func resolvePeerIP(r *http.Request) string {
 			hasRemote = true
 		}
 	}
-	if !hasRemote || isTrustedProxyAddr(remoteAddr) {
+	if hasRemote && isTrustedProxyAddr(remoteAddr) {
 		if rawHdr := strings.TrimSpace(r.Header.Get("X-PiuLink-Peer")); rawHdr != "" {
 			if addr, err := netip.ParseAddr(rawHdr); err == nil && addr.Zone() == "" {
 				return addr.Unmap().String()

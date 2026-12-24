@@ -111,3 +111,58 @@ func TestPublicStatusProxyPreservesLegacyRegistration(t *testing.T) {
 	proxy.ServeHTTP(badW, badReq)
 	check("")
 }
+
+func TestPublicStatusProxyCapsEmptyPeer(t *testing.T) {
+	now := time.Now()
+	tlsSrv := httptest.NewTLSServer(nil)
+	defer tlsSrv.Close()
+	cert := base64.StdEncoding.EncodeToString(tlsSrv.Certificate().Raw)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == prefix+"v2/host" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		sendJSON(w, map[string]string{"cert": cert})
+	}))
+	defer upstream.Close()
+	address, _ := url.Parse(upstream.URL)
+	proxy := publicStatusProxy(address, func() time.Time { return now })
+
+	hostID := "00000000-0000-4000-8000-000000000001"
+	makeOwner := func(i int) string {
+		const hexDigits = "0123456789abcdef"
+		b := []byte(strings.Repeat("0", 64))
+		b[62] = hexDigits[(i>>4)&0xf]
+		b[63] = hexDigits[i&0xf]
+		return string(b)
+	}
+
+	// Register maxStatusProxyHostsPerIP + 1 hosts with empty RemoteAddr (peer == "").
+	for i := 0; i <= maxStatusProxyHostsPerIP; i++ {
+		owner := makeOwner(i)
+		body, _ := json.Marshal(map[string]string{"hostId": hostID, "cert": cert})
+		r := httptest.NewRequest("POST", prefix+"v2/host", strings.NewReader(string(body)))
+		r.RemoteAddr = ""
+		r.Header.Set("Authorization", "Bearer "+owner)
+		r.Header.Set("X-PiuLink-Public-Direct", "enabled")
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, r)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("host %d returned %d", i, w.Code)
+		}
+	}
+
+	// The (maxStatusProxyHostsPerIP + 1)-th entry must have been capped and not stored.
+	overflowRoom := roomKey(makeOwner(maxStatusProxyHostsPerIP), hostID)
+	r := httptest.NewRequest("POST", prefix+"v2/identity", nil)
+	r.Header.Set("Authorization", "Bearer "+overflowRoom)
+	w := httptest.NewRecorder()
+	proxy.ServeHTTP(w, r)
+	var result map[string]string
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+		t.Fatalf("unexpected identity response: %d %q", w.Code, w.Body.String())
+	}
+	if result["publicDirect"] != "" {
+		t.Fatalf("empty peer bypassed per-IP cap: got publicDirect=%q, want empty", result["publicDirect"])
+	}
+}

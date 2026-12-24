@@ -78,3 +78,54 @@ func TestWebInviteRolesAndExpiry(t *testing.T) {
 	now = now.Add(100 * time.Second)
 	call("connect", room, offer, 404)
 }
+
+func TestWebIceRequiresActiveSessionAndIgnoresUntrustedHost(t *testing.T) {
+	now := time.Now()
+	d := directory{now: func() time.Time { return now }}
+	owner := strings.Repeat("a", 64)
+	sum := sha256.Sum256([]byte("piulink-web-room\n" + owner))
+	room := hex.EncodeToString(sum[:])
+
+	// Unauthenticated request is rejected.
+	req := httptest.NewRequest("GET", prefix+"web/v1/ice", nil)
+	w := httptest.NewRecorder()
+	d.ServeHTTP(w, req)
+	if w.Code != 401 {
+		t.Fatalf("unauthenticated web/v1/ice returned %d, want 401", w.Code)
+	}
+
+	// Non-existent room is rejected.
+	req = httptest.NewRequest("GET", prefix+"web/v1/ice", nil)
+	req.Header.Set("Authorization", "Bearer "+room)
+	w = httptest.NewRecorder()
+	d.ServeHTTP(w, req)
+	if w.Code != 404 {
+		t.Fatalf("unknown room web/v1/ice returned %d, want 404", w.Code)
+	}
+
+	// Open room via host poll.
+	body, _ := json.Marshal(webSignal{Action: "poll"})
+	hostReq := httptest.NewRequest("POST", prefix+"web/v1/host", bytes.NewReader(body))
+	hostReq.Header.Set("Authorization", "Bearer "+owner)
+	hostW := httptest.NewRecorder()
+	d.ServeHTTP(hostW, hostReq)
+	if hostW.Code != 200 {
+		t.Fatalf("host poll returned %d, want 200", hostW.Code)
+	}
+
+	// Active room succeeds and does not reflect untrusted r.Host.
+	req = httptest.NewRequest("GET", prefix+"web/v1/ice", nil)
+	req.Host = "evil.attacker.invalid:9999"
+	req.Header.Set("Authorization", "Bearer "+room)
+	w = httptest.NewRecorder()
+	d.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("active room web/v1/ice returned %d, want 200", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "evil.attacker.invalid") {
+		t.Fatalf("web/v1/ice reflected untrusted Host header: %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "stun:piulink.atipiu.org:3478") {
+		t.Fatalf("web/v1/ice missing default STUN server: %s", w.Body.String())
+	}
+}

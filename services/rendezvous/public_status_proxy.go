@@ -55,29 +55,17 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 				}
 				if current.Before(request.host.until) {
 					if _, exists := hosts[request.room]; !exists {
-						if request.host.peer != "" {
-							peerCount := 0
-							for _, entry := range hosts {
-								if entry.peer == request.host.peer {
-									peerCount++
-								}
-							}
-							if peerCount >= maxStatusProxyHostsPerIP {
-								return nil
+						peerCount := 0
+						for _, entry := range hosts {
+							if entry.peer == request.host.peer {
+								peerCount++
 							}
 						}
+						if peerCount >= maxStatusProxyHostsPerIP {
+							return nil
+						}
 						if len(hosts) >= maxRooms {
-							var oldestKey string
-							var oldestUntil time.Time
-							for k, entry := range hosts {
-								if oldestKey == "" || entry.until.Before(oldestUntil) {
-									oldestKey = k
-									oldestUntil = entry.until
-								}
-							}
-							if oldestKey != "" {
-								delete(hosts, oldestKey)
-							}
+							return nil
 						}
 					}
 					hosts[request.room] = *request.host

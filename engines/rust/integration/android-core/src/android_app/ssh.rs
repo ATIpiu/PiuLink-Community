@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -151,7 +151,10 @@ pub enum SshConnectStep {
     },
 }
 
+const PENDING_CONNECT_TTL: Duration = Duration::from_secs(120);
+
 struct PendingSshConnect {
+    created_at: Instant,
     decision_tx: oneshot::Sender<bool>,
     result_rx: oneshot::Receiver<Result<(String, Option<String>, Option<String>)>>,
 }
@@ -160,6 +163,11 @@ static PENDING_CONNECTS: OnceLock<Mutex<HashMap<String, PendingSshConnect>>> = O
 
 fn pending_connects() -> &'static Mutex<HashMap<String, PendingSshConnect>> {
     PENDING_CONNECTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_expired_pending_connects(map: &mut HashMap<String, PendingSshConnect>) {
+    let now = Instant::now();
+    map.retain(|_, pending| now.saturating_duration_since(pending.created_at) < PENDING_CONNECT_TTL);
 }
 
 enum SshCommand {
@@ -380,16 +388,20 @@ pub fn begin_connect_shell(
                     .context("SSH handshake timeout")?
                     .map_err(|_| anyhow::anyhow!("SSH handshake aborted before host key check"))?;
                 let pending_id = uuid::Uuid::new_v4().to_string();
-                pending_connects()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
+                {
+                    let mut map = pending_connects()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    prune_expired_pending_connects(&mut map);
+                    map.insert(
                         pending_id.clone(),
                         PendingSshConnect {
+                            created_at: Instant::now(),
                             decision_tx,
                             result_rx,
                         },
                     );
+                }
                 Ok(SshConnectStep::NeedsTrust {
                     pending_id,
                     host_key_b64,
@@ -415,11 +427,14 @@ pub fn complete_connect_trust(
     pending_id: &str,
     accepted: bool,
 ) -> Result<(String, Option<String>, Option<String>)> {
-    let pending = pending_connects()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(pending_id)
-        .ok_or_else(|| anyhow::anyhow!("pending SSH trust session not found"))?;
+    let pending = {
+        let mut map = pending_connects()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        prune_expired_pending_connects(&mut map);
+        map.remove(pending_id)
+    }
+    .ok_or_else(|| anyhow::anyhow!("pending SSH trust session not found"))?;
     let _ = pending.decision_tx.send(accepted);
     let rt = runtime()?;
     let res = rt.block_on(tokio::time::timeout(

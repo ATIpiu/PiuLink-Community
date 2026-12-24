@@ -271,10 +271,10 @@ impl State {
             .as_ref()
             .filter(|_| fullscreen && self.show_toolbar.get())
             .map(|skin| skin.fullscreen_panel(viewport));
-        let stats_panel = self
-            .controls
-            .hud_visible()
-            .then(|| chrome.as_ref()?.performance_panel(viewport, toolbar))
+        let hud_mode = self.controls.hud_mode_value();
+        let stats_panel = hud_mode
+            .is_visible()
+            .then(|| chrome.as_ref()?.performance_panel(viewport, !hud_mode.should_log_detailed()))
             .flatten();
         let mic_panel = self
             .controls
@@ -367,8 +367,8 @@ impl State {
                 let skin = chrome.as_ref()?;
                 let frame = frame.as_ref()?;
                 let info = *self.controls.performance.lock().ok()?;
-                let panel = skin.performance_panel(viewport, toolbar)?;
                 let mode = self.controls.hud_mode_value();
+                let panel = skin.performance_panel(viewport, !mode.should_log_detailed())?;
                 let lines = if mode.should_log_detailed() {
                     self.controls.maybe_log_detailed_hud(info, frame.width, frame.height);
                     info.lines(frame.width, frame.height)

@@ -139,6 +139,9 @@ unsafe fn wndproc_inner(
                 );
             }
             state.schedule_auto_fit(window, false);
+            if state.controls.hud_visible() {
+                InvalidateRect(window, null(), 0);
+            }
         }
         WM_DISPLAYCHANGE => {
             state.reset_surface_retry();

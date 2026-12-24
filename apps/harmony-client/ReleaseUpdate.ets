@@ -612,7 +612,13 @@ async function reconstruct(r: HapRelease, dir: string, baseCandidates: string[],
     output = undefined;
   }
   if (fullTmpToPromote) {
-    fs.renameSync(fullTmpToPromote, tmp);
+    try {
+      fs.renameSync(fullTmpToPromote, tmp);
+    } finally {
+      if (canAccess(fullTmpToPromote)) {
+        try { fs.unlinkSync(fullTmpToPromote); } catch { /* ignore */ }
+      }
+    }
   }
   if ((await fileHash.hash(tmp, 'sha256')).toLowerCase() !== r.sha256) throw new Error('最终 HAP 校验失败，请重试');
   const path = dir + '/' + r.name;
@@ -684,7 +690,11 @@ async function prepare(r: HapRelease, cache: string, installed: string, bundleDi
         throw new Error('CDN: ' + cdnMsg + '；GitHub: ' + ghMsg);
       }
     }
-  } finally { if (canAccess(tmp)) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } } }
+  } finally {
+    if (canAccess(tmp)) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
+    const fullTmp = tmp + '.full';
+    if (canAccess(fullTmp)) { try { fs.unlinkSync(fullTmp); } catch { /* ignore */ } }
+  }
 }
 
 const pending = new Map<string, Promise<HapResult>>();

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
@@ -82,5 +82,10 @@ if ($IosBuildNumber -gt 0) {
 # HarmonyOS
 Update-FileRegex 'apps/harmony-client/piulink.patch' '(\+\s+"versionName":\s*")[^"]+(")' "`${1}$Version`${2}" 'harmony versionName'
 Update-FileRegex 'apps/harmony-client/piulink.patch' '(\+\s+"versionCode":\s*)\d+' "`${1}$AndroidVersionCode" 'harmony versionCode'
+
+# User Guide README version baseline & platform rows
+Update-FileRegex 'docs/user-guide/README.md' '(源码（`v)\d+\.\d+\.\d+(`；其中 Windows / macOS / Linux / Android 公开包为 `)\d+\.\d+\.\d+(`)' "`${1}$Version`${2}$Version`${3}" 'user-guide baseline version'
+Update-FileRegex 'docs/user-guide/README.md' '(?m)^(\|\s*\*\*(?:Windows|macOS|Linux|Android)\*\*[^|]*\|\s*`)\d+\.\d+\.\d+(`)' "`${1}$Version`${2}" 'user-guide platform version' -AllowMultiple
+Update-FileRegex 'docs/user-guide/README.md' '(（源码 `)\d+\.\d+\.\d+(`）)' "`${1}$Version`${2}" 'user-guide source version' -AllowMultiple
 
 Write-Host "=== Done ===" -ForegroundColor Cyan

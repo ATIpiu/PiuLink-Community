@@ -84,9 +84,16 @@ fn show_picture(
     controls: &Arc<Controls>,
     picture: Arc<FramePicture>,
 ) -> io::Result<()> {
-    *frames
-        .lock()
-        .map_err(|_| io::Error::other("Player frame queue unavailable"))? = Some(picture.clone());
+    let size_changed = {
+        let mut slot = frames
+            .lock()
+            .map_err(|_| io::Error::other("Player frame queue unavailable"))?;
+        let changed = slot
+            .as_ref()
+            .is_some_and(|prev| (prev.width, prev.height) != (picture.width, picture.height));
+        *slot = Some(picture.clone());
+        changed
+    };
     let gpu_ready = gpu_surface
         .lock()
         .ok()
@@ -100,7 +107,7 @@ fn show_picture(
         } else {
             handle.submit_frame(picture, source, serial);
         }
-        if !controls.first_presented.load(Ordering::Acquire) {
+        if !controls.first_presented.load(Ordering::Acquire) || size_changed {
             unsafe {
                 PostMessageW(window as HWND, NEW_FRAME, 0, 0);
             }

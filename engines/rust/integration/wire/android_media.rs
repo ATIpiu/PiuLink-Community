@@ -149,6 +149,7 @@ fn native_rtp(header: &mut [u8]) {
 #[repr(C)]
 pub struct VideoBackend {
     interrupted: extern "C" fn() -> bool,
+    #[allow(dead_code)]
     current: extern "C" fn() -> u32,
     queue: extern "C" fn(*mut u8, i32, *mut u8) -> bool,
 }
@@ -201,15 +202,10 @@ pub unsafe extern "C" fn pl_receive_video(
         if n < 12 + 32 {
             continue;
         }
-        let hinted = u32::from_le_bytes([
-            ciphertext[12],
-            ciphertext[13],
-            ciphertext[14],
-            ciphertext[15],
-        ]);
-        if super::video_cipher::hint_is_stale(hinted, (ops.current)()) {
-            continue;
-        }
+        // Authenticate and enforce the 1024-bit replay window before acting on the packet.
+        // Do NOT drop based on the unauthenticated 4-byte frame hint in header[12..16],
+        // so header tampering cannot cause silent packet-drop DoS while preserving
+        // wire compatibility with 0.7.0-0.7.5 peers (AAD remains empty).
         if !cipher.open_with_replay(&mut ciphertext[..n], &mut replay) {
             continue;
         }

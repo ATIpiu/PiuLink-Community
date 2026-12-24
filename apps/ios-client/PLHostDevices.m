@@ -482,16 +482,23 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
 }
 - (NSString *)hostHeader {
     if ([_address containsString:@":"]) {
+        BOOL wasBracketed = [_address hasPrefix:@"["] && [_address hasSuffix:@"]"];
         NSString *clean = [_address stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
         NSRange zoneRange = [clean rangeOfString:@"%"];
         if (zoneRange.location != NSNotFound) {
             NSString *ipPart = [clean substringToIndex:zoneRange.location];
             NSString *rawZone = [clean substringFromIndex:zoneRange.location + 1];
-            while (([rawZone hasPrefix:@"25"] && rawZone.length > 2) ||
-                   ([rawZone hasPrefix:@"%"] && rawZone.length > 1)) {
-                rawZone = [rawZone hasPrefix:@"25"]
-                    ? [rawZone substringFromIndex:2]
-                    : [rawZone substringFromIndex:1];
+            // Only strip a single URL-encoded "%25" when the address was bracketed (RFC 6874)
+            // or when "25" is followed by a non-digit zone name (e.g. "25en0").
+            // Preserve literal numeric zone IDs like "%25" or "%250".
+            NSCharacterSet *nonDigits = [NSCharacterSet decimalDigitCharacterSet].invertedSet;
+            if (wasBracketed) {
+                if ([rawZone hasPrefix:@"25"] && rawZone.length > 2) {
+                    rawZone = [rawZone substringFromIndex:2];
+                }
+            } else if ([rawZone hasPrefix:@"25"] && rawZone.length > 2 &&
+                       [[rawZone substringFromIndex:2] rangeOfCharacterFromSet:nonDigits].location != NSNotFound) {
+                rawZone = [rawZone substringFromIndex:2];
             }
             NSString *decodedZone = [rawZone stringByRemovingPercentEncoding] ?: rawZone;
             while ([decodedZone hasPrefix:@"%"] && decodedZone.length > 1) {

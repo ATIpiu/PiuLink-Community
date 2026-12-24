@@ -66,6 +66,11 @@ type FnFrameUnref = unsafe extern "C" fn(*mut c_void);
 type FnDictSet =
     unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int) -> c_int;
 type FnDictFree = unsafe extern "C" fn(*mut *mut c_void);
+type FnOptGetInt = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int;
+type FnFrameGetColorRange = unsafe extern "C" fn(*const c_void) -> c_int;
+
+const AVCOL_RANGE_MPEG: c_int = 1;
+const AVCOL_RANGE_JPEG: c_int = 2;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +110,8 @@ struct FfmpegApi {
     av_frame_unref: FnFrameUnref,
     av_dict_set: Option<FnDictSet>,
     av_dict_free: Option<FnDictFree>,
+    av_opt_get_int: Option<FnOptGetInt>,
+    av_frame_get_color_range: Option<FnFrameGetColorRange>,
 }
 
 impl FfmpegApi {
@@ -129,6 +136,8 @@ impl FfmpegApi {
                 av_frame_unref: avutil.symbol("av_frame_unref")?,
                 av_dict_set: avutil.symbol("av_dict_set").ok(),
                 av_dict_free: avutil.symbol("av_dict_free").ok(),
+                av_opt_get_int: avutil.symbol("av_opt_get_int").ok(),
+                av_frame_get_color_range: avutil.symbol("av_frame_get_color_range").ok(),
                 _avcodec: avcodec,
                 _avutil: avutil,
             })
@@ -300,6 +309,22 @@ impl FfmpegDecoder {
         }
     }
 
+    fn context_color_range_is_full(&self) -> bool {
+        let Some(opt_get_int) = self.api.av_opt_get_int else {
+            return false;
+        };
+        let mut color_range: i64 = 0;
+        let rc = unsafe {
+            opt_get_int(
+                self.ctx,
+                b"color_range\0".as_ptr() as *const c_char,
+                0,
+                &mut color_range,
+            )
+        };
+        rc == 0 && color_range == i64::from(AVCOL_RANGE_JPEG)
+    }
+
     /// Submits a picture slice (prepending any queued CSD) and returns any decoded BGRX32 frames.
     pub fn decode_picture(
         &mut self,
@@ -347,11 +372,18 @@ impl FfmpegDecoder {
             if rc < 0 {
                 return Err(rc);
             }
+            let ctx_full_range = self.context_color_range_is_full();
+            let frame_color_range = self
+                .api
+                .av_frame_get_color_range
+                .map(|f| unsafe { f(self.frame) });
             let decoded = unsafe {
                 extract_frame(
                     self.frame,
                     convert_to_bgrx,
                     hdr_active,
+                    frame_color_range,
+                    ctx_full_range,
                     &mut self.bgrx_scratch,
                 )
             };
@@ -370,6 +402,8 @@ unsafe fn extract_frame(
     frame_ptr: *const c_void,
     convert_to_bgrx: bool,
     hdr_active: bool,
+    frame_color_range: Option<c_int>,
+    ctx_full_range: bool,
     bgrx: &mut Vec<u8>,
 ) -> Option<DecodedFrame> {
     let f = &*(frame_ptr as *const AvFrameHead);
@@ -387,6 +421,15 @@ unsafe fn extract_frame(
     }
 
     let pix_fmt = PixelFormat::from_av_pix_fmt(f.format)?;
+    let full_range = if pix_fmt.is_jpeg_full_range() {
+        true
+    } else {
+        match frame_color_range {
+            Some(AVCOL_RANGE_JPEG) => true,
+            Some(AVCOL_RANGE_MPEG) => false,
+            _ => ctx_full_range,
+        }
+    };
     match pix_fmt {
         PixelFormat::Yuv420p | PixelFormat::Yuvj420p => {
             if f.data[0].is_null() || f.data[1].is_null() || f.data[2].is_null() {
@@ -407,16 +450,7 @@ unsafe fn extract_frame(
             let u_slice = std::slice::from_raw_parts(f.data[1], u_len);
             let v_slice = std::slice::from_raw_parts(f.data[2], v_len);
             yuv420p_to_bgrx(
-                y_slice,
-                u_slice,
-                v_slice,
-                ys,
-                us,
-                vs,
-                width,
-                height,
-                pix_fmt == PixelFormat::Yuvj420p,
-                bgrx,
+                y_slice, u_slice, v_slice, ys, us, vs, width, height, full_range, bgrx,
             );
         }
         PixelFormat::Nv12 => {
@@ -434,9 +468,9 @@ unsafe fn extract_frame(
             let uv_len = uvs.checked_mul(chroma_h)?;
             let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
             let uv_slice = std::slice::from_raw_parts(f.data[1], uv_len);
-            nv12_to_bgrx(y_slice, uv_slice, ys, uvs, width, height, bgrx);
+            nv12_to_bgrx(y_slice, uv_slice, ys, uvs, width, height, full_range, bgrx);
         }
-        PixelFormat::Yuv444p => {
+        PixelFormat::Yuv444p | PixelFormat::Yuvj444p => {
             if f.data[0].is_null() || f.data[1].is_null() || f.data[2].is_null() {
                 return None;
             }
@@ -452,7 +486,9 @@ unsafe fn extract_frame(
             let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
             let u_slice = std::slice::from_raw_parts(f.data[1], u_len);
             let v_slice = std::slice::from_raw_parts(f.data[2], v_len);
-            yuv444p_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
+            yuv444p_to_bgrx(
+                y_slice, u_slice, v_slice, ys, us, vs, width, height, full_range, bgrx,
+            );
         }
         PixelFormat::Yuv420p10le => {
             if f.data[0].is_null() || f.data[1].is_null() || f.data[2].is_null() {
@@ -476,7 +512,9 @@ unsafe fn extract_frame(
             if hdr_active {
                 yuv420p10le_hdr_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
             } else {
-                yuv420p10le_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
+                yuv420p10le_to_bgrx(
+                    y_slice, u_slice, v_slice, ys, us, vs, width, height, full_range, bgrx,
+                );
             }
         }
     }

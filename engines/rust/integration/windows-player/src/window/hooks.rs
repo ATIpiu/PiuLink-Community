@@ -351,10 +351,18 @@ impl PlaybackHooks for Hooks {
         }
         if self.pending_cursor_hide_resend {
             self.pending_cursor_hide_resend = false;
-            if !self.controls.remote_cursor_hidden_acked.load(Ordering::Acquire)
+            let retries = self
+                .controls
+                .remote_cursor_hide_retries
+                .load(Ordering::Acquire);
+            if retries < super::state::REMOTE_CURSOR_ACK_MAX_RETRIES
+                && !self.controls.remote_cursor_hidden_acked.load(Ordering::Acquire)
                 && self.controls.remote_cursor_hide_sent_ms.load(Ordering::Acquire) != 0
                 && !self.controls.cursor_hidden.load(Ordering::Relaxed)
             {
+                self.controls
+                    .remote_cursor_hide_retries
+                    .store(retries.saturating_add(1), Ordering::Release);
                 return Some(Input::Extension {
                     operation: 4,
                     value: 1,
@@ -396,8 +404,29 @@ impl PlaybackHooks for Hooks {
             self.controls
                 .rate_supported
                 .store(value & 1 != 0, Ordering::Release);
-            if value & 4 != 0
-                && !self.controls.remote_cursor_hidden_acked.load(Ordering::Acquire)
+            if value & 4 == 0 {
+                // Legacy host does not support op=4 remote cursor hide ack; stop waiting
+                // immediately so the local cursor is not hidden during the 1.5s grace window.
+                self.pending_cursor_hide_resend = false;
+                let was_waiting = self
+                    .controls
+                    .remote_cursor_hide_sent_ms
+                    .swap(0, Ordering::AcqRel)
+                    != 0;
+                self.controls
+                    .remote_cursor_hide_retries
+                    .store(0, Ordering::Release);
+                if was_waiting {
+                    unsafe {
+                        PostMessageW(
+                            self.window as HWND,
+                            WM_SETCURSOR,
+                            self.window,
+                            HTCLIENT as isize,
+                        );
+                    }
+                }
+            } else if !self.controls.remote_cursor_hidden_acked.load(Ordering::Acquire)
                 && self.controls.remote_cursor_hide_sent_ms.load(Ordering::Acquire) != 0
                 && !self.controls.cursor_hidden.load(Ordering::Relaxed)
             {

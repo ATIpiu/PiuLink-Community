@@ -254,6 +254,22 @@ pub(super) fn resolve_pnputil_path() -> PathBuf {
 }
 
 #[cfg(windows)]
+fn resolve_powershell_path() -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 && (len as usize) < buf.len() {
+        let sys_dir = String::from_utf16_lossy(&buf[..len as usize]);
+        return PathBuf::from(sys_dir).join(r"WindowsPowerShell\v1.0\powershell.exe");
+    }
+    std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+#[cfg(windows)]
 fn find_driver_store_vdd_inf() -> Option<PathBuf> {
     let repo = std::env::var("SystemRoot")
         .map(|r| {
@@ -681,10 +697,7 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
                     .flat_map(|u| u.to_le_bytes())
                     .collect();
                 let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-                let ps = PathBuf::from(
-                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
-                )
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+                let ps = resolve_powershell_path();
                 let ps_params = format!("-NoProfile -NonInteractive -EncodedCommand {encoded}");
                 let rec_code = run_elevated_executable(&ps, &ps_params, ps.parent(), true)?;
                 if rec_code != 0 && rec_code != PNP_EXIT_REBOOT_REQUIRED as u32 {
@@ -1072,10 +1085,7 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
     });
     fs::create_dir_all(&base_dir)?;
 
-    let ps = PathBuf::from(
-        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
-    )
-    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let ps = resolve_powershell_path();
     let zip_lit = zip_path.to_string_lossy().replace('\'', "''");
     let ext_lit = ext_dir.to_string_lossy().replace('\'', "''");
 
@@ -1174,10 +1184,7 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
         }
 
         // 2. Check local WinGet package cache, previous download cache, and Windows DriverStore.
-        let ps = PathBuf::from(
-            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
-        )
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let ps = resolve_powershell_path();
         let want_arm64 = cfg!(target_arch = "aarch64");
         let (mut inf_path, mut devcon_path, mut settings_path) = find_winget_vdd_assets();
         if let Some(ref candidate_inf) = inf_path {
@@ -1342,10 +1349,7 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             .flat_map(|u| u.to_le_bytes())
             .collect();
         let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-        let ps = PathBuf::from(
-            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
-        )
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let ps = resolve_powershell_path();
         let params = format!("-NoProfile -NonInteractive -EncodedCommand {encoded}");
         let code = run_elevated_executable(&ps, &params, ps.parent(), true).map_err(|err| {
             let setup_note = setup_err

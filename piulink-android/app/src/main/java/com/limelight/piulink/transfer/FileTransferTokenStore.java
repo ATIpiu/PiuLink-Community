@@ -89,13 +89,10 @@ final class FileTransferTokenStore {
                 if (committed) {
                     return legacy;
                 }
+                LimeLog.warning("FileTransferTokenStore: legacy token migration commit failed, preserving legacy token for retry");
             } catch (Exception error) {
-                LimeLog.warning("FileTransferTokenStore: legacy token migration failed, purging plaintext: " + error.getMessage());
+                LimeLog.warning("FileTransferTokenStore: legacy token migration failed, preserving legacy token for retry: " + error.getMessage());
             }
-            prefs.edit()
-                    .remove(legacyKey(hostUuid))
-                    .remove(legacyKey(hostUuid.toLowerCase(Locale.ROOT)))
-                    .apply();
             return null;
         }
         return null;

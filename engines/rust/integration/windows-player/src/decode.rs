@@ -217,6 +217,7 @@ pub struct Decoder {
     height: u32,
     stride: u32,
     aperture: Aperture,
+    last_surface_size: (u32, u32),
     output: MFT_OUTPUT_STREAM_INFO,
     pixel: PixelFormat,
     gpu: Option<D3dVideo>,
@@ -320,6 +321,7 @@ impl Decoder {
                 height,
                 stride: width * pixel.bytes_per_sample(),
                 aperture: Aperture::full(width, height),
+                last_surface_size: (0, 0),
                 output: MFT_OUTPUT_STREAM_INFO::default(),
                 pixel,
                 gpu,
@@ -451,9 +453,73 @@ impl Decoder {
         {
             return Err(Error::from(E_INVALIDARG));
         }
+        let prev_aperture = self.aperture;
         self.aperture = display_aperture(&output, self.width, self.height);
+        if (prev_aperture.width, prev_aperture.height) != (self.aperture.width, self.aperture.height) {
+            crate::playback::trace_playback_event(
+                "decode.resolution_change",
+                &format!(
+                    "{}x{} -> {}x{} (coded={}x{})",
+                    prev_aperture.width,
+                    prev_aperture.height,
+                    self.aperture.width,
+                    self.aperture.height,
+                    self.width,
+                    self.height
+                ),
+            );
+        }
         self.output = self.transform.GetOutputStreamInfo(0)?;
         Ok(())
+    }
+
+    unsafe fn sync_output_geometry_from_current(&mut self) {
+        let Ok(output) = self.transform.GetOutputCurrentType(0) else {
+            return;
+        };
+        let Ok(size) = output.GetUINT64(&MF_MT_FRAME_SIZE) else {
+            return;
+        };
+        let width = (size >> 32) as u32;
+        let height = size as u32;
+        if width == 0
+            || height == 0
+            || width % 2 != 0
+            || height % 2 != 0
+            || width > MAX_DIMENSION
+            || height > MAX_DIMENSION
+        {
+            return;
+        }
+        let next_aperture = display_aperture(&output, width, height);
+        if width != self.width || height != self.height || next_aperture != self.aperture {
+            let prev = self.aperture;
+            self.width = width;
+            self.height = height;
+            let row_bytes = width * self.pixel.bytes_per_sample();
+            let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(row_bytes);
+            self.stride = if self.pixel.packed444() {
+                stride.max(row_bytes)
+            } else {
+                stride
+            };
+            self.aperture = next_aperture;
+            if let Ok(info) = self.transform.GetOutputStreamInfo(0) {
+                self.output = info;
+            }
+            crate::playback::trace_playback_event(
+                "decode.resolution_change",
+                &format!(
+                    "current_type {}x{} -> {}x{} (coded={}x{})",
+                    prev.width,
+                    prev.height,
+                    self.aperture.width,
+                    self.aperture.height,
+                    self.width,
+                    self.height
+                ),
+            );
+        }
     }
 
     unsafe fn collect<Pixel>(&mut self, frames: &mut Vec<DecodedFrame<Pixel>>) -> Result<()> {
@@ -475,13 +541,22 @@ impl Decoder {
                 ..Default::default()
             }];
             let result = self.transform.ProcessOutput(0, &mut buffers, &mut 0);
+            let format_changed =
+                (buffers[0].dwStatus & (MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32)) != 0;
             // Media Foundation transfers these references to the caller on both success and failure.
             let sample = ManuallyDrop::take(&mut buffers[0].pSample);
             drop(ManuallyDrop::take(&mut buffers[0].pEvents));
             match result {
                 Ok(()) => {
-                    frames.push(self.copy_frame(&sample.ok_or_else(|| Error::from(E_UNEXPECTED))?)?);
-                    produced += 1;
+                    if format_changed {
+                        self.configure_output()?;
+                    }
+                    if let Some(sample) = sample {
+                        frames.push(self.copy_frame(&sample)?);
+                        produced += 1;
+                    } else if !format_changed {
+                        return Err(Error::from(E_UNEXPECTED));
+                    }
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -495,6 +570,16 @@ impl Decoder {
     }
 
     unsafe fn copy_frame<Pixel>(&mut self, sample: &IMFSample) -> Result<DecodedFrame<Pixel>> {
+        if self.gpu.is_some() {
+            if let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() {
+                if let Some(surf_size) = D3dVideo::surface_dimensions(&surface) {
+                    if surf_size != self.last_surface_size {
+                        self.last_surface_size = surf_size;
+                        self.sync_output_geometry_from_current();
+                    }
+                }
+            }
+        }
         let area = self.aperture;
         if let Some(gpu) = &mut self.gpu {
             if let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() {

@@ -9,21 +9,24 @@ pub(crate) fn hint_is_stale(hinted: u32, current: u32) -> bool {
     hinted != 0 && hinted != current && hinted.wrapping_sub(current) > u32::MAX / 2
 }
 
-/// Per-session 64-bit sliding replay window for authenticated packets.
+/// Per-session 1024-bit sliding replay window for authenticated packets.
+/// Covers large 1080p/4K IDR frames (130-500+ UDP shards) under Wi-Fi/5G reordering.
 /// Must ONLY be updated after AEAD authentication succeeds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlReplayWindow {
     initialized: bool,
     newest: u64,
-    seen: u64,
+    seen: [u64; 16],
 }
 
 impl PlReplayWindow {
+    const WINDOW_BITS: u64 = 1024;
+
     pub const fn new() -> Self {
         Self {
             initialized: false,
             newest: 0,
-            seen: 0,
+            seen: [0u64; 16],
         }
     }
 
@@ -31,28 +34,44 @@ impl PlReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.newest = seq;
-            self.seen = 1;
+            self.seen = [0u64; 16];
+            self.seen[0] = 1;
             return true;
         }
         if seq > self.newest {
             let advance = seq - self.newest;
-            self.seen = if advance >= 64 {
-                1
+            if advance >= Self::WINDOW_BITS {
+                self.seen = [0u64; 16];
+                self.seen[0] = 1;
             } else {
-                (self.seen << advance) | 1
-            };
+                let word_shift = (advance / 64) as usize;
+                let bit_shift = (advance % 64) as u32;
+                for i in (0..16).rev() {
+                    let mut val = if i >= word_shift {
+                        self.seen[i - word_shift] << bit_shift
+                    } else {
+                        0
+                    };
+                    if bit_shift > 0 && i > word_shift {
+                        val |= self.seen[i - word_shift - 1] >> (64 - bit_shift);
+                    }
+                    self.seen[i] = val;
+                }
+                self.seen[0] |= 1;
+            }
             self.newest = seq;
             return true;
         }
         let behind = self.newest - seq;
-        if behind >= 64 {
+        if behind >= Self::WINDOW_BITS {
             return false;
         }
-        let bit = 1u64 << behind;
-        if (self.seen & bit) != 0 {
+        let word = (behind / 64) as usize;
+        let bit = 1u64 << (behind % 64);
+        if (self.seen[word] & bit) != 0 {
             return false;
         }
-        self.seen |= bit;
+        self.seen[word] |= bit;
         true
     }
 }
@@ -225,5 +244,44 @@ mod tests {
         assert!(!hint_is_stale(1, u32::MAX));
         assert!(!hint_is_stale(2, u32::MAX));
         assert!(hint_is_stale(u32::MAX - 5, 2));
+    }
+
+    #[test]
+    fn replay_window_1024_handles_large_idr_reordering_and_boundaries() {
+        let mut replay = PlReplayWindow::new();
+        // Simulate a 500-shard 4K IDR frame where shard 500 arrives first.
+        assert!(replay.accept(500));
+        for seq in (0..500u64).rev() {
+            assert!(replay.accept(seq), "seq {seq} should be accepted within 1024-bit window");
+            assert!(!replay.accept(seq), "duplicate seq {seq} must be rejected");
+        }
+
+        // Advance to 1023: seq 0 was already seen, seq 1023 is newest.
+        assert!(replay.accept(1023));
+        assert!(!replay.accept(0));
+
+        // Exact window boundary: advance to 2046; 2046 - 1023 = 1023 (already seen),
+        // 2046 - 1022 = 1024 (too old), 2046 - 1024 = 1022 (not yet seen -> accepted).
+        assert!(replay.accept(2046));
+        assert!(!replay.accept(1022)); // behind = 1024 -> rejected
+        assert!(!replay.accept(1023)); // behind = 1023, already seen -> rejected
+        assert!(replay.accept(1024));  // behind = 1022, unseen -> accepted
+        assert!(!replay.accept(1024)); // duplicate -> rejected
+
+        // Word-aligned shifts (64, 65, 512, 1024).
+        let mut w = PlReplayWindow::new();
+        assert!(w.accept(10));
+        assert!(w.accept(10 + 64));
+        assert!(!w.accept(10));
+        assert!(w.accept(11));
+        assert!(w.accept(10 + 64 + 65));
+        assert!(!w.accept(10));
+        assert!(!w.accept(11));
+        assert!(!w.accept(10 + 64));
+        assert!(w.accept(12));
+        // Jump >= 1024 clears all prior bits.
+        assert!(w.accept(5000));
+        assert!(!w.accept(5000 - 1024));
+        assert!(w.accept(5000 - 1023));
     }
 }

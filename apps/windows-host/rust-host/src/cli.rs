@@ -2,10 +2,14 @@
 //! from the thin `piulink-host.exe` console shim).
 
 use anyhow::{bail, Result};
+use piulink_host_core::companion::{enumerate_displays, CompanionBounds, CompanionDisplay};
 use piulink_host_core::config::{HostConfig, DEFAULT_HTTP_PORT, MAX_PORT, MIN_PORT};
 use piulink_host_core::diagnostics::{parse_probe_target, HostDiagnosticsService};
 use piulink_host_core::local_access::{LocalAccessClient, WireRequest, DEFAULT_PIPE_NAME};
 use piulink_host_core::recovery::DisplayRecoveryJournal;
+use piulink_host_core::shared_text::local_data_dir;
+use serde::Serialize;
+use std::path::PathBuf;
 use std::time::Duration;
 
 const HELP: &str = "\
@@ -14,6 +18,9 @@ PiuLink Host CLI for Windows (Pure Rust)
   piulink-host doctor [--json]
   piulink-host check [--json] [--pipe-name <name>]
   piulink-host status [--json] [--pipe-name <name>]
+  piulink-host summary [--json] [--pipe-name <name>]
+  piulink-host displays [--lines <n>] [--json]
+  piulink-host stream-log [--lines <n>] [--json]
   piulink-host port
   piulink-host set-port <1024-65514|default>
   piulink-host end-stream [--pipe-name <name>]
@@ -23,6 +30,230 @@ PiuLink Host CLI for Windows (Pure Rust)
   piulink-host terminal-helper --pipe <name> --token <hex> [--shell <name>] [--cols N] [--rows M]
   piulink-host terminal-attach <id> --pipe <name> --token <hex>
 ";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DisplaySummary {
+    capture_index: u32,
+    device_id: String,
+    name: String,
+    windows_name: String,
+    is_primary: bool,
+    is_virtual: bool,
+    kind: &'static str,
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale_percent: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounds: Option<CompanionBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_output_key: Option<String>,
+}
+
+impl From<CompanionDisplay> for DisplaySummary {
+    fn from(d: CompanionDisplay) -> Self {
+        Self {
+            capture_index: d.capture_index,
+            device_id: d.device_id,
+            name: d.name,
+            windows_name: d.windows_name,
+            is_primary: d.is_primary,
+            is_virtual: d.is_virtual,
+            kind: if d.is_virtual { "virtual" } else { "physical" },
+            width: d.width,
+            height: d.height,
+            refresh_rate: d.refresh_rate,
+            scale_percent: d.scale_percent,
+            bounds: d.bounds,
+            session_output_key: d.session_output_key,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamLogSummary {
+    last_encoder: Option<String>,
+    last_capture_route: Option<String>,
+    last_mode_update: Option<String>,
+    last_bitrate_ack: Option<String>,
+    errors: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn summarize_stream_log_lines(lines: &[String]) -> StreamLogSummary {
+    let mut summary = StreamLogSummary::default();
+    for line in lines {
+        if line.contains("Video encoder selected:") {
+            summary.last_encoder = Some(line.clone());
+        }
+        if line.contains("Video capture route:") {
+            summary.last_capture_route = Some(line.clone());
+        }
+        if line.contains("Video capture mode updated")
+            || line.contains("Video capture switch")
+            || line.contains("Sent desktop frame 1:")
+        {
+            summary.last_mode_update = Some(line.clone());
+        }
+        if line.contains("Live encoder bitrate ACK") {
+            summary.last_bitrate_ack = Some(line.clone());
+        }
+        if line.contains("Error:") || line.contains("ERROR") || line.contains("FAIL") {
+            summary.errors.push(line.clone());
+        }
+        if line.contains("WARN") || line.contains("Reopening desktop capture") {
+            summary.warnings.push(line.clone());
+        }
+    }
+    summary
+}
+
+fn locate_stream_log_path(config: &HostConfig, explicit_data_dir: bool) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !explicit_data_dir {
+        #[cfg(windows)]
+        {
+            candidates.push(
+                local_data_dir()
+                    .join("ATIPiu Labs")
+                    .join("PiuLink Host")
+                    .join("logs")
+                    .join("stream-host.log"),
+            );
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                let p = PathBuf::from(local_app_data)
+                    .join("ATIPiu Labs")
+                    .join("PiuLink Host")
+                    .join("logs")
+                    .join("stream-host.log");
+                if !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+            if let Some(program_data) = std::env::var_os("ProgramData") {
+                candidates.push(
+                    PathBuf::from(program_data)
+                        .join("PiuLink")
+                        .join("logs")
+                        .join("stream-host.log"),
+                );
+            }
+        }
+    }
+    candidates.push(config.root_dir.join("logs").join("stream-host.log"));
+    candidates.push(config.root_dir.join("stream-host.log"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn collect_displays() -> Vec<DisplaySummary> {
+    enumerate_displays()
+        .into_iter()
+        .map(DisplaySummary::from)
+        .collect()
+}
+
+fn read_recovery_log_tail(config: &HostConfig, max_lines: usize) -> (PathBuf, Vec<String>) {
+    let path = config.root_dir.join("display-recovery.log");
+    let lines = read_tail_lines(&path, max_lines).unwrap_or_default();
+    (path, lines)
+}
+
+fn parse_lines_arg(
+    args: &mut Vec<String>,
+    default: usize,
+    max: usize,
+    as_json: bool,
+) -> Result<Option<usize>> {
+    match extract_flag_value(args, "--lines")? {
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => Ok(Some(n.min(max))),
+            _ => {
+                let err = format!("Invalid --lines value '{raw}': expected integer >= 1.");
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "error": err }))?
+                    );
+                } else {
+                    eprintln!("{err}");
+                }
+                Ok(None)
+            }
+        },
+        None => Ok(Some(default)),
+    }
+}
+
+fn print_displays(displays: &[DisplaySummary]) {
+    if displays.is_empty() {
+        println!("Active displays: (none)");
+        return;
+    }
+    println!("Active displays ({}):", displays.len());
+    for d in displays {
+        let dev = if !d.windows_name.is_empty() {
+            d.windows_name.as_str()
+        } else {
+            d.device_id.as_str()
+        };
+        let scale = d
+            .scale_percent
+            .map(|p| format!(" {p}%"))
+            .unwrap_or_default();
+        let mut tags = Vec::new();
+        if d.is_primary {
+            tags.push("primary");
+        }
+        tags.push(d.kind);
+        println!(
+            "  [{}] {} ({}) {}x{}@{}Hz{} [{}]",
+            d.capture_index,
+            dev,
+            d.name,
+            d.width,
+            d.height,
+            d.refresh_rate,
+            scale,
+            tags.join(", ")
+        );
+    }
+}
+
+fn print_stream_log_summary(path: Option<&PathBuf>, line_count: usize, summary: &StreamLogSummary) {
+    match path {
+        Some(p) => println!("Stream log: {} (parsed {} lines)", p.display(), line_count),
+        None => {
+            println!("Stream log: not found");
+            return;
+        }
+    }
+    if let Some(v) = &summary.last_encoder {
+        println!("  Last encoder: {v}");
+    }
+    if let Some(v) = &summary.last_capture_route {
+        println!("  Last capture route: {v}");
+    }
+    if let Some(v) = &summary.last_mode_update {
+        println!("  Last mode update: {v}");
+    }
+    if let Some(v) = &summary.last_bitrate_ack {
+        println!("  Last bitrate ACK: {v}");
+    }
+    println!(
+        "  Errors: {} | Warnings: {}",
+        summary.errors.len(),
+        summary.warnings.len()
+    );
+    for err in summary.errors.iter().rev().take(5).rev() {
+        println!("    [ERR] {err}");
+    }
+    for warn in summary.warnings.iter().rev().take(5).rev() {
+        println!("    [WARN] {warn}");
+    }
+}
 
 fn extract_flag_value(args: &mut Vec<String>, flag: &str) -> Result<Option<String>> {
     if let Some(idx) = args.iter().position(|a| a.eq_ignore_ascii_case(flag)) {
@@ -260,24 +491,151 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
             }
             Ok(if report.tcp_reachable { 0 } else { 1 })
         }
-        "logs" => {
-            let max_lines: usize = match extract_flag_value(&mut args, "--lines")? {
-                Some(raw) => match raw.trim().parse::<usize>() {
-                    Ok(n) if n >= 1 => n.min(500),
-                    _ => {
-                        let err = format!("Invalid --lines value '{raw}': expected integer >= 1.");
-                        if as_json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&serde_json::json!({ "error": err }))?
-                            );
-                        } else {
-                            eprintln!("{err}");
-                        }
-                        return Ok(64);
+        "displays" => {
+            let Some(max_lines) = parse_lines_arg(&mut args, 20, 200, as_json)? else {
+                return Ok(64);
+            };
+            let config = make_config();
+            let displays = collect_displays();
+            let (recovery_log_path, recovery_log) = read_recovery_log_tail(&config, max_lines);
+            if as_json {
+                let payload = serde_json::json!({
+                    "displays": displays,
+                    "recoveryLogPath": recovery_log_path.display().to_string(),
+                    "recoveryLog": recovery_log,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print_displays(&displays);
+                if recovery_log.is_empty() {
+                    println!(
+                        "Display recovery log ({}): (no entries)",
+                        recovery_log_path.display()
+                    );
+                } else {
+                    println!(
+                        "Display recovery log ({}, last {} lines):",
+                        recovery_log_path.display(),
+                        recovery_log.len()
+                    );
+                    for line in &recovery_log {
+                        println!("  {line}");
                     }
-                },
-                None => 50,
+                }
+            }
+            Ok(0)
+        }
+        "stream-log" => {
+            let Some(max_lines) = parse_lines_arg(&mut args, 60, 300, as_json)? else {
+                return Ok(64);
+            };
+            let config = make_config();
+            let path = locate_stream_log_path(&config, data_dir.is_some());
+            let lines = path
+                .as_deref()
+                .and_then(|p| read_tail_lines(p, max_lines).ok())
+                .unwrap_or_default();
+            let summary = summarize_stream_log_lines(&lines);
+            if as_json {
+                let payload = serde_json::json!({
+                    "path": path.as_ref().map(|p| p.display().to_string()),
+                    "found": path.is_some(),
+                    "lineCount": lines.len(),
+                    "summary": summary,
+                    "lines": lines,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print_stream_log_summary(path.as_ref(), lines.len(), &summary);
+                if !lines.is_empty() {
+                    println!("--- tail ({} lines) ---", lines.len());
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                }
+            }
+            Ok(0)
+        }
+        "summary" => {
+            let config = make_config();
+            let snapshot = HostDiagnosticsService::new(config.clone()).check();
+            let ports = config.derived_ports();
+            #[cfg(windows)]
+            let pipe_status = LocalAccessClient::send(
+                &pipe_name,
+                &WireRequest::simple("status"),
+                1500,
+            )
+            .ok();
+            #[cfg(not(windows))]
+            let pipe_status: Option<piulink_host_core::local_access::WireReply> = None;
+            let state = pipe_status.and_then(|r| r.state);
+            let local_access_running = state.is_some();
+
+            let displays = collect_displays();
+            let (recovery_log_path, recovery_log) = read_recovery_log_tail(&config, 15);
+            let stream_log_path = locate_stream_log_path(&config, data_dir.is_some());
+            let stream_lines = stream_log_path
+                .as_deref()
+                .and_then(|p| read_tail_lines(p, 80).ok())
+                .unwrap_or_default();
+            let stream_summary = summarize_stream_log_lines(&stream_lines);
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "snapshot": snapshot,
+                    "ports": ports,
+                    "localAccessRunning": local_access_running,
+                    "state": state,
+                    "displays": displays,
+                    "recoveryLogPath": recovery_log_path.display().to_string(),
+                    "recoveryLog": recovery_log,
+                    "streamLog": {
+                        "path": stream_log_path.as_ref().map(|p| p.display().to_string()),
+                        "found": stream_log_path.is_some(),
+                        "parsedLines": stream_lines.len(),
+                        "summary": stream_summary,
+                    },
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print!("{}", HostDiagnosticsService::format_report(&snapshot));
+                print_port_table(&config);
+                println!(
+                    "LocalAccess pipe ({pipe_name}): {}",
+                    if local_access_running {
+                        "Running"
+                    } else {
+                        "Not running"
+                    }
+                );
+                if let Some(st) = &state {
+                    println!(
+                        "  Host ready: {} | Invite enabled: {} | Active streams: {} | Companion: {}",
+                        st.ready, st.enabled, st.active_stream_count, st.companion_listening
+                    );
+                }
+                print_displays(&displays);
+                if !recovery_log.is_empty() {
+                    println!(
+                        "Display recovery log (last {} lines):",
+                        recovery_log.len()
+                    );
+                    for line in &recovery_log {
+                        println!("  {line}");
+                    }
+                }
+                print_stream_log_summary(
+                    stream_log_path.as_ref(),
+                    stream_lines.len(),
+                    &stream_summary,
+                );
+            }
+            Ok(0)
+        }
+        "logs" => {
+            let Some(max_lines) = parse_lines_arg(&mut args, 50, 500, as_json)? else {
+                return Ok(64);
             };
             let config = make_config();
             let mut entries: Vec<serde_json::Value> = Vec::new();
@@ -424,5 +782,142 @@ mod tests {
             "not_a_number".to_string(),
         ]);
         assert_eq!(code, 64);
+    }
+
+    #[test]
+    fn displays_and_stream_log_reject_invalid_lines_flag() {
+        assert_eq!(
+            run_cli(&[
+                "displays".to_string(),
+                "--lines".to_string(),
+                "0".to_string(),
+            ]),
+            64
+        );
+        assert_eq!(
+            run_cli(&[
+                "stream-log".to_string(),
+                "--lines".to_string(),
+                "abc".to_string(),
+            ]),
+            64
+        );
+    }
+
+    #[test]
+    fn summarize_stream_log_lines_extracts_latest_markers_and_diagnostics() {
+        let lines: Vec<String> = vec![
+            "[2026-12-24 10:00:01] INFO Video encoder selected: nvenc (h265)",
+            "[2026-12-24 10:00:01] INFO Video capture route: dxgi-duplication on \\\\.\\DISPLAY1",
+            "[2026-12-24 10:00:02] WARN Reopening desktop capture after DXGI_ERROR_ACCESS_LOST",
+            "[2026-12-24 10:00:02] INFO Video capture route: dxgi-duplication on \\\\.\\DISPLAY2",
+            "[2026-12-24 10:00:03] INFO Video capture mode updated: 1920x1080@60",
+            "[2026-12-24 10:00:04] INFO Sent desktop frame 1: 1920x1080",
+            "[2026-12-24 10:00:05] INFO Live encoder bitrate ACK 25000 kbps",
+            "[2026-12-24 10:00:06] ERROR Failed to acquire next frame",
+            "[2026-12-24 10:00:07] WARN High encode latency 28ms",
+            "[2026-12-24 10:00:08] Video encoder selected: amf (hevc)",
+            "[2026-12-24 10:00:09] Error: encoder reset needed",
+            "[2026-12-24 10:00:10] Live encoder bitrate ACK 30000 kbps",
+            "[2026-12-24 10:00:11] FAIL pipeline stalled",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let s = summarize_stream_log_lines(&lines);
+        assert_eq!(
+            s.last_encoder.as_deref(),
+            Some("[2026-12-24 10:00:08] Video encoder selected: amf (hevc)")
+        );
+        assert_eq!(
+            s.last_capture_route.as_deref(),
+            Some("[2026-12-24 10:00:02] INFO Video capture route: dxgi-duplication on \\\\.\\DISPLAY2")
+        );
+        assert_eq!(
+            s.last_mode_update.as_deref(),
+            Some("[2026-12-24 10:00:04] INFO Sent desktop frame 1: 1920x1080")
+        );
+        assert_eq!(
+            s.last_bitrate_ack.as_deref(),
+            Some("[2026-12-24 10:00:10] Live encoder bitrate ACK 30000 kbps")
+        );
+        assert_eq!(s.errors.len(), 4);
+        assert_eq!(s.warnings.len(), 2);
+    }
+
+    #[test]
+    fn new_stateless_commands_succeed_when_files_and_pipe_are_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cli-empty-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_dir_str = dir.display().to_string();
+        let missing_pipe = format!("ATIPiuLabs.PiuLink.Missing.{}", uuid::Uuid::new_v4().simple());
+
+        assert_eq!(
+            run_cli(&[
+                "displays".to_string(),
+                "--data-dir".to_string(),
+                data_dir_str.clone(),
+                "--json".to_string(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "stream-log".to_string(),
+                "--data-dir".to_string(),
+                data_dir_str.clone(),
+                "--json".to_string(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "summary".to_string(),
+                "--data-dir".to_string(),
+                data_dir_str,
+                "--pipe-name".to_string(),
+                missing_pipe,
+                "--json".to_string(),
+            ]),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locate_stream_log_path_finds_log_under_explicit_data_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cli-streamlog-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let logs_dir = dir.join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let cfg = HostConfig::new(dir.clone());
+        assert!(locate_stream_log_path(&cfg, true).is_none());
+
+        let log_path = logs_dir.join("stream-host.log");
+        std::fs::write(
+            &log_path,
+            "Video encoder selected: nvenc\nLive encoder bitrate ACK 20000\n",
+        )
+        .unwrap();
+        assert_eq!(locate_stream_log_path(&cfg, true).as_deref(), Some(log_path.as_path()));
+
+        let code = run_cli(&[
+            "stream-log".to_string(),
+            "--data-dir".to_string(),
+            dir.display().to_string(),
+            "--lines".to_string(),
+            "10".to_string(),
+            "--json".to_string(),
+        ]);
+        assert_eq!(code, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

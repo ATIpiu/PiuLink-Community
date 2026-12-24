@@ -76,6 +76,7 @@ mod ffi {
         pub fn pl_vt_probe(out_h264: *mut bool, out_hevc: *mut bool, out_av1: *mut bool);
         pub fn pl_vt_create(
             codec: i32,
+            video_format: i32,
             width: i32,
             height: i32,
             window: *mut c_void,
@@ -405,7 +406,13 @@ impl VtDecoder {
         #[cfg(target_os = "macos")]
         {
             let ptr = unsafe {
-                ffi::pl_vt_create(codec, width, height, window_handle as *mut std::ffi::c_void)
+                ffi::pl_vt_create(
+                    codec,
+                    video_format,
+                    width,
+                    height,
+                    window_handle as *mut std::ffi::c_void,
+                )
             };
             if ptr.is_null() {
                 return Err(format!("failed to create VideoToolbox decoder for {name}"));

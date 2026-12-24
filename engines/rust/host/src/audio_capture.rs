@@ -1303,7 +1303,7 @@ impl Loopback {
                 if first_failure {
                     self.capture = None;
                     eprintln!(
-                        "Audio: virtual stream output could not be selected, retrying with backoff: {error:#}"
+                        "Audio: virtual stream output could not be selected, retrying at fixed interval: {error:#}"
                     );
                 }
                 self.route_pending = true;

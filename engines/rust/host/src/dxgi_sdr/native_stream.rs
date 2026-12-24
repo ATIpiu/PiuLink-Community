@@ -932,6 +932,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     const MAX_RESIZE_RETRIES: u8 = 3;
     const MAX_RESIZE_COOLDOWNS: u8 = 3;
     const RESIZE_COOLDOWN: Duration = Duration::from_secs(5);
+    const RESIZE_STABLE_RESET: Duration = Duration::from_secs(60);
     let mut resize_retry_state: Option<((u32, u32), u8)> = None;
     let mut resize_cooldown_until: Option<((u32, u32), Instant, u8)> = None;
     loop {
@@ -1073,8 +1074,17 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                     let skip_resize = if let Some((cd_size, until, cycles)) = resize_cooldown_until {
                                         if cd_size == (raw_w, raw_h) {
                                             if cycles >= MAX_RESIZE_COOLDOWNS {
-                                                // Permanently degraded for this size to prevent infinite retry loops.
-                                                true
+                                                if now < until {
+                                                    true
+                                                } else {
+                                                    // Stable window elapsed; reset cooldown counter and allow hot-resize again.
+                                                    eprintln!(
+                                                        "PLRESIZE_REENABLED {raw_w} {raw_h} after {}s stable window",
+                                                        RESIZE_STABLE_RESET.as_secs()
+                                                    );
+                                                    resize_cooldown_until = None;
+                                                    false
+                                                }
                                             } else if now < until {
                                                 src.restore_pending_resize((raw_w, raw_h));
                                                 true
@@ -1180,11 +1190,15 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                             let next_cycles = cooldown_cycles.saturating_add(1);
                                             if next_cycles >= MAX_RESIZE_COOLDOWNS {
                                                 eprintln!(
-                                                    "PLRESIZE_DISABLED {new_w} {new_h} after {next_cycles} cooldown cycles ({attempt} attempts): {reason}"
+                                                    "PLRESIZE_DISABLED {new_w} {new_h} after {next_cycles} cooldown cycles ({attempt} attempts, retry after {}s): {reason}",
+                                                    RESIZE_STABLE_RESET.as_secs()
                                                 );
                                                 resize_retry_state = None;
-                                                resize_cooldown_until =
-                                                    Some(((raw_w, raw_h), Instant::now(), next_cycles));
+                                                resize_cooldown_until = Some((
+                                                    (raw_w, raw_h),
+                                                    Instant::now() + RESIZE_STABLE_RESET,
+                                                    next_cycles,
+                                                ));
                                             } else {
                                                 eprintln!(
                                                     "PLRESIZE_DEGRADED {new_w} {new_h} cooldown={}s cycle={next_cycles}/{MAX_RESIZE_COOLDOWNS} after {attempt} attempts: {reason}",

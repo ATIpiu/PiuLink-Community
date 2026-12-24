@@ -112,6 +112,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) CATextLayer *hudLayer;
 @property (nonatomic, strong) PLStreamBarController *barController;
 @property (nonatomic, assign) BOOL mouseCaptured;
+@property (nonatomic, assign) CVPixelBufferRef displayedPixelBuffer;
 @property (nonatomic, assign) double relAccumX;
 @property (nonatomic, assign) double relAccumY;
 @property (nonatomic, assign) double scrollAccumX;
@@ -1100,6 +1101,13 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
         pl_push_event(self.owner, ev);
     }
 }
+
+- (void)dealloc {
+    if (_displayedPixelBuffer) {
+        CVPixelBufferRelease(_displayedPixelBuffer);
+        _displayedPixelBuffer = NULL;
+    }
+}
 @end
 
 PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t height, bool fullscreen, bool desktop_mouse, bool keep_awake) {
@@ -1279,8 +1287,14 @@ void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
                     [CATransaction setDisableActions:YES];
                     view.layer.contents = (__bridge id)surface;
                     [CATransaction commit];
+                    CVPixelBufferRef prevDisplayed = view.displayedPixelBuffer;
+                    view.displayedPixelBuffer = latest;
+                    if (prevDisplayed) {
+                        CVPixelBufferRelease(prevDisplayed);
+                    }
+                } else {
+                    CVPixelBufferRelease(latest);
                 }
-                CVPixelBufferRelease(latest);
             }
         }
     });
@@ -1447,6 +1461,14 @@ void pl_window_destroy(PLWindowHandle *h) {
             h->view.owner = NULL;
         }
         pthread_mutex_unlock(&g_vt_window_mu);
+        if (h->view) {
+            h->view.layer.contents = nil;
+            CVPixelBufferRef displayed = h->view.displayedPixelBuffer;
+            h->view.displayedPixelBuffer = NULL;
+            if (displayed) {
+                CVPixelBufferRelease(displayed);
+            }
+        }
         if (leftover) {
             CVPixelBufferRelease(leftover);
         }
@@ -1841,6 +1863,7 @@ void pl_audio_destroy(PLAudioHandle *h) {
 
 typedef struct PLVtDecoder {
     int32_t codec;
+    int32_t video_format;
     int32_t width;
     int32_t height;
     PLWindowHandle *window;
@@ -1907,10 +1930,11 @@ void pl_vt_probe(bool *out_h264, bool *out_hevc, bool *out_av1) {
     if (out_av1) *out_av1 = VTIsHardwareDecodeSupported((CMVideoCodecType)0x61763031);
 }
 
-PLVtDecoder *pl_vt_create(int32_t codec, int32_t width, int32_t height, PLWindowHandle *window) {
+PLVtDecoder *pl_vt_create(int32_t codec, int32_t video_format, int32_t width, int32_t height, PLWindowHandle *window) {
     PLVtDecoder *dec = (PLVtDecoder *)calloc(1, sizeof(PLVtDecoder));
     if (!dec) return NULL;
     dec->codec = codec;
+    dec->video_format = video_format;
     dec->width = width > 0 ? width : 1280;
     dec->height = height > 0 ? height : 720;
     dec->window = window;
@@ -1957,8 +1981,15 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
         st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             kCFAllocatorDefault, 3, ps, sizes, 4, NULL, &desc);
     } else if (dec->codec == PL_CODEC_AV1) {
-        // Build av1C box with Sequence Header OBU in configOBUs if available in dec->sps.
-        uint8_t av1c_hdr[4] = { 0x81, 0x0D, 0x0C, 0x00 };
+        // Build av1C box with accurate profile / bit-depth / chroma flags and Sequence Header OBU in configOBUs.
+        // VIDEO_FORMAT_AV1_MAIN10 = 0x2000, HIGH8_444 = 0x4000, HIGH10_444 = 0x8000.
+        bool is_10bit = (dec->video_format & (0x2000 | 0x8000)) != 0;
+        bool is_444 = (dec->video_format & (0x4000 | 0x8000)) != 0;
+        uint8_t seq_profile = is_444 ? 1 : 0;
+        uint8_t seq_level_idx_0 = 13; // Level 5.1
+        uint8_t byte1 = (uint8_t)((seq_profile << 5) | (seq_level_idx_0 & 0x1F));
+        uint8_t byte2 = (uint8_t)((is_10bit ? 0x40 : 0x00) | (is_444 ? 0x00 : 0x0C));
+        uint8_t av1c_hdr[4] = { 0x81, byte1, byte2, 0x00 };
         NSMutableData *av1c_data = [NSMutableData dataWithBytes:av1c_hdr length:4];
         if (dec->sps && dec->sps_len > 0) {
             [av1c_data appendBytes:dec->sps length:dec->sps_len];

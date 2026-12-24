@@ -487,19 +487,15 @@ impl Chrome {
         );
     }
 
-    pub fn performance_panel(&self, area: RECT, toolbar: Option<RECT>) -> Option<RECT> {
-        let margin = self.s(12);
-        let width = self.s(318).min(area.right - area.left - 2 * margin);
-        let height = self.s(96);
-        let mut top = area.top;
-        if let Some(toolbar) = toolbar {
-            if toolbar.left < area.left + margin + width {
-                top = top.max(toolbar.bottom);
-            }
-        }
-        top += margin;
-        (width >= self.s(240) && top + height + margin <= area.bottom)
-            .then(|| rect(area.left + margin, top, width, height))
+    pub fn performance_panel(&self, area: RECT, simple: bool) -> Option<RECT> {
+        let margin = self.s(8);
+        let max_width = if simple { self.s(264) } else { self.s(318) };
+        let width = max_width.min(area.right - area.left - 2 * margin);
+        let height = if simple { self.s(54) } else { self.s(94) };
+        let left = area.left + margin;
+        let top = area.top + margin;
+        (width >= self.s(200) && top + height + margin <= area.bottom)
+            .then(|| rect(left, top, width, height))
     }
 
     pub(crate) fn title_font(&self) -> HFONT {

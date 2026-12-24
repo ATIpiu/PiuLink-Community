@@ -533,15 +533,17 @@ impl RtspStreamManager {
                     return false;
                 }
             };
-            if is_keyframe {
-                sess.sent_first_keyframe = true;
-            }
             (peer, packets)
         };
         for packet in &packets {
             if let Err(e) = self.video_udp.send_to(packet, peer) {
                 *state.last_error.lock().unwrap() = Some(format!("push_video: send_to_err: {e}"));
                 return false;
+            }
+        }
+        if is_keyframe && !packets.is_empty() {
+            if let Some(sess) = self.session.lock().unwrap().as_mut() {
+                sess.sent_first_keyframe = true;
             }
         }
         state.video_frames_sent.fetch_add(1, Ordering::Relaxed);

@@ -15,7 +15,6 @@ use std::{
 use ureq::{http::Uri, Agent, Body};
 
 const OFFICIAL: &str = "https://piulink.atipiu.org:8443/updates/";
-const OFFICIAL_IP: &str = "https://47.93.41.226:8443/updates/";
 const RAW: &str = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/";
 const RELEASE: &str = "https://github.com/ATIpiu/PiuLink-Community/releases/download/";
 const CDN: &str = "https://gh-proxy.org/";
@@ -63,7 +62,7 @@ pub(super) fn check(
 ) -> Result<Option<Release>, String> {
     let installed = version(&installation.version).ok_or("整合版版本记录无效，请检查安装。")?;
     // Never fetch update metadata (`channels.json` / `.sig`) through third-party proxies.
-    fallback_chain(&[OFFICIAL, OFFICIAL_IP, RAW], |origin| {
+    fallback_chain(&[OFFICIAL, RAW], |origin| {
         let data = metadata(&format!("{origin}channels.json"), 256 << 10, cancelled)?;
         let sig = metadata(&format!("{origin}channels.json.sig"), 256, cancelled)?;
         piulink_tunnel::updates::verify_catalog_signature(&data, &sig)
@@ -96,7 +95,7 @@ pub(super) fn prepare(
             release,
         });
     }
-    let blocks = fallback_chain(&[OFFICIAL, OFFICIAL_IP, RAW], |origin| {
+    let blocks = fallback_chain(&[OFFICIAL, RAW], |origin| {
         let data = metadata(
             &format!("{origin}maps/{}.gz", release.map_sha256),
             2 << 20,
@@ -546,9 +545,7 @@ fn allowed(uri: &Uri, origin: Origin) -> bool {
         return false;
     }
     match origin {
-        Origin::Official => {
-            authority == "piulink.atipiu.org:8443" || authority == "47.93.41.226:8443"
-        }
+        Origin::Official => authority == "piulink.atipiu.org:8443",
         Origin::Cdn => authority == "gh-proxy.org" || github(authority),
         Origin::Github => github(authority),
     }
@@ -567,7 +564,7 @@ fn request(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<ureq::http::Response<Body>, String> {
-    let origin = if address.starts_with(OFFICIAL) || address.starts_with(OFFICIAL_IP) {
+    let origin = if address.starts_with(OFFICIAL) {
         Origin::Official
     } else if address.starts_with(CDN) {
         Origin::Cdn
@@ -762,7 +759,7 @@ mod tests {
                 .unwrap(),
             Origin::Official
         ));
-        assert!(allowed(
+        assert!(!allowed(
             &"https://47.93.41.226:8443/updates/channels.json"
                 .parse()
                 .unwrap(),
@@ -922,7 +919,7 @@ mod tests {
 
     #[test]
     fn delta_map_fallback_tries_official_before_raw_without_third_party_proxy() {
-        let origins = [OFFICIAL, OFFICIAL_IP, RAW];
+        let origins = [OFFICIAL, RAW];
         let mut tried = Vec::new();
         let value = fallback_chain(&origins, |origin| {
             tried.push(origin.to_owned());
@@ -939,19 +936,6 @@ mod tests {
         tried.clear();
         let value = fallback_chain(&origins, |origin| {
             tried.push(origin.to_owned());
-            if origin == OFFICIAL_IP {
-                Ok("from-official-ip")
-            } else {
-                Err(format!("{origin} down"))
-            }
-        })
-        .unwrap();
-        assert_eq!(value, "from-official-ip");
-        assert_eq!(tried, vec![OFFICIAL.to_owned(), OFFICIAL_IP.to_owned()]);
-
-        tried.clear();
-        let value = fallback_chain(&origins, |origin| {
-            tried.push(origin.to_owned());
             if origin == RAW {
                 Ok("from-raw")
             } else {
@@ -960,10 +944,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value, "from-raw");
-        assert_eq!(
-            tried,
-            vec![OFFICIAL.to_owned(), OFFICIAL_IP.to_owned(), RAW.to_owned()]
-        );
+        assert_eq!(tried, vec![OFFICIAL.to_owned(), RAW.to_owned()]);
 
         tried.clear();
         let err = fallback_chain(&origins, |origin| {
@@ -971,7 +952,7 @@ mod tests {
             Err::<(), _>(format!("fail:{origin}"))
         })
         .unwrap_err();
-        assert!(err.contains(OFFICIAL) && err.contains(OFFICIAL_IP) && err.contains(RAW));
+        assert!(err.contains(OFFICIAL) && err.contains(RAW));
         assert!(err.contains("; "));
 
         tried.clear();

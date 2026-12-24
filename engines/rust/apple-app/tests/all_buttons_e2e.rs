@@ -217,6 +217,18 @@ fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
             );
             continue;
         }
+        if cmd == "toggle-mic" {
+            assert!(
+                !res.ok
+                    && ctrl.state.live_stream.mic_state == "off"
+                    && res.message.contains("暂不支持"),
+                "expected toggle-mic rejection while macOS mic uplink is unimplemented, got ok={} state={} msg={}",
+                res.ok,
+                ctrl.state.live_stream.mic_state,
+                res.message
+            );
+            continue;
+        }
         assert!(
             res.ok,
             "macOS cmd `{cmd}` failed with payload {payload}: {}",

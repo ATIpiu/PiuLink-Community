@@ -35,7 +35,7 @@ diff --git a/Limelight/Network/DiscoveryWorker.m b/Limelight/Network/DiscoveryWo
      BOOL receivedResponse = NO;
      NSArray *addresses = [self getHostAddressList];
      NSString* reconnectInvite = nil;
-@@ -144,6 +149,12 @@
+@@ -144,7 +149,13 @@
          }
          if (address && !receivedResponse) [PiuLinkInvite closeForHost:_host.uuid];
      }

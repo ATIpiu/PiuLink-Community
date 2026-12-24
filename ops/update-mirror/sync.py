@@ -280,11 +280,15 @@ def publish_catalog_pair(root, raw_catalog, raw_sig, public_key_hex=CATALOG_SIGN
 
     if not can_symlink:
         prev_sig = sig_path.read_bytes() if sig_path.is_file() else None
-        pending_sig = _write_temp_file(root, raw_sig)
-        pending_cat = _write_temp_file(root, raw_catalog)
-        rollback_sig = _write_temp_file(root, prev_sig) if prev_sig is not None and sig_changed else None
+        pending_sig = None
+        pending_cat = None
+        rollback_sig = None
         sig_replaced = False
         try:
+            pending_sig = _write_temp_file(root, raw_sig)
+            pending_cat = _write_temp_file(root, raw_catalog)
+            if prev_sig is not None and sig_changed:
+                rollback_sig = _write_temp_file(root, prev_sig)
             if sig_changed:
                 os.replace(pending_sig, sig_path)
                 pending_sig = None

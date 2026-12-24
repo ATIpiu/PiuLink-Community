@@ -170,3 +170,37 @@ func TestRevokeRoomRequiresOwnerAndClearsPunchState(t *testing.T) {
 	punches.Unlock()
 	callAPI("POST", "v1/resolve", otherRoom, "", 200)
 }
+
+func TestResolvePeerIPFailClosed(t *testing.T) {
+	// Empty RemoteAddr must fail-closed and never trust X-PiuLink-Peer.
+	req := httptest.NewRequest("POST", prefix+"v1/resolve", nil)
+	req.RemoteAddr = ""
+	req.Header.Set("X-PiuLink-Peer", "203.0.113.10")
+	if got := resolvePeerIP(req); got != "" {
+		t.Fatalf("empty RemoteAddr trusted X-PiuLink-Peer: got %q, want empty", got)
+	}
+
+	// Unparseable RemoteAddr must also fail-closed.
+	req = httptest.NewRequest("POST", prefix+"v1/resolve", nil)
+	req.RemoteAddr = "not-an-ip"
+	req.Header.Set("X-PiuLink-Peer", "203.0.113.10")
+	if got := resolvePeerIP(req); got != "" {
+		t.Fatalf("unparseable RemoteAddr trusted X-PiuLink-Peer: got %q, want empty", got)
+	}
+
+	// Untrusted public RemoteAddr must ignore X-PiuLink-Peer.
+	req = httptest.NewRequest("POST", prefix+"v1/resolve", nil)
+	req.RemoteAddr = "198.51.100.7:44321"
+	req.Header.Set("X-PiuLink-Peer", "203.0.113.10")
+	if got := resolvePeerIP(req); got != "198.51.100.7" {
+		t.Fatalf("untrusted RemoteAddr got %q, want 198.51.100.7", got)
+	}
+
+	// Loopback RemoteAddr honors X-PiuLink-Peer.
+	req = httptest.NewRequest("POST", prefix+"v1/resolve", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("X-PiuLink-Peer", "203.0.113.10")
+	if got := resolvePeerIP(req); got != "203.0.113.10" {
+		t.Fatalf("loopback RemoteAddr got %q, want 203.0.113.10", got)
+	}
+}

@@ -153,10 +153,11 @@
       }
     } finally { decoding = false; }
   }
-  async function loadIceServers() {
+  async function loadIceServers(room) {
     const fallback = [{urls:["stun:" + location.hostname + ":3478", "stun:piulink.atipiu.org:3478"]}];
     try {
-      const res = await fetch("./web/v1/ice", {cache:"no-store", redirect:"error", referrerPolicy:"no-referrer", signal:AbortSignal.timeout(3000)});
+      const res = await fetch("./web/v1/ice", {cache:"no-store", redirect:"error", referrerPolicy:"no-referrer",
+        headers:{"Authorization":"Bearer "+room}, signal:AbortSignal.timeout(3000)});
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) return data.iceServers;
@@ -189,7 +190,7 @@
       }
       return res.json();
     }
-    const iceServers = await loadIceServers();
+    const iceServers = await loadIceServers(room);
     if (isStale()) return;
     const currentPc = new RTCPeerConnection({iceServers});
     pc = currentPc;

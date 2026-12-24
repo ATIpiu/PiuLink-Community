@@ -407,6 +407,7 @@ PerformanceOverlayView performanceOverlayView;
     private String virtualControlsMode = VIRTUAL_CONTROLS_MODE_GAMEPAD;
     private boolean updatingVirtualControlSwitches;
     private boolean suppressDisconnectOnTransientActivity;
+    private static final String STATE_SUPPRESS_DISCONNECT_ON_TRANSIENT_ACTIVITY = "piulink.suppressDisconnectOnTransientActivity";
     private static final String STATE_PENDING_PRESET_IMPORT_KIND = "piulink.pendingPresetImportKind";
     private static final String STATE_PENDING_PRESET_EXPORT_KIND = "piulink.pendingPresetExportKind";
     private static final String STATE_PENDING_PRESET_EXPORT_NAME = "piulink.pendingPresetExportName";
@@ -1794,6 +1795,7 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_SUPPRESS_DISCONNECT_ON_TRANSIENT_ACTIVITY, suppressDisconnectOnTransientActivity);
         if (pendingPresetImportKind != null) {
             outState.putString(STATE_PENDING_PRESET_IMPORT_KIND, pendingPresetImportKind.name());
         }
@@ -1810,6 +1812,8 @@ PerformanceOverlayView performanceOverlayView;
 
     private void restorePendingPresetState(Bundle savedInstanceState) {
         if (savedInstanceState == null) return;
+        suppressDisconnectOnTransientActivity = savedInstanceState.getBoolean(
+                STATE_SUPPRESS_DISCONNECT_ON_TRANSIENT_ACTIVITY, false);
         String importKind = savedInstanceState.getString(STATE_PENDING_PRESET_IMPORT_KIND);
         if (importKind != null) {
             try {

@@ -302,10 +302,45 @@ public final class RemoteFileBrowserClient {
         if (raw == null || raw.trim().isEmpty()) return "download.bin";
         String cleaned = raw.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
         cleaned = cleaned.replaceAll("[. ]+$", "");
+        cleaned = truncateUtf8Filename(cleaned, 255);
+        cleaned = cleaned.replaceAll("[. ]+$", "");
         if (cleaned.isEmpty() || ".".equals(cleaned) || "..".equals(cleaned)) {
             return "download.bin";
         }
         return cleaned;
+    }
+
+    private static String truncateUtf8Filename(String name, int maxBytes) {
+        if (name.getBytes(StandardCharsets.UTF_8).length <= maxBytes) {
+            return name;
+        }
+        int dot = name.lastIndexOf('.');
+        String stem = name;
+        String ext = "";
+        if (dot > 0 && dot < name.length() - 1) {
+            String candidateExt = name.substring(dot);
+            int extBytes = candidateExt.getBytes(StandardCharsets.UTF_8).length;
+            if (extBytes < maxBytes && extBytes <= 32) {
+                stem = name.substring(0, dot);
+                ext = candidateExt;
+            }
+        }
+        int stemBudget = maxBytes - ext.getBytes(StandardCharsets.UTF_8).length;
+        StringBuilder sb = new StringBuilder();
+        int used = 0;
+        for (int i = 0; i < stem.length(); ) {
+            int cp = stem.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            String piece = stem.substring(i, i + charCount);
+            int pieceBytes = piece.getBytes(StandardCharsets.UTF_8).length;
+            if (used + pieceBytes > stemBudget) {
+                break;
+            }
+            sb.append(piece);
+            used += pieceBytes;
+            i += charCount;
+        }
+        return sb.toString() + ext;
     }
 
     private static File uniqueFile(File dir, String name) {

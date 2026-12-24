@@ -1,5 +1,5 @@
 import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
-import { fileIo as fs, picker, statvfs } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri, picker, statvfs } from '@kit.CoreFileKit';
 import { checkRelease, HapRelease, HapResult, prepareRelease, mib } from '../service/ReleaseUpdate';
 
 @Component
@@ -83,10 +83,22 @@ struct UpdatePage {
       const paths = await new picker.DocumentViewPicker(this.ctx()).save({ newFileNames: [release.name] });
       if (!paths.length) return;
       const targetUri = paths[0];
+      let targetPath = '';
+      let targetDir = '';
       try {
-        const freeBytes = await statvfs.getFreeSize(this.ctx().filesDir);
+        targetPath = new fileUri.FileUri(targetUri).path;
+        const slash = targetPath.lastIndexOf('/');
+        if (slash > 0) {
+          targetDir = targetPath.slice(0, slash);
+        }
+      } catch (_uriErr) {
+        targetPath = '';
+        targetDir = '';
+      }
+      try {
+        const freeBytes = await statvfs.getFreeSize(targetDir || this.ctx().filesDir);
         if (freeBytes >= 0 && freeBytes < srcStat.size + 1024 * 1024) {
-          this.status = '保存失败：设备剩余存储空间不足（需要至少 ' + mib(srcStat.size) + ' MiB）。';
+          this.status = '保存失败：目标存储空间不足（需要至少 ' + mib(srcStat.size) + ' MiB）。';
           return;
         }
       } catch (_spaceErr) {
@@ -94,8 +106,11 @@ struct UpdatePage {
       }
       const src = fs.openSync(result.path, fs.OpenMode.READ_ONLY);
       let copySucceeded = false;
+      let targetOpened = false;
+      let targetRemoved = false;
       try {
         const target = fs.openSync(targetUri, fs.OpenMode.READ_WRITE);
+        targetOpened = true;
         try {
           await fs.copyFile(src.fd, target.fd);
           const dstStat = fs.statSync(target.fd);
@@ -116,15 +131,33 @@ struct UpdatePage {
           fs.closeSync(target);
         }
       } catch (openErr) {
-        if (!copySucceeded) {
-          try { fs.unlinkSync(targetUri); } catch (_unlinkErr) {}
+        if (!copySucceeded && targetOpened) {
+          try {
+            fs.unlinkSync(targetPath || targetUri);
+            targetRemoved = true;
+          } catch (_unlinkErr) {
+            if (targetPath && targetPath !== targetUri) {
+              try {
+                fs.unlinkSync(targetUri);
+                targetRemoved = true;
+              } catch (_unlinkUriErr) {}
+            }
+          }
         }
-        throw openErr as Error;
+        const detail = (openErr as Error).message || '未知错误';
+        if (targetRemoved) {
+          this.status = '保存未完成（已清理不完整目标）：' + detail + '，可再次选择保存位置。';
+        } else if (targetOpened) {
+          this.status = '保存未完成（未能删除不完整目标文件，请手动清理）：' + detail + '，可再次选择保存位置。';
+        } else {
+          this.status = '保存未完成：' + detail + '，可再次选择保存位置。';
+        }
+        return;
       } finally {
         fs.closeSync(src);
       }
       this.status = 'HAP 已保存。请使用原签名工具覆盖安装以保留配对。';
-    } catch (e) { this.status = '保存未完成（已清理不完整目标）：' + ((e as Error).message || '未知错误') + '，可再次选择保存位置。'; }
+    } catch (e) { this.status = '保存未完成：' + ((e as Error).message || '未知错误') + '，可再次选择保存位置。'; }
     finally { this.busy = false; }
   }
 

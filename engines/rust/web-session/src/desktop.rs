@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -352,6 +352,8 @@ const INPUT_IDLE_RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct DesktopInput {
     inner: Arc<Mutex<DesktopInputState>>,
+    wake: Arc<Condvar>,
+    watchdog: Option<thread::JoinHandle<()>>,
 }
 
 struct DesktopInputState {
@@ -388,20 +390,41 @@ impl DesktopInput {
             stopped: false,
             last_activity: None,
         }));
+        let wake = Arc::new(Condvar::new());
         let watchdog_inner = Arc::clone(&inner);
-        let _ = thread::Builder::new()
+        let watchdog_wake = Arc::clone(&wake);
+        let watchdog = thread::Builder::new()
             .name("web-session-input-watchdog".into())
-            .spawn(move || loop {
-                thread::sleep(Duration::from_secs(5));
+            .spawn(move || {
                 let Ok(mut st) = watchdog_inner.lock() else {
-                    break;
+                    return;
                 };
-                if st.stopped {
-                    break;
+                loop {
+                    if st.stopped {
+                        break;
+                    }
+                    let Ok((guard, _)) =
+                        watchdog_wake.wait_timeout(st, Duration::from_secs(5))
+                    else {
+                        break;
+                    };
+                    st = guard;
+                    if st.stopped {
+                        break;
+                    }
+                    Self::release_if_idle_locked(
+                        &mut st,
+                        Instant::now(),
+                        INPUT_IDLE_RELEASE_TIMEOUT,
+                    );
                 }
-                Self::release_if_idle_locked(&mut st, Instant::now(), INPUT_IDLE_RELEASE_TIMEOUT);
-            });
-        Self { inner }
+            })
+            .ok();
+        Self {
+            inner,
+            wake,
+            watchdog,
+        }
     }
 
     fn release_if_idle_locked(st: &mut DesktopInputState, now: Instant, timeout: Duration) -> bool {
@@ -437,12 +460,16 @@ impl DesktopInput {
             st.last_activity = None;
             Self::release_locked(&mut st);
         }
+        self.wake.notify_all();
     }
 }
 
 impl Drop for DesktopInput {
     fn drop(&mut self) {
         self.stop();
+        if let Some(handle) = self.watchdog.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -554,5 +581,17 @@ mod tests {
         ));
         assert!(st.held.is_empty());
         assert!(!st.buttons[0]);
+    }
+
+    #[test]
+    fn desktop_input_drop_wakes_watchdog_immediately() {
+        let input = DesktopInput::new();
+        let start = Instant::now();
+        drop(input);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "DesktopInput drop blocked for {:?}",
+            start.elapsed()
+        );
     }
 }

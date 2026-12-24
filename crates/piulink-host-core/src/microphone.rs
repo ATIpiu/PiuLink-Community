@@ -112,10 +112,11 @@ mod win {
     use windows_sys::Win32::Foundation::{FreeLibrary, LocalFree, ERROR_SUCCESS, HLOCAL};
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorOwner,
-        WinAuthenticatedUserSid, WinBuiltinUsersSid, WinWorldSid, ACCESS_ALLOWED_ACE,
-        ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, WinAuthenticatedUserSid,
+        WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLocalSystemSid, WinWorldSid,
+        ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+        AclSizeInformation, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
@@ -864,14 +865,19 @@ mod win {
     }
 
     fn path_writable_by_untrusted_principal(path: &Path) -> bool {
-        const WRITE_MASK: u32 = 0x4000_0000
-            | 0x1000_0000
-            | 0x0008_0000
-            | 0x0004_0000
-            | 0x0000_0002
-            | 0x0000_0004
-            | 0x0000_0100;
-        const READ_EXEC_MASK: u32 = 0x8000_0000 | 0x2000_0000 | 0x1000_0000 | 0x0000_0001 | 0x0000_0020;
+        const WRITE_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
+            | 0x1000_0000 // GENERIC_ALL
+            | 0x0008_0000 // WRITE_OWNER
+            | 0x0004_0000 // WRITE_DAC
+            | 0x0001_0000 // DELETE
+            | 0x0000_0040 // FILE_DELETE_CHILD
+            | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+            | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+            | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+        const READ_EXEC_MASK: u32 =
+            0x8000_0000 | 0x2000_0000 | 0x1000_0000 | 0x0000_0001 | 0x0000_0020;
+        const INHERIT_ONLY_ACE: u8 = 0x08;
+
         let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut owner: PSID = std::ptr::null_mut();
         let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -903,26 +909,43 @@ mod win {
         if dacl.is_null() || owner.is_null() {
             return true;
         }
-        let mut untrusted_sids: Vec<Vec<u8>> = Vec::new();
-        for well_known in [WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid] {
+        let make_well_known_sid = |well_known| -> Option<Vec<u8>> {
             let mut size = 68u32;
             let mut buf = vec![0u8; size as usize];
             if unsafe {
                 CreateWellKnownSid(well_known, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
             } != 0
             {
-                untrusted_sids.push(buf);
+                Some(buf)
+            } else {
+                None
+            }
+        };
+        let world_sid = make_well_known_sid(WinWorldSid);
+        let mut untrusted_sids: Vec<Vec<u8>> = Vec::new();
+        if let Some(s) = world_sid.clone() {
+            untrusted_sids.push(s);
+        }
+        for well_known in [WinBuiltinUsersSid, WinAuthenticatedUserSid] {
+            if let Some(s) = make_well_known_sid(well_known) {
+                untrusted_sids.push(s);
             }
         }
         if untrusted_sids.is_empty() {
             return true;
         }
-        if untrusted_sids
-            .iter()
-            .any(|u| unsafe { EqualSid(owner, u.as_ptr().cast_mut().cast()) } != 0)
-        {
-            return true;
+        // Everyone owning an object grants implicit WRITE_DAC to any principal; reject it,
+        // without falsely rejecting normal user-owned portable/custom directories.
+        if let Some(ref world) = world_sid {
+            if unsafe { EqualSid(owner, world.as_ptr().cast_mut().cast()) } != 0 {
+                return true;
+            }
         }
+        let trusted_sids: Vec<Vec<u8>> = [WinLocalSystemSid, WinBuiltinAdministratorsSid]
+            .into_iter()
+            .filter_map(make_well_known_sid)
+            .collect();
+
         let mut info = ACL_SIZE_INFORMATION::default();
         if unsafe {
             GetAclInformation(
@@ -935,40 +958,45 @@ mod win {
         {
             return true;
         }
+        let mut denied_masks = vec![0u32; untrusted_sids.len()];
         for idx in 0..info.AceCount {
             let mut ace_ptr: *mut c_void = std::ptr::null_mut();
             if unsafe { GetAce(dacl.cast(), idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
                 continue;
             }
             let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
+            if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                continue;
+            }
             if header.AceType == 0 {
                 let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
                 if (ace.Mask & WRITE_MASK) == 0 {
                     continue;
                 }
                 let sid_ptr = (&ace.SidStart as *const u32) as PSID;
-                if untrusted_sids
-                    .iter()
-                    .any(|u| unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0)
-                {
-                    return true;
+                for (i, u) in untrusted_sids.iter().enumerate() {
+                    if unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0
+                        && (ace.Mask & !denied_masks[i] & WRITE_MASK) != 0
+                    {
+                        return true;
+                    }
                 }
             } else if header.AceType == 1 {
                 let ace = unsafe { &*ace_ptr.cast::<ACCESS_DENIED_ACE>() };
-                if (ace.Mask & READ_EXEC_MASK) != 0 {
+                let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+                if (ace.Mask & READ_EXEC_MASK) != 0
+                    && trusted_sids
+                        .iter()
+                        .any(|t| unsafe { EqualSid(sid_ptr, t.as_ptr().cast_mut().cast()) } != 0)
+                {
                     return true;
                 }
+                for (i, u) in untrusted_sids.iter().enumerate() {
+                    if unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0 {
+                        denied_masks[i] |= ace.Mask;
+                    }
+                }
             }
-        }
-        let mut sd_owner: PSID = std::ptr::null_mut();
-        let mut defaulted = 0;
-        let _ = unsafe { GetSecurityDescriptorOwner(sd, &mut sd_owner, &mut defaulted) };
-        if !sd_owner.is_null()
-            && untrusted_sids
-                .iter()
-                .any(|u| unsafe { EqualSid(sd_owner, u.as_ptr().cast_mut().cast()) } != 0)
-        {
-            return true;
         }
         false
     }

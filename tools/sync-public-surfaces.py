@@ -55,8 +55,16 @@ def update_package_block(catalog: str, pkg_id: str, entry: dict, portable: dict 
 
     head = replace_once(head, r'version:\s*"[^"]+"', f'version: "{entry["version"]}"', f"{pkg_id}.version")
     head = replace_once(head, r"bytes:\s*\d+", f'bytes: {entry["bytes"]}', f"{pkg_id}.bytes")
-    if "sha256" in entry and re.search(r'sha256:\s*"[0-9a-fA-F]+"', head):
-        head = replace_once(head, r'sha256:\s*"[0-9a-fA-F]+"', f'sha256: "{entry["sha256"]}"', f"{pkg_id}.sha256")
+    if "sha256" in entry:
+        if re.search(r'sha256:\s*"[0-9a-fA-F]+"', head):
+            head = replace_once(head, r'sha256:\s*"[0-9a-fA-F]+"', f'sha256: "{entry["sha256"]}"', f"{pkg_id}.sha256")
+        else:
+            head = replace_once(
+                head,
+                r"(bytes:\s*\d+,)",
+                rf'\1\n        sha256: "{entry["sha256"]}",',
+                f"{pkg_id}.sha256.insert",
+            )
     mib_label = f'{entry["bytes"] / (1024 * 1024):.2f} MiB'
     head = re.sub(
         r'(description:\s*"[^"]*?)\d+\.\d+\s*MiB([^"]*")',

@@ -1141,7 +1141,15 @@ void applyCommandFromParent(NSString* cmd, id value) {
         applyEngineAudioMute(muted);
         wakeCocoaEventLoop();
     } else if (c == "set-mic") {
-        // This receiver has no capture or microphone uplink.
+        // This receiver has no capture or microphone uplink; keep state off.
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            gUiState.micAvailable = false;
+            gUiState.mic = "off";
+            gUiState.micDetail.clear();
+            syncRustStateLocked();
+        }
+        wakeCocoaEventLoop();
         return;
     } else if (c == "set-hud" && [value isKindOfClass:[NSNumber class]]) {
         {
@@ -2640,14 +2648,14 @@ void ipcLoop() {
 
 - (void)onToggleMic:(id)sender {
     (void)sender;
+    // macOS client does not yet implement microphone capture uplink.
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
-        bool currentlyOn = (gUiState.mic == "on" || gUiState.mic == "starting");
-        gUiState.mic = currentlyOn ? "off" : "on";
-        gUiState.micDetail = currentlyOn ? "" : "正在共享本机麦克风 (16kHz PCM)";
+        gUiState.micAvailable = false;
+        gUiState.mic = "off";
+        gUiState.micDetail.clear();
         syncRustStateLocked();
     }
-    sendActionJson("toggle-mic", nil);
     wakeCocoaEventLoop();
 }
 
@@ -3145,12 +3153,10 @@ void ipcLoop() {
     muteItem.state = snapshot.muted ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:muteItem];
 
-    bool sharing = snapshot.mic == "starting" || snapshot.mic == "on";
-    bool micReady = snapshot.micAvailable || (std::getenv("PIULINK_COMPANION_HOST") != nullptr);
-    NSMenuItem* micItem = [[[NSMenuItem alloc] initWithTitle:(micReady ? (sharing ? @"停止共享麦克风" : @"共享本机麦克风") : @"麦克风回传不可用")
-                                                      action:(micReady && snapshot.mic != "stopping" ? @selector(onToggleMic:) : NULL)
+    NSMenuItem* micItem = [[[NSMenuItem alloc] initWithTitle:@"麦克风回传（macOS 暂不支持）"
+                                                      action:NULL
                                                keyEquivalent:@""] autorelease];
-    micItem.target = self;
+    micItem.enabled = NO;
     [menu addItem:micItem];
 
     NSMenuItem* cursorItem = [[[NSMenuItem alloc] initWithTitle:@"显示本机鼠标指针"

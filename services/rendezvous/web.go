@@ -11,7 +11,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -61,19 +60,27 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 			w.WriteHeader(405)
 			return true
 		}
-		host := r.Host
-		if h, _, err := net.SplitHostPort(r.Host); err == nil && h != "" {
-			host = h
+		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || !credential.MatchString(key) {
+			w.WriteHeader(401)
+			return true
 		}
-		urls := []string{}
-		if host != "" {
-			urls = append(urls, "stun:"+host+":3478")
+		now := d.now()
+		d.Lock()
+		room := d.webRooms[key]
+		active := room != nil && now.Before(room.until)
+		d.Unlock()
+		if !active {
+			w.WriteHeader(404)
+			return true
 		}
+		stunHost := strings.TrimSpace(os.Getenv("PIULINK_PUBLIC_STUN_HOST"))
+		if stunHost == "" {
+			stunHost = "piulink.atipiu.org"
+		}
+		urls := []string{"stun:" + stunHost + ":3478"}
 		for _, extra := range extraStunServers {
 			urls = append(urls, "stun:"+extra)
-		}
-		if len(urls) == 0 {
-			urls = append(urls, "stun:piulink.atipiu.org:3478")
 		}
 		servers := []map[string]any{{"urls": urls}}
 		if turn := strings.TrimSpace(os.Getenv("PIULINK_WEB_TURN_URL")); turn != "" {

@@ -11,7 +11,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureSc
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -251,7 +251,7 @@ pub struct HostIdentity {
     paired_path: PathBuf,
     peers: Mutex<Vec<PairedPeer>>,
     trusted_ders: Arc<RwLock<HashSet<Vec<u8>>>>,
-    password_backoff: Mutex<(u32, Option<Instant>)>,
+    password_backoff: Mutex<HashMap<String, (u32, Option<Instant>, Instant)>>,
 }
 
 impl HostIdentity {
@@ -343,16 +343,19 @@ impl HostIdentity {
             paired_path,
             peers: Mutex::new(peers),
             trusted_ders: Arc::new(RwLock::new(trusted)),
-            password_backoff: Mutex::new((0, None)),
+            password_backoff: Mutex::new(HashMap::new()),
         })
     }
 
-    pub fn verify_access_password(&self, candidate: &str) -> bool {
+    pub fn verify_access_password(&self, peer_key: &str, candidate: &str) -> bool {
         use subtle::ConstantTimeEq;
+        const MAX_BACKOFF_ENTRIES: usize = 64;
+        const IDLE_TTL: Duration = Duration::from_secs(600);
+
         let now = Instant::now();
         {
             let guard = self.password_backoff.lock().unwrap();
-            if let Some(until) = guard.1 {
+            if let Some(&(_, Some(until), _)) = guard.get(peer_key) {
                 if now < until {
                     return false;
                 }
@@ -363,13 +366,30 @@ impl HostIdentity {
         let ok = !a.is_empty() && a.len() == b.len() && bool::from(a.ct_eq(b));
         let mut guard = self.password_backoff.lock().unwrap();
         if ok {
-            *guard = (0, None);
+            guard.remove(peer_key);
         } else {
-            guard.0 = guard.0.saturating_add(1);
-            if guard.0 >= 5 {
-                let shift = (guard.0 - 5).min(6);
+            guard.retain(|_, &mut (_, until, last_seen)| {
+                until.is_some_and(|u| u > now)
+                    || now.saturating_duration_since(last_seen) < IDLE_TTL
+            });
+            if !guard.contains_key(peer_key) && guard.len() >= MAX_BACKOFF_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, _, last_seen))| *last_seen)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            let entry = guard
+                .entry(peer_key.to_string())
+                .or_insert((0, None, now));
+            entry.0 = entry.0.saturating_add(1);
+            entry.2 = now;
+            if entry.0 >= 5 {
+                let shift = (entry.0 - 5).min(6);
                 let secs = (5u64 << shift).min(300);
-                guard.1 = Some(now + Duration::from_secs(secs));
+                entry.1 = Some(now + Duration::from_secs(secs));
             }
         }
         ok

@@ -430,7 +430,14 @@ impl Capture {
                         });
                         if let Ok(frame) = capture.frames.recv_timeout(timeout) {
                             capture.first = Some(frame);
-                            eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                            eprintln!(
+                                "Video encoder selected: {} {} {}x{}@{}fps",
+                                m.encoder.name(),
+                                m.codec.format(),
+                                m.width,
+                                m.height,
+                                m.fps
+                            );
                             let color = capture_source.color(m);
                             eprintln!(
                                 "Video capture route: {} ({}) / {:?}, {}-bit, {} range",

@@ -63,19 +63,25 @@ cargo run --manifest-path apps/windows-client/rust-client/Cargo.toml --release -
 
 Run only the probes relevant to the reported symptom first, without modifying configuration:
 
-- **Client machine** (safe: returns version, coarse env, saved host count, and recent anonymized events — never hostnames or IPs):
+- **Client machine** (safe: returns version, coarse env, saved host count, HUD telemetry, trace status, and recent anonymized events — keeping hostnames and IPs local):
   ```powershell
+  & $client doctor --json        # one-shot summary: version, saved hosts, latest HUD, stream-stats, ERROR/WARN, trace
   & $client status --json
   & $client diagnose --json
+  & $client hud-log --lines 20 --json   # recent decoded widthxheight, codec, fps, bitrate, RTT, encode/decode/queue ms
+  & $client stream-stats --json  # recent stream/decode/fps/bitrate events
+  & $client trace status --json  # inspect or toggle detailed per-second stream trace (on|off|status)
   & $client tunnel --json        # when P2P / direct connection fails
-  & $client stream-stats --json  # when stuttering / frame drops / decode errors occur
   & $client hosts --json
   & $client discover --json
   ```
-- **Host machine** (safe: checks `PiuLinkRustStream`, displays, audio devices, tunnel/UDP, port block listeners, local `/serverinfo`, GPU, firewall, and recent events):
+- **Host machine** (safe: checks `PiuLinkRustStream`, displays, audio devices, tunnel/UDP, port block listeners, Companion `48011`, local `/serverinfo`, GPU, firewall, display recovery, and stream encoder logs):
   ```powershell
-  & $hostCli check --json
-  & $hostCli doctor --json
+  & $hostCli summary --json      # one-shot Host summary: service, ports/48011, displays, latest stream & recovery state
+  & $hostCli check --json        # full self-check: service, listeners, firewall, audio/mic, tunnel/UDP, GPU
+  & $hostCli doctor --json       # deep Host diagnostics including display topology & recovery state
+  & $hostCli displays --json     # display inventory + display-recovery.log (SESSION_RESP / CAPTURE_OK / RESIZE_VIDEO_OK)
+  & $hostCli stream-log --json   # recent stream-host.log encoder/capture/audio lines (Video encoder selected / capture mode)
   & $hostCli status --json
   & $hostCli port --json
   Get-Service PiuLinkRustStream -ErrorAction SilentlyContinue
@@ -161,6 +167,10 @@ When troubleshooting connection, pairing, P2P/tunnel, or streaming failures:
 1. **Request the missing side if needed**: If you only have PC Host logs (or only phone/client logs) and the root cause is not conclusive, explicitly ask the user to click **「上传诊断日志」** on the other device and share its 20-character `receipt` ID.
 2. **Align timelines**: Compare `receivedAt` and `events[].time` (Unix seconds) across both reports to confirm they cover the same failure window.
 3. **Cross-check cause vs. symptom**:
+   - **Resolution / HUD mismatch**: compare `piulink-host displays --json` (`display-recovery.log` entries `SESSION_RESP`, `CAPTURE_OK`, `RESIZE_VIDEO_OK`) against `piulink-host stream-log --json` (`Video encoder selected: WxH@fps` / `Video capture mode updated`) and `piulink hud-log --json` (client decoded `width x height`, `codec`, `rendered_fps`). This pinpoints whether the mismatch happened at virtual display mode setup, host capture/encoder selection, or client decode/render.
+   - **Privacy screen / super-screen / display switch**: correlate `piulink-host displays --json` (`display-recovery.log` `CAPTURE_OK` encoded mode and topology state) with client `piulink hud-log --json` and `piulink trace on --json` when reproducing a hot switch or privacy-screen toggle; use `piulink-host repair-desktop` to restore desktop topology cleanly.
+   - **Virtual microphone / USBIP / audio capture**: check `piulink-host check --json` (audio output and virtual microphone readiness) alongside `piulink-host stream-log --json` (`stream-host.log` audio lines). For macOS, Android, and iOS clients, verify OS microphone permission is granted and the host virtual mic device is enabled and selected as the input device in the target app.
+   - **Companion 48011 dual-stack / firewall / custom port**: compare `piulink-host summary --json` and `piulink-host port --json` (confirming base port and Companion `48011` IPv4/IPv6 dual-stack listeners and firewall rules) against `piulink probe <host> --json` and `piulink doctor --json` (`customPort`).
    - Client shows `connect.*` with `reason: timeout|refused|offline` + Host has `Listeners` not listening or firewall blocked → Host port/firewall/service issue.
    - Client shows `connect.*` with `reason: tls|rejected` + Host shows healthy listeners → pairing certificate mismatch/revocation; re-pair in PiuLink UI.
    - Both sides show P2P/ICE/STUN errors → NAT/UDP restriction; check `piulink tunnel --json` and Host `check --json`.
@@ -175,13 +185,14 @@ When troubleshooting connection, pairing, P2P/tunnel, or streaming failures:
 | `Listeners["TCP/<base>(HTTP)"] == "NotListening"` or `LoopbackOnly` | Port conflict or binding failure on default `48989` (or custom port) | Run `piulink-host port` to check derived ports; change base port via `piulink-host set-port <port>` and restart service via elevated `Restart-Service PiuLinkRustStream` |
 | `LocalServerInfo != "Ready"` | AV/firewall blocking `piulink-stream-host.exe` or service starting up | Inspect Host firewall rules and check `Suggestions` array in `piulink-host check --json` |
 | `CredentialReady == false` | Secure Host control credential missing for current Windows user | Launch `PiuLink Host` UI once under that Windows user account |
-| `piulink probe <host>` returns exit `2` (`isReachable: false`) | Wrong base port (`48989` vs custom), LAN/Tailscale unreachable, or Host firewall blocking incoming TCP | Compare `piulink-host port` on Host vs Client custom port setting |
+| `piulink probe <host>` returns exit `2` (`isReachable: false`) or Companion `48011` fails | Wrong base port (`48989` vs custom), dual-stack IPv4/IPv6 bind or firewall blocking `48011`/base port, or LAN/Tailscale unreachable | Compare `piulink-host summary --json` and `piulink-host port --json` on Host against `piulink probe <host> --json` and `piulink doctor --json` (`customPort`) on Client; verify firewall rules for both base port and Companion `48011` |
 | Recent `connect.*` event `reason` (`tls`, `rejected`, `timeout`, `refused`, `offline`) | `tls`/`rejected`: unverified or revoked pairing -> re-pair in PiuLink UI. `timeout`/`refused`/`offline`: host asleep, wrong port, or firewall | Guide user through exact corrective step; cross-check Host receipt if unclear |
 | Stuck active stream on Host | Previous session did not tear down cleanly | Run `piulink-host end-stream` |
-| Black screen / stuck virtual display after disconnect | Display topology not restored cleanly | Run `piulink-host doctor` then `piulink-host repair-desktop` |
-| No audio / virtual sound device missing | Audio output or virtual audio device not ready | Check Host audio output device & virtual mic driver in Host settings and `piulink-host doctor` |
+| Resolution or HUD size mismatch (blurry / wrong aspect / wrong `WxH`) | Virtual display mode, Host capture/encoder mode, and Client decoded frame diverged | Correlate `piulink-host displays --json` (`display-recovery.log`: `SESSION_RESP`, `CAPTURE_OK`, `RESIZE_VIDEO_OK`), `piulink-host stream-log --json` (`Video encoder selected: WxH@fps`, `Video capture mode updated`), and `piulink hud-log --json` (client `width x height`) |
+| Black screen / privacy screen / super-screen / display switch glitch | Display topology or encoded capture mode did not transition or restore cleanly | Inspect `piulink-host displays --json` (`display-recovery.log` and `CAPTURE_OK` encoded mode), run `piulink-host doctor --json`, then restore topology via `piulink-host repair-desktop` |
+| Virtual microphone / USBIP / no audio / audio capture missing | Audio output device, virtual mic driver/USBIP pipeline, or client OS mic permission not ready | Run `piulink-host check --json` and inspect `piulink-host stream-log --json` (`stream-host.log` audio lines); verify virtual mic is enabled on Host and mic permission is granted on macOS/Android/iOS Client |
 | P2P / direct tunnel connection fails | UDP socket bind blocked or STUN/ICE unreachable | Run `piulink tunnel --json` on the client and `piulink-host check --json` on the host (or compare both receipts) |
-| Stuttering / frame drops / encode-decode errors | Hardware encoder/decoder fallback or bitrate/RTT spike | Run `piulink stream-stats --json` on Client and `piulink-host check --json` / `piulink-host logs --lines 50 --json` on Host |
+| Stuttering / frame drops / encode-decode errors | Hardware encoder/decoder fallback or bitrate/RTT spike | Run `piulink doctor --json`, `piulink hud-log --lines 20 --json`, and `piulink stream-stats --json` on Client (enable `piulink trace on --json` to reproduce, then `piulink trace off --json`), and correlate with `piulink-host stream-log --json` and `piulink-host summary --json` on Host |
 | Diagnostic log upload fails with `HTTP 400` (`invalid_payload: ...`) | Payload violates `POST /piulink/v1/diagnostics` schema: unknown top-level field, unsupported `platform` (e.g. older HarmonyOS/client build), non-whitelisted `events[].code`, `reason`/`symbol` on disallowed event codes in older builds, `description > 500` runes, or UTF-8 body `> 32768` bytes (`> 16384` bytes on legacy collectors) | Run `upload-logs --dry-run --json` to inspect the exact payload and read the server's `invalid_payload: ...` detail; ensure no unknown top-level fields, keep `description` concise (`<= 500` chars), and update older clients/collectors to a fixed release |
 
 ## Step 4 — Privacy-First Two-Phase Upload Protocol

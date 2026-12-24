@@ -1254,6 +1254,55 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
 }
 
 #[cfg(windows)]
+fn open_parent_process_sync_handle() -> (windows_sys::Win32::Foundation::HANDLE, bool) {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, HANDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut std::ffi::c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut std::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut pbi: ProcessBasicInformation = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        NtQueryInformationProcess(
+            GetCurrentProcess(),
+            0, // ProcessBasicInformation
+            (&mut pbi as *mut ProcessBasicInformation).cast(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 || pbi.inherited_from_unique_process_id == 0 {
+        return (std::ptr::null_mut(), false);
+    }
+    let parent_pid = pbi.inherited_from_unique_process_id as u32;
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+    if handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        let parent_exited = err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+        return (std::ptr::null_mut(), parent_exited);
+    }
+    (handle, false)
+}
+
+#[cfg(windows)]
 fn wait_for_prelogin_handoff_event() {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
@@ -1261,7 +1310,11 @@ fn wait_for_prelogin_handoff_event() {
     };
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_FAILED: u32 = 0xFFFF_FFFF;
-    const MAX_HANDOFF_WAIT_MS: u32 = 30 * 60 * 1000;
+    const HANDOFF_WAIT_SLICE_MS: u32 = 30 * 60 * 1000;
+    const MAX_UNMONITORED_HANDOFF_WAIT: std::time::Duration =
+        std::time::Duration::from_secs(2 * 60 * 60);
+    const MAX_OVERALL_HANDOFF_WAIT: std::time::Duration =
+        std::time::Duration::from_secs(24 * 60 * 60);
 
     let Ok(event_name) = std::env::var("PIULINK_PRELOGIN_HANDOFF_EVENT") else {
         eprintln!("[piulink-host] PIULINK_PRELOGIN_HANDOFF_EVENT is not set; exiting prelogin bridge");
@@ -1272,6 +1325,12 @@ fn wait_for_prelogin_handoff_event() {
         eprintln!("[piulink-host] PIULINK_PRELOGIN_HANDOFF_EVENT is empty; exiting prelogin bridge");
         return;
     }
+    let (parent_handle, parent_already_exited) = open_parent_process_sync_handle();
+    if parent_already_exited {
+        eprintln!("[piulink-host] parent process already exited; exiting prelogin bridge");
+        return;
+    }
+
     let stop_handle: HANDLE = std::env::var("PIULINK_SERVICE_STOP_EVENT")
         .ok()
         .map(|s| s.trim().to_string())
@@ -1290,6 +1349,19 @@ fn wait_for_prelogin_handoff_event() {
             && unsafe { WaitForSingleObject(stop_handle, 0) } == WAIT_OBJECT_0
         {
             unsafe { CloseHandle(stop_handle) };
+            if !parent_handle.is_null() {
+                unsafe { CloseHandle(parent_handle) };
+            }
+            return;
+        }
+        if !parent_handle.is_null()
+            && unsafe { WaitForSingleObject(parent_handle, 0) } == WAIT_OBJECT_0
+        {
+            eprintln!("[piulink-host] parent process exited while waiting for handoff event; exiting prelogin bridge");
+            unsafe { CloseHandle(parent_handle) };
+            if !stop_handle.is_null() {
+                unsafe { CloseHandle(stop_handle) };
+            }
             return;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1301,37 +1373,77 @@ fn wait_for_prelogin_handoff_event() {
         if !stop_handle.is_null() {
             unsafe { CloseHandle(stop_handle) };
         }
+        if !parent_handle.is_null() {
+            unsafe { CloseHandle(parent_handle) };
+        }
         return;
     }
-    if !stop_handle.is_null() {
-        let handles = [handle, stop_handle];
-        loop {
-            let wait =
-                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, MAX_HANDOFF_WAIT_MS) };
-            if wait == WAIT_TIMEOUT {
-                continue;
-            }
-            if wait == WAIT_FAILED {
-                let err = std::io::Error::last_os_error();
-                eprintln!("[piulink-host] WaitForMultipleObjects on prelogin handoff failed: {err}");
-            }
-            break;
-        }
-        unsafe { CloseHandle(stop_handle) };
+
+    let mut handles: Vec<HANDLE> = Vec::with_capacity(3);
+    handles.push(handle);
+    let stop_idx = if !stop_handle.is_null() {
+        handles.push(stop_handle);
+        Some(handles.len() - 1)
     } else {
-        loop {
-            let wait = unsafe { WaitForSingleObject(handle, MAX_HANDOFF_WAIT_MS) };
-            if wait == WAIT_TIMEOUT {
-                continue;
-            }
-            if wait == WAIT_FAILED {
-                let err = std::io::Error::last_os_error();
+        None
+    };
+    let parent_idx = if !parent_handle.is_null() {
+        handles.push(parent_handle);
+        Some(handles.len() - 1)
+    } else {
+        None
+    };
+
+    let started = std::time::Instant::now();
+    let deadline = if parent_idx.is_some() {
+        MAX_OVERALL_HANDOFF_WAIT
+    } else {
+        MAX_UNMONITORED_HANDOFF_WAIT
+    };
+    loop {
+        let wait = unsafe {
+            WaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr(),
+                0,
+                HANDOFF_WAIT_SLICE_MS,
+            )
+        };
+        if wait == WAIT_TIMEOUT {
+            let elapsed = started.elapsed();
+            eprintln!(
+                "[piulink-host] prelogin handoff wait timed out after {}s (deadline={}s, parent_monitored={})",
+                elapsed.as_secs(),
+                deadline.as_secs(),
+                parent_idx.is_some()
+            );
+            if elapsed >= deadline {
                 eprintln!(
-                    "[piulink-host] WaitForSingleObject on prelogin handoff event failed: {err}"
+                    "[piulink-host] prelogin handoff wait exceeded overall deadline ({}s); exiting cleanly",
+                    deadline.as_secs()
                 );
+                break;
             }
+            continue;
+        }
+        if wait == WAIT_FAILED {
+            let err = std::io::Error::last_os_error();
+            eprintln!("[piulink-host] WaitForMultipleObjects on prelogin handoff failed: {err}");
             break;
         }
+        let signaled_idx = (wait - WAIT_OBJECT_0) as usize;
+        if parent_idx == Some(signaled_idx) {
+            eprintln!("[piulink-host] parent process exited; exiting prelogin bridge");
+        } else if stop_idx == Some(signaled_idx) {
+            eprintln!("[piulink-host] service stop event signaled; exiting prelogin bridge");
+        }
+        break;
+    }
+    if !parent_handle.is_null() {
+        unsafe { CloseHandle(parent_handle) };
+    }
+    if !stop_handle.is_null() {
+        unsafe { CloseHandle(stop_handle) };
     }
     unsafe { CloseHandle(handle) };
 }

@@ -1,4 +1,4 @@
-﻿<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:firewall="http://wixtoolset.org/schemas/v4/wxs/firewall"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Id="ATIPiuLabs.PiuLink.Host"
@@ -63,11 +63,11 @@
     <?endif?>
     <?if $(var.BundleMicrophone) = 1 ?>
     <CustomAction Id="InstallBundledMicrophone" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-microphone [ProductCode]" Execute="deferred" Impersonate="no" Return="check" />
+                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-microphone [ProductCode]" Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RollbackBundledMicrophone" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-rollback-microphone [ProductCode]" Execute="rollback" Impersonate="no" Return="check" />
+                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-rollback-microphone [ProductCode]" Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="CommitBundledMicrophone" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-commit-microphone [ProductCode]" Execute="commit" Impersonate="no" Return="check" />
+                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-commit-microphone [ProductCode]" Execute="commit" Impersonate="no" Return="ignore" />
     <?endif?>
     <?if $(var.BundleMicrophone) = 1 ?>
     <CustomAction Id="RemoveOwnedMicrophoneDevice" Directory="System64Folder"
@@ -81,10 +81,10 @@
     </Property>
     <CustomAction Id="InstallBundledVirtualDisplay" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-display [ProductCode]"
-                  Execute="deferred" Impersonate="no" Return="check" />
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RollbackBundledVirtualDisplay" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-rollback-display [ProductCode]"
-                  Execute="rollback" Impersonate="no" Return="check" />
+                  Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="CommitBundledVirtualDisplay" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-commit-display [ProductCode]"
                   Execute="commit" Impersonate="no" Return="ignore" />
@@ -95,10 +95,10 @@
     <?if $(var.BundleVirtualSpeaker) = 1 ?>
     <CustomAction Id="InstallBundledVirtualSpeaker" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-speaker [ProductCode]"
-                  Execute="deferred" Impersonate="no" Return="check" />
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RollbackBundledVirtualSpeaker" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-rollback-speaker [ProductCode]"
-                  Execute="rollback" Impersonate="no" Return="check" />
+                  Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="CommitBundledVirtualSpeaker" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-commit-speaker [ProductCode]"
                   Execute="commit" Impersonate="no" Return="ignore" />
@@ -245,29 +245,21 @@
               <File Id="RustServiceFile" Source="$(var.PublishDir)\engine\piulink-stream-service.exe" KeyPath="yes" />
               <ServiceInstall Id="RustServiceInstall" Name="PiuLinkRustStream" DisplayName="PiuLink Rust Streaming Service" Description="Starts the PiuLink streaming Host in the signed-in console session." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" Arguments="--allow-single-active-wts" />
               <ServiceControl Id="RustServiceControl" Name="PiuLinkRustStream" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
-                <firewall:FirewallException Id="RustEnginePairingTlsPrivate" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48984" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEnginePairingTlsDomain" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48984" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineDiscoveryPrivate" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48989" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineDiscoveryDomain" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48989" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineSessionPrivate" Name="PiuLink stream session" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49010" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineSessionDomain" Name="PiuLink stream session" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49010" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineVideoPrivate" Name="PiuLink video" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48998" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineVideoDomain" Name="PiuLink video" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48998" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineControlPrivate" Name="PiuLink stream control" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48999" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineControlDomain" Name="PiuLink stream control" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48999" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineAudioPrivate" Name="PiuLink audio" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49000" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
-                <firewall:FirewallException Id="RustEngineAudioDomain" Name="PiuLink audio" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49000" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEnginePairingTls" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48984" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineDiscovery" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48989" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineSession" Name="PiuLink stream session" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49010" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineVideo" Name="PiuLink video" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48998" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineControl" Name="PiuLink stream control" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48999" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineAudio" Name="PiuLink audio" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49000" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
             </Component>
           </Directory>
           <?endif?>
           <Component Id="PiuLinkWebAccessFirewall" Guid="50F1A9CA-F63D-4AD4-B473-22F36939E3A8" KeyPath="yes">
-            <firewall:FirewallException Id="WebAccessDirectUdpPrivate" Name="PiuLink browser direct access"
-                Program="[INSTALLFOLDER]piulink-web-host.exe" Port="52620-52635" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
-            <firewall:FirewallException Id="WebAccessDirectUdpDomain" Name="PiuLink browser direct access"
+            <firewall:FirewallException Id="WebAccessDirectUdp" Name="PiuLink browser direct access"
                 Program="[INSTALLFOLDER]piulink-web-host.exe" Port="52620-52635" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
           </Component>
           <Component Id="PiuLinkDisplayCompanionFirewall" Guid="EAC7BD67-C084-43DF-88F2-C20D711C2C80">
-            <firewall:FirewallException Id="DisplayCompanionFirewallExceptionPrivate"
+            <firewall:FirewallException Id="DisplayCompanionFirewallException"
                                         Name="PiuLink display discovery"
                                         Program="[INSTALLFOLDER]PiuLink.Host.exe"
                                         Port="48011"
@@ -275,15 +267,7 @@
                                         Profile="all"
                                         Scope="any"
                                         IgnoreFailure="yes" />
-            <firewall:FirewallException Id="DisplayCompanionFirewallExceptionDomain"
-                                        Name="PiuLink display discovery"
-                                        Program="[INSTALLFOLDER]PiuLink.Host.exe"
-                                        Port="48011"
-                                        Protocol="tcp"
-                                        Profile="all"
-                                        Scope="any"
-                                        IgnoreFailure="yes" />
-            <firewall:FirewallException Id="FileTransferFirewallExceptionPrivate"
+            <firewall:FirewallException Id="FileTransferFirewallException"
                                         Name="PiuLink file transfer"
                                         Program="[INSTALLFOLDER]PiuLink.Host.exe"
                                         Port="48012"
@@ -291,22 +275,7 @@
                                         Profile="all"
                                         Scope="any"
                                         IgnoreFailure="yes" />
-            <firewall:FirewallException Id="FileTransferFirewallExceptionDomain"
-                                        Name="PiuLink file transfer"
-                                        Program="[INSTALLFOLDER]PiuLink.Host.exe"
-                                        Port="48012"
-                                        Protocol="tcp"
-                                        Profile="all"
-                                        Scope="any"
-                                        IgnoreFailure="yes" />
-            <firewall:FirewallException Id="DirectTunnelUdpFirewallExceptionPrivate"
-                                        Name="PiuLink direct P2P tunnel"
-                                        Program="[INSTALLFOLDER]piulink-direct.exe"
-                                        Protocol="udp"
-                                        Profile="all"
-                                        Scope="any"
-                                        IgnoreFailure="yes" />
-            <firewall:FirewallException Id="DirectTunnelUdpFirewallExceptionDomain"
+            <firewall:FirewallException Id="DirectTunnelUdpFirewallException"
                                         Name="PiuLink direct P2P tunnel"
                                         Program="[INSTALLFOLDER]piulink-direct.exe"
                                         Protocol="udp"

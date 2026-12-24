@@ -1009,7 +1009,7 @@ pub fn play(
 
             let mut sent_control = false;
             let mut handled_video_event = false;
-            let mut latest_decoded: Option<(DecodedFrames, bool)> = None;
+            let mut latest_decoded: Option<DecodedFrames> = None;
             loop {
                 let next_event = match pending_video_event.take() {
                     Some(event) => Ok(event),
@@ -1044,12 +1044,12 @@ pub fn play(
                                 log_pending_hdr_timeout(&pending_hdr);
                             }
                             if let Some(pending) = released {
-                                latest_decoded = Some((pending, true));
+                                latest_decoded = Some(pending);
                             }
                         } else {
                             // Drop stale queued frames immediately so GpuFrame pool tokens
                             // are returned before the decoder falls back to CPU readback.
-                            latest_decoded = Some((frames, hdr_pending));
+                            latest_decoded = Some(frames);
                         }
                     }
                     Ok(VideoEvent::Sample { mut sample }) => {
@@ -1066,7 +1066,7 @@ pub fn play(
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 }
             }
-            if let Some((frames, _hdr_pending)) = latest_decoded {
+            if let Some(frames) = latest_decoded {
                 if frames.present(hooks, pending_hdr.is_released(host_hdr))? {
                     control.mark_video_decoded();
                 }

@@ -4877,9 +4877,11 @@ struct StreamPage {
               const containerH = this.streamContainerHeightVp > 0
                 ? this.streamContainerHeightVp
                 : this.viewModel.displayInfo.screenHeight;
-              const maxOffset = Math.max(0, (containerH - 42) / 2 - 12 - this.bottomSafeHeight);
+              const halfSpan = (containerH - 42) / 2;
+              const minOffset = -Math.max(0, halfSpan - 12);
+              const maxOffset = Math.max(0, halfSpan - 12 - this.bottomSafeHeight);
               const next = Math.round(this.leftBallDragStartOffsetY + event.offsetY);
-              this.leftFloatingBallOffsetY = Math.max(-maxOffset, Math.min(maxOffset, next));
+              this.leftFloatingBallOffsetY = Math.max(minOffset, Math.min(maxOffset, next));
             })
             .onActionEnd(() => {
               PreferencesUtil.put(FLOATING_HANDLE_LEFT_OFFSET_Y_PREF_KEY, this.leftFloatingBallOffsetY).catch(() => {});

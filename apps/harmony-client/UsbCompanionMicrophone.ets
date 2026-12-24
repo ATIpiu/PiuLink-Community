@@ -121,9 +121,17 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       this.ensureOpen();
       if (reply.statusCode !== 200) throw new Error(`当前会话无法查询主机麦克风 (HTTP ${reply.statusCode})。`);
       const info = JSON.parse(reply.body) as InputStatus;
-      const backends = Array.isArray(info.backends)
-        ? info.backends.map((b: string) => b.trim().toLowerCase()).filter((b: string) => b.length > 0)
-        : [];
+      const backends: string[] = [];
+      if (Array.isArray(info.backends)) {
+        for (const item of info.backends as Object[]) {
+          if (typeof item === 'string') {
+            const normalized = item.trim().toLowerCase();
+            if (normalized.length > 0) {
+              backends.push(normalized);
+            }
+          }
+        }
+      }
       const preferredBackend = backends.find((b: string) => b === 'wasapi')
         || backends.find((b: string) => b === 'usbip')
         || backends[0];
@@ -231,8 +239,18 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
     if (this.closed) return;
     this.closed = true; this.active = false; this.status = reason;
     this.inbox.fail(); this.queued = [];
-    if (this.tls) this.tls.close().catch(() => {});
-    else if (this.tcp) this.tcp.close().catch(() => {});
+    const tls = this.tls;
+    const tcp = this.tcp;
+    this.tls = undefined;
+    this.tcp = undefined;
+    if (tls) {
+      try { tls.off('message'); } catch (_) {}
+      try { tls.off('close'); } catch (_) {}
+      try { tls.off('error'); } catch (_) {}
+      tls.close().catch(() => {});
+    } else if (tcp) {
+      tcp.close().catch(() => {});
+    }
     const capture = this.capture;
     if (capture) capture.release().catch(() => {});
     this.capture = undefined;

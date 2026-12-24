@@ -115,20 +115,29 @@ pub unsafe extern "C" fn pl_client_rtsp_open(
     }
     let key_arr: &[u8; 16] = &*key.cast::<[u8; 16]>();
     let record = slice::from_raw_parts_mut(record, len as usize);
+    // Perform stateless AEAD decryption and tag verification FIRST so unauthenticated
+    // packets or wrong-key probes cannot reset or poison RTSP_OPEN_REPLAY.
+    let seq = match rtsp_record::open_checked_inner(key_arr, true, record) {
+        Ok(seq) => seq,
+        Err(OpenError::ShortHeader) => return -1,
+        Err(OpenError::Unencrypted) => return -2,
+        Err(OpenError::Partial) => return -3,
+        Err(OpenError::Excess) => return -4,
+        Err(OpenError::Authentication) => return -5,
+    };
     let mut replay = RTSP_OPEN_REPLAY.lock().unwrap_or_else(|e| e.into_inner());
     if !replay.active || !ct_eq_16(&replay.key, key_arr) {
         replay.key = *key_arr;
-        replay.last_seq = 0;
+        replay.last_seq = seq;
         replay.active = true;
+        return HEADER as i32;
     }
-    match rtsp_record::open_checked_with_seq(key_arr, true, record, &mut replay.last_seq) {
-        Ok(_) => HEADER as i32,
-        Err(OpenError::ShortHeader) => -1,
-        Err(OpenError::Unencrypted) => -2,
-        Err(OpenError::Partial) => -3,
-        Err(OpenError::Excess) => -4,
-        Err(OpenError::Authentication) => -5,
+    if seq <= replay.last_seq {
+        record[HEADER..].zeroize();
+        return -5;
     }
+    replay.last_seq = seq;
+    HEADER as i32
 }
 
 #[cfg(test)]
@@ -206,7 +215,26 @@ mod tests {
                 pl_client_rtsp_open(key.as_ptr(), 16, r2.clone().as_mut_ptr(), r2.len() as i32),
                 HEADER as i32
             );
-            // Key rotation resets replay state.
+            // Failed AEAD open with a different key must NOT reset replay state for `key`.
+            let wrong_key = [0x99u8; 16];
+            assert_eq!(
+                pl_client_rtsp_open(
+                    wrong_key.as_ptr(),
+                    16,
+                    r1.clone().as_mut_ptr(),
+                    r1.len() as i32
+                ),
+                -5
+            );
+            // Replay of seq 1 under `key` must STILL be rejected and its payload zeroized.
+            let mut replay_r1 = r1.clone();
+            assert_eq!(
+                pl_client_rtsp_open(key.as_ptr(), 16, replay_r1.as_mut_ptr(), replay_r1.len() as i32),
+                -5
+            );
+            assert!(replay_r1[HEADER..].iter().all(|&b| b == 0));
+
+            // Key rotation with a valid authenticated record resets replay state.
             let key2 = [0x44u8; 16];
             let mut r3 = vec![0u8; HEADER];
             r3.extend_from_slice(b"RTSP/1.0 200 OK\r\n\r\n");

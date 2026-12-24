@@ -430,10 +430,15 @@ fn handle_device_access_v1(
         .to_owned();
 
     let already_paired = state.identity.is_cert_paired(&client_der);
+    let peer_key = tls
+        .sock
+        .peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| client_fp.clone());
     let decision = if already_paired {
         "Authorized"
     } else if let Some(pw) = proof.password.as_deref().filter(|s| !s.is_empty()) {
-        if state.identity.verify_access_password(pw) {
+        if state.identity.verify_access_password(&peer_key, pw) {
             state.approval_gate.cancel();
             "Authorized"
         } else {

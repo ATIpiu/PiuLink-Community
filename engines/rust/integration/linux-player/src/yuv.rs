@@ -5,6 +5,7 @@ pub enum PixelFormat {
     Yuvj420p,
     Nv12,
     Yuv444p,
+    Yuvj444p,
     Yuv420p10le,
 }
 
@@ -15,11 +16,30 @@ impl PixelFormat {
             0 => Some(Self::Yuv420p),      // AV_PIX_FMT_YUV420P
             5 => Some(Self::Yuv444p),      // AV_PIX_FMT_YUV444P
             12 => Some(Self::Yuvj420p),    // AV_PIX_FMT_YUVJ420P
-            14 => Some(Self::Yuv444p),     // AV_PIX_FMT_YUVJ444P
+            14 => Some(Self::Yuvj444p),    // AV_PIX_FMT_YUVJ444P
             23 => Some(Self::Nv12),        // AV_PIX_FMT_NV12
             62 => Some(Self::Yuv420p10le), // AV_PIX_FMT_YUV420P10LE
             _ => None,
         }
+    }
+
+    /// Returns true for deprecated JPEG/full-range pixel formats (`YUVJ*`).
+    pub fn is_jpeg_full_range(self) -> bool {
+        matches!(self, Self::Yuvj420p | Self::Yuvj444p)
+    }
+}
+
+#[inline]
+fn plane_has_bounds(plane_len: usize, stride: usize, row_bytes: usize, rows: usize) -> bool {
+    if rows == 0 || row_bytes == 0 || stride < row_bytes {
+        return false;
+    }
+    match (rows - 1)
+        .checked_mul(stride)
+        .and_then(|off| off.checked_add(row_bytes))
+    {
+        Some(required) => plane_len >= required,
+        None => false,
     }
 }
 
@@ -73,12 +93,25 @@ pub fn yuv420p_to_bgrx(
     full_range: bool,
     out_bgrx: &mut Vec<u8>,
 ) {
-    out_bgrx.resize(width * height * 4, 0);
+    let Some(out_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        out_bgrx.clear();
+        return;
+    };
+    let chroma_w = width.div_ceil(2);
+    let chroma_h = height.div_ceil(2);
+    if !plane_has_bounds(y_plane.len(), y_stride, width, height)
+        || !plane_has_bounds(u_plane.len(), u_stride, chroma_w, chroma_h)
+        || !plane_has_bounds(v_plane.len(), v_stride, chroma_w, chroma_h)
+    {
+        out_bgrx.clear();
+        return;
+    }
+    out_bgrx.resize(out_len, 0);
     for row in 0..height {
         let y_row = &y_plane[row * y_stride..row * y_stride + width];
         let uv_row = row / 2;
-        let u_line = &u_plane[uv_row * u_stride..];
-        let v_line = &v_plane[uv_row * v_stride..];
+        let u_line = &u_plane[uv_row * u_stride..uv_row * u_stride + chroma_w];
+        let v_line = &v_plane[uv_row * v_stride..uv_row * v_stride + chroma_w];
         let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
         for col in 0..width {
             let uv_col = col / 2;
@@ -94,6 +127,7 @@ pub fn yuv420p_to_bgrx(
 }
 
 /// Converts semi-planar NV12 into tightly packed BGRX32.
+#[allow(clippy::too_many_arguments)]
 pub fn nv12_to_bgrx(
     y_plane: &[u8],
     uv_plane: &[u8],
@@ -101,23 +135,44 @@ pub fn nv12_to_bgrx(
     uv_stride: usize,
     width: usize,
     height: usize,
+    full_range: bool,
     out_bgrx: &mut Vec<u8>,
 ) {
-    out_bgrx.resize(width * height * 4, 0);
+    let Some(out_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(2) else {
+        out_bgrx.clear();
+        return;
+    };
+    let chroma_h = height.div_ceil(2);
+    if !plane_has_bounds(y_plane.len(), y_stride, width, height)
+        || !plane_has_bounds(uv_plane.len(), uv_stride, uv_row_bytes, chroma_h)
+    {
+        out_bgrx.clear();
+        return;
+    }
+    out_bgrx.resize(out_len, 0);
     for row in 0..height {
         let y_row = &y_plane[row * y_stride..row * y_stride + width];
-        let uv_line = &uv_plane[(row / 2) * uv_stride..];
+        let uv_off_row = (row / 2) * uv_stride;
+        let uv_line = &uv_plane[uv_off_row..uv_off_row + uv_row_bytes];
         let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
         for col in 0..width {
             let uv_off = (col / 2) * 2;
-            let px = yuv_limited_to_bgrx(y_row[col], uv_line[uv_off], uv_line[uv_off + 1]);
+            let px = if full_range {
+                yuv_full_to_bgrx(y_row[col], uv_line[uv_off], uv_line[uv_off + 1])
+            } else {
+                yuv_limited_to_bgrx(y_row[col], uv_line[uv_off], uv_line[uv_off + 1])
+            };
             let off = col * 4;
             dst_row[off..off + 4].copy_from_slice(&px);
         }
     }
 }
 
-/// Converts planar YUV444P into tightly packed BGRX32.
+/// Converts planar YUV444P (or YUVJ444P when `full_range == true`) into tightly packed BGRX32.
 #[allow(clippy::too_many_arguments)]
 pub fn yuv444p_to_bgrx(
     y_plane: &[u8],
@@ -128,16 +183,32 @@ pub fn yuv444p_to_bgrx(
     v_stride: usize,
     width: usize,
     height: usize,
+    full_range: bool,
     out_bgrx: &mut Vec<u8>,
 ) {
-    out_bgrx.resize(width * height * 4, 0);
+    let Some(out_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        out_bgrx.clear();
+        return;
+    };
+    if !plane_has_bounds(y_plane.len(), y_stride, width, height)
+        || !plane_has_bounds(u_plane.len(), u_stride, width, height)
+        || !plane_has_bounds(v_plane.len(), v_stride, width, height)
+    {
+        out_bgrx.clear();
+        return;
+    }
+    out_bgrx.resize(out_len, 0);
     for row in 0..height {
         let y_row = &y_plane[row * y_stride..row * y_stride + width];
         let u_row = &u_plane[row * u_stride..row * u_stride + width];
         let v_row = &v_plane[row * v_stride..row * v_stride + width];
         let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
         for col in 0..width {
-            let px = yuv_limited_to_bgrx(y_row[col], u_row[col], v_row[col]);
+            let px = if full_range {
+                yuv_full_to_bgrx(y_row[col], u_row[col], v_row[col])
+            } else {
+                yuv_limited_to_bgrx(y_row[col], u_row[col], v_row[col])
+            };
             let off = col * 4;
             dst_row[off..off + 4].copy_from_slice(&px);
         }
@@ -155,21 +226,46 @@ pub fn yuv420p10le_to_bgrx(
     v_stride: usize,
     width: usize,
     height: usize,
+    full_range: bool,
     out_bgrx: &mut Vec<u8>,
 ) {
-    out_bgrx.resize(width * height * 4, 0);
+    let Some(out_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(y_row_bytes) = width.checked_mul(2) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(2) else {
+        out_bgrx.clear();
+        return;
+    };
+    let chroma_h = height.div_ceil(2);
+    if !plane_has_bounds(y_plane.len(), y_stride, y_row_bytes, height)
+        || !plane_has_bounds(u_plane.len(), u_stride, uv_row_bytes, chroma_h)
+        || !plane_has_bounds(v_plane.len(), v_stride, uv_row_bytes, chroma_h)
+    {
+        out_bgrx.clear();
+        return;
+    }
+    out_bgrx.resize(out_len, 0);
     for row in 0..height {
-        let y_row = &y_plane[row * y_stride..];
+        let y_row = &y_plane[row * y_stride..row * y_stride + y_row_bytes];
         let uv_row = row / 2;
-        let u_line = &u_plane[uv_row * u_stride..];
-        let v_line = &v_plane[uv_row * v_stride..];
+        let u_line = &u_plane[uv_row * u_stride..uv_row * u_stride + uv_row_bytes];
+        let v_line = &v_plane[uv_row * v_stride..uv_row * v_stride + uv_row_bytes];
         let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
         for col in 0..width {
             let y10 = u16::from_le_bytes([y_row[col * 2], y_row[col * 2 + 1]]);
             let uv_idx = (col / 2) * 2;
             let u10 = u16::from_le_bytes([u_line[uv_idx], u_line[uv_idx + 1]]);
             let v10 = u16::from_le_bytes([v_line[uv_idx], v_line[uv_idx + 1]]);
-            let px = yuv_limited_to_bgrx((y10 >> 2) as u8, (u10 >> 2) as u8, (v10 >> 2) as u8);
+            let px = if full_range {
+                yuv_full_to_bgrx((y10 >> 2) as u8, (u10 >> 2) as u8, (v10 >> 2) as u8)
+            } else {
+                yuv_limited_to_bgrx((y10 >> 2) as u8, (u10 >> 2) as u8, (v10 >> 2) as u8)
+            };
             let off = col * 4;
             dst_row[off..off + 4].copy_from_slice(&px);
         }
@@ -241,14 +337,34 @@ pub fn yuv420p10le_hdr_to_bgrx(
     height: usize,
     out_bgrx: &mut Vec<u8>,
 ) {
+    let Some(out_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(y_row_bytes) = width.checked_mul(2) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(2) else {
+        out_bgrx.clear();
+        return;
+    };
+    let chroma_h = height.div_ceil(2);
+    if !plane_has_bounds(y_plane.len(), y_stride, y_row_bytes, height)
+        || !plane_has_bounds(u_plane.len(), u_stride, uv_row_bytes, chroma_h)
+        || !plane_has_bounds(v_plane.len(), v_stride, uv_row_bytes, chroma_h)
+    {
+        out_bgrx.clear();
+        return;
+    }
     let pq_lut = pq_eotf_lut();
     let srgb_lut = linear_to_srgb_lut();
-    out_bgrx.resize(width * height * 4, 0);
+    out_bgrx.resize(out_len, 0);
     for row in 0..height {
-        let y_row = &y_plane[row * y_stride..];
+        let y_row = &y_plane[row * y_stride..row * y_stride + y_row_bytes];
         let uv_row = row / 2;
-        let u_line = &u_plane[uv_row * u_stride..];
-        let v_line = &v_plane[uv_row * v_stride..];
+        let u_line = &u_plane[uv_row * u_stride..uv_row * u_stride + uv_row_bytes];
+        let v_line = &v_plane[uv_row * v_stride..uv_row * v_stride + uv_row_bytes];
         let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
         for col in 0..width {
             let y10 = (u16::from_le_bytes([y_row[col * 2], y_row[col * 2 + 1]]) & 0x03FF) as f32;
@@ -344,6 +460,32 @@ pub fn normalize_pointer_to_viewport(
     (x, y, ref_w, ref_h)
 }
 
+/// Zeroes only the letterbox/pillarbox margins outside `vp` so full-viewport scaling
+/// avoids redundantly clearing the entire output buffer (e.g. 33 MB at 4K).
+fn clear_letterbox_bars(out: &mut [u8], dst_w: usize, dst_h: usize, vp: VideoViewportRect) {
+    let row_bytes = dst_w * 4;
+    if vp.off_y > 0 {
+        out[..vp.off_y * row_bytes].fill(0);
+    }
+    let bottom_y = vp.off_y + vp.fit_h;
+    if bottom_y < dst_h {
+        out[bottom_y * row_bytes..].fill(0);
+    }
+    if vp.off_x > 0 || vp.off_x + vp.fit_w < dst_w {
+        let left_bytes = vp.off_x * 4;
+        let right_start = (vp.off_x + vp.fit_w) * 4;
+        for dy in 0..vp.fit_h {
+            let row_start = (vp.off_y + dy) * row_bytes;
+            if left_bytes > 0 {
+                out[row_start..row_start + left_bytes].fill(0);
+            }
+            if right_start < row_bytes {
+                out[row_start + right_start..row_start + row_bytes].fill(0);
+            }
+        }
+    }
+}
+
 /// Fast nearest-neighbor BGRX32 scaler for window resize / aspect-preserving fit.
 pub fn scale_bgrx_nearest(
     src: &[u8],
@@ -353,18 +495,26 @@ pub fn scale_bgrx_nearest(
     dst_h: usize,
     out: &mut Vec<u8>,
 ) {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    let Some(src_bytes) = src_w.checked_mul(src_h).and_then(|n| n.checked_mul(4)) else {
+        out.clear();
+        return;
+    };
+    let Some(dst_bytes) = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(4)) else {
+        out.clear();
+        return;
+    };
+    if src_bytes == 0 || dst_bytes == 0 || src.len() < src_bytes {
         out.clear();
         return;
     }
     if src_w == dst_w && src_h == dst_h {
-        out.resize(src.len(), 0);
-        out.copy_from_slice(src);
+        out.resize(src_bytes, 0);
+        out.copy_from_slice(&src[..src_bytes]);
         return;
     }
-    out.fill(0);
-    out.resize(dst_w * dst_h * 4, 0);
+    out.resize(dst_bytes, 0);
     let vp = compute_video_viewport(src_w, src_h, dst_w, dst_h);
+    clear_letterbox_bars(out, dst_w, dst_h, vp);
     let fit_w = vp.fit_w;
     let fit_h = vp.fit_h;
     let off_x = vp.off_x;
@@ -391,18 +541,26 @@ pub fn scale_bgrx_bilinear(
     dst_h: usize,
     out: &mut Vec<u8>,
 ) {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    let Some(src_bytes) = src_w.checked_mul(src_h).and_then(|n| n.checked_mul(4)) else {
+        out.clear();
+        return;
+    };
+    let Some(dst_bytes) = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(4)) else {
+        out.clear();
+        return;
+    };
+    if src_bytes == 0 || dst_bytes == 0 || src.len() < src_bytes {
         out.clear();
         return;
     }
     if src_w == dst_w && src_h == dst_h {
-        out.resize(src.len(), 0);
-        out.copy_from_slice(src);
+        out.resize(src_bytes, 0);
+        out.copy_from_slice(&src[..src_bytes]);
         return;
     }
-    out.fill(0);
-    out.resize(dst_w * dst_h * 4, 0);
+    out.resize(dst_bytes, 0);
     let vp = compute_video_viewport(src_w, src_h, dst_w, dst_h);
+    clear_letterbox_bars(out, dst_w, dst_h, vp);
     let fit_w = vp.fit_w;
     let fit_h = vp.fit_h;
     let off_x = vp.off_x;
@@ -1024,16 +1182,44 @@ mod tests {
     #[test]
     fn converts_nv12_and_scales_cleanly() {
         let mut out = Vec::new();
-        nv12_to_bgrx(&[235; 16], &[128; 8], 4, 4, 4, 4, &mut out);
+        nv12_to_bgrx(&[235; 16], &[128; 8], 4, 4, 4, 4, false, &mut out);
         assert_eq!(out.len(), 64);
         assert_eq!(&out[0..4], &[255, 255, 255, 255]);
 
-        let mut scaled = Vec::new();
+        // Full-range NV12 maps Y=0 -> black, Y=255 -> white, and Y=16 -> dark gray (not clipped to 0).
+        nv12_to_bgrx(&[16; 16], &[128; 8], 4, 4, 4, 4, true, &mut out);
+        assert_eq!(&out[0..4], &[16, 16, 16, 255]);
+
+        nv12_to_bgrx(&[235; 16], &[128; 8], 4, 4, 4, 4, false, &mut out);
+        let mut scaled = vec![0xAA; 8 * 6 * 4];
         scale_bgrx_nearest(&out, 4, 4, 8, 6, &mut scaled);
         assert_eq!(scaled.len(), 8 * 6 * 4);
         // 4x4 (1:1) inside 8x6 (4:3) produces 1px pillarbox bars on left/right.
         assert_eq!(&scaled[0..4], &[0, 0, 0, 0]);
         assert_eq!(&scaled[4..8], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn converters_reject_out_of_bounds_slices_and_strides_without_panicking() {
+        let mut out = vec![1, 2, 3, 4];
+        yuv420p_to_bgrx(&[235; 2], &[128], &[128], 2, 1, 1, 2, 2, false, &mut out);
+        assert!(out.is_empty());
+
+        out = vec![1, 2, 3, 4];
+        nv12_to_bgrx(&[235; 16], &[128; 2], 4, 4, 4, 4, false, &mut out);
+        assert!(out.is_empty());
+
+        out = vec![1, 2, 3, 4];
+        yuv444p_to_bgrx(&[235; 4], &[128; 4], &[128; 4], 1, 2, 2, 2, 2, true, &mut out);
+        assert!(out.is_empty());
+
+        out = vec![1, 2, 3, 4];
+        yuv420p10le_to_bgrx(&[0; 4], &[0; 2], &[0; 2], 4, 2, 2, 2, 2, false, &mut out);
+        assert!(out.is_empty());
+
+        out = vec![1, 2, 3, 4];
+        yuv420p10le_hdr_to_bgrx(&[0; 4], &[0; 2], &[0; 2], 4, 2, 2, 2, 2, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
