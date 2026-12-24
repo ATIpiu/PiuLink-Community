@@ -4,6 +4,7 @@
   <Package Id="ATIPiuLabs.PiuLink.Client" Name="PiuLink Client" Manufacturer="ATIPiu Labs"
            Version="$(var.ClientVersion)" Scope="perMachine" Language="2052" Codepage="936">
     <MajorUpgrade IgnoreLanguage="yes" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="已安装较新版本的 PiuLink 控制端。" />
+    <Launch Condition="Installed OR (VersionNT64 AND VersionNT &gt;= 603)" Message="PiuLink 控制端仅支持 64 位 Windows 10 (1809) 及以上系统。" />
     <ui:WixUI Id="WixUI_Minimal" />
     <UIRef Id="WixUI_ErrorProgressText" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />

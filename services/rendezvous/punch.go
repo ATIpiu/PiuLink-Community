@@ -568,11 +568,11 @@ func (s *punchState) wakeV3Locked(c *call, role int) {
 
 func (c *call) peerMode(role int) string {
 	peer := 1 - role
-	if c.v3Seen[peer] {
-		return "v3"
-	}
 	if c.ice[peer] != nil {
 		return "v2"
+	}
+	if c.v3Seen[peer] {
+		return "v3"
 	}
 	return "unknown"
 }

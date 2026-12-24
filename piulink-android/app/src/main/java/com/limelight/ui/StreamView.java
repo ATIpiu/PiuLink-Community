@@ -166,7 +166,6 @@ public class StreamView extends SurfaceView {
             }
 
             @Override public void closeConnection() {
-                if (generation == inputGeneration) invalidateInputSession();
                 super.closeConnection();
             }
 

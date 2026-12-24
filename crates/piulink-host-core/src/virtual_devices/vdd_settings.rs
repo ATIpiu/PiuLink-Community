@@ -61,17 +61,38 @@ pub fn send_vdd_pipe_command(command: &str) -> Result<()> {
     #[cfg(windows)]
     {
         use std::io::Write;
+        use std::sync::{Mutex, OnceLock};
+        static PIPE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = PIPE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let utf16_bytes: Vec<u8> = command
             .encode_utf16()
             .flat_map(|u| u.to_le_bytes())
             .collect();
-        let mut pipe = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(r"\\.\pipe\MTTVirtualDisplayPipe")?;
-        pipe.write_all(&utf16_bytes)?;
-        pipe.flush()?;
-        Ok(())
+        let mut last_err = None;
+        for attempt in 0..8 {
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(r"\\.\pipe\MTTVirtualDisplayPipe")
+            {
+                Ok(mut pipe) => {
+                    pipe.write_all(&utf16_bytes)?;
+                    pipe.flush()?;
+                    return Ok(());
+                }
+                Err(err) if err.raw_os_error() == Some(231) && attempt < 7 => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("MTTVirtualDisplayPipe busy")))
     }
 }
 

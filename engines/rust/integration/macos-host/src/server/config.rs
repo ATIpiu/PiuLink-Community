@@ -66,7 +66,7 @@ impl Options {
         let mut managed_ports = false;
         let mut name = String::from("PiuLink Mac");
         let mut display = None;
-        let mut clipboard = false;
+        let mut clipboard = true;
         let mut session_guardian_default = false;
         let mut file_inbox = None;
         let mut microphone_device = None;
