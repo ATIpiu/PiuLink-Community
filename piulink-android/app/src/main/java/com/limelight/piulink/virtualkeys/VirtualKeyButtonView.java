@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -40,6 +41,9 @@ public final class VirtualKeyButtonView extends View {
     private boolean pressed;
     private boolean latched;
     private float lastScrollY;
+    private boolean dragVisualTracked;
+    private float dragVisualX;
+    private float dragVisualY;
 
     private int dragPointerId = MotionEvent.INVALID_POINTER_ID;
     private boolean resizingInEdit;
@@ -55,6 +59,9 @@ public final class VirtualKeyButtonView extends View {
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF bounds = new RectF();
+    private final Path dragRingPath = new Path();
+    private final Path mouseClipPath = new Path();
+    private final RectF mouseBody = new RectF();
 
     public VirtualKeyButtonView(Context context, VirtualKeyItem item, VirtualKeyInputDispatcher dispatcher) {
         super(context);
@@ -121,6 +128,7 @@ public final class VirtualKeyButtonView extends View {
         activePointerId = MotionEvent.INVALID_POINTER_ID;
         scrollGesture.reset();
         mouseDragGesture.reset();
+        dragVisualTracked = false;
         invalidate();
     }
 
@@ -136,6 +144,13 @@ public final class VirtualKeyButtonView extends View {
         float corner = Math.min(bounds.width(), bounds.height()) * 0.5f;
 
         boolean active = pressed || latched;
+        if (isMouseDrag()) {
+            drawMouseDragContent(canvas, w, h, active);
+            if (editMode && selected) {
+                drawResizeHandle(canvas, w, h);
+            }
+            return;
+        }
         fillPaint.setColor(active ? 0x9965B5F6 : 0x6E171B24);
         canvas.drawRoundRect(bounds, corner, corner, fillPaint);
 
@@ -177,6 +192,76 @@ public final class VirtualKeyButtonView extends View {
         if (editMode && selected) {
             drawResizeHandle(canvas, w, h);
         }
+    }
+
+    private void drawMouseDragContent(Canvas canvas, float w, float h, boolean active) {
+        float minDim = Math.min(w, h);
+        float cx = w * 0.5f;
+        float cy = h * 0.5f;
+        float outerRadius = Math.max(0f, minDim * 0.5f - dp(2.5f));
+        float knobRadius = minDim * 0.225f;
+        float knobX = cx;
+        float knobY = cy;
+        if (active && dragVisualTracked) {
+            float maxTravel = Math.max(0f, outerRadius - knobRadius - dp(3f));
+            float dx = dragVisualX - cx;
+            float dy = dragVisualY - cy;
+            float distance = (float) Math.hypot(dx, dy);
+            if (distance > maxTravel && distance > 0f) {
+                float scale = maxTravel / distance;
+                dx *= scale;
+                dy *= scale;
+            }
+            knobX = cx + dx;
+            knobY = cy + dy;
+        }
+
+        fillPaint.setColor(active ? 0x523C8CDB : 0x54171B24);
+        canvas.drawCircle(cx, cy, outerRadius, fillPaint);
+
+        editBorderPaint.setColor(editMode
+                ? (selected ? 0xFFF4C77B : 0xAA7CC4FF)
+                : (active ? 0xFFEAF4FF : 0x9AD7E1EE));
+        dragRingPath.reset();
+        dragRingPath.addCircle(cx, cy, outerRadius, Path.Direction.CW);
+        canvas.drawPath(dragRingPath, editBorderPaint);
+
+        fillPaint.setColor(active ? 0xF25AA9F2 : 0xD2252C3A);
+        canvas.drawCircle(knobX, knobY, knobRadius, fillPaint);
+        borderPaint.setColor(active ? 0xFFEAF4FF : 0xA6D7E1EE);
+        borderPaint.setStrokeWidth(dp(1.2f));
+        canvas.drawCircle(knobX, knobY, knobRadius, borderPaint);
+
+        drawMouseLeftButtonIcon(canvas, knobX, knobY, knobRadius, active);
+        borderPaint.setStrokeWidth(dp(1.5f));
+    }
+
+    private void drawMouseLeftButtonIcon(Canvas canvas, float cx, float cy,
+                                         float knobRadius, boolean active) {
+        float bodyHeight = knobRadius * 1.18f;
+        float bodyWidth = bodyHeight * 0.64f;
+        mouseBody.set(cx - bodyWidth * 0.5f, cy - bodyHeight * 0.5f,
+                cx + bodyWidth * 0.5f, cy + bodyHeight * 0.5f);
+        float radius = bodyWidth * 0.46f;
+        float separatorY = mouseBody.top + bodyHeight * 0.43f;
+        float strokeWidth = Math.max(dp(1.2f), knobRadius * 0.09f);
+        int color = active ? Color.WHITE : 0xFFEAF2FD;
+
+        mouseClipPath.reset();
+        mouseClipPath.addRoundRect(mouseBody, radius, radius, Path.Direction.CW);
+        canvas.save();
+        canvas.clipPath(mouseClipPath);
+        fillPaint.setColor(color);
+        canvas.drawRect(mouseBody.left, mouseBody.top,
+                cx - strokeWidth * 0.35f, separatorY, fillPaint);
+        canvas.restore();
+
+        borderPaint.setColor(color);
+        borderPaint.setStrokeWidth(strokeWidth);
+        canvas.drawRoundRect(mouseBody, radius, radius, borderPaint);
+        canvas.drawLine(mouseBody.left, separatorY, mouseBody.right, separatorY, borderPaint);
+        canvas.drawLine(cx, mouseBody.top, cx, separatorY, borderPaint);
+        borderPaint.setStrokeWidth(dp(1.5f));
     }
 
     private void drawResizeHandle(Canvas canvas, float w, float h) {
@@ -337,6 +422,9 @@ public final class VirtualKeyButtonView extends View {
                 } else if (isMouseDrag()) {
                     pressed = true;
                     mouseDragGesture.start(pointerCoordX(event, index), pointerCoordY(event, index));
+                    dragVisualTracked = true;
+                    dragVisualX = event.getX(index);
+                    dragVisualY = event.getY(index);
                     sendAction(true);
                 } else if (item.toggle) {
                     latched = !latched;
@@ -361,6 +449,7 @@ public final class VirtualKeyButtonView extends View {
                     scrollGesture.reset();
                 } else if (isMouseDrag()) {
                     mouseDragGesture.reset();
+                    dragVisualTracked = false;
                     if (pressed) {
                         sendAction(false);
                     }
@@ -381,6 +470,7 @@ public final class VirtualKeyButtonView extends View {
                     scrollGesture.reset();
                 } else if (isMouseDrag()) {
                     mouseDragGesture.reset();
+                    dragVisualTracked = false;
                     if (pressed) {
                         sendAction(false);
                     }
@@ -412,9 +502,13 @@ public final class VirtualKeyButtonView extends View {
                     if (index < 0) {
                         return false;
                     }
+                    dragVisualTracked = true;
+                    dragVisualX = event.getX(index);
+                    dragVisualY = event.getY(index);
                     if (mouseDragGesture.update(pointerCoordX(event, index), pointerCoordY(event, index))) {
                         dispatcher.sendMouseMove(mouseDragGesture.getDeltaX(), mouseDragGesture.getDeltaY());
                     }
+                    invalidate();
                 }
                 return true;
             }

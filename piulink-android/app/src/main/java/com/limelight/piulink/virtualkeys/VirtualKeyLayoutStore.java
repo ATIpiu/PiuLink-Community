@@ -369,7 +369,7 @@ public final class VirtualKeyLayoutStore {
 
         List<PresetEntry> mouse = new ArrayList<>();
         mouse.add(new PresetEntry("鼠标左键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "左键", 0, MouseButtonPacket.BUTTON_LEFT, (byte) 0, 68f, false));
-        mouse.add(new PresetEntry("按住左键拖动视角", VirtualKeyItem.TYPE_MOUSE_DRAG, "左键拖", 0, MouseButtonPacket.BUTTON_LEFT, (byte) 0, 84f, false));
+        mouse.add(new PresetEntry("鼠标左键（可拖动）", VirtualKeyItem.TYPE_MOUSE_DRAG, "左键", 0, MouseButtonPacket.BUTTON_LEFT, (byte) 0, 84f, false));
         mouse.add(new PresetEntry("鼠标右键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "右键", 0, MouseButtonPacket.BUTTON_RIGHT, (byte) 0, 60f, false));
         mouse.add(new PresetEntry("鼠标中键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "中键", 0, MouseButtonPacket.BUTTON_MIDDLE, (byte) 0, 54f, false));
         mouse.add(new PresetEntry("滚轮向上", VirtualKeyItem.TYPE_MOUSE_SCROLL, "滚轮↑", 0, (byte) 0, (byte) 1, 52f, false));

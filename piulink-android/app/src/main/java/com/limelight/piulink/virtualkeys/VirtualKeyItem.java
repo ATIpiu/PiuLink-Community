@@ -175,6 +175,11 @@ public final class VirtualKeyItem {
             return null;
         }
         String label = obj.optString("label", "");
+        if (TYPE_MOUSE_DRAG.equals(type) && "左键拖".equals(label)) {
+            // Keep older saved layouts in sync with the shorter drag-key caption;
+            // the button itself now draws the left-mouse glyph instead of text.
+            label = "左键";
+        }
         int vk = obj.optInt("vk", 0);
         byte modifiers = (byte) obj.optInt("modifiers", 0);
         byte mouseButton = (byte) obj.optInt("mouseButton", 0);

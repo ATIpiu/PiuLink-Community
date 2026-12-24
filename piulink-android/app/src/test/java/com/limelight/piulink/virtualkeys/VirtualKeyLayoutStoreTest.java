@@ -1,5 +1,6 @@
 package com.limelight.piulink.virtualkeys;
 
+import org.json.JSONObject;
 import org.junit.Test;
 
 import java.util.HashSet;
@@ -106,8 +107,8 @@ public class VirtualKeyLayoutStoreTest {
             for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
                 if (!VirtualKeyItem.TYPE_MOUSE_DRAG.equals(entry.type)) continue;
                 foundDrag = true;
-                assertEquals("按住左键拖动视角", entry.title);
-                assertEquals("左键拖", entry.label);
+                assertEquals("鼠标左键（可拖动）", entry.title);
+                assertEquals("左键", entry.label);
                 assertEquals(1, entry.mouseButton);
                 assertFalse(entry.toggle);
 
@@ -124,6 +125,24 @@ public class VirtualKeyLayoutStoreTest {
             }
         }
         assertTrue(foundDrag);
+    }
+
+    @Test
+    public void legacyMouseDragCaptionIsMigrated() throws Exception {
+        JSONObject legacy = new JSONObject();
+        legacy.put("id", "legacy-drag");
+        legacy.put("type", VirtualKeyItem.TYPE_MOUSE_DRAG);
+        legacy.put("label", "左键拖");
+        legacy.put("mouseButton", 1);
+        legacy.put("xPercent", 0.5);
+        legacy.put("yPercent", 0.5);
+        legacy.put("sizeDp", 84);
+
+        VirtualKeyItem restored = VirtualKeyItem.fromJson(legacy);
+
+        assertTrue(restored != null);
+        assertEquals("左键", restored.label);
+        assertEquals(VirtualKeyItem.TYPE_MOUSE_DRAG, restored.type);
     }
 
     @Test
