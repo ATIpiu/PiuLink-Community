@@ -201,6 +201,40 @@ public class VirtualKeyLayoutStoreTest {
     }
 
     @Test
+    public void customMouseLabelRoundTripsAndTakesPrecedence() throws Exception {
+        VirtualKeyItem mouse = new VirtualKeyItem("custom_lmb", VirtualKeyItem.TYPE_MOUSE_BUTTON,
+                "左键", 0, (byte) 0, (byte) 1, (byte) 0, 0.5f, 0.5f, 54f, false);
+        assertFalse(mouse.hasCustomLabel());
+
+        mouse.label = "开火";
+        mouse.customLabel = true;
+        List<VirtualKeyItem> restoredItems = VirtualKeyLayoutStore.deserialize(
+                VirtualKeyLayoutStore.serialize(java.util.Collections.singletonList(mouse)));
+        assertEquals(1, restoredItems.size());
+        VirtualKeyItem restored = restoredItems.get(0);
+        assertEquals("开火", restored.label);
+        assertTrue(restored.hasCustomLabel());
+        assertTrue(restored.copy().hasCustomLabel());
+    }
+
+    @Test
+    public void legacyRenamedMouseKeysAreTreatedAsCustom() throws Exception {
+        JSONObject legacy = new JSONObject();
+        legacy.put("id", "legacy-mouse");
+        legacy.put("type", VirtualKeyItem.TYPE_MOUSE_BUTTON);
+        legacy.put("label", "瞄准");
+        legacy.put("mouseButton", 3);
+        legacy.put("xPercent", 0.5);
+        legacy.put("yPercent", 0.5);
+        legacy.put("sizeDp", 54);
+
+        VirtualKeyItem restored = VirtualKeyItem.fromJson(legacy);
+        assertTrue(restored != null);
+        assertEquals("瞄准", restored.label);
+        assertTrue(restored.hasCustomLabel());
+    }
+
+    @Test
     public void layoutPresetsAreDistinctAndSerializable() {
         assertEquals(4, VirtualKeyLayoutStore.getLayoutPresetCount());
         assertEquals(4, VirtualKeyLayoutStore.getLayoutPresetNames().length);

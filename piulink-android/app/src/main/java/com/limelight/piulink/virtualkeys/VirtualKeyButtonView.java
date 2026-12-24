@@ -9,6 +9,8 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
@@ -21,6 +23,12 @@ import com.limelight.nvstream.input.MouseButtonPacket;
  * optional toggle latch, and edit-mode dragging.
  */
 public final class VirtualKeyButtonView extends View {
+    private static final int BACKSPACE_KEYCODE = 0x08;
+    private static final long BACKSPACE_REPEAT_DELAY_MS = 420L;
+    private static final long BACKSPACE_REPEAT_INITIAL_INTERVAL_MS = 140L;
+    private static final long BACKSPACE_REPEAT_MIN_INTERVAL_MS = 32L;
+    private static final float BACKSPACE_REPEAT_ACCELERATION = 0.82f;
+
     public interface EditListener {
         void onSelected(VirtualKeyItem item);
         void onDragged(VirtualKeyItem item, float newXPercent, float newYPercent);
@@ -33,6 +41,22 @@ public final class VirtualKeyButtonView extends View {
     private final VirtualScrollGesture scrollGesture = new VirtualScrollGesture();
     private final VirtualMouseDragGesture mouseDragGesture = new VirtualMouseDragGesture();
     private final Drawable scrollPadIcon;
+    private final Handler repeatHandler = new Handler(Looper.getMainLooper());
+    private long backspaceRepeatIntervalMs = BACKSPACE_REPEAT_INITIAL_INTERVAL_MS;
+    private final Runnable backspaceRepeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!pressed || activePointerId == MotionEvent.INVALID_POINTER_ID
+                    || !isAcceleratingBackspace()) {
+                return;
+            }
+            sendAction(true);
+            sendAction(false);
+            backspaceRepeatIntervalMs = Math.max(BACKSPACE_REPEAT_MIN_INTERVAL_MS,
+                    Math.round(backspaceRepeatIntervalMs * BACKSPACE_REPEAT_ACCELERATION));
+            repeatHandler.postDelayed(this, backspaceRepeatIntervalMs);
+        }
+    };
 
     private boolean editMode;
     private boolean selected;
@@ -113,6 +137,7 @@ public final class VirtualKeyButtonView extends View {
     }
 
     public void releaseActiveInput() {
+        stopBackspaceRepeat();
         if (pressed || latched) {
             if (isMouseDrag()) {
                 if (pressed) {
@@ -131,6 +156,12 @@ public final class VirtualKeyButtonView extends View {
         mouseDragGesture.reset();
         dragVisualTracked = false;
         invalidate();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        releaseActiveInput();
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -155,7 +186,7 @@ public final class VirtualKeyButtonView extends View {
         fillPaint.setColor(active ? 0x9965B5F6 : 0x6E171B24);
         canvas.drawRoundRect(bounds, corner, corner, fillPaint);
 
-        if (isMouseButtonIcon()) {
+        if (isMouseButtonIcon() && !item.hasCustomLabel()) {
             if (editMode) {
                 editBorderPaint.setColor(selected ? 0xFFF4C77B : 0xAA7CC4FF);
                 canvas.drawRoundRect(bounds, corner, corner, editBorderPaint);
@@ -245,11 +276,34 @@ public final class VirtualKeyButtonView extends View {
         borderPaint.setStrokeWidth(dp(1.2f));
         canvas.drawCircle(knobX, knobY, knobRadius, borderPaint);
 
-        float iconHeight = knobRadius * 1.18f;
-        float iconWidth = iconHeight * 0.64f;
-        drawMouseButtonIcon(canvas, knobX, knobY, iconWidth, iconHeight, active,
-                MouseButtonPacket.BUTTON_LEFT);
+        if (item.hasCustomLabel()) {
+            drawKnobLabel(canvas, item.label.trim(), knobX, knobY, knobRadius, active);
+        } else {
+            float iconHeight = knobRadius * 1.18f;
+            float iconWidth = iconHeight * 0.64f;
+            drawMouseButtonIcon(canvas, knobX, knobY, iconWidth, iconHeight, active,
+                    MouseButtonPacket.BUTTON_LEFT);
+        }
         borderPaint.setStrokeWidth(dp(1.5f));
+    }
+
+    private void drawKnobLabel(Canvas canvas, String label, float cx, float cy,
+                               float knobRadius, boolean active) {
+        if (label == null || label.isEmpty()) return;
+        float baseSize = label.length() <= 2 ? knobRadius * 1.0f
+                : label.length() <= 4 ? knobRadius * 0.72f : knobRadius * 0.56f;
+        float textSize = Math.max(dp(5f), Math.min(dp(11f), baseSize));
+        textPaint.setTextSize(textSize);
+        float maxTextWidth = knobRadius * 1.55f;
+        float measured = textPaint.measureText(label);
+        if (measured > maxTextWidth && measured > 0f) {
+            textSize = Math.max(dp(4f), textSize * maxTextWidth / measured);
+            textPaint.setTextSize(textSize);
+        }
+        textPaint.setColor(active ? Color.WHITE : 0xEEF0F4FA);
+        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        float baseline = cy - (fm.ascent + fm.descent) * 0.5f;
+        canvas.drawText(label, cx, baseline, textPaint);
     }
 
     private boolean isMouseButtonIcon() {
@@ -262,14 +316,14 @@ public final class VirtualKeyButtonView extends View {
     private void drawMouseButtonGlyph(Canvas canvas, float w, float h, boolean active) {
         float cx = w * 0.5f;
         float cy = h * 0.5f;
-        float knobRadius = Math.min(w, h) * 0.5f - dp(1.5f);
+        float knobRadius = Math.min(w, h) * 0.42f;
         fillPaint.setColor(active ? 0xF25AA9F2 : 0xD2252C3A);
         canvas.drawCircle(cx, cy, knobRadius, fillPaint);
         borderPaint.setColor(active ? 0xFFEAF4FF : 0xA6D7E1EE);
         borderPaint.setStrokeWidth(dp(1.2f));
         canvas.drawCircle(cx, cy, knobRadius, borderPaint);
 
-        float bodyHeight = knobRadius * 1.40f;
+        float bodyHeight = knobRadius * 1.30f;
         float bodyWidth = bodyHeight * 0.72f;
         drawMouseButtonIcon(canvas, cx, cy, bodyWidth, bodyHeight, active, item.mouseButton);
         borderPaint.setStrokeWidth(dp(1.5f));
@@ -347,7 +401,8 @@ public final class VirtualKeyButtonView extends View {
         String label = item.label != null ? item.label.trim() : "";
         boolean defaultWheelWord = label.equals("滚轮") || label.equals("滾輪")
                 || label.equalsIgnoreCase("Wheel");
-        boolean hasLabel = !label.isEmpty() && !defaultWheelWord;
+        boolean hasLabel = !label.isEmpty()
+                && (item.hasCustomLabel() || !defaultWheelWord);
         float minDim = Math.min(w, h);
         float iconSize = minDim * (hasLabel ? 0.50f : 0.62f);
         float iconCenterY = h * (hasLabel ? 0.42f : 0.5f);
@@ -483,6 +538,11 @@ public final class VirtualKeyButtonView extends View {
                     dragVisualX = event.getX(index);
                     dragVisualY = event.getY(index);
                     sendAction(true);
+                } else if (isAcceleratingBackspace()) {
+                    pressed = true;
+                    sendAction(true);
+                    sendAction(false);
+                    startBackspaceRepeat();
                 } else if (item.toggle) {
                     latched = !latched;
                     pressed = true;
@@ -502,6 +562,7 @@ public final class VirtualKeyButtonView extends View {
                     return false;
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
+                stopBackspaceRepeat();
                 if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
                     scrollGesture.reset();
                 } else if (isMouseDrag()) {
@@ -523,6 +584,7 @@ public final class VirtualKeyButtonView extends View {
                     return false;
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
+                stopBackspaceRepeat();
                 if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
                     scrollGesture.reset();
                 } else if (isMouseDrag()) {
@@ -581,6 +643,23 @@ public final class VirtualKeyButtonView extends View {
         } else if (VirtualKeyItem.TYPE_MOUSE_BUTTON.equals(item.type) || isMouseDrag()) {
             dispatcher.setMouseButtonPressed(item.mouseButton, down);
         }
+    }
+
+    private boolean isAcceleratingBackspace() {
+        if (!VirtualKeyItem.TYPE_KEY.equals(item.type) || item.toggle || item.modifiers != 0) {
+            return false;
+        }
+        return (item.vk & 0xFF) == BACKSPACE_KEYCODE;
+    }
+
+    private void startBackspaceRepeat() {
+        stopBackspaceRepeat();
+        backspaceRepeatIntervalMs = BACKSPACE_REPEAT_INITIAL_INTERVAL_MS;
+        repeatHandler.postDelayed(backspaceRepeatRunnable, BACKSPACE_REPEAT_DELAY_MS);
+    }
+
+    private void stopBackspaceRepeat() {
+        repeatHandler.removeCallbacks(backspaceRepeatRunnable);
     }
 
     private boolean isMouseDrag() {
