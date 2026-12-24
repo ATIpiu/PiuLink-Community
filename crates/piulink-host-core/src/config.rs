@@ -247,7 +247,8 @@ impl HostConfig {
         let Ok(bytes) = fs::read(&path) else {
             return HostPreferences::default();
         };
-        let mut prefs: HostPreferences = serde_json::from_slice(&bytes).unwrap_or_default();
+        let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let mut prefs: HostPreferences = serde_json::from_slice(payload).unwrap_or_default();
         if prefs.file_inbox.trim().is_empty() {
             prefs.file_inbox = default_file_inbox();
         }
@@ -449,6 +450,23 @@ mod tests {
         assert_eq!(saved["autoUnlockEnabled"], serde_json::json!(true));
         assert_eq!(saved["sessionGuardian"], serde_json::json!(false));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_preferences_accepts_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cfg-bom-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = HostConfig::new(dir.clone());
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"publicEnabled":true,"staticLowHz":false}"#);
+        fs::write(cfg.preferences_path(), bytes).unwrap();
+        let prefs = cfg.load_preferences();
+        assert!(prefs.public_enabled);
+        assert!(!prefs.static_low_hz);
         let _ = fs::remove_dir_all(&dir);
     }
 }

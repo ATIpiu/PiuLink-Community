@@ -367,6 +367,7 @@ pub(super) enum UiEvent {
     },
     SshPublicKey(Result<String, String>),
     LogsLoaded(Result<String, String>),
+    QosProbeFinished(String),
     DiagnosticsPreviewReady(String, Result<String, String>),
     DiagnosticsUploaded(Result<String, String>),
     SkillExported(Result<Option<String>, String>),

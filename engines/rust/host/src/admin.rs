@@ -326,8 +326,20 @@ fn change_owned_display(
 
 
 fn digest(s: &str) -> Result<[u8; 32]> {
+    let trimmed = s.trim();
+    let stripped = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
     let mut result = [0; 32];
-    hex::decode_to_slice(s, &mut result)?;
+    if stripped.contains(':') {
+        let compact: String = stripped.chars().filter(|&c| c != ':').collect();
+        hex::decode_to_slice(&compact, &mut result)
+            .with_context(|| format!("invalid owner/fingerprint hex digest (len={})", compact.len()))?;
+    } else {
+        hex::decode_to_slice(stripped, &mut result)
+            .with_context(|| format!("invalid owner/fingerprint hex digest (len={})", stripped.len()))?;
+    }
     Ok(result)
 }
 fn prelogin_token_authenticated(header: &str) -> bool {

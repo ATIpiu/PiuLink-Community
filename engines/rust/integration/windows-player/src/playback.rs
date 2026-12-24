@@ -54,6 +54,7 @@ struct DecodeOverloadState {
     last_network_loss_percent: Option<f32>,
     last_bottleneck_log: Option<Instant>,
     backoff_level: usize,
+    consecutive_gap_idrs: u32,
 }
 
 impl DecodeOverloadState {
@@ -66,7 +67,25 @@ impl DecodeOverloadState {
             last_network_loss_percent: None,
             last_bottleneck_log: None,
             backoff_level: 0,
+            consecutive_gap_idrs: 0,
         }
+    }
+
+    fn receiver_gap_cooldown(&self) -> Duration {
+        match self.consecutive_gap_idrs {
+            0 => IDR_DEBOUNCE,
+            1 => Duration::from_millis(260),
+            2 => Duration::from_millis(520),
+            _ => Duration::from_millis(1_000),
+        }
+    }
+
+    fn record_receiver_gap_idr(&mut self) {
+        self.consecutive_gap_idrs = self.consecutive_gap_idrs.saturating_add(1);
+    }
+
+    fn reset_receiver_gap_idr(&mut self) {
+        self.consecutive_gap_idrs = 0;
     }
 
     fn prune_drops(&mut self, now: Instant) {
@@ -1154,6 +1173,7 @@ fn drain_receive_events(
             ReceiveEvent::Frame(unit) if unit.keyframe || !*needs_idr => {
                 if unit.keyframe {
                     *needs_idr = false;
+                    overload.reset_receiver_gap_idr();
                 }
                 let timestamp = clock.sample(unit.timestamp_90khz);
                 match enqueue_decode_unit(
@@ -1204,9 +1224,10 @@ fn drain_receive_events(
                     &promoted,
                     Some(ReceiveEvent::Frame(u)) if u.keyframe
                 );
-                if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                if !promoted_is_idr && last_idr.elapsed() >= overload.receiver_gap_cooldown() {
                     trace_playback_event("decode.need_keyframe", "receiver_gap");
                     let _ = video_tx.send(VideoEvent::NeedKeyframe);
+                    overload.record_receiver_gap_idr();
                     *last_idr = Instant::now();
                 }
                 next_event = promoted;

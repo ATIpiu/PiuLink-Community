@@ -912,6 +912,11 @@ pub(super) fn handle_ui_event(
                                 Err(err) => err,
                             };
                         }
+                        UiEvent::QosProbeFinished(result) => {
+                            let mut s = state.write();
+                            s.qos_probe_busy = false;
+                            s.qos_probe_text = result;
+                        }
                         UiEvent::DiagnosticsPreviewReady(description, res) => {
                             let mut s = state.write();
                             s.diag_busy = false;

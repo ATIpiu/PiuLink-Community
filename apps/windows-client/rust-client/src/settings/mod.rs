@@ -12,6 +12,7 @@ mod host_config;
 mod local_direct;
 mod logs;
 mod profile;
+mod qos_probe;
 mod routes;
 mod skill_export;
 mod ssh;
@@ -47,6 +48,7 @@ pub(crate) use host_config::{
 };
 pub(crate) use local_direct::ensure_client_autostart_on_launch;
 pub(crate) use profile::edit_profile;
+pub(crate) use qos_probe::run_udp_qos_probe;
 pub(crate) use routes::edit_routes;
 pub(crate) use skill_export::{export_skill_zip, pick_skill_save_path};
 pub(crate) use ssh::open_device_ssh;

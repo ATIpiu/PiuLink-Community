@@ -53,6 +53,8 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let reduced = s.reduced_motion;
     let logs_txt = s.logs_text.clone();
     let logs_loading = s.logs_loading;
+    let qos_probe_busy = s.qos_probe_busy;
+    let qos_probe_text = s.qos_probe_text.clone();
     let diag_desc = s.diag_desc.clone();
     let diag_busy = s.diag_busy;
     let diag_res = s.diag_result.clone();
@@ -298,6 +300,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                         div { class: "p-note", "显示采集：{diag_display_text}" }
                                         div { class: "p-note", "虚拟显示驱动：{diag_vdd_text}" }
                                         div { class: "p-note", "远程邀请开关：{diag_enabled_text}" }
+                                        div { class: "p-note", "运营商 UDP QoS 探测：{qos_probe_text}" }
                                     }
                                     div { class: "p-inline-actions", style: "margin-top: 12px; flex-wrap: wrap;",
                                         button {
@@ -313,6 +316,24 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                 });
                                             },
                                             "重新自查"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            disabled: qos_probe_busy,
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = state.write();
+                                                    st.qos_probe_busy = true;
+                                                    st.qos_probe_text = "正在探测中（轻量 UDP 突发包检测，约 1.2 秒）…".to_string();
+                                                }
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let summary = settings::run_udp_qos_probe();
+                                                    let _ = tx.send(UiEvent::QosProbeFinished(summary));
+                                                });
+                                            },
+                                            if qos_probe_busy { "QoS 探测中…" } else { "QoS 探测" }
                                         }
                                         if host_installed && !host_ready && !svc_not_installed {
                                             if svc_running_port_down {

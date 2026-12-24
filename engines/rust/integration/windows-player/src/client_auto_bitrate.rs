@@ -16,6 +16,7 @@ const MAX_PROBE_BACKOFF_WINDOWS: u32 = 40;
 const MAX_SAMPLE_GAP_MS: u64 = 2_500;
 const QUEUE_DELAY_WINDOWS: u32 = 3;
 const THROUGHPUT_WINDOW_MS: u64 = 60_000;
+const QOS_CEILING_HOLD_MS: u64 = 120_000;
 
 #[derive(Default)]
 pub struct ThroughputHistory {
@@ -205,6 +206,8 @@ pub struct AutoBitrate {
     last_change_ms: Option<u64>,
     last_probe_ms: Option<u64>,
     recovery_backoff: u32,
+    qos_ceiling: Option<u32>,
+    qos_ceiling_until_ms: Option<u64>,
 }
 
 impl AutoBitrate {
@@ -258,6 +261,8 @@ impl AutoBitrate {
             last_change_ms: None,
             last_probe_ms: None,
             recovery_backoff: 0,
+            qos_ceiling: None,
+            qos_ceiling_until_ms: None,
         })
     }
 
@@ -399,7 +404,16 @@ impl AutoBitrate {
         // 30 fps desktop video), low rendered_fps is host cadence, not decode overload.
         let receiver_keeping_up = received_fps > 0.0 && rendered_fps >= received_fps * 0.85;
         let proc_ratio = self.preference.processing_frame_ratio();
-        let emergency = processing_ms > frame_ms * 1.5
+        // Passive ISP UDP QoS policer detection (zero extra packets or CPU/GPU load
+        // when healthy): heavy packet loss (>= 35%) paired with a received bitrate
+        // capped well below the encoder target (< 75%) indicates a hard UDP ceiling.
+        let qos_policer_hit = !self.hold_quality_on_loss
+            && network_loss >= 35.0
+            && received >= MIN_KBPS
+            && received.saturating_mul(100) < acknowledged.saturating_mul(75)
+            && (rendered_fps < self.fps as f32 * 0.35 || network_loss >= 50.0);
+        let emergency = qos_policer_hit
+            || processing_ms > frame_ms * 1.5
             || (!receiver_keeping_up
                 && (if self.hold_quality_on_loss {
                     incoming_video || processing_ms > frame_ms * proc_ratio
@@ -427,23 +441,29 @@ impl AutoBitrate {
             if self
                 .last_change_ms
                 .is_some_and(|last| now_ms.saturating_sub(last) < DOWNGRADE_COOLDOWN_MS)
-                && !emergency
+                && !(failed_probe || qos_policer_hit)
             {
                 return 0;
             }
-            let floor = if emergency {
-                MIN_KBPS
-            } else {
-                (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS)
-            };
+            let floor = (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS);
             let (downgrade_num, downgrade_den) = self.preference.downgrade_factor();
-            let next = if emergency {
+            let mut next = if emergency {
                 (acknowledged / 4).min(10_000).max(floor.min(acknowledged))
             } else if queue_cut {
                 (acknowledged * 4 / 5).max(floor.min(acknowledged))
             } else {
                 (acknowledged * downgrade_num / downgrade_den).max(floor.min(acknowledged))
             };
+            if qos_policer_hit {
+                let qos_target = (received.saturating_mul(3) / 4).clamp(MIN_KBPS, acknowledged);
+                let soft_ceiling = (received.saturating_mul(4) / 5).clamp(MIN_KBPS, self.ceiling);
+                self.qos_ceiling = Some(match self.qos_ceiling {
+                    Some(prev) => prev.min(soft_ceiling),
+                    None => soft_ceiling,
+                });
+                self.qos_ceiling_until_ms = Some(now_ms.saturating_add(QOS_CEILING_HOLD_MS));
+                next = next.min(qos_target);
+            }
             if next < acknowledged {
                 if failed_probe {
                     self.recovery_backoff = (self.recovery_backoff + PROBE_BACKOFF_WINDOWS)
@@ -459,6 +479,17 @@ impl AutoBitrate {
             }
         }
 
+        if self
+            .qos_ceiling_until_ms
+            .is_some_and(|until| now_ms >= until)
+        {
+            self.qos_ceiling = None;
+            self.qos_ceiling_until_ms = None;
+        }
+        let effective_ceiling = self
+            .qos_ceiling
+            .map_or(self.ceiling, |cap| self.ceiling.min(cap));
+
         // Allow static desktop keepalives (~10 Hz) to recover bitrate back toward
         // the initial budget once loss and queue delay have cleared.
         let low_motion_recovery = self.target < self.initial
@@ -470,14 +501,14 @@ impl AutoBitrate {
             self.healthy = 0;
         }
         let recovery_windows = self.preference.recovery_windows(rtt_ms >= HIGH_RTT_MS);
-        if self.target < self.ceiling
+        if self.target < effective_ceiling
             && self.healthy >= recovery_windows + self.recovery_backoff
             && self
                 .last_change_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= DOWNGRADE_COOLDOWN_MS)
         {
             let step = (self.target / self.preference.recovery_step_divisor()).max(500);
-            let next = (self.target + step).min(self.ceiling);
+            let next = (self.target + step).min(effective_ceiling);
             self.healthy = 0;
             self.pending = Some((next, now_ms));
             return next;
@@ -1028,5 +1059,43 @@ mod tests {
             sample(&mut state, 6000, 10_000, 30.0, 0.0, 0.0, 2.0, 2.0),
             7_500
         );
+    }
+
+    #[test]
+    fn passive_isp_qos_policer_snaps_below_measured_throughput_and_holds_soft_ceiling() {
+        let mut state = AutoBitrate::new(23_000, 35_000, 60).unwrap();
+        // Healthy first second: zero QoS interference.
+        assert_eq!(
+            state.observe_with_received_fps(1_000, 23_000, 5_554, 56.0, 53.0, 0.0, 0.0, 1.8, 0.1, 39),
+            0
+        );
+        // Second 2: ISP hard UDP policer caps received throughput at ~2754 kbps with 76.7% loss.
+        // ABR must immediately snap to 75% of received (~2065 kbps) instead of 23000/4=5750 kbps.
+        let snapped = state.observe_with_received_fps(
+            2_000, 23_000, 2_754, 0.0, 0.0, 76.7, 0.0, 0.0, 0.0, 39,
+        );
+        assert_eq!(snapped, 2_065);
+        // Once encoder acknowledges 2065 kbps and runs clean at 60fps, recovery stays capped
+        // by the soft QoS ceiling (2754 * 4 / 5 = 2203 kbps) during the hold window.
+        let mut recovered = 0;
+        for sec in 3..30 {
+            let next = state.observe_with_received_fps(
+                sec * 1_000,
+                2_065,
+                1_900,
+                60.0,
+                60.0,
+                0.0,
+                0.0,
+                0.4,
+                0.02,
+                45,
+            );
+            if next > 0 {
+                recovered = next;
+                break;
+            }
+        }
+        assert_eq!(recovered, 2_203);
     }
 }
