@@ -16,6 +16,7 @@ public final class VirtualKeyInputDispatcher {
         void sendKeyboard(short keyWithPrefix, byte direction, byte modifiers);
         void sendMouseButton(byte button, boolean down);
         void sendMouseScroll(byte clicks);
+        void sendMouseMove(int deltaX, int deltaY);
     }
 
     private final Sink sink;
@@ -124,6 +125,12 @@ public final class VirtualKeyInputDispatcher {
     public void sendMouseScroll(byte clicks) {
         if (clicks != 0 && sink != null) {
             sink.sendMouseScroll(clicks);
+        }
+    }
+
+    public void sendMouseMove(int deltaX, int deltaY) {
+        if ((deltaX != 0 || deltaY != 0) && sink != null) {
+            sink.sendMouseMove(deltaX, deltaY);
         }
     }
 

@@ -100,6 +100,33 @@ public class VirtualKeyLayoutStoreTest {
     }
 
     @Test
+    public void catalogContainsMomentaryLeftMouseDragPreset() throws Exception {
+        boolean foundDrag = false;
+        for (VirtualKeyLayoutStore.PresetCategory category : VirtualKeyLayoutStore.catalogCategories()) {
+            for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
+                if (!VirtualKeyItem.TYPE_MOUSE_DRAG.equals(entry.type)) continue;
+                foundDrag = true;
+                assertEquals("按住左键拖动视角", entry.title);
+                assertEquals("左键拖", entry.label);
+                assertEquals(1, entry.mouseButton);
+                assertFalse(entry.toggle);
+
+                VirtualKeyItem created = entry.instantiate(0.5f, 0.5f);
+                assertEquals(VirtualKeyItem.TYPE_MOUSE_DRAG, created.type);
+                assertEquals(1, created.mouseButton);
+                assertFalse(created.toggle);
+                List<VirtualKeyItem> restored = VirtualKeyLayoutStore.parseLayoutSnapshot(
+                        VirtualKeyLayoutStore.normalizeLayoutSnapshot(
+                                "[" + created.toJson().toString() + "]"));
+                assertEquals(1, restored.size());
+                assertEquals(VirtualKeyItem.TYPE_MOUSE_DRAG, restored.get(0).type);
+                assertEquals(1, restored.get(0).mouseButton);
+            }
+        }
+        assertTrue(foundDrag);
+    }
+
+    @Test
     public void layoutPresetsAreDistinctAndSerializable() {
         assertEquals(4, VirtualKeyLayoutStore.getLayoutPresetCount());
         assertEquals(4, VirtualKeyLayoutStore.getLayoutPresetNames().length);

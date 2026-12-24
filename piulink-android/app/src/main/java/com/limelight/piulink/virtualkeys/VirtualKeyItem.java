@@ -17,6 +17,7 @@ public final class VirtualKeyItem {
     public static final String TYPE_KEY = "key";
     public static final String TYPE_MOUSE_BUTTON = "mouse_button";
     public static final String TYPE_MOUSE_SCROLL = "mouse_scroll";
+    public static final String TYPE_MOUSE_DRAG = "mouse_drag";
     public static final String TYPE_SCROLL_PAD = "scroll_pad";
 
     public static final int WHEEL_SLOT_COUNT = 8;
@@ -210,6 +211,9 @@ public final class VirtualKeyItem {
         if (TYPE_SCROLL_PAD.equals(type)) {
             return 68.0f;
         }
+        if (TYPE_MOUSE_DRAG.equals(type)) {
+            return 84.0f;
+        }
         return 54.0f;
     }
 
@@ -220,6 +224,7 @@ public final class VirtualKeyItem {
                 || TYPE_KEY.equals(type)
                 || TYPE_MOUSE_BUTTON.equals(type)
                 || TYPE_MOUSE_SCROLL.equals(type)
+                || TYPE_MOUSE_DRAG.equals(type)
                 || TYPE_SCROLL_PAD.equals(type);
     }
 

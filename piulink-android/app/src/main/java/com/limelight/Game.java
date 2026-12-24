@@ -5829,6 +5829,13 @@ PerformanceOverlayView performanceOverlayView;
                     }
 
                     @Override
+                    public void sendMouseMove(int deltaX, int deltaY) {
+                        if (connected && conn != null) {
+                            moveTouchPointer(deltaX, deltaY);
+                        }
+                    }
+
+                    @Override
                     public void sendMouseScroll(byte clicks) {
                         if (connected && conn != null) {
                             conn.sendMouseScroll(clicks);

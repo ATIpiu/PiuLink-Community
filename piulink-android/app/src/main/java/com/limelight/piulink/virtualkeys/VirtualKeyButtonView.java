@@ -29,6 +29,7 @@ public final class VirtualKeyButtonView extends View {
     private final VirtualKeyItem item;
     private final VirtualKeyInputDispatcher dispatcher;
     private final VirtualScrollGesture scrollGesture = new VirtualScrollGesture();
+    private final VirtualMouseDragGesture mouseDragGesture = new VirtualMouseDragGesture();
     private final Drawable scrollPadIcon;
 
     private boolean editMode;
@@ -105,7 +106,11 @@ public final class VirtualKeyButtonView extends View {
 
     public void releaseActiveInput() {
         if (pressed || latched) {
-            if (!item.toggle && pressed) {
+            if (isMouseDrag()) {
+                if (pressed) {
+                    sendAction(false);
+                }
+            } else if (!item.toggle && pressed) {
                 sendAction(false);
             } else if (item.toggle && latched) {
                 sendAction(false);
@@ -115,6 +120,7 @@ public final class VirtualKeyButtonView extends View {
         latched = false;
         activePointerId = MotionEvent.INVALID_POINTER_ID;
         scrollGesture.reset();
+        mouseDragGesture.reset();
         invalidate();
     }
 
@@ -328,6 +334,10 @@ public final class VirtualKeyButtonView extends View {
                     pressed = true;
                     scrollGesture.reset();
                     lastScrollY = event.getY(index);
+                } else if (isMouseDrag()) {
+                    pressed = true;
+                    mouseDragGesture.start(pointerCoordX(event, index), pointerCoordY(event, index));
+                    sendAction(true);
                 } else if (item.toggle) {
                     latched = !latched;
                     pressed = true;
@@ -349,6 +359,11 @@ public final class VirtualKeyButtonView extends View {
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
                 if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
                     scrollGesture.reset();
+                } else if (isMouseDrag()) {
+                    mouseDragGesture.reset();
+                    if (pressed) {
+                        sendAction(false);
+                    }
                 } else if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     sendAction(false);
                 }
@@ -364,6 +379,11 @@ public final class VirtualKeyButtonView extends View {
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
                 if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
                     scrollGesture.reset();
+                } else if (isMouseDrag()) {
+                    mouseDragGesture.reset();
+                    if (pressed) {
+                        sendAction(false);
+                    }
                 } else if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     sendAction(false);
                 }
@@ -387,6 +407,14 @@ public final class VirtualKeyButtonView extends View {
                     if (clicks != 0) {
                         dispatcher.sendMouseScroll(clicks);
                     }
+                } else if (isMouseDrag()) {
+                    int index = event.findPointerIndex(activePointerId);
+                    if (index < 0) {
+                        return false;
+                    }
+                    if (mouseDragGesture.update(pointerCoordX(event, index), pointerCoordY(event, index))) {
+                        dispatcher.sendMouseMove(mouseDragGesture.getDeltaX(), mouseDragGesture.getDeltaY());
+                    }
                 }
                 return true;
             }
@@ -399,9 +427,13 @@ public final class VirtualKeyButtonView extends View {
     private void sendAction(boolean down) {
         if (VirtualKeyItem.TYPE_KEY.equals(item.type)) {
             dispatcher.setKeyComboPressed(item.vk, item.modifiers, down);
-        } else if (VirtualKeyItem.TYPE_MOUSE_BUTTON.equals(item.type)) {
+        } else if (VirtualKeyItem.TYPE_MOUSE_BUTTON.equals(item.type) || isMouseDrag()) {
             dispatcher.setMouseButtonPressed(item.mouseButton, down);
         }
+    }
+
+    private boolean isMouseDrag() {
+        return VirtualKeyItem.TYPE_MOUSE_DRAG.equals(item.type);
     }
 
     private float dp(float value) {
