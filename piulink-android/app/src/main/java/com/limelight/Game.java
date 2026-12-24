@@ -8858,9 +8858,11 @@ private String hudModeKey(int mode) {
         surfaceCreated = false;
 
         if (attemptedConnection) {
-            if (backgroundSession != null && !leavingStream && !isFinishing() && !pipExited) {
-                // BackgroundStreamService keeps the session alive across Activity stop;
-                // detach the destroyed surface without tearing down NvConnection.
+            boolean keepAliveForPicker = suppressDisconnectOnTransientActivity && (connected || connecting);
+            if ((backgroundSession != null || keepAliveForPicker) && !leavingStream && !isFinishing() && !pipExited) {
+                // BackgroundStreamService or the system document picker keeps the
+                // session alive across Activity stop; detach the destroyed surface
+                // without tearing down NvConnection.
                 com.limelight.piulink.PiuLinkRustBridge.nativeDetachStreamSurface();
                 decoderRenderer.setRenderTarget(null);
                 return;
