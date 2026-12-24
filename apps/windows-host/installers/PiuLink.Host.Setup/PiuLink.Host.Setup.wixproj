@@ -11,7 +11,7 @@
     <PiuLinkPublicPreview Condition="'$(PiuLinkPublicPreview)' == ''">0</PiuLinkPublicPreview>
     <PiuLinkPureRust Condition="'$(PiuLinkPureRust)' == ''">1</PiuLinkPureRust>
     <PiuLinkSkipRustBuild Condition="'$(PiuLinkSkipRustBuild)' == ''">0</PiuLinkSkipRustBuild>
-    <PiuLinkRustHostVersion Condition="'$(PiuLinkRustHostVersion)' == ''">0.7.2</PiuLinkRustHostVersion>
+    <PiuLinkRustHostVersion Condition="'$(PiuLinkRustHostVersion)' == ''">0.7.3</PiuLinkRustHostVersion>
     <PiuLinkMicrophonePackage Condition="'$(PiuLinkMicrophonePackage)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\artifacts\PiuLinkMic-signed-x64</PiuLinkMicrophonePackage>
     <BundleMicrophone Condition="'$(BundleMicrophone)' == '' And '$(LocalMicComputer)' == '' And Exists('$(PiuLinkMicrophonePackage)')">1</BundleMicrophone>
     <BundleMicrophone Condition="'$(BundleMicrophone)' == ''">0</BundleMicrophone>

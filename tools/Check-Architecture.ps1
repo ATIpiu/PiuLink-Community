@@ -198,6 +198,7 @@ $expectedManifests = [ordered]@{
     'piulink-windows-player' = 'engines/rust/integration/windows-player/Cargo.toml'
     'piulink-macos-capture'  = 'engines/rust/integration/macos-host/Cargo.toml'
     'moonlight-core'         = 'engines/rust/integration/android-core/Cargo.toml'
+    'piulink-android-host'   = 'engines/rust/integration/android-host/Cargo.toml'
     'piulink-stream-core'    = 'engines/rust/integration/portable/Cargo.toml'
     'piulink-web-host'       = 'engines/rust/web-session/Cargo.toml'
     'piulink-apple-app'      = 'engines/rust/apple-app/Cargo.toml'
@@ -306,6 +307,16 @@ $layerRules = @{
         Forbidden = @(
             'piulink-stream-host', 'piulink-windows-player', 'piulink-macos-capture',
             'piulink-web-host', 'piulink-windows-client',
+            'windows', 'windows-sys'
+        )
+    }
+
+    # Android Phone Host protocol crate: must not depend on desktop host/client shells or Win32
+    'piulink-android-host' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-client-engine', 'piulink-windows-player',
+            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-windows-client',
             'windows', 'windows-sys'
         )
     }
