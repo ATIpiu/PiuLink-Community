@@ -186,9 +186,11 @@ public class VirtualKeyLayoutStoreTest {
             fail("invalid snapshot should throw");
         } catch (org.json.JSONException expected) {
         }
+        assertEquals("[]", VirtualKeyLayoutStore.normalizeLayoutSnapshot("[]"));
+        assertEquals(0, VirtualKeyLayoutStore.parseLayoutSnapshot("[]").size());
         try {
-            VirtualKeyLayoutStore.normalizeLayoutSnapshot("[]");
-            fail("empty snapshot should throw");
+            VirtualKeyLayoutStore.normalizeLayoutSnapshot("");
+            fail("blank snapshot should throw");
         } catch (org.json.JSONException expected) {
         }
     }
