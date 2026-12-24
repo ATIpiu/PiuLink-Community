@@ -262,8 +262,15 @@ public final class VirtualKeyButtonView extends View {
     private void drawMouseButtonGlyph(Canvas canvas, float w, float h, boolean active) {
         float cx = w * 0.5f;
         float cy = h * 0.5f;
-        float bodyHeight = Math.min(h * 0.92f, w * 0.86f / 0.78f);
-        float bodyWidth = bodyHeight * 0.78f;
+        float knobRadius = Math.min(w, h) * 0.44f;
+        fillPaint.setColor(active ? 0xF25AA9F2 : 0xD2252C3A);
+        canvas.drawCircle(cx, cy, knobRadius, fillPaint);
+        borderPaint.setColor(active ? 0xFFEAF4FF : 0xA6D7E1EE);
+        borderPaint.setStrokeWidth(dp(1.2f));
+        canvas.drawCircle(cx, cy, knobRadius, borderPaint);
+
+        float bodyHeight = knobRadius * 1.62f;
+        float bodyWidth = bodyHeight * 0.72f;
         drawMouseButtonIcon(canvas, cx, cy, bodyWidth, bodyHeight, active, item.mouseButton);
         borderPaint.setStrokeWidth(dp(1.5f));
     }
