@@ -1282,9 +1282,10 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             let upgrade_ok = headers
                 .get("upgrade")
                 .is_some_and(|v| v == "piulink-microphone-v1")
-                && headers
-                    .get("connection")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("Upgrade"))
+                && headers.get("connection").is_some_and(|v| {
+                    v.split(',')
+                        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+                })
                 && session_valid;
             if !upgrade_ok {
                 let resp = serde_json::json!({ "error": "invalid_microphone_request" });

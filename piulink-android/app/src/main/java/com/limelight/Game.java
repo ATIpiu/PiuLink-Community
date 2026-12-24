@@ -5233,7 +5233,7 @@ PerformanceOverlayView performanceOverlayView;
             showMicMessage(R.string.mic_host_unavailable);
             return;
         }
-        if (!connected || !activityResumed || leavingStream || serverCert == null) {
+        if (!connected || !activityResumed || leavingStream || serverCert == null || isFinishing() || isDestroyed()) {
             showMicMessage(R.string.mic_session_required);
             return;
         }
@@ -5242,10 +5242,6 @@ PerformanceOverlayView performanceOverlayView;
             return;
         }
         boolean hasMicPermission = checkCallingOrSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-        if (hasMicPermission && !hasWindowFocus()) {
-            showMicMessage(R.string.mic_session_required);
-            return;
-        }
         micMessage = null;
         micPermissionPending = true;
         if (!hasMicPermission) {
@@ -5285,11 +5281,11 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private void startGrantedMicrophone() {
-        if (!micPermissionPending || !micPermissionGranted || !activityResumed || !hasWindowFocus() ||
-                !hostMicAvailable()) return;
+        if (!micPermissionPending || !micPermissionGranted || !activityResumed ||
+                isFinishing() || isDestroyed() || !hostMicAvailable()) return;
         micPermissionPending = micPermissionGranted = false;
         updatePipAutoEnter();
-        if (!connected || leavingStream || isFinishing() || inPictureInPicture()) {
+        if (!connected || leavingStream || isFinishing() || isDestroyed() || inPictureInPicture()) {
             updateMicControls();
             return;
         }

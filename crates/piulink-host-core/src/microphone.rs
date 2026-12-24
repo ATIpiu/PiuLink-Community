@@ -1087,24 +1087,49 @@ mod win {
         }
         if !has_non_reparse_ancestors(dll) {
             eprintln!(
-                "[piulink-host] USB mic: rejecting {} because path contains a reparse point or symlink",
+                "[piulink-host] rejected usb dll {}: path contains a reparse point or symlink",
                 dll.display()
             );
             return false;
         }
-        if path_writable_by_untrusted_principal(parent) || path_writable_by_untrusted_principal(dll) {
+        if path_writable_by_untrusted_principal(dll) {
             eprintln!(
-                "[piulink-host] USB mic: rejecting {} because file or parent directory is writable by untrusted users",
+                "[piulink-host] rejected usb dll {}: file is writable by untrusted principal or has deny ACE",
                 dll.display()
             );
             return false;
+        }
+        if path_writable_by_untrusted_principal(parent) {
+            let in_exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+                .is_some_and(|exe_dir| parent == exe_dir || parent == exe_dir.join("engine"));
+            if in_exe_dir {
+                eprintln!(
+                    "[piulink-host] warning: usb dll {} parent directory {} is writable by untrusted principal; allowing because DLL itself passed ACL check and is colocated with host exe",
+                    dll.display(),
+                    parent.display()
+                );
+            } else {
+                eprintln!(
+                    "[piulink-host] rejected usb dll {}: parent directory is writable by untrusted principal or has deny ACE",
+                    dll.display()
+                );
+                return false;
+            }
         }
         #[cfg(all(not(debug_assertions), not(test)))]
-        if !verify_usb_dll_authenticode(dll) {
-            eprintln!(
-                "[piulink-host] USB mic: warning: {} lacks a trusted Authenticode signature; allowing load based on protected install-dir ACL",
-                dll.display()
-            );
+        {
+            let exe_signed = std::env::current_exe()
+                .ok()
+                .is_some_and(|exe| verify_usb_dll_authenticode(&exe));
+            if exe_signed && !verify_usb_dll_authenticode(dll) {
+                eprintln!(
+                    "[piulink-host] rejected usb dll {}: untrusted or missing Authenticode signature (host executable is signed)",
+                    dll.display()
+                );
+                return false;
+            }
         }
         #[cfg(any(debug_assertions, test))]
         let _ = verify_usb_dll_authenticode;
@@ -1133,15 +1158,26 @@ mod win {
                 continue;
             }
             unsafe {
-                let Some(abi_sym) = GetProcAddress(module, b"piulink_usb_abi_version\0".as_ptr())
-                else {
-                    FreeLibrary(module);
-                    continue;
-                };
-                let abi_version: AbiVersionFn = std::mem::transmute(abi_sym);
-                if abi_version() != EXPECTED_USB_ABI_VERSION {
-                    FreeLibrary(module);
-                    continue;
+                if let Some(abi_sym) =
+                    GetProcAddress(module, b"piulink_usb_abi_version\0".as_ptr())
+                {
+                    let abi_version: AbiVersionFn = std::mem::transmute(abi_sym);
+                    let actual = abi_version();
+                    if actual != EXPECTED_USB_ABI_VERSION {
+                        eprintln!(
+                            "[piulink-host] rejected usb dll {}: ABI version mismatch (got {}, expected {})",
+                            candidate.display(),
+                            actual,
+                            EXPECTED_USB_ABI_VERSION
+                        );
+                        FreeLibrary(module);
+                        continue;
+                    }
+                } else {
+                    eprintln!(
+                        "[piulink-host] warning: usb dll {} lacks piulink_usb_abi_version; allowing legacy ABI",
+                        candidate.display()
+                    );
                 }
                 let (Some(probe), Some(open), Some(alive), Some(requested), Some(pcm), Some(close)) = (
                     GetProcAddress(module, b"piulink_usb_probe\0".as_ptr()),
@@ -1151,6 +1187,10 @@ mod win {
                     GetProcAddress(module, b"piulink_usb_pcm\0".as_ptr()),
                     GetProcAddress(module, b"piulink_usb_close\0".as_ptr()),
                 ) else {
+                    eprintln!(
+                        "[piulink-host] rejected usb dll {}: missing required piulink_usb_* export symbols",
+                        candidate.display()
+                    );
                     FreeLibrary(module);
                     continue;
                 };

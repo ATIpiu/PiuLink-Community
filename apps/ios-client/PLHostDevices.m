@@ -108,27 +108,7 @@ static BOOL PLMicWait(PLMicWire *wire, dispatch_semaphore_t signal) {
             NSArray *certificates = chain ? CFBridgingRelease(SecTrustCopyCertificateChain(chain)) : nil;
             SecCertificateRef leaf = (__bridge SecCertificateRef)certificates.firstObject;
             NSData *actual = leaf ? CFBridgingRelease(SecCertificateCopyData(leaf)) : nil;
-            BOOL ok = [actual isEqualToData:certificate];
-            if (ok && certificates.count > 0) {
-                SecCertificateRef pinnedRef = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)certificate);
-                SecPolicyRef x509Policy = SecPolicyCreateBasicX509();
-                SecTrustRef x509Trust = NULL;
-                if (pinnedRef && x509Policy &&
-                    SecTrustCreateWithCertificates((__bridge CFArrayRef)certificates, x509Policy, &x509Trust) == errSecSuccess &&
-                    x509Trust != NULL) {
-                    SecTrustSetAnchorCertificates(x509Trust, (__bridge CFArrayRef)@[(__bridge id)pinnedRef]);
-                    SecTrustSetAnchorCertificatesOnly(x509Trust, YES);
-                    CFErrorRef trustErr = NULL;
-                    if (!SecTrustEvaluateWithError(x509Trust, &trustErr)) {
-                        Log(LOG_W, @"PLMicWire host certificate expiry/trust check failed: %@", trustErr);
-                        if (trustErr) CFRelease(trustErr);
-                        ok = NO;
-                    }
-                    CFRelease(x509Trust);
-                }
-                if (x509Policy) CFRelease(x509Policy);
-                if (pinnedRef) CFRelease(pinnedRef);
-            }
+            BOOL ok = (actual.length > 0 && [actual isEqualToData:certificate]);
             verify(ok);
             if (chain) CFRelease(chain);
         }, events);
@@ -506,11 +486,17 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
         NSRange zoneRange = [clean rangeOfString:@"%"];
         if (zoneRange.location != NSNotFound) {
             NSString *ipPart = [clean substringToIndex:zoneRange.location];
-            NSString *zonePart = [clean substringFromIndex:zoneRange.location + 1];
-            NSString *rawZone = ([zonePart hasPrefix:@"25"] && zonePart.length > 2)
-                ? [zonePart substringFromIndex:2]
-                : zonePart;
+            NSString *rawZone = [clean substringFromIndex:zoneRange.location + 1];
+            while (([rawZone hasPrefix:@"25"] && rawZone.length > 2) ||
+                   ([rawZone hasPrefix:@"%"] && rawZone.length > 1)) {
+                rawZone = [rawZone hasPrefix:@"25"]
+                    ? [rawZone substringFromIndex:2]
+                    : [rawZone substringFromIndex:1];
+            }
             NSString *decodedZone = [rawZone stringByRemovingPercentEncoding] ?: rawZone;
+            while ([decodedZone hasPrefix:@"%"] && decodedZone.length > 1) {
+                decodedZone = [decodedZone substringFromIndex:1];
+            }
             NSString *encodedZone = [decodedZone stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLHostAllowedCharacterSet] ?: decodedZone;
             return [NSString stringWithFormat:@"[%@%%25%@]:%u", ipPart, encodedZone, _port];
         }

@@ -1226,36 +1226,48 @@ mod imp {
                     AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION,
                 ]
             };
-            for &preset in presets {
-                if let Ok(stream) =
-                    Self::open_with_preset(api, sample_rate, channel_count, preset, device_id)
-                {
-                    let actual_sample_rate = unsafe { (api.get_sample_rate)(stream) };
-                    let actual_channels_raw = unsafe { (api.get_channel_count)(stream) };
-                    let actual_format = api
-                        .get_format
-                        .map(|f| unsafe { f(stream) })
-                        .unwrap_or(AAUDIO_FORMAT_PCM_I16);
-                    // MMIC-1: Validate actual HAL sample rate, channel count, and format so
-                    // AAudioStream_read can never overflow the caller's mono i16 buffer.
-                    let channels_ok = (1..=8).contains(&actual_channels_raw);
-                    let format_ok = actual_format == AAUDIO_FORMAT_PCM_I16
-                        || actual_format == AAUDIO_FORMAT_PCM_FLOAT;
-                    if actual_sample_rate <= 0 || !channels_ok || !format_ok {
-                        unsafe {
-                            let _ = (api.close)(stream);
-                        }
-                        continue;
-                    }
-                    return Ok(Self {
+            let candidate_storage = [device_id, None];
+            let device_candidates: &[Option<i32>] = if matches!(device_id, Some(id) if id > 0) {
+                &candidate_storage[..]
+            } else {
+                &candidate_storage[1..]
+            };
+            for &candidate_device_id in device_candidates {
+                for &preset in presets {
+                    if let Ok(stream) = Self::open_with_preset(
                         api,
-                        stream,
-                        actual_sample_rate,
-                        actual_channels: actual_channels_raw as usize,
-                        actual_format,
-                        raw_buf: Vec::new(),
-                        started: false,
-                    });
+                        sample_rate,
+                        channel_count,
+                        preset,
+                        candidate_device_id,
+                    ) {
+                        let actual_sample_rate = unsafe { (api.get_sample_rate)(stream) };
+                        let actual_channels_raw = unsafe { (api.get_channel_count)(stream) };
+                        let actual_format = api
+                            .get_format
+                            .map(|f| unsafe { f(stream) })
+                            .unwrap_or(AAUDIO_FORMAT_PCM_I16);
+                        // MMIC-1: Validate actual HAL sample rate, channel count, and format so
+                        // AAudioStream_read can never overflow the caller's mono i16 buffer.
+                        let channels_ok = (1..=8).contains(&actual_channels_raw);
+                        let format_ok = actual_format == AAUDIO_FORMAT_PCM_I16
+                            || actual_format == AAUDIO_FORMAT_PCM_FLOAT;
+                        if actual_sample_rate <= 0 || !channels_ok || !format_ok {
+                            unsafe {
+                                let _ = (api.close)(stream);
+                            }
+                            continue;
+                        }
+                        return Ok(Self {
+                            api,
+                            stream,
+                            actual_sample_rate,
+                            actual_channels: actual_channels_raw as usize,
+                            actual_format,
+                            raw_buf: Vec::new(),
+                            started: false,
+                        });
+                    }
                 }
             }
             Err("AAudio input stream failed to open".into())

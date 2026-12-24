@@ -733,7 +733,10 @@ pub(super) fn parse_microphone_upgrade(
         || length.next().is_some_and(|size| size != b"0")
         || length.next().is_some()
         || is_unique("Upgrade")? != MICROPHONE_UPGRADE.as_bytes()
-        || !is_unique("Connection")?.eq_ignore_ascii_case(b"Upgrade")
+        || !std::str::from_utf8(is_unique("Connection")?)
+            .ok()?
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
     {
         return None;
     }

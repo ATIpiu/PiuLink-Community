@@ -2565,15 +2565,17 @@ index 7cf6e8e..93188cd 100644
      if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
          Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
          return -1;
-@@ -248,8 +251,25 @@ static void startAudioOutput(void) {
+@@ -248,8 +251,27 @@ static void startAudioOutput(void) {
      PLSetPictureInPictureAudioPaused(NO);
  #endif
      SDL_PauseAudioDevice(audioDevice, 0);
 -    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
 -        withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
 +    AVAudioSession *session = [AVAudioSession sharedInstance];
-+    [session setCategory:AVAudioSessionCategoryPlayback
-+             withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
++    if (![[session category] isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
++        [session setCategory:AVAudioSessionCategoryPlayback
++                 withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
++    }
 +    [session setActive:YES error:nil];
 +    if (!audioInterruptionObserver) {
 +        audioInterruptionObserver = [[NSNotificationCenter defaultCenter]
@@ -2593,7 +2595,7 @@ index 7cf6e8e..93188cd 100644
  }
  
  int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)
-@@ -286,6 +306,11 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
+@@ -286,6 +308,11 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
  
  void ArCleanup(void)
  {
@@ -2605,7 +2607,7 @@ index 7cf6e8e..93188cd 100644
      if (opusDecoder != NULL) {
          opus_multistream_decoder_destroy(opusDecoder);
          opusDecoder = NULL;
-@@ -362,10 +387,9 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+@@ -362,10 +389,9 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
      if (atomic_load(&pictureInPictureAudioPaused)) return;
  #endif
      if (decodeLen > 0) {
@@ -2619,7 +2621,7 @@ index 7cf6e8e..93188cd 100644
          }
          
          if (SDL_QueueAudio(audioDevice,
-@@ -545,13 +569,21 @@ -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer
+@@ -545,13 +571,21 @@ -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer
      _streamConfig.bitrate = config.bitRate;
      _streamConfig.supportedVideoFormats = config.supportedVideoFormats;
      _streamConfig.audioConfiguration = config.audioConfiguration;

@@ -22,6 +22,7 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.limelight.R;
 import com.limelight.LimeLog;
@@ -494,15 +495,22 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                                 org.json.JSONObject switched = DisplayInventoryClient.sessionDisplays(
                                         activity, address, sessionId, "capture", vKey, -1, false, null);
                                 org.json.JSONObject video = switched.optJSONObject("encodedVideo");
-                                if (captureChanged != null && video != null && video.optInt("width") > 0 && video.optInt("height") > 0) {
-                                    final int vw = video.optInt("width");
-                                    final int vh = video.optInt("height");
-                                    activity.runOnUiThread(() -> {
-                                        if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                final boolean hasVideoDims = captureChanged != null && video != null
+                                        && video.optInt("width") > 0 && video.optInt("height") > 0;
+                                final int vw = hasVideoDims ? video.optInt("width") : 0;
+                                final int vh = hasVideoDims ? video.optInt("height") : 0;
+                                activity.runOnUiThread(() -> {
+                                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                        if (hasVideoDims) {
                                             captureChanged.move(vw, vh);
                                         }
-                                    });
-                                }
+                                        Toast.makeText(
+                                                activity,
+                                                "已切换至虚拟扩展副屏（桌面图标留在电脑主屏，可在屏幕菜单切回）",
+                                                Toast.LENGTH_LONG
+                                        ).show();
+                                    }
+                                });
                             }
                             com.limelight.LimeLog.info("MonitorSelection restored extended virtual display");
                             return;

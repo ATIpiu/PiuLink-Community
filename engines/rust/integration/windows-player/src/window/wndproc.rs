@@ -164,7 +164,6 @@ unsafe fn wndproc_inner(
         WM_SIZE | WM_MOVE => {
             if message == WM_SIZE {
                 if wparam == SIZE_MINIMIZED as usize {
-                    state.change_microphone(false);
                     if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
                         hud.hide();
                     }

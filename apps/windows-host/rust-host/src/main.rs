@@ -606,9 +606,7 @@ fn run() -> Result<()> {
             .and_then(|s| s.trim().parse().ok())
     }) {
         explicit
-    } else if args.pipe_name.is_some()
-        || piulink_host_core::diagnostics::detect_lan_ipv4().is_empty()
-    {
+    } else if args.pipe_name.is_some() {
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
     } else {
         std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
@@ -1122,9 +1120,7 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
             .and_then(|s| s.trim().parse().ok())
     }) {
         explicit
-    } else if args.pipe_name.is_some()
-        || piulink_host_core::diagnostics::detect_lan_ipv4().is_empty()
-    {
+    } else if args.pipe_name.is_some() {
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
     } else {
         std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)

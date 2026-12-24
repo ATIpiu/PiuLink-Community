@@ -498,6 +498,7 @@ impl Decoder {
         let area = self.aperture;
         if let Some(gpu) = &mut self.gpu {
             if let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() {
+                let mut fallback_reason: Option<String> = None;
                 if self.zero_copy && !self.pixel.packed444() {
                     match gpu.copy_gpu_frame(&surface, area) {
                         Ok(gpu_frame) => {
@@ -517,14 +518,37 @@ impl Decoder {
                         Err(err) if crate::d3d_video::is_gpu_pool_busy_error(err.code()) => {
                             // Pool saturated during a high-refresh burst: fall back to CPU readback
                             // for this frame instead of reporting hardware decode unsupported.
+                            fallback_reason = Some("gpu_pool_busy".to_string());
                         }
                         Err(err) if crate::d3d_video::is_device_lost_error(err.code()) => {
                             return Err(err);
                         }
-                        Err(_) => {}
+                        Err(err) => {
+                            fallback_reason = Some(format!("copy_gpu_frame_err hr=0x{:08x}", err.code().0 as u32));
+                        }
+                    }
+                } else if !self.zero_copy {
+                    fallback_reason = Some("zero_copy_disabled".to_string());
+                }
+                let readback_started = std::time::Instant::now();
+                let bytes = gpu.read_frame(&surface, area)?;
+                if let Some(reason) = fallback_reason {
+                    let readback_ms = readback_started.elapsed().as_secs_f32() * 1000.0;
+                    static LAST_LOG_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let prev = LAST_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) >= 1000 {
+                        LAST_LOG_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                        crate::playback::trace_playback_event(
+                            "decode.zero_copy_fallback",
+                            &format!("{reason} readbackMs={readback_ms:.2}"),
+                        );
                     }
                 }
-                let bytes = gpu.read_frame(&surface, area)?;
                 #[cfg(test)]
                 {
                     self.hardware_frame = true;

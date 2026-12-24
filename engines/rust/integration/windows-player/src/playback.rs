@@ -179,7 +179,7 @@ fn codec_name(codec: crate::Codec) -> &'static str {
     }
 }
 
-fn trace_playback_event(event: &str, detail: &str) {
+pub(crate) fn trace_playback_event(event: &str, detail: &str) {
     trace_playback_record(event, detail, None);
 }
 

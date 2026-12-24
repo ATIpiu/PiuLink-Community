@@ -152,7 +152,7 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       verifyDerCertificateValidity(der);
       if (CryptoUtil.base64Encode(der) !== pinnedCert) throw new Error('主机证书与配对记录不符。');
       this.ensureOpen();
-      const backendHeader = preferredBackend
+      const backendHeader = (preferredBackend === 'wasapi' || preferredBackend === 'usbip')
         ? '\r\nX-PiuLink-Microphone-Backend: ' + preferredBackend
         : '';
       await tls.send(StringUtil.stringToUint8Array('GET /v1/microphone HTTP/1.1\r\nHost: ' + authority +
