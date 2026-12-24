@@ -14,6 +14,7 @@ import android.view.MotionEvent;
 import android.view.View;
 
 import com.limelight.R;
+import com.limelight.nvstream.input.MouseButtonPacket;
 
 /**
  * Single virtual key / mouse button / mouse scroll view with multi-touch pointer isolation,
@@ -172,6 +173,14 @@ public final class VirtualKeyButtonView extends View {
             return;
         }
 
+        if (isMouseButtonIcon()) {
+            drawMouseButtonGlyph(canvas, w, h, active);
+            if (editMode && selected) {
+                drawResizeHandle(canvas, w, h);
+            }
+            return;
+        }
+
         String text = item.label;
         float baseSize = text.length() <= 2 ? Math.min(w, h) * 0.34f
                 : text.length() <= 4 ? Math.min(w, h) * 0.24f
@@ -232,12 +241,34 @@ public final class VirtualKeyButtonView extends View {
         borderPaint.setStrokeWidth(dp(1.2f));
         canvas.drawCircle(knobX, knobY, knobRadius, borderPaint);
 
-        drawMouseLeftButtonIcon(canvas, knobX, knobY, knobRadius, active);
+        drawMouseButtonIcon(canvas, knobX, knobY, knobRadius, active, MouseButtonPacket.BUTTON_LEFT);
         borderPaint.setStrokeWidth(dp(1.5f));
     }
 
-    private void drawMouseLeftButtonIcon(Canvas canvas, float cx, float cy,
-                                         float knobRadius, boolean active) {
+    private boolean isMouseButtonIcon() {
+        if (!VirtualKeyItem.TYPE_MOUSE_BUTTON.equals(item.type)) return false;
+        return item.mouseButton == MouseButtonPacket.BUTTON_LEFT
+                || item.mouseButton == MouseButtonPacket.BUTTON_RIGHT
+                || item.mouseButton == MouseButtonPacket.BUTTON_MIDDLE;
+    }
+
+    private void drawMouseButtonGlyph(Canvas canvas, float w, float h, boolean active) {
+        float cx = w * 0.5f;
+        float cy = h * 0.5f;
+        float knobRadius = Math.min(w, h) * 0.225f;
+
+        fillPaint.setColor(active ? 0xF25AA9F2 : 0xD2252C3A);
+        canvas.drawCircle(cx, cy, knobRadius, fillPaint);
+        borderPaint.setColor(active ? 0xFFEAF4FF : 0xA6D7E1EE);
+        borderPaint.setStrokeWidth(dp(1.2f));
+        canvas.drawCircle(cx, cy, knobRadius, borderPaint);
+
+        drawMouseButtonIcon(canvas, cx, cy, knobRadius, active, item.mouseButton);
+        borderPaint.setStrokeWidth(dp(1.5f));
+    }
+
+    private void drawMouseButtonIcon(Canvas canvas, float cx, float cy,
+                                     float knobRadius, boolean active, byte button) {
         float bodyHeight = knobRadius * 1.18f;
         float bodyWidth = bodyHeight * 0.64f;
         mouseBody.set(cx - bodyWidth * 0.5f, cy - bodyHeight * 0.5f,
@@ -249,18 +280,37 @@ public final class VirtualKeyButtonView extends View {
 
         mouseClipPath.reset();
         mouseClipPath.addRoundRect(mouseBody, radius, radius, Path.Direction.CW);
-        canvas.save();
-        canvas.clipPath(mouseClipPath);
-        fillPaint.setColor(color);
-        canvas.drawRect(mouseBody.left, mouseBody.top,
-                cx - strokeWidth * 0.35f, separatorY, fillPaint);
-        canvas.restore();
+        if (button == MouseButtonPacket.BUTTON_LEFT
+                || button == MouseButtonPacket.BUTTON_RIGHT) {
+            canvas.save();
+            canvas.clipPath(mouseClipPath);
+            fillPaint.setColor(color);
+            if (button == MouseButtonPacket.BUTTON_LEFT) {
+                canvas.drawRect(mouseBody.left, mouseBody.top,
+                        cx - strokeWidth * 0.35f, separatorY, fillPaint);
+            } else {
+                canvas.drawRect(cx + strokeWidth * 0.35f, mouseBody.top,
+                        mouseBody.right, separatorY, fillPaint);
+            }
+            canvas.restore();
+        }
 
         borderPaint.setColor(color);
         borderPaint.setStrokeWidth(strokeWidth);
         canvas.drawRoundRect(mouseBody, radius, radius, borderPaint);
         canvas.drawLine(mouseBody.left, separatorY, mouseBody.right, separatorY, borderPaint);
         canvas.drawLine(cx, mouseBody.top, cx, separatorY, borderPaint);
+
+        if (button == MouseButtonPacket.BUTTON_MIDDLE) {
+            float wheelWidth = bodyWidth * 0.22f;
+            float wheelHeight = bodyHeight * 0.31f;
+            float wheelTop = mouseBody.top + bodyHeight * 0.105f;
+            float wheelRadius = wheelWidth * 0.5f;
+            fillPaint.setColor(color);
+            canvas.drawRoundRect(cx - wheelWidth * 0.5f, wheelTop,
+                    cx + wheelWidth * 0.5f, wheelTop + wheelHeight,
+                    wheelRadius, wheelRadius, fillPaint);
+        }
         borderPaint.setStrokeWidth(dp(1.5f));
     }
 

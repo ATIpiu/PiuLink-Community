@@ -128,6 +128,61 @@ public class VirtualKeyLayoutStoreTest {
     }
 
     @Test
+    public void catalogCompletesModifierEditingAndFunctionKeys() {
+        VirtualKeyLayoutStore.PresetCategory common = findCategory("常用功能键");
+        assertTrue(common != null);
+        assertFalse(hasVk(common, 0x2E));
+        assertFalse(hasVk(common, 0xA0));
+        assertFalse(hasVk(common, 0xA2));
+        assertFalse(hasVk(common, 0xA4));
+
+        VirtualKeyLayoutStore.PresetCategory modifiers = findCategory("修饰键（左右）");
+        assertTrue(modifiers != null);
+        assertEquals(9, modifiers.entries.size());
+        for (int vk : new int[]{0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C}) {
+            assertTrue("missing modifier VK 0x" + Integer.toHexString(vk), hasVk(modifiers, vk));
+        }
+        boolean hasLockingLeftShift = false;
+        for (VirtualKeyLayoutStore.PresetEntry entry : modifiers.entries) {
+            if (entry.vk == 0xA0 && entry.toggle) {
+                hasLockingLeftShift = true;
+            }
+        }
+        assertTrue(hasLockingLeftShift);
+
+        VirtualKeyLayoutStore.PresetCategory editing = findCategory("编辑键");
+        assertTrue(editing != null);
+        assertEquals(6, editing.entries.size());
+        for (int vk : new int[]{0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22}) {
+            assertTrue("missing editing VK 0x" + Integer.toHexString(vk), hasVk(editing, vk));
+        }
+
+        VirtualKeyLayoutStore.PresetCategory fnKeys = findCategory("功能键");
+        assertTrue(fnKeys != null);
+        assertEquals(17, fnKeys.entries.size());
+        for (int vk = 0x70; vk <= 0x7B; vk++) {
+            assertTrue("missing function VK 0x" + Integer.toHexString(vk), hasVk(fnKeys, vk));
+        }
+        for (int vk : new int[]{0x2C, 0x91, 0x13, 0x14, 0x90}) {
+            assertTrue("missing function VK 0x" + Integer.toHexString(vk), hasVk(fnKeys, vk));
+        }
+    }
+
+    private VirtualKeyLayoutStore.PresetCategory findCategory(String name) {
+        for (VirtualKeyLayoutStore.PresetCategory category : VirtualKeyLayoutStore.catalogCategories()) {
+            if (name.equals(category.name)) return category;
+        }
+        return null;
+    }
+
+    private boolean hasVk(VirtualKeyLayoutStore.PresetCategory category, int vk) {
+        for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
+            if (entry.type.equals(VirtualKeyItem.TYPE_KEY) && entry.vk == vk) return true;
+        }
+        return false;
+    }
+
+    @Test
     public void legacyMouseDragCaptionIsMigrated() throws Exception {
         JSONObject legacy = new JSONObject();
         legacy.put("id", "legacy-drag");
