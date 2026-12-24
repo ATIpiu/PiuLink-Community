@@ -195,7 +195,16 @@ public final class StreamRightDockEditor {
                     if (onChanged != null) onChanged.run();
                 })
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
-                    prefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, showDockToggle.isChecked()).apply();
+                    boolean showDock = showDockToggle.isChecked();
+                    SharedPreferences.Editor editor = prefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, showDock);
+                    if (!showDock && StreamLayout.leftHandleHidden(prefs)) {
+                        editor.putBoolean(StreamLayout.LEFT_HANDLE_HIDDEN, false);
+                        Toast.makeText(context,
+                                zh ? "已自动恢复左侧悬浮球，避免隐藏所有菜单入口"
+                                        : "Restored left menu button so the menu stays accessible",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                    editor.apply();
                     StreamRightDockConfig.save(prefs, working);
                     if (onChanged != null) onChanged.run();
                 })

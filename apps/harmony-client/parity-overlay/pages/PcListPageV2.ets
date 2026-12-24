@@ -791,6 +791,22 @@ struct PcListPageV2 {
     .onShown(() => this.onPageShow())
     .onHidden(() => this.onPageHide())
     .onBackPressed(() => {
+      if (this.showPinDialog) {
+        this.showPinDialog = false;
+        return true;
+      }
+      if (this.showRemarkDialog) {
+        this.showRemarkDialog = false;
+        return true;
+      }
+      if (this.showAutoUnlockDialog) {
+        this.showAutoUnlockDialog = false;
+        return true;
+      }
+      if (this.showAboutDialog) {
+        this.showAboutDialog = false;
+        return true;
+      }
       // 根页面：返回键退到后台（router 时代首页按返回的系统默认行为，进程保活可秒恢复）
       if (AppNav.stack.size() <= 1) {
         this.moveSelfToBackground();

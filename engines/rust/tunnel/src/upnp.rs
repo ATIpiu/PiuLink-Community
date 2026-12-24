@@ -734,7 +734,19 @@ fn try_upnp_igd(
     None
 }
 
+fn is_allowed_upnp_service_type(service_type: &str) -> bool {
+    matches!(
+        service_type,
+        "urn:schemas-upnp-org:service:WANIPConnection:1"
+            | "urn:schemas-upnp-org:service:WANIPConnection:2"
+            | "urn:schemas-upnp-org:service:WANPPPConnection:1"
+    )
+}
+
 fn get_external_ip(agent: &ureq::Agent, control_url: &str, service_type: &str) -> Option<Ipv4Addr> {
+    if !is_allowed_upnp_service_type(service_type) {
+        return None;
+    }
     let ip_soap = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetExternalIPAddress xmlns:u="{service_type}"></u:GetExternalIPAddress></s:Body></s:Envelope>"#
     );

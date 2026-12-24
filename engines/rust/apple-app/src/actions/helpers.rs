@@ -118,6 +118,16 @@ impl AppleAppController {
         self.state.devices.iter().find(|d| d.id == id)
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn effective_stream_for(&self, device_id: &str) -> crate::state::StreamSettingsState {
+        self.state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .and_then(|d| d.stream_override.clone())
+            .unwrap_or_else(|| self.state.stream.clone())
+    }
+
     pub(super) fn selected_device_mut(&mut self) -> Option<&mut DeviceEntry> {
         let id = self.state.selected_device_id.clone()?;
         self.state.devices.iter_mut().find(|d| d.id == id)

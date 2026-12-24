@@ -22,6 +22,7 @@ piulink-client-app = { path = "../../../../crates/piulink-client-app" }
 piulink-client-core = { path = "../../client-core" }
 piulink-client-engine = { path = "../../client-engine" }
 piulink-matte-ui = { path = "../../../../crates/piulink-matte-ui" }
+piulink-android-host = { path = "../android-host" }
 piulink-wire = { path = "../wire" }
 rand = "0.8"
 roxmltree = { version = "0.21", default-features = false }

@@ -11,6 +11,7 @@ members = [
     "engines/rust/integration/windows-player",
     "engines/rust/integration/linux-player",
     "engines/rust/integration/android-core",
+    "engines/rust/integration/android-host",
     "engines/rust/apple-app",
     "apps/windows-client/file-transfer",
     "apps/windows-client/rust-client",

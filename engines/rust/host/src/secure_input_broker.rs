@@ -28,7 +28,7 @@ use windows_sys::Win32::{
         SYNCHRONIZE,
     },
     System::{
-        LibraryLoader::{GetProcAddress, LoadLibraryW},
+        LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
             PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
@@ -274,11 +274,22 @@ fn same_desktop_name(a: HDESK, b: HDESK) -> bool {
 }
 
 fn trigger_sas() -> bool {
+    struct ModuleGuard(HMODULE);
+    impl Drop for ModuleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
     let lib_name = wide("sas.dll");
-    let module = unsafe { LoadLibraryW(lib_name.as_ptr()) };
+    let module = unsafe { LoadLibraryExW(lib_name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if module.is_null() {
         return false;
     }
+    let _guard = ModuleGuard(module);
     let proc = unsafe { GetProcAddress(module, b"SendSAS\0".as_ptr()) };
     let Some(proc) = proc else {
         return false;

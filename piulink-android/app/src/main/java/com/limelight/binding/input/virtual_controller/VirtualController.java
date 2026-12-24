@@ -301,8 +301,21 @@ public class VirtualController {
         return handler;
     }
 
+    public void exitConfigurationMode() {
+        if (currentMode != ControllerMode.Active) {
+            currentMode = ControllerMode.Active;
+            if (buttonConfigure != null) {
+                buttonConfigure.invalidate();
+            }
+            for (VirtualControllerElement element : elements) {
+                element.invalidate();
+            }
+        }
+    }
+
     public void hide() {
         hidden = true;
+        exitConfigurationMode();
         resetInputState();
         for (VirtualControllerElement element : elements) {
             element.setVisibility(View.INVISIBLE);

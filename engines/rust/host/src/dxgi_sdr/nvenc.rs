@@ -95,12 +95,18 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
             if !self.registered.is_null() {
-                (self.api.nvEncUnregisterResource.unwrap())(self.session, self.registered);
+                if let Some(unregister) = self.api.nvEncUnregisterResource {
+                    unregister(self.session, self.registered);
+                }
             }
             if !self.output.is_null() {
-                (self.api.nvEncDestroyBitstreamBuffer.unwrap())(self.session, self.output);
+                if let Some(destroy_buf) = self.api.nvEncDestroyBitstreamBuffer {
+                    destroy_buf(self.session, self.output);
+                }
             }
-            (self.api.nvEncDestroyEncoder.unwrap())(self.session);
+            if let Some(destroy_enc) = self.api.nvEncDestroyEncoder {
+                destroy_enc(self.session);
+            }
         }
     }
 }

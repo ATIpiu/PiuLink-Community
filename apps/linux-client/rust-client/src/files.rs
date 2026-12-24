@@ -67,8 +67,11 @@ impl FileTransferStore {
     }
 
     pub fn enqueue_send(&mut self, host_uuid: &str, local_path: &Path) -> Result<TransferItem> {
-        let meta = fs::metadata(local_path)
+        let meta = fs::symlink_metadata(local_path)
             .with_context(|| format!("stat file {}", local_path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("refusing to send symlink: {}", local_path.display());
+        }
         if !meta.is_file() {
             bail!("not a regular file: {}", local_path.display());
         }

@@ -91,8 +91,21 @@ pub unsafe extern "C" fn pl_android_resolution_choices(
     count: usize,
     output: *mut i32,
 ) -> usize {
-    let candidates = std::slice::from_raw_parts(candidates, count);
-    let output = std::slice::from_raw_parts_mut(output, 1 + 2 * count);
+    if output.is_null() {
+        return 0;
+    }
+    if count > 0 && candidates.is_null() {
+        return 0;
+    }
+    let Some(output_len) = count.checked_mul(2).and_then(|n| n.checked_add(1)) else {
+        return 0;
+    };
+    let candidates = if count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(candidates, count)
+    };
+    let output = std::slice::from_raw_parts_mut(output, output_len);
     resolution_choices(
         [display_width, display_height],
         display_hz,

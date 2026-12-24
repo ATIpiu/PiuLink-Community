@@ -2,6 +2,7 @@
 mod policy;
 
 use crate::Input;
+pub use policy::AutoBitratePreference;
 use policy::{AutoBitrate, ThroughputHistory};
 
 const MIN_KBPS: u32 = 500;
@@ -50,6 +51,7 @@ pub struct BitrateController {
     ceiling: u32,
     fps: u32,
     hold_quality_on_loss: bool,
+    preference: AutoBitratePreference,
     automatic: bool,
     unavailable: bool,
     readback: bool,
@@ -68,15 +70,40 @@ impl BitrateController {
         fps: u32,
         hold_quality_on_loss: bool,
     ) -> Self {
+        Self::new_with_preference(
+            automatic,
+            startup_kbps,
+            ceiling_kbps,
+            fps,
+            hold_quality_on_loss,
+            AutoBitratePreference::Balanced,
+        )
+    }
+
+    pub fn new_with_preference(
+        automatic: bool,
+        startup_kbps: u32,
+        ceiling_kbps: u32,
+        fps: u32,
+        hold_quality_on_loss: bool,
+        preference: AutoBitratePreference,
+    ) -> Self {
         let ceiling = ceiling_kbps.clamp(MIN_KBPS, MAX_LIVE_KBPS);
         let startup = startup_kbps.clamp(MIN_KBPS, ceiling);
         Self {
-            policy: AutoBitrate::new_with_options(startup, ceiling, fps, hold_quality_on_loss),
+            policy: AutoBitrate::new_with_preference(
+                startup,
+                ceiling,
+                fps,
+                hold_quality_on_loss,
+                preference,
+            ),
             history: ThroughputHistory::default(),
             startup,
             ceiling,
             fps,
             hold_quality_on_loss,
+            preference,
             automatic,
             unavailable: false,
             readback: true,
@@ -105,11 +132,12 @@ impl BitrateController {
 
     /// Reads the encoder's present video rate before resuming automatic control.
     pub fn restore_auto(&mut self) -> bool {
-        let Some(policy) = AutoBitrate::new_with_options(
+        let Some(policy) = AutoBitrate::new_with_preference(
             self.startup,
             self.ceiling,
             self.fps,
             self.hold_quality_on_loss,
+            self.preference,
         ) else {
             return false;
         };
@@ -347,5 +375,48 @@ mod tests {
         assert!(!state.telemetry().auto_active);
         assert_eq!(state.telemetry().confirmed_kbps, Some(16_000));
         assert_eq!(state.telemetry().requested_kbps, None);
+    }
+
+    #[test]
+    fn preference_changes_downgrade_sensitivity_at_runtime() {
+        let mild_loss = BitrateSample {
+            received_kbps: 18_000,
+            received_fps: 60.0,
+            rendered_fps: Some(60.0),
+            network_loss_percent: Some(1.5),
+            decode_ms: Some(2.0),
+            render_ms: Some(2.0),
+            rtt_ms: Some(20),
+            ..BitrateSample::default()
+        };
+        let mut stable = BitrateController::new_with_preference(
+            true,
+            16_000,
+            32_000,
+            60,
+            false,
+            AutoBitratePreference::Stable,
+        );
+        let mut quality = BitrateController::new_with_preference(
+            true,
+            16_000,
+            32_000,
+            60,
+            false,
+            AutoBitratePreference::Quality,
+        );
+        assert_eq!(command(stable.poll(0)), Some((READBACK, READBACK)));
+        assert_eq!(command(quality.poll(0)), Some((READBACK, READBACK)));
+        acknowledge(&mut stable, READBACK, 16_000);
+        acknowledge(&mut quality, READBACK, 16_000);
+
+        stable.observe(1_000, mild_loss);
+        stable.observe(2_000, mild_loss);
+        quality.observe(1_000, mild_loss);
+        quality.observe(2_000, mild_loss);
+
+        // 1.5% loss triggers downgrade under Stable (threshold 1.0%) but not Quality (threshold 3.5%).
+        assert!(matches!(command(stable.poll(2_000)), Some((SET, rate)) if rate < 16_000));
+        assert!(quality.poll(2_000).is_none());
     }
 }

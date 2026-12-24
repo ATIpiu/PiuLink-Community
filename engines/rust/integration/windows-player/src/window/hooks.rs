@@ -228,61 +228,75 @@ impl PlaybackHooks for Hooks {
                 .map(|mut queue| queue.drain(..).collect())
                 .unwrap_or_default();
             let allow_file_ops = !self.controls.view_only.load(Ordering::Relaxed);
-            let sent = (if microphone != 0 {
-                pipe.request_microphone(
+            let mut pipe_failed = false;
+            if microphone != 0 {
+                if let Err(err) = pipe.request_microphone(
                     microphone > 0,
                     self.controls.microphone_port.load(Ordering::Acquire),
-                )
-            } else {
-                Ok(())
-            })
-            .and_then(|()| {
-                if open_file_transfer && allow_file_ops {
-                    pipe.request_open_file_transfer()
-                } else {
-                    Ok(())
+                ) {
+                    eprintln!("WARN: microphone IPC request failed: {err}");
+                    pipe_failed = true;
                 }
-            })
-            .and_then(|()| {
-                if let Some(target) = auto_fit {
-                    pipe.request_auto_fit_stream(
-                        target.width,
-                        target.height,
-                        target.dpi_percent,
-                        target.fullscreen,
-                    )?;
+            }
+            if open_file_transfer && allow_file_ops {
+                if let Err(err) = pipe.request_open_file_transfer() {
+                    eprintln!("WARN: open file transfer IPC request failed: {err}");
+                    stream_bar::push_hot_apply_toast("打开文件传输窗口失败");
+                    pipe_failed = true;
                 }
-                if allow_file_ops {
-                    for drop_event in pending_drops {
-                        pipe.send_dropped_files(
-                            &drop_event.paths,
-                            drop_event.drop_nx,
-                            drop_event.drop_ny,
-                        )?;
+            }
+            if let Some(target) = auto_fit {
+                if let Err(err) = pipe.request_auto_fit_stream(
+                    target.width,
+                    target.height,
+                    target.dpi_percent,
+                    target.fullscreen,
+                ) {
+                    eprintln!("WARN: auto-fit IPC request failed: {err}");
+                    pipe_failed = true;
+                }
+            }
+            if allow_file_ops {
+                let mut drop_failed = false;
+                for drop_event in pending_drops {
+                    if let Err(err) = pipe.send_dropped_files(
+                        &drop_event.paths,
+                        drop_event.drop_nx,
+                        drop_event.drop_ny,
+                    ) {
+                        eprintln!("WARN: dropped files IPC send failed: {err}");
+                        drop_failed = true;
+                        pipe_failed = true;
                     }
                 }
-                Ok(())
-            });
-            match sent.and_then(|()| {
-                pipe.poll(
-                    fps,
-                    self.controls.live_display,
-                    self.controls.bitrate_ceiling,
-                    |status| {
-                        if let Some(Ok(mut mic)) =
-                            self.controls.microphone.as_ref().map(Mutex::lock)
-                        {
-                            let changed = mic.state != status.state;
-                            *mic = status;
-                            if changed {
-                                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
-                            }
+                if drop_failed {
+                    stream_bar::push_hot_apply_toast("拖拽文件传输发送失败，请重试");
+                }
+            }
+            let poll_result = pipe.poll(
+                fps,
+                self.controls.live_display,
+                self.controls.bitrate_ceiling,
+                |status| {
+                    if let Some(Ok(mut mic)) =
+                        self.controls.microphone.as_ref().map(Mutex::lock)
+                    {
+                        let changed = mic.state != status.state;
+                        *mic = status;
+                        if changed {
+                            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
                         }
-                    },
-                    |new_fps| applied_fps = Some(new_fps),
-                )
-            }) {
-                Ok(input) => input,
+                    }
+                },
+                |new_fps| applied_fps = Some(new_fps),
+            );
+            match poll_result {
+                Ok(input) => {
+                    if pipe_failed {
+                        self.degrade_telemetry();
+                    }
+                    input
+                }
                 Err(_) => {
                     self.degrade_telemetry();
                     None

@@ -443,15 +443,18 @@ impl D3dVideo {
         self.context
             .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         let bytes_per_sample = self.pixel.bytes_per_sample();
-        let result = if mapped.pData.is_null() || mapped.RowPitch < desc.Width * bytes_per_sample {
-            Err(Error::from(E_UNEXPECTED))
-        } else {
-            let pitch = mapped.RowPitch as usize;
-            let data = slice::from_raw_parts(
-                mapped.pData.cast::<u8>(),
-                pitch * self.pixel.rows(desc.Height) as usize,
-            );
-            Ok(self.pixel.copy_pixels(aperture, data, pitch, desc.Height))
+        let min_pitch = desc.Width.checked_mul(bytes_per_sample);
+        let pitch = usize::try_from(mapped.RowPitch).ok();
+        let total_rows = usize::try_from(self.pixel.rows(desc.Height)).ok();
+        let total_bytes = pitch.and_then(|p| total_rows.and_then(|r| p.checked_mul(r)));
+        let result = match (min_pitch, pitch, total_bytes) {
+            (Some(min_pitch), Some(pitch), Some(total_bytes))
+                if !mapped.pData.is_null() && mapped.RowPitch >= min_pitch && total_bytes > 0 =>
+            {
+                let data = slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
+                Ok(self.pixel.copy_pixels(aperture, data, pitch, desc.Height))
+            }
+            _ => Err(Error::from(E_UNEXPECTED)),
         };
         self.context.Unmap(staging, 0);
         result

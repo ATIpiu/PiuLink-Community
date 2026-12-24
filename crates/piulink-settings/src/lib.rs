@@ -20,8 +20,9 @@ pub use merge::{
 };
 pub use migrate::{
     archive_migrated_file, migrate_legacy_default_stream_settings_json, migrate_legacy_files,
-    migrate_legacy_host_prefs_json, migrate_legacy_hosts_json, migrate_legacy_ui_prefs_json,
-    ExtractedSecret, ExtractedSecretKind, LegacyConfigSources, MigrationReport,
+    migrate_legacy_host_prefs_json, migrate_legacy_hosts_json,
+    migrate_legacy_linux_stream_prefs_json, migrate_legacy_ui_prefs_json, ExtractedSecret,
+    ExtractedSecretKind, LegacyConfigSources, MigrationReport,
 };
 pub use paths::{
     default_client_settings_path, default_service_host_settings_path,

@@ -22,12 +22,18 @@ impl Host {
                 }
                 Some(command @ ("file-peers" | "file-send" | "file-send-cancel")) => {
                     if let Some(id) = parts.next().filter(|id| valid_command_id(id)) {
-                        let payload = command_payload(&line, command, id);
-                        self.file_command(
-                            command,
-                            Uuid::parse_str(id).expect("Valid command ID"),
-                            payload,
-                        );
+                        match Uuid::parse_str(id) {
+                            Ok(request_id) => {
+                                let payload = command_payload(&line, command, id);
+                                self.file_command(command, request_id, payload);
+                            }
+                            Err(_) => {
+                                println!(
+                                    "File reply {id} {}",
+                                    json!({"ok": false, "status": 400, "error": "invalid_command_id"})
+                                );
+                            }
+                        }
                     }
                 }
                 Some(

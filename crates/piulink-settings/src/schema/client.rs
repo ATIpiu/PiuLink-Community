@@ -108,6 +108,7 @@ impl ClientNamespace {
     pub fn validate(&self) -> Result<()> {
         self.global.validate()?;
         self.defaults.validate()?;
+        self.presets.validate()?;
 
         let mut seen = HashSet::with_capacity(self.hosts.len());
         for host in &self.hosts {
@@ -146,7 +147,9 @@ impl ClientNamespace {
         }
     }
 
-    /// Patch ONLY a single host's sparse `settings` override in-place.
+    /// Patch ONLY a single host's sparse `settings` override atomically in memory.
+    /// Runs `patch_fn` on a cloned candidate and validates it before committing back so
+    /// a validation error never leaves dirty/invalid state in `self`.
     /// Guarantees `client.defaults` and all other hosts remain completely untouched.
     pub fn patch_host_settings<F>(&mut self, host_uuid: &str, patch_fn: F) -> Result<()>
     where
@@ -155,8 +158,10 @@ impl ClientNamespace {
         let host = self
             .find_host_mut(host_uuid)
             .ok_or_else(|| SettingsError::HostNotFound(host_uuid.to_string()))?;
-        patch_fn(&mut host.settings);
-        host.settings.validate()?;
+        let mut candidate = host.settings.clone();
+        patch_fn(&mut candidate);
+        candidate.validate()?;
+        host.settings = candidate;
         Ok(())
     }
 }
@@ -722,4 +727,26 @@ pub struct ClientPresetPools {
     pub virtual_controllers: Vec<Value>,
     #[serde(default)]
     pub custom_screen_keys: Vec<Value>,
+}
+
+impl ClientPresetPools {
+    pub fn validate(&self) -> Result<()> {
+        let pools: [(&str, &[Value]); 5] = [
+            ("client.presets.keyMappings", &self.key_mappings),
+            ("client.presets.shortcutBars", &self.shortcut_bars),
+            ("client.presets.rightDocks", &self.right_docks),
+            ("client.presets.virtualControllers", &self.virtual_controllers),
+            ("client.presets.customScreenKeys", &self.custom_screen_keys),
+        ];
+        for (name, items) in pools {
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_object() {
+                    return Err(SettingsError::Validation(format!(
+                        "{name}[{idx}] must be a JSON object"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -26,7 +26,6 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) auto_bitrate: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(super) auto_bitrate_preference: String,
     #[serde(default)]
     pub(super) hold_quality_on_loss: bool,
@@ -48,6 +47,8 @@ pub(super) struct Config {
     pub(super) show_performance_overlay: bool,
     #[serde(default)]
     pub(super) hud_mode: String,
+    #[serde(default)]
+    pub(super) last_active_hud_mode: String,
     #[serde(default)]
     pub(super) show_virtual_gamepad: bool,
     #[serde(default)]

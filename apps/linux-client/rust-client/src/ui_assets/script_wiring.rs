@@ -116,13 +116,27 @@ pub(super) fn render_script_wiring() -> String {
     }});
     document.getElementById('btn-ctrl-mute').addEventListener('click', async (e) => {{
       const btn = e.currentTarget;
-      const ok = await sendStreamControl({{ command: 'toggleMute' }}, CURRENT_LANG.startsWith('zh') ? '已切换静音状态' : 'Toggled mute');
-      if (ok) btn.classList.toggle('p-primary');
+      const targetSid = activeControlSessionId();
+      const ok = await sendStreamControl(
+        {{ command: 'toggleMute' }},
+        CURRENT_LANG.startsWith('zh') ? '已切换静音状态' : 'Toggled mute',
+        targetSid
+      );
+      if (ok && targetSid && activeControlSessionId() === targetSid) {{
+        btn.classList.toggle('p-primary');
+      }}
     }});
     document.getElementById('btn-ctrl-view-only').addEventListener('click', async (e) => {{
       const btn = e.currentTarget;
-      const ok = await sendStreamControl({{ command: 'toggleViewOnly' }}, CURRENT_LANG.startsWith('zh') ? '已切换仅观看模式' : 'Toggled view-only mode');
-      if (ok) btn.classList.toggle('p-primary');
+      const targetSid = activeControlSessionId();
+      const ok = await sendStreamControl(
+        {{ command: 'toggleViewOnly' }},
+        CURRENT_LANG.startsWith('zh') ? '已切换仅观看模式' : 'Toggled view-only mode',
+        targetSid
+      );
+      if (ok && targetSid && activeControlSessionId() === targetSid) {{
+        btn.classList.toggle('p-primary');
+      }}
     }});
     document.getElementById('btn-ctrl-stats').addEventListener('click', () => {{
       sendStreamControl({{ command: 'toggleStats' }}, CURRENT_LANG.startsWith('zh') ? '已切换性能 HUD' : 'Toggled stats HUD');
@@ -468,7 +482,19 @@ pub(super) fn render_script_wiring() -> String {
           try {{
             const savedUi = await api('ui-prefs', {{ [key]: !!el.checked }});
             syncInStreamControlsFromPrefs(null, savedUi);
-            toast(isZh ? '偏好已保存' : 'Preference saved');
+            const isLiveSynced = key === 'privacyScreen' || key === 'lockOnDisconnect';
+            if (savedUi && savedUi.ipcDeferred) {{
+              const note = savedUi.ipcNote ? ` (${{savedUi.ipcNote}})` : '';
+              toast(
+                isZh
+                  ? `偏好已保存，当前会话延后生效${{note}}`
+                  : `Preference saved; deferred for active session${{note}}`
+              );
+            }} else if (isLiveSynced && activeControlSessionId()) {{
+              toast(isZh ? '偏好已保存，已应用到当前会话' : 'Preference saved and applied to active session');
+            }} else {{
+              toast(isZh ? '偏好已保存' : 'Preference saved');
+            }}
           }} catch (e) {{
             el.checked = !el.checked;
             toast(e.message, true);

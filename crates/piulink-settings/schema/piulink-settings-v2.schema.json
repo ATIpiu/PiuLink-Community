@@ -15,6 +15,7 @@
     "revision": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 18446744073709551615,
       "description": "Monotonic CAS (Compare-And-Swap) revision counter incremented on every atomic commit."
     },
     "updatedAt": {
@@ -31,7 +32,6 @@
   "$defs": {
     "ClientNamespace": {
       "type": "object",
-      "required": ["global", "defaults", "hosts", "presets"],
       "additionalProperties": false,
       "properties": {
         "global": {
@@ -157,10 +157,10 @@
     },
     "ControlledHostEntry": {
       "type": "object",
-      "required": ["hostUuid", "name", "routing", "settings"],
+      "required": ["hostUuid", "name"],
       "additionalProperties": false,
       "properties": {
-        "hostUuid": { "type": "string", "description": "Canonical Host uniqueid (UUID)." },
+        "hostUuid": { "type": "string", "minLength": 1, "description": "Canonical Host uniqueid (UUID)." },
         "name": { "type": "string" },
         "remark": { "type": "string", "default": "" },
         "favorite": { "type": "boolean", "default": false },
@@ -240,8 +240,8 @@
               "properties": {
                 "enabled": { "type": "boolean", "default": false },
                 "resolution": { "type": ["string", "null"], "default": null },
-                "fps": { "type": ["integer", "null"], "default": null },
-                "bitrateKbps": { "type": ["integer", "null"], "default": null }
+                "fps": { "type": ["integer", "null"], "minimum": 10, "maximum": 480, "default": null },
+                "bitrateKbps": { "type": ["integer", "null"], "minimum": 500, "maximum": 500000, "default": null }
               }
             },
             "videoFecMode": { "type": "string", "enum": ["follow_host", "fixed"], "default": "follow_host" },
@@ -291,8 +291,8 @@
             "preferPortraitSuperScreen": { "type": "boolean", "default": false },
             "exclusiveDisplay": { "type": "boolean", "default": false },
             "virtualResolution": { "type": ["string", "null"], "default": null },
-            "virtualRefreshRate": { "type": ["integer", "null"], "default": null },
-            "displayScalePercent": { "type": "integer", "default": 0 },
+            "virtualRefreshRate": { "type": ["integer", "null"], "minimum": 1, "maximum": 480, "default": null },
+            "displayScalePercent": { "type": "integer", "minimum": 0, "maximum": 500, "default": 0 },
             "screenCombinationMode": { "type": "string", "default": "host_default" },
             "gatherWindows": { "type": "boolean", "default": false },
             "optimizeGameSettingsSops": { "type": "boolean", "default": true },
@@ -410,7 +410,6 @@
     },
     "HostNamespace": {
       "type": "object",
-      "required": ["global", "clientPolicies", "apps"],
       "additionalProperties": false,
       "properties": {
         "global": {
@@ -552,10 +551,10 @@
           "description": "Tier C-Policy: Per-controlling-client isolated permissions and remembered display geometry on this Host.",
           "items": {
             "type": "object",
-            "required": ["clientUuid", "certFingerprint", "name", "trusted"],
+            "required": ["clientUuid", "certFingerprint", "name"],
             "additionalProperties": false,
             "properties": {
-              "clientUuid": { "type": "string" },
+              "clientUuid": { "type": "string", "minLength": 1 },
               "certFingerprint": { "type": "string" },
               "name": { "type": "string" },
               "trusted": { "type": "boolean", "default": true },
@@ -577,10 +576,10 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "width": { "type": "integer", "default": 1920 },
-                  "height": { "type": "integer", "default": 1080 },
-                  "fps": { "type": "integer", "default": 60 },
-                  "scalePercent": { "type": "integer", "default": 100 },
+                  "width": { "type": "integer", "minimum": 320, "maximum": 15360, "default": 1920 },
+                  "height": { "type": "integer", "minimum": 240, "maximum": 15360, "default": 1080 },
+                  "fps": { "type": "integer", "minimum": 1, "maximum": 480, "default": 60 },
+                  "scalePercent": { "type": "integer", "minimum": 50, "maximum": 500, "default": 100 },
                   "preferSuperScreen": { "type": "boolean", "default": false }
                 }
               }

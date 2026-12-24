@@ -386,6 +386,7 @@ pub(super) struct Lease<'a> {
     pub port: u16,
     pub id: String,
     pub display_id: String,
+    pub remote_os: Option<String>,
     pub exclusive: bool,
     armed: bool,
 }
@@ -421,7 +422,15 @@ impl From<&str> for PrepareError {
 
 impl<'a> Lease<'a> {
     pub(super) fn foundation(host: &'a PairedHost, port: u16, privacy: bool) -> Self {
-        Self { host, port, id: String::new(), display_id: String::new(), exclusive: privacy, armed: false }
+        Self {
+            host,
+            port,
+            id: String::new(),
+            display_id: String::new(),
+            remote_os: None,
+            exclusive: privacy,
+            armed: false,
+        }
     }
 
     pub fn prepare(
@@ -440,11 +449,17 @@ impl<'a> Lease<'a> {
         if gather && !inventory.supports_window_gathering {
             return Err("请更新 Host，以使用集中窗口功能。".into());
         }
+        let remote_os = inventory
+            .displays
+            .iter()
+            .any(|d| d.device_id.starts_with("macos:"))
+            .then(|| "macos".to_owned());
         let lease = Self {
             host,
             port,
             id: Uuid::new_v4().to_string(),
             display_id: display.device_id.clone(),
+            remote_os,
             exclusive: display.exclusive_virtual(),
             armed: true,
         };

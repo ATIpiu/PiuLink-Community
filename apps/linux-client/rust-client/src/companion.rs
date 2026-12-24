@@ -707,7 +707,10 @@ pub fn download_transfer_file(
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("create download directory {}", dest_dir.display()))?;
     let dest_path = allocate_unique_dest_path(dest_dir, &file_name);
-    let mut out_file = File::create(&dest_path)
+    let mut out_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest_path)
         .with_context(|| format!("create download file {}", dest_path.display()))?;
 
     let mut written: u64 = 0;

@@ -54,6 +54,7 @@ pub(crate) struct NegotiatedLaunch<'a> {
     pub server_codec_modes: Option<u32>,
     pub lease_id: &'a str,
     pub display_id: &'a str,
+    pub remote_os: Option<String>,
     pub exclusive_display: bool,
 }
 
@@ -226,13 +227,42 @@ pub(super) fn negotiate<'a>(
         } else {
             Cow::Borrowed(&settings.extras)
         },
-        app_version: status.app_version,
-        gfe_version: status.gfe_version,
+        app_version: status.app_version.clone(),
+        gfe_version: status.gfe_version.clone(),
         server_codec_modes: status.codec_modes,
         lease_id: &lease.id,
         display_id: &lease.display_id,
+        remote_os: infer_remote_os(
+            status.remote_os.as_deref(),
+            lease.remote_os.as_deref(),
+            &lease.display_id,
+            status.gfe_version.as_deref(),
+            status.app_version.as_deref(),
+        ),
         exclusive_display: lease.exclusive,
     })
+}
+
+fn infer_remote_os(
+    server_os: Option<&str>,
+    lease_os: Option<&str>,
+    display_id: &str,
+    gfe_version: Option<&str>,
+    app_version: Option<&str>,
+) -> Option<String> {
+    if let Some(os) = server_os.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(os.to_ascii_lowercase());
+    }
+    if let Some(os) = lease_os.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(os.to_ascii_lowercase());
+    }
+    if display_id.starts_with("macos:")
+        || gfe_version.is_some_and(|v| v.to_ascii_lowercase().contains("mac"))
+        || app_version.is_some_and(|v| v.to_ascii_lowercase().contains("mac"))
+    {
+        return Some("macos".to_owned());
+    }
+    None
 }
 
 pub(super) fn release_retained_app(
@@ -309,6 +339,7 @@ struct ServerInfo {
     vdd_version: u32,
     app_version: Option<String>,
     gfe_version: Option<String>,
+    remote_os: Option<String>,
     codec_modes: Option<u32>,
 }
 
@@ -358,6 +389,12 @@ fn server_info_until(
         vdd_version: node(root, "VddCapabilityVersion").and_then(|value| value.parse().ok()).unwrap_or(0),
         app_version: node(root, "appversion").map(str::to_owned),
         gfe_version: node(root, "GfeVersion").map(str::to_owned),
+        remote_os: node(root, "PiuLinkHostOs")
+            .or_else(|| node(root, "HostOs"))
+            .or_else(|| node(root, "RemoteOs"))
+            .or_else(|| node(root, "Platform"))
+            .or_else(|| node(root, "os"))
+            .map(str::to_owned),
         codec_modes: node(root, "ServerCodecModeSupport").and_then(|modes| modes.parse().ok()),
     })
 }

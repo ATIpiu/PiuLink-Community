@@ -246,7 +246,24 @@ fn detect_physical_default_interface() -> Option<String> {
     None
 }
 
+fn is_valid_rfc1123_hostname(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
 fn resolve_ipv4_via_doh(iface: &str, host: &str) -> Option<String> {
+    if !is_valid_rfc1123_hostname(host) {
+        return None;
+    }
     let doh_url = format!("https://223.5.5.5/resolve?name={host}&type=A");
     let out = Command::new("/usr/bin/curl")
         .args([

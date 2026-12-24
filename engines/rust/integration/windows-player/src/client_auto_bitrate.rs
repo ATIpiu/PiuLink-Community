@@ -119,12 +119,82 @@ impl QueueDelay {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AutoBitratePreference {
+    #[default]
+    Balanced,
+    Stable,
+    Quality,
+}
+
+impl AutoBitratePreference {
+    pub fn from_str_loose(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stable" => Self::Stable,
+            "quality" => Self::Quality,
+            _ => Self::Balanced,
+        }
+    }
+
+    fn loss_threshold(self) -> f32 {
+        match self {
+            Self::Stable => 1.0,
+            Self::Balanced => 2.0,
+            Self::Quality => 3.5,
+        }
+    }
+
+    fn render_fps_ratio(self) -> f32 {
+        match self {
+            Self::Stable => 0.92,
+            Self::Balanced => 0.88,
+            Self::Quality => 0.82,
+        }
+    }
+
+    fn processing_frame_ratio(self) -> f32 {
+        match self {
+            Self::Stable => 0.75,
+            Self::Balanced => 0.85,
+            Self::Quality => 0.95,
+        }
+    }
+
+    fn downgrade_factor(self) -> (u32, u32) {
+        match self {
+            Self::Stable => (7, 10),
+            Self::Balanced => (3, 4),
+            Self::Quality => (4, 5),
+        }
+    }
+
+    fn recovery_windows(self, high_rtt: bool) -> u32 {
+        match (self, high_rtt) {
+            (Self::Stable, false) => 22,
+            (Self::Stable, true) => 26,
+            (Self::Balanced, false) => RECOVERY_WINDOWS,
+            (Self::Balanced, true) => HIGH_RTT_RECOVERY_WINDOWS,
+            (Self::Quality, false) => 10,
+            (Self::Quality, true) => 13,
+        }
+    }
+
+    fn recovery_step_divisor(self) -> u32 {
+        match self {
+            Self::Stable => 14,   // ~7%
+            Self::Balanced => 10, // 10%
+            Self::Quality => 7,   // ~14%
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct AutoBitrate {
     initial: u32,
     ceiling: u32,
     fps: u32,
     hold_quality_on_loss: bool,
+    preference: AutoBitratePreference,
     target: u32,
     pending: Option<(u32, u64)>,
     confirmed_startup: bool,
@@ -148,6 +218,22 @@ impl AutoBitrate {
         fps: u32,
         hold_quality_on_loss: bool,
     ) -> Option<Self> {
+        Self::new_with_preference(
+            initial,
+            ceiling,
+            fps,
+            hold_quality_on_loss,
+            AutoBitratePreference::Balanced,
+        )
+    }
+
+    pub(crate) fn new_with_preference(
+        initial: u32,
+        ceiling: u32,
+        fps: u32,
+        hold_quality_on_loss: bool,
+        preference: AutoBitratePreference,
+    ) -> Option<Self> {
         if !(MIN_KBPS..=MAX_KBPS).contains(&initial) || fps == 0 || fps > 480 {
             return None;
         }
@@ -161,6 +247,7 @@ impl AutoBitrate {
             ceiling,
             fps,
             hold_quality_on_loss,
+            preference,
             target: initial,
             pending: None,
             confirmed_startup: false,
@@ -296,11 +383,13 @@ impl AutoBitrate {
         let incoming_video = received_fps >= self.fps as f32 * 0.55;
         let delayed = self.queue_delay.observe(rtt_ms, carrying_video);
         let queue_cut = self.queue_delay.should_reduce();
-        let transport_loss = network_loss >= 2.0 || jitter_loss >= 2.0;
+        let loss_threshold = self.preference.loss_threshold();
+        let transport_loss = network_loss >= loss_threshold || jitter_loss >= loss_threshold;
         let hold_loss_window =
             self.hold_quality_on_loss && (network_loss > 0.0 || jitter_loss > 0.0);
         let transport_pressure =
-            (!self.hold_quality_on_loss && network_loss >= 2.0) || (delayed && carrying_video);
+            (!self.hold_quality_on_loss && network_loss >= loss_threshold)
+                || (delayed && carrying_video);
         // A near-stall in rendered output while the receiver is still carrying
         // video is sufficient evidence of receiver-side overload. Requiring
         // transport loss or RTT growth here delays the corrective trial when
@@ -309,10 +398,11 @@ impl AutoBitrate {
         // frame the host actually sent (e.g. 10 Hz static desktop keepalives or
         // 30 fps desktop video), low rendered_fps is host cadence, not decode overload.
         let receiver_keeping_up = received_fps > 0.0 && rendered_fps >= received_fps * 0.85;
+        let proc_ratio = self.preference.processing_frame_ratio();
         let emergency = processing_ms > frame_ms * 1.5
             || (!receiver_keeping_up
                 && (if self.hold_quality_on_loss {
-                    incoming_video || processing_ms > frame_ms * 0.85
+                    incoming_video || processing_ms > frame_ms * proc_ratio
                 } else {
                     transport_pressure || carrying_video || incoming_video
                 })
@@ -321,9 +411,9 @@ impl AutoBitrate {
             || (!hold_loss_window
                 && !receiver_keeping_up
                 && carrying_video
-                && rendered_fps < self.fps as f32 * 0.88)
+                && rendered_fps < self.fps as f32 * self.preference.render_fps_ratio())
             || (transport_loss && !self.hold_quality_on_loss)
-            || processing_ms > frame_ms * 0.85;
+            || processing_ms > frame_ms * proc_ratio;
         self.pressure.push_back(pressure);
         while self.pressure.len() > PRESSURE_WINDOWS {
             self.pressure.pop_front();
@@ -342,12 +432,13 @@ impl AutoBitrate {
                 return 0;
             }
             let floor = (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS);
+            let (downgrade_num, downgrade_den) = self.preference.downgrade_factor();
             let next = if emergency {
                 (acknowledged / 4).min(10_000).max(floor.min(acknowledged))
             } else if queue_cut {
                 (acknowledged * 4 / 5).max(floor.min(acknowledged))
             } else {
-                (acknowledged * 3 / 4).max(floor.min(acknowledged))
+                (acknowledged * downgrade_num / downgrade_den).max(floor.min(acknowledged))
             };
             if next < acknowledged {
                 if failed_probe {
@@ -374,18 +465,15 @@ impl AutoBitrate {
         } else {
             self.healthy = 0;
         }
-        let recovery_windows = if rtt_ms >= HIGH_RTT_MS {
-            HIGH_RTT_RECOVERY_WINDOWS
-        } else {
-            RECOVERY_WINDOWS
-        };
+        let recovery_windows = self.preference.recovery_windows(rtt_ms >= HIGH_RTT_MS);
         if self.target < self.ceiling
             && self.healthy >= recovery_windows + self.recovery_backoff
             && self
                 .last_change_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= DOWNGRADE_COOLDOWN_MS)
         {
-            let next = (self.target + (self.target / 10).max(500)).min(self.ceiling);
+            let step = (self.target / self.preference.recovery_step_divisor()).max(500);
+            let next = (self.target + step).min(self.ceiling);
             self.healthy = 0;
             self.pending = Some((next, now_ms));
             return next;

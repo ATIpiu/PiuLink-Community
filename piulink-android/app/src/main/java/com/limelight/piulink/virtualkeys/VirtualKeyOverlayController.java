@@ -39,6 +39,7 @@ public final class VirtualKeyOverlayController {
     private final Activity activity;
     private final FrameLayout container;
     private final View zOrderAnchor;
+    private final String hostUuid;
     private final VirtualKeyInputDispatcher dispatcher;
     private final List<VirtualKeyItem> items = new ArrayList<>();
     private final List<View> controlViews = new ArrayList<>();
@@ -65,7 +66,11 @@ public final class VirtualKeyOverlayController {
     private TextView configButton;
 
     public VirtualKeyOverlayController(Activity activity, FrameLayout container, VirtualKeyInputDispatcher.Sink sink) {
-        this(activity, container, null, sink);
+        this(activity, container, null, null, sink);
+    }
+
+    public VirtualKeyOverlayController(Activity activity, FrameLayout container, View zOrderAnchor, VirtualKeyInputDispatcher.Sink sink) {
+        this(activity, container, zOrderAnchor, null, sink);
     }
 
     /**
@@ -74,12 +79,13 @@ public final class VirtualKeyOverlayController {
      * directly to {@code container} right below the anchor so Android's ViewGroup touch splitting
      * lets other fingers hit {@code StreamView} simultaneously while holding the joystick or keys.
      */
-    public VirtualKeyOverlayController(Activity activity, FrameLayout container, View zOrderAnchor, VirtualKeyInputDispatcher.Sink sink) {
+    public VirtualKeyOverlayController(Activity activity, FrameLayout container, View zOrderAnchor, String hostUuid, VirtualKeyInputDispatcher.Sink sink) {
         this.activity = activity;
         this.container = container;
         this.zOrderAnchor = zOrderAnchor;
+        this.hostUuid = hostUuid;
         this.dispatcher = new VirtualKeyInputDispatcher(sink);
-        this.enabled = VirtualKeyLayoutStore.isEnabled(activity);
+        this.enabled = VirtualKeyLayoutStore.isEnabled(activity, hostUuid);
         this.opacity = VirtualKeyLayoutStore.getOpacity(activity);
         this.items.addAll(VirtualKeyLayoutStore.loadLayout(activity));
 
@@ -106,11 +112,17 @@ public final class VirtualKeyOverlayController {
     }
 
     public void setEnabled(boolean enabled) {
+        setEnabled(enabled, true);
+    }
+
+    public void setEnabled(boolean enabled, boolean persist) {
         if (this.enabled == enabled) {
             return;
         }
         this.enabled = enabled;
-        VirtualKeyLayoutStore.setEnabled(activity, enabled);
+        if (persist) {
+            VirtualKeyLayoutStore.setEnabled(activity, hostUuid, enabled);
+        }
         if (!enabled) {
             if (editMode) {
                 setEditMode(false);
@@ -123,7 +135,7 @@ public final class VirtualKeyOverlayController {
     public void applyLayoutPreset(int presetIndex) {
         if (!enabled) {
             enabled = true;
-            VirtualKeyLayoutStore.setEnabled(activity, true);
+            VirtualKeyLayoutStore.setEnabled(activity, hostUuid, true);
         }
         releaseAllInputs();
         items.clear();
@@ -142,7 +154,7 @@ public final class VirtualKeyOverlayController {
         List<VirtualKeyItem> parsed = VirtualKeyLayoutStore.parseLayoutSnapshot(rawData);
         if (!enabled) {
             enabled = true;
-            VirtualKeyLayoutStore.setEnabled(activity, true);
+            VirtualKeyLayoutStore.setEnabled(activity, hostUuid, true);
         }
         releaseAllInputs();
         items.clear();
@@ -170,7 +182,7 @@ public final class VirtualKeyOverlayController {
         }
         if (editMode && !enabled) {
             enabled = true;
-            VirtualKeyLayoutStore.setEnabled(activity, true);
+            VirtualKeyLayoutStore.setEnabled(activity, hostUuid, true);
         }
         this.editMode = editMode;
         releaseAllInputs();

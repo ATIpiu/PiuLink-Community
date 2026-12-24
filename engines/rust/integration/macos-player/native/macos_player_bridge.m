@@ -1628,10 +1628,11 @@ static OSStatus pl_audio_render_callback(void *inRefCon,
     return noErr;
 }
 
-PLAudioHandle *pl_audio_create_pull(uint32_t sample_rate,
-                                    uint32_t channels,
-                                    PLAudioPullCallback cb,
-                                    void *ctx) {
+static PLAudioHandle *pl_audio_create_internal(uint32_t sample_rate,
+                                               uint32_t channels,
+                                               PLAudioPullCallback cb,
+                                               void *ctx,
+                                               int16_t *fallback_ring) {
     if (sample_rate == 0) sample_rate = 48000;
     if (channels == 0 || channels > 8) channels = 2;
 
@@ -1640,7 +1641,8 @@ PLAudioHandle *pl_audio_create_pull(uint32_t sample_rate,
     h->sample_rate = sample_rate;
     h->channels = channels;
     h->pull_cb = cb;
-    h->pull_ctx = ctx;
+    h->fallback_ring = fallback_ring;
+    h->pull_ctx = fallback_ring ? h : ctx;
     atomic_init(&h->reopen_requested, false);
     atomic_init(&h->fb_write, 0);
     atomic_init(&h->fb_read, 0);
@@ -1736,16 +1738,21 @@ PLAudioHandle *pl_audio_create_pull(uint32_t sample_rate,
     return h;
 }
 
+PLAudioHandle *pl_audio_create_pull(uint32_t sample_rate,
+                                    uint32_t channels,
+                                    PLAudioPullCallback cb,
+                                    void *ctx) {
+    return pl_audio_create_internal(sample_rate, channels, cb, ctx, NULL);
+}
+
 PLAudioHandle *pl_audio_create(uint32_t sample_rate, uint32_t channels) {
     int16_t *ring = (int16_t *)calloc(PL_AUDIO_FALLBACK_RING_SAMPLES, sizeof(int16_t));
     if (!ring) return NULL;
-    PLAudioHandle *h = pl_audio_create_pull(sample_rate, channels, pl_audio_fallback_pull, NULL);
+    PLAudioHandle *h = pl_audio_create_internal(sample_rate, channels, pl_audio_fallback_pull, NULL, ring);
     if (!h) {
         free(ring);
         return NULL;
     }
-    h->fallback_ring = ring;
-    h->pull_ctx = h;
     return h;
 }
 

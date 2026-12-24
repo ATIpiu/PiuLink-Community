@@ -139,6 +139,15 @@ public final class VirtualControlsPresetManager {
         }
         overlay.setAlpha(0f);
         overlay.animate().alpha(1f).setDuration(160).start();
+        overlay.post(() -> {
+            if (isShowing()) {
+                if (activeCard != null && activeCard.getParent() != null) {
+                    activeCard.requestFocus();
+                } else if (overlay != null) {
+                    overlay.requestFocus();
+                }
+            }
+        });
     }
 
     public void dismiss() {

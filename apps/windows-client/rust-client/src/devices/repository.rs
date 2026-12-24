@@ -121,6 +121,11 @@ impl Profile {
         if let Ok(Value::Object(values)) = serde_json::to_value(&settings.extras) {
             stream.extend(values);
         }
+        if settings.display_uninitialized {
+            stream.insert("displayUninitialized".into(), json!(true));
+        } else {
+            stream.remove("displayUninitialized");
+        }
         self.0
             .insert("streamSettings".into(), Value::Object(stream));
     }

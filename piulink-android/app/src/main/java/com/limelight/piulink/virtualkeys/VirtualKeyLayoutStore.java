@@ -21,6 +21,7 @@ import java.util.UUID;
 public final class VirtualKeyLayoutStore {
     public static final String PREFS_NAME = "piulink_virtual_keys_v1";
     private static final String KEY_ENABLED = "enabled";
+    private static final String HOST_KEY_ENABLED = "piulink_virtual_keys_enabled";
     private static final String KEY_OPACITY = "opacity";
     private static final String KEY_ITEMS = "items_json";
     private static final String KEY_LAYOUT_PRESET = "layout_preset";
@@ -91,8 +92,26 @@ public final class VirtualKeyLayoutStore {
         return prefs(context).getBoolean(KEY_ENABLED, false);
     }
 
+    public static boolean isEnabled(Context context, String hostUuid) {
+        boolean legacyDefault = isEnabled(context);
+        if (hostUuid == null || hostUuid.trim().isEmpty()) {
+            return legacyDefault;
+        }
+        return com.limelight.preferences.HostStreamPreferences.getBoolean(
+                context, hostUuid, HOST_KEY_ENABLED, legacyDefault);
+    }
+
     public static void setEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply();
+    }
+
+    public static void setEnabled(Context context, String hostUuid, boolean enabled) {
+        if (hostUuid != null && !hostUuid.trim().isEmpty()) {
+            com.limelight.preferences.HostStreamPreferences.putBoolean(
+                    context, hostUuid, HOST_KEY_ENABLED, enabled);
+        } else {
+            setEnabled(context, enabled);
+        }
     }
 
     public static int getOpacity(Context context) {
@@ -289,6 +308,9 @@ public final class VirtualKeyLayoutStore {
         }
         try {
             JSONArray array = new JSONArray(raw);
+            if (array.length() == 0) {
+                return new ArrayList<>();
+            }
             List<VirtualKeyItem> result = new ArrayList<>();
             for (int i = 0; i < array.length(); i++) {
                 VirtualKeyItem item = VirtualKeyItem.fromJson(array.optJSONObject(i));
@@ -305,6 +327,7 @@ public final class VirtualKeyLayoutStore {
     /**
      * Strict parser for saved presets/imports. Unlike {@link #deserialize(String)}
      * it never silently replaces invalid input with the default layout.
+     * Explicit empty JSON arrays {@code []} are valid and represent an empty layout.
      */
     public static List<VirtualKeyItem> parseLayoutSnapshot(String raw) throws JSONException {
         if (raw == null || raw.trim().isEmpty()) {
@@ -315,9 +338,6 @@ public final class VirtualKeyLayoutStore {
             array = new JSONArray(raw);
         } catch (JSONException e) {
             throw new JSONException("虚拟按键预设内容无效");
-        }
-        if (array.length() == 0) {
-            throw new JSONException("虚拟按键预设内容为空");
         }
         if (array.length() > 200) {
             throw new JSONException("虚拟按键预设项目过多");

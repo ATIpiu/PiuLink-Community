@@ -2016,10 +2016,21 @@ struct StreamPage {
         }
       },
       onToggleHideLeftFloatingBall: (hidden: boolean) => {
+        if (hidden && this.hideRightQuickDock) {
+          ToastQueue.show({ message: '请至少保留左侧悬浮球或右侧快捷栏其中一个入口', duration: 2200 });
+          return;
+        }
         this.hideLeftFloatingBall = hidden;
         PreferencesUtil.put(FLOATING_HANDLE_HIDE_LEFT_PREF_KEY, hidden).catch(() => {});
+        if (hidden) {
+          ToastQueue.show({ message: '已隐藏左侧悬浮球，可通过右侧快捷栏随时打开菜单恢复', duration: 2200 });
+        }
       },
       onToggleHideRightQuickDock: (hidden: boolean) => {
+        if (hidden && this.hideLeftFloatingBall) {
+          ToastQueue.show({ message: '请至少保留左侧悬浮球或右侧快捷栏其中一个入口', duration: 2200 });
+          return;
+        }
         this.hideRightQuickDock = hidden;
         PreferencesUtil.put(FLOATING_HANDLE_HIDE_RIGHT_PREF_KEY, hidden).catch(() => {});
       },
@@ -2850,10 +2861,8 @@ struct StreamPage {
     const clampedX = Math.max(-maxTranslateX, Math.min(0, this.videoTranslateX));
     const clampedY = Math.max(-maxTranslateY, Math.min(0, this.videoTranslateY));
     if (clampedX !== this.videoTranslateX || clampedY !== this.videoTranslateY) {
-      this.panZoomHandler.reset();
-      this.videoScale = 1.0;
-      this.videoTranslateX = 0;
-      this.videoTranslateY = 0;
+      this.videoTranslateX = clampedX;
+      this.videoTranslateY = clampedY;
     }
   }
 

@@ -254,7 +254,7 @@ pub fn prompt_windows_owner_approval_with_outcome<F>(
 where
     F: Fn() -> bool + 'static,
 {
-    let short_fp = device_fp[..12.min(device_fp.len())].to_string();
+    let short_fp: String = device_fp.chars().take(12).collect();
     let dpi = unsafe {
         let d = GetDpiForSystem() as i32;
         if d >= 96 {

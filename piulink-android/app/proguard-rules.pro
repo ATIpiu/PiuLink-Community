@@ -20,6 +20,7 @@
 -keepclasseswithmembernames class com.limelight.nvstream.jni.AndroidSessionDisplayPolicy { native <methods>; }
 -keepclasseswithmembernames class com.limelight.piulink.NativeTunnel { native <methods>; }
 -keepclasseswithmembernames class com.limelight.piulink.PiuLinkRustBridge { native <methods>; }
+-keepclasseswithmembernames class com.limelight.piulink.host.HostNativeBridge { native <methods>; }
 -keepclassmembers class com.limelight.piulink.PiuLinkRustBridge { public static void onNdkFirstFrameRendered(); }
 
 -dontwarn javax.naming.**

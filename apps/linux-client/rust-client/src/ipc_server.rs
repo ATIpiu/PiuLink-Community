@@ -1031,6 +1031,24 @@ fn dispatch_api(
             cfg.capture_system_keys = rec
                 .capture_system_keys
                 .unwrap_or(ui_prefs.capture_system_keys);
+            if let Some(raw_range) = body
+                .get("colorRange")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let normalized = raw_range.to_ascii_lowercase();
+                if matches!(normalized.as_str(), "auto" | "limited" | "full") {
+                    cfg.color_range = normalized;
+                } else {
+                    anyhow::bail!("invalid colorRange '{raw_range}', expected auto|limited|full");
+                }
+            } else if let Ok(env_range) = std::env::var("PIULINK_COLOR_RANGE") {
+                let normalized = env_range.trim().to_ascii_lowercase();
+                if matches!(normalized.as_str(), "auto" | "limited" | "full") {
+                    cfg.color_range = normalized;
+                }
+            }
             let session = state
                 .players
                 .launch_for_host(&cfg, Some(uuid.to_string()))?;

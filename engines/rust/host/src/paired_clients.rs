@@ -205,9 +205,11 @@ pub fn migrate_legacy(state: &mut Value) -> Result<bool> {
     }
     merged.extend_from_slice(named);
     state["root"]["named_devices"] = Value::Array(merged);
-    for group in state["root"]["devices"].as_array_mut().unwrap() {
-        if group.get("certs").is_some() {
-            group["certs"] = json!([]);
+    if let Some(groups) = state["root"]["devices"].as_array_mut() {
+        for group in groups {
+            if group.get("certs").is_some() {
+                group["certs"] = json!([]);
+            }
         }
     }
     Ok(true)

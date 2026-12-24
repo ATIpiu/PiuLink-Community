@@ -121,13 +121,20 @@ pub unsafe extern "C" fn pl_client_soundio_write(
         return 0;
     };
     if buffer.source_channels <= 0
+        || buffer.source_channels > 16
         || buffer.output_channels <= 0
+        || buffer.output_channels > 16
         || buffer.sample_bytes <= 0
+        || buffer.sample_bytes > 16
         || buffer.sources.is_null()
     {
         return 0;
     }
-    let frame_bytes = (buffer.source_channels * buffer.sample_bytes) as usize;
+    let Some(frame_bytes) = (buffer.source_channels as usize)
+        .checked_mul(buffer.sample_bytes as usize)
+    else {
+        return 0;
+    };
     let sample_bytes = buffer.sample_bytes as usize;
     let sources = slice::from_raw_parts(buffer.sources, buffer.output_channels as usize);
     let rate = f64::from(buffer.rate);

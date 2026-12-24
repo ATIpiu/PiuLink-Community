@@ -512,11 +512,12 @@ fn is_virtual_windows_adapter_description(desc: &str) -> bool {
 
 #[cfg(windows)]
 unsafe fn decode_wide_cstr(ptr: *const u16) -> String {
+    const MAX_WIDE_CSTR_LEN: usize = 4096;
     if ptr.is_null() {
         return String::new();
     }
     let mut len = 0usize;
-    while *ptr.add(len) != 0 {
+    while len < MAX_WIDE_CSTR_LEN && *ptr.add(len) != 0 {
         len += 1;
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
@@ -672,9 +673,10 @@ fn enumerate_windows_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
                 while !gw.is_null() {
                     let g = unsafe { &*gw };
                     if !g.address.lp_sockaddr.is_null()
+                        && g.address.i_sockaddr_length >= 0
                         && (g.address.i_sockaddr_length as usize) >= std::mem::size_of::<SockAddrIn>()
                     {
-                        let sin = unsafe { &*g.address.lp_sockaddr };
+                        let sin = unsafe { std::ptr::read_unaligned(g.address.lp_sockaddr) };
                         if sin.sin_family == AF_INET {
                             let gw_ip = Ipv4Addr::from(sin.sin_addr.to_ne_bytes());
                             if !gw_ip.is_unspecified() && !gw_ip.is_loopback() {
@@ -692,9 +694,10 @@ fn enumerate_windows_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
                     let u = unsafe { &*unicast };
                     if !u.address.lp_sockaddr.is_null()
                         && u.dad_state == IP_DAD_STATE_PREFERRED
+                        && u.address.i_sockaddr_length >= 0
                         && (u.address.i_sockaddr_length as usize) >= std::mem::size_of::<SockAddrIn>()
                     {
-                        let sin = unsafe { &*u.address.lp_sockaddr };
+                        let sin = unsafe { std::ptr::read_unaligned(u.address.lp_sockaddr) };
                         if sin.sin_family == AF_INET {
                             let ip = Ipv4Addr::from(sin.sin_addr.to_ne_bytes());
                             if is_local_hint_ipv4(ip) {

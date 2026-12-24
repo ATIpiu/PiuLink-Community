@@ -67,6 +67,8 @@ pub struct StreamSettings {
     pub play_audio_on_host: bool,
     pub enable_vsync: bool,
     pub share_clipboard: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub display_uninitialized: bool,
     #[serde(flatten)]
     pub extras: crate::profile_settings::StreamExtras,
 }
@@ -87,6 +89,7 @@ impl Default for StreamSettings {
             play_audio_on_host: false,
             enable_vsync: false,
             share_clipboard: true,
+            display_uninitialized: false,
             extras: crate::profile_settings::StreamExtras::default(),
         }
     }

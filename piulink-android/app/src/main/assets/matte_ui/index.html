@@ -1372,6 +1372,120 @@ html, body {
   background: var(--piu-hover-subtle);
   color: var(--ink);
 }
+.p-host-home-card {
+  margin-top: 14px;
+  padding: 16px 18px;
+  border-radius: var(--piu-radius-panel);
+  background: var(--piu-card-bg);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-shadow-soft);
+  text-align: left;
+  width: 100%;
+  box-sizing: border-box;
+}
+.p-host-home-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.p-host-home-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+.p-host-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 44px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--piu-disabled-bg);
+  border: 1px solid var(--piu-glass-edge);
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+  flex-shrink: 0;
+  margin: 0;
+}
+.p-host-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.p-host-switch:checked {
+  background: var(--piu-primary);
+  border-color: var(--piu-primary);
+}
+.p-host-switch:checked::after {
+  transform: translateX(18px);
+}
+.p-host-home-status {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.p-host-home-actions {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.p-host-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--piu-radius-control);
+  border: 1px solid var(--piu-btn-secondary-border);
+  background: var(--piu-btn-secondary-bg);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.p-host-chip-manage {
+  margin-left: auto;
+  color: var(--muted);
+}
+.p-host-pin-bar {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--piu-glass-soft);
+  border: 1px solid var(--piu-glass-edge);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.p-host-pin-bar input {
+  width: 78px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--piu-input-border);
+  background: var(--piu-input-bg);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: center;
+  letter-spacing: 2px;
+}
 </style>
 </head>
 <body>
@@ -1462,6 +1576,20 @@ const state = {
   devices: [],
   announcements: [],
   updateAvailable: null,
+  phoneHost: {
+    running: false,
+    activeSession: false,
+    localIp: '',
+    httpPort: 48989,
+    accessPassword: '',
+    pendingApprovalClient: '',
+    inviteEnabled: false,
+    inviteCode: '',
+    pendingPinClient: '',
+    pairedCount: 0,
+    accessibilityEnabled: false,
+    hasProjection: false
+  },
   selectedUuid: '',
   connectingUuid: '',
   connectingText: '',
@@ -1860,6 +1988,93 @@ function noticesBannerHtml() {
   return html;
 }
 
+function phoneHostCardHtml() {
+  const h = state.phoneHost || {};
+  const running = !!h.running;
+  const active = !!h.activeSession;
+  const addr = h.localIp ? `${h.localIp}:${h.httpPort || 48989}` : `:${h.httpPort || 48989}`;
+  let dotCls = 'offline';
+  let statusText = '未开启 · 随时可共享本机屏幕';
+  if (active) {
+    dotCls = 'online pl-status-dot-live';
+    statusText = `正在被控 · ${addr}`;
+  } else if (running) {
+    dotCls = 'online';
+    statusText = h.inviteEnabled ? `邀请已开启 · ${addr}` : `服务就绪 · ${addr}`;
+  }
+  const approvalHtml = h.pendingApprovalClient ? `
+    <div class="p-host-pin-bar">
+      <span style="flex:1;font-size:12.5px;color:var(--ink)">${esc(h.pendingApprovalClient)} 请求连接</span>
+      <button class="p-btn p-primary" style="height:30px;padding:0 12px;font-size:12.5px" type="button" onclick="decideHomeHostApproval(true)">批准</button>
+      <button class="p-btn p-secondary" style="height:30px;padding:0 10px;font-size:12.5px" type="button" onclick="decideHomeHostApproval(false)">拒绝</button>
+    </div>` : '';
+  const pinHtml = h.pendingPinClient ? `
+    <div class="p-host-pin-bar">
+      <input id="host-home-pin" type="tel" maxlength="4" placeholder="PIN" />
+      <button class="p-btn p-primary" style="height:32px;padding:0 12px;font-size:12.5px" type="button" onclick="submitHomeHostPin()">确认</button>
+      <button class="p-btn p-secondary" style="height:32px;padding:0 10px;font-size:12.5px" type="button" onclick="cancelHomeHostPin()">拒绝</button>
+    </div>` : '';
+  const actionsHtml = running ? `
+    <div class="p-host-home-actions">
+      <button class="p-host-chip pl-interactive" type="button" onclick="copyHomeHostAddress()">复制地址</button>
+      <button class="p-host-chip pl-interactive" type="button" onclick="toggleHomeHostInvite()">${h.inviteEnabled ? '复制邀请' : '远程邀请'}</button>
+      <button class="p-host-chip p-host-chip-manage pl-interactive" type="button" onclick="openPhoneHostManage()">管理 ›</button>
+    </div>` : `
+    <div class="p-host-home-actions">
+      <button class="p-host-chip p-host-chip-manage pl-interactive" type="button" onclick="openPhoneHostManage()">设置与权限 ›</button>
+    </div>`;
+  return `
+    <aside class="p-host-home-card" aria-label="本机访问">
+      <div class="p-host-home-head">
+        <h2>本机访问</h2>
+        <input class="p-host-switch" type="checkbox" aria-label="开启本机被控" ${running ? 'checked' : ''} onchange="toggleHomeHost(this.checked)" />
+      </div>
+      <div class="p-host-home-status">
+        <span class="p-dot ${dotCls}"></span>
+        <span>${esc(statusText)}</span>
+      </div>
+      ${approvalHtml}
+      ${pinHtml}
+      ${actionsHtml}
+    </aside>`;
+}
+
+window.onPhoneHostState = function(rawJson) {
+  try {
+    const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+    if (parsed && typeof parsed === 'object') {
+      state.phoneHost = Object.assign({}, state.phoneHost, parsed);
+      if (!state.modal) renderHome();
+    }
+  } catch (e) {}
+};
+
+function toggleHomeHost(enable) {
+  if (native() && native().togglePhoneHost) native().togglePhoneHost(!!enable);
+}
+function copyHomeHostAddress() {
+  if (native() && native().copyPhoneHostAddress) native().copyPhoneHostAddress();
+}
+function toggleHomeHostInvite() {
+  if (native() && native().togglePhoneHostInvite) native().togglePhoneHostInvite();
+}
+function openPhoneHostManage() {
+  if (native() && native().openPhoneHost) native().openPhoneHost();
+}
+function submitHomeHostPin() {
+  const el = document.getElementById('host-home-pin');
+  const pin = el ? String(el.value || '').trim() : '';
+  if (pin.length === 4 && native() && native().submitPhoneHostPin) {
+    native().submitPhoneHostPin(pin);
+  }
+}
+function cancelHomeHostPin() {
+  if (native() && native().cancelPhoneHostPin) native().cancelPhoneHostPin();
+}
+function decideHomeHostApproval(allow) {
+  if (native() && native().decidePhoneHostApproval) native().decidePhoneHostApproval(!!allow);
+}
+
 function renderHome() {
   const root = document.getElementById('home-root');
   const noticesHtml = noticesBannerHtml();
@@ -1881,6 +2096,7 @@ function renderHome() {
           <button class="p-btn p-primary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
           <button class="p-btn p-secondary pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
         </div>
+        ${phoneHostCardHtml()}
         <div class="p-mobile-feedback-row">
           <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
         </div>
@@ -1971,6 +2187,7 @@ function renderHome() {
         <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新连接</span></button>
         <button class="p-btn p-secondary pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫一扫</span></button>
       </div>
+      ${phoneHostCardHtml()}
       <div class="p-mobile-feedback-row">
         <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
       </div>

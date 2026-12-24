@@ -1,9 +1,16 @@
 "use strict";
 (() => {
   const el = id => document.getElementById(id);
-  const match = /^#([0-9a-f]{64})\.([0-9a-f]{64})(\.present)?$/.exec(location.hash);
+  const SESSION_HASH_KEY = "piulink.web.roomHash";
+  let rawHash = location.hash;
+  if (rawHash) {
+    try { sessionStorage.setItem(SESSION_HASH_KEY, rawHash); } catch {}
+    history.replaceState(null, "", location.pathname);
+  } else {
+    try { rawHash = sessionStorage.getItem(SESSION_HASH_KEY) || ""; } catch {}
+  }
+  const match = /^#([0-9a-f]{64})\.([0-9a-f]{64})(\.present)?$/.exec(rawHash);
   const presentation = Boolean(match?.[3]);
-  history.replaceState(null, "", location.pathname);
   const status = message => { el("status").textContent = message; };
   const bytes = hex => Uint8Array.from(hex.match(/../g), x => parseInt(x, 16));
   const hex = data => Array.from(new Uint8Array(data), x => x.toString(16).padStart(2, "0")).join("");

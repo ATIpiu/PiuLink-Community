@@ -535,8 +535,26 @@ fn terminal_answer(
     let mut answer_password = None;
     let decision = match prompt.kind.as_str() {
         "compare" => {
-            eprintln!("Verify this Host's identity in the PiuLink app before streaming from the command line.");
-            "cancel"
+            let norm = |s: &str| {
+                s.chars()
+                    .filter(|c| c.is_ascii_hexdigit())
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect::<String>()
+            };
+            let got = norm(&prompt.fingerprint);
+            if std::env::var("PIULINK_CLI_TRUST_FINGERPRINT")
+                .ok()
+                .is_some_and(|expected| {
+                    let exp = norm(&expected);
+                    !exp.is_empty() && (got == exp || exp.starts_with(&got) || got.starts_with(&exp))
+                })
+            {
+                eprintln!("Verified Host fingerprint via PIULINK_CLI_TRUST_FINGERPRINT ({got}).");
+                "approve"
+            } else {
+                eprintln!("Verify this Host's identity in the PiuLink app before streaming from the command line. (got={got})");
+                "cancel"
+            }
         }
         "authorize" => {
             if prompt.status.starts_with("PasswordRejected") {

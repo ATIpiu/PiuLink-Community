@@ -396,8 +396,17 @@ PerformanceOverlayView performanceOverlayView;
     private TextView virtualGamepadEditMenuButton;
     private TextView virtualGamepadResetMenuButton;
     private String virtualControlsMode = VIRTUAL_CONTROLS_MODE_GAMEPAD;
+    private boolean updatingVirtualControlSwitches;
+    private boolean suppressDisconnectOnTransientActivity;
+    private static final String STATE_PENDING_PRESET_IMPORT_KIND = "piulink.pendingPresetImportKind";
+    private static final String STATE_PENDING_PRESET_EXPORT_KIND = "piulink.pendingPresetExportKind";
+    private static final String STATE_PENDING_PRESET_EXPORT_NAME = "piulink.pendingPresetExportName";
+    private static final String STATE_PENDING_PRESET_EXPORT_PRESET_ID = "piulink.pendingPresetExportPresetId";
+    private final java.util.concurrent.atomic.AtomicInteger virtualPresetIoGeneration =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private VirtualControlPresetStore.Kind pendingPresetImportKind;
     private VirtualControlPresetStore.Kind pendingPresetExportKind;
+    private String pendingPresetExportPresetId;
     private String pendingPresetExportName;
     private String pendingPresetExportJson;
     private VirtualControlsPresetManager virtualControlsPresetManager;
@@ -624,6 +633,7 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        restorePendingPresetState(savedInstanceState);
         keySettings = new com.limelight.piulink.KeyboardCustomization(android.preference.PreferenceManager.getDefaultSharedPreferences(this));
         television = UiHelper.isTelevision(this);
 
@@ -1738,11 +1748,15 @@ PerformanceOverlayView performanceOverlayView;
         // that case here too.
         if (isInMultiWindowMode) {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            decoderRenderer.notifyVideoBackground();
+            if (decoderRenderer != null) {
+                decoderRenderer.notifyVideoBackground();
+            }
         }
         else {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            decoderRenderer.notifyVideoForeground();
+            if (decoderRenderer != null) {
+                decoderRenderer.notifyVideoForeground();
+            }
         }
 
         // Correct the system UI visibility flags
@@ -1765,7 +1779,47 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (pendingPresetImportKind != null) {
+            outState.putString(STATE_PENDING_PRESET_IMPORT_KIND, pendingPresetImportKind.name());
+        }
+        if (pendingPresetExportKind != null) {
+            outState.putString(STATE_PENDING_PRESET_EXPORT_KIND, pendingPresetExportKind.name());
+        }
+        if (pendingPresetExportName != null) {
+            outState.putString(STATE_PENDING_PRESET_EXPORT_NAME, pendingPresetExportName);
+        }
+        if (pendingPresetExportPresetId != null) {
+            outState.putString(STATE_PENDING_PRESET_EXPORT_PRESET_ID, pendingPresetExportPresetId);
+        }
+    }
+
+    private void restorePendingPresetState(Bundle savedInstanceState) {
+        if (savedInstanceState == null) return;
+        String importKind = savedInstanceState.getString(STATE_PENDING_PRESET_IMPORT_KIND);
+        if (importKind != null) {
+            try {
+                pendingPresetImportKind = VirtualControlPresetStore.Kind.valueOf(importKind);
+            } catch (IllegalArgumentException ignored) {
+                pendingPresetImportKind = null;
+            }
+        }
+        String exportKind = savedInstanceState.getString(STATE_PENDING_PRESET_EXPORT_KIND);
+        if (exportKind != null) {
+            try {
+                pendingPresetExportKind = VirtualControlPresetStore.Kind.valueOf(exportKind);
+            } catch (IllegalArgumentException ignored) {
+                pendingPresetExportKind = null;
+            }
+        }
+        pendingPresetExportName = savedInstanceState.getString(STATE_PENDING_PRESET_EXPORT_NAME);
+        pendingPresetExportPresetId = savedInstanceState.getString(STATE_PENDING_PRESET_EXPORT_PRESET_ID);
+    }
+
+    @Override
     protected void onDestroy() {
+        virtualPresetIoGeneration.incrementAndGet();
         stopHudTicker();
         if (hudMode == HUD_MODE_DETAILED) {
             LimeLog.infoEvent("stream.hud.detailed_log_stopped", "stream-hud",
@@ -1853,6 +1907,7 @@ PerformanceOverlayView performanceOverlayView;
         super.onResume();
 
         activityResumed = true;
+        suppressDisconnectOnTransientActivity = false;
         requestStreamAudioFocus();
         if (connected) {
             boolean previousTrackpad = prefConfig.touchscreenTrackpad;
@@ -1914,6 +1969,11 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     protected void onStop() {
         stopRemoteMicrophone();
+        if (suppressDisconnectOnTransientActivity && !leavingStream && !isFinishing()) {
+            // Keep the active stream alive while a transient system document picker is open.
+            super.onStop();
+            return;
+        }
         if (backgroundSession != null && !leavingStream && !isFinishing() && !pipExited) {
             // Background streaming is active; keep BackgroundStreamService and the remote
             // session alive until the user disconnects or returns to foreground.
@@ -2374,6 +2434,19 @@ PerformanceOverlayView performanceOverlayView;
             LimeLog.info("Stream Activity received DPAD: key=" + keyCode +
                     " action=" + event.getAction() + " device=" + event.getDeviceId() +
                     " source=" + event.getSource() + " railOpen=" + shortcutRailOpen);
+        }
+
+        if (virtualControlsPresetManager != null && virtualControlsPresetManager.isShowing()) {
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE || gamepadBack) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    if (gamepadBack) {
+                        suppressOverlayFallbackUntilMs = SystemClock.uptimeMillis() + 750;
+                    }
+                    virtualControlsPresetManager.dismiss();
+                }
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
         }
 
         if ((streamMenuOpen || shortcutRailOpen) &&
@@ -4510,6 +4583,7 @@ PerformanceOverlayView performanceOverlayView;
             }
         } else {
             if (virtualController != null) {
+                virtualController.exitConfigurationMode();
                 virtualController.hide();
             }
             if (showToast && wasEnabled) {
@@ -4526,7 +4600,12 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private void persistVirtualControlsMode() {
-        if (layoutPrefs != null && virtualControlsMode != null) {
+        if (virtualControlsMode == null) return;
+        String hostUuid = currentHostUuid();
+        if (hostUuid != null && !hostUuid.trim().isEmpty()) {
+            com.limelight.preferences.HostStreamPreferences.putString(
+                    this, hostUuid, PREF_VIRTUAL_CONTROLS_MODE, virtualControlsMode);
+        } else if (layoutPrefs != null) {
             layoutPrefs.edit().putString(PREF_VIRTUAL_CONTROLS_MODE, virtualControlsMode).apply();
         }
     }
@@ -4537,7 +4616,9 @@ PerformanceOverlayView performanceOverlayView;
         if (gamepadEnabled != keysEnabled) {
             return gamepadEnabled ? VIRTUAL_CONTROLS_MODE_GAMEPAD : VIRTUAL_CONTROLS_MODE_KEYS;
         }
-        String saved = layoutPrefs.getString(PREF_VIRTUAL_CONTROLS_MODE, null);
+        String legacy = layoutPrefs != null ? layoutPrefs.getString(PREF_VIRTUAL_CONTROLS_MODE, null) : null;
+        String saved = com.limelight.preferences.HostStreamPreferences.getString(
+                this, currentHostUuid(), PREF_VIRTUAL_CONTROLS_MODE, legacy);
         if (VIRTUAL_CONTROLS_MODE_GAMEPAD.equals(saved) || VIRTUAL_CONTROLS_MODE_KEYS.equals(saved)) {
             return saved;
         }
@@ -4549,11 +4630,16 @@ PerformanceOverlayView performanceOverlayView;
                 || !virtualKeyOverlay.isEnabled()) {
             return;
         }
-        // Only one overlay may be active. Respect the selected mode when both were restored.
+        // Only one overlay may be active in the current session. Compute effective display
+        // state without overwriting the other scope's persisted preference.
         if (VIRTUAL_CONTROLS_MODE_KEYS.equals(virtualControlsMode)) {
-            setVirtualGamepadEnabled(false, false);
+            prefConfig.onscreenController = false;
+            if (virtualController != null) {
+                virtualController.exitConfigurationMode();
+                virtualController.hide();
+            }
         } else {
-            virtualKeyOverlay.setEnabled(false);
+            virtualKeyOverlay.setEnabled(false, false);
         }
     }
 
@@ -4665,7 +4751,12 @@ PerformanceOverlayView performanceOverlayView;
         boolean keysMode = VIRTUAL_CONTROLS_MODE_KEYS.equals(virtualControlsMode);
         boolean gamepadMode = !keysMode;
         if (virtualControlsSwitch != null && virtualControlsSwitch.isChecked() != enabled) {
-            virtualControlsSwitch.setChecked(enabled);
+            updatingVirtualControlSwitches = true;
+            try {
+                virtualControlsSwitch.setChecked(enabled);
+            } finally {
+                updatingVirtualControlSwitches = false;
+            }
         }
         if (virtualControlsModeRow != null) {
             virtualControlsModeRow.setVisibility(enabled ? View.VISIBLE : View.GONE);
@@ -5289,8 +5380,12 @@ PerformanceOverlayView performanceOverlayView;
             overlayChips[1] = new GameStreamBentoUiHelper.BentoToggleChip(
                     this, "◉ 左悬浮球", !StreamLayout.leftHandleHidden(layoutPrefs), v -> {
                 boolean visible = !overlayChips[1].isActive();
-                overlayChips[1].setActive(visible);
                 boolean hidden = !visible;
+                if (hidden && !StreamLayout.rightDockEnabled(layoutPrefs)) {
+                    showStreamToast("请先显示右侧快捷栏，避免隐藏所有菜单入口");
+                    return;
+                }
+                overlayChips[1].setActive(visible);
                 layoutPrefs.edit().putBoolean(StreamLayout.LEFT_HANDLE_HIDDEN, hidden).apply();
                 if (!streamMenuOpen && streamMenuHandle != null) {
                     streamMenuHandle.setVisibility(hidden ? View.GONE : View.VISIBLE);
@@ -5301,6 +5396,10 @@ PerformanceOverlayView performanceOverlayView;
             overlayChips[2] = new GameStreamBentoUiHelper.BentoToggleChip(
                     this, "▤ 右快捷栏", StreamLayout.rightDockEnabled(layoutPrefs), v -> {
                 boolean visible = !overlayChips[2].isActive();
+                if (!visible && StreamLayout.leftHandleHidden(layoutPrefs)) {
+                    showStreamToast("请先显示左侧悬浮球，避免隐藏所有菜单入口");
+                    return;
+                }
                 overlayChips[2].setActive(visible);
                 layoutPrefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, visible).apply();
                 restoreShortcutRailVisibility();
@@ -5366,8 +5465,10 @@ PerformanceOverlayView performanceOverlayView;
                     com.limelight.piulink.StreamHelpPopover.GAMEPAD);
             virtualControlsSwitch = addStreamBentoSwitch(virtualControlsCard,
                     R.string.stream_virtual_controls_show, isVirtualControlsEnabled());
-            virtualControlsSwitch.setOnCheckedChangeListener((button, enabled) ->
-                    setVirtualControlsEnabled(enabled));
+            virtualControlsSwitch.setOnCheckedChangeListener((button, enabled) -> {
+                if (updatingVirtualControlSwitches) return;
+                setVirtualControlsEnabled(enabled);
+            });
             addVirtualControlsSegmentedRow(virtualControlsCard);
             virtualGamepadMenuButton = addStreamBentoRow(virtualControlsCard, R.drawable.ic_settings_touch,
                     R.string.stream_section_osc_gamepad, true, view -> showVirtualGamepadLayoutDialog());
@@ -5431,7 +5532,6 @@ PerformanceOverlayView performanceOverlayView;
                 viewport.setKeepKeyboardZoom(enabled);
                 applyViewport();
             });
-            setupBottomShortcuts(keyboardCard);
         }
 
         micBadge = findViewById(R.id.remoteMicBadge);
@@ -5584,6 +5684,7 @@ PerformanceOverlayView performanceOverlayView;
                 this,
                 stage,
                 zOrderAnchor,
+                currentHostUuid(),
                 new com.limelight.piulink.virtualkeys.VirtualKeyInputDispatcher.Sink() {
                     @Override
                     public void sendKeyboard(short keyWithPrefix, byte direction, byte modifiers) {
@@ -5757,8 +5858,10 @@ PerformanceOverlayView performanceOverlayView;
             pick.setType("*/*");
             pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             try {
+                suppressDisconnectOnTransientActivity = true;
                 startActivityForResult(pick, REQUEST_IN_STREAM_UPLOAD_FILE);
             } catch (Exception e) {
+                suppressDisconnectOnTransientActivity = false;
                 showStreamToast("无法打开系统文件选择器");
             }
         });
@@ -5767,6 +5870,7 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        suppressDisconnectOnTransientActivity = false;
         if (requestCode == REQUEST_VIRTUAL_PRESET_IMPORT) {
             handleVirtualPresetImportResult(resultCode, data);
             return;
@@ -7017,7 +7121,7 @@ private String hudModeKey(int mode) {
                     @Override
                     public void onExportRequested(VirtualControlPresetStore.Kind selectedKind,
                                                   VirtualControlPresetStore.Preset preset) {
-                        startVirtualPresetExport(selectedKind);
+                        startVirtualPresetExport(selectedKind, preset);
                     }
 
                     @Override
@@ -7092,21 +7196,25 @@ private String hudModeKey(int mode) {
         intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
                 "application/json", "text/plain", "application/octet-stream"});
         try {
+            suppressDisconnectOnTransientActivity = true;
             startActivityForResult(intent, REQUEST_VIRTUAL_PRESET_IMPORT);
         } catch (Exception e) {
+            suppressDisconnectOnTransientActivity = false;
             pendingPresetImportKind = null;
             showStreamToast("无法打开系统文件选择器");
         }
     }
 
-    private void startVirtualPresetExport(VirtualControlPresetStore.Kind kind) {
-        String snapshot = currentVirtualPresetData(kind);
+    private void startVirtualPresetExport(VirtualControlPresetStore.Kind kind,
+                                          VirtualControlPresetStore.Preset preset) {
+        String snapshot = preset != null ? preset.data : currentVirtualPresetData(kind);
         if (snapshot == null) {
             showStreamToast(kind == VirtualControlPresetStore.Kind.GAMEPAD
                     ? "虚拟手柄尚未初始化" : "虚拟按键尚未初始化");
             return;
         }
-        String name = currentVirtualPresetDisplayName(kind);
+        String name = preset != null ? preset.name : currentVirtualPresetDisplayName(kind);
+        String presetId = preset != null ? preset.id : VirtualControlPresetStore.getActivePresetId(this, kind);
         String json;
         try {
             json = VirtualControlPresetStore.exportJson(kind, name, snapshot);
@@ -7115,6 +7223,7 @@ private String hudModeKey(int mode) {
             return;
         }
         pendingPresetExportKind = kind;
+        pendingPresetExportPresetId = presetId;
         pendingPresetExportName = name;
         pendingPresetExportJson = json;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -7123,8 +7232,10 @@ private String hudModeKey(int mode) {
         intent.putExtra(Intent.EXTRA_TITLE,
                 VirtualControlPresetStore.suggestedFileName(kind, name));
         try {
+            suppressDisconnectOnTransientActivity = true;
             startActivityForResult(intent, REQUEST_VIRTUAL_PRESET_EXPORT);
         } catch (Exception e) {
+            suppressDisconnectOnTransientActivity = false;
             clearPendingVirtualPresetExport();
             showStreamToast("无法打开系统文件保存器");
         }
@@ -7132,59 +7243,112 @@ private String hudModeKey(int mode) {
 
     private void clearPendingVirtualPresetExport() {
         pendingPresetExportKind = null;
+        pendingPresetExportPresetId = null;
         pendingPresetExportName = null;
         pendingPresetExportJson = null;
     }
 
     private void handleVirtualPresetImportResult(int resultCode, Intent data) {
-        VirtualControlPresetStore.Kind kind = pendingPresetImportKind;
+        final VirtualControlPresetStore.Kind kind = pendingPresetImportKind;
         pendingPresetImportKind = null;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         if (kind == null) {
             showStreamToast("导入失败：无法确定预设类型");
             return;
         }
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        try {
-            String text = readVirtualPresetText(data.getData());
-            List<VirtualControlPresetStore.Preset> added =
-                    VirtualControlPresetStore.importPresets(this, kind, text);
-            VirtualControlPresetStore.Preset last = added.get(added.size() - 1);
-            boolean applied = applyUserVirtualPreset(kind, last);
-            if (virtualControlsPresetManager != null) {
-                virtualControlsPresetManager.refreshAfterImport();
+        final Uri uri = data.getData();
+        final int gen = virtualPresetIoGeneration.incrementAndGet();
+        final Context appContext = getApplicationContext();
+        new Thread(() -> {
+            try {
+                String text = readVirtualPresetText(uri);
+                List<VirtualControlPresetStore.Preset> added =
+                        VirtualControlPresetStore.importPresets(appContext, kind, text);
+                VirtualControlPresetStore.Preset last = added.get(added.size() - 1);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || virtualPresetIoGeneration.get() != gen) {
+                        return;
+                    }
+                    boolean applied = applyUserVirtualPreset(kind, last);
+                    if (virtualControlsPresetManager != null) {
+                        virtualControlsPresetManager.refreshAfterImport();
+                    }
+                    if (applied) {
+                        showVirtualPresetMessage("已导入 " + added.size() + " 个预设");
+                    } else {
+                        // The import itself succeeded, so keep the new records visible
+                        // even though applying the last one failed.
+                        showVirtualPresetMessage("已导入 " + added.size() + " 个预设，但应用失败");
+                    }
+                });
+            } catch (JSONException | IOException | SecurityException e) {
+                String message = e.getMessage();
+                String finalMsg = "导入失败：" + ((message == null || message.isEmpty()) ? "文件无效" : message);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || virtualPresetIoGeneration.get() != gen) {
+                        return;
+                    }
+                    showVirtualPresetMessage(finalMsg);
+                });
             }
-            if (applied) {
-                showVirtualPresetMessage("已导入 " + added.size() + " 个预设");
-            } else {
-                // The import itself succeeded, so keep the new records visible
-                // even though applying the last one failed.
-                showVirtualPresetMessage("已导入 " + added.size() + " 个预设，但应用失败");
-            }
-        } catch (JSONException | IOException | SecurityException e) {
-            String message = e.getMessage();
-            showVirtualPresetMessage("导入失败：" + ((message == null || message.isEmpty()) ? "文件无效" : message));
-        }
+        }, "piulink-preset-import").start();
     }
 
     private void handleVirtualPresetExportResult(int resultCode, Intent data) {
-        VirtualControlPresetStore.Kind kind = pendingPresetExportKind;
-        String name = pendingPresetExportName;
-        String json = pendingPresetExportJson;
+        final VirtualControlPresetStore.Kind kind = pendingPresetExportKind;
+        final String presetId = pendingPresetExportPresetId;
+        final String initialName = pendingPresetExportName;
+        final String cachedJson = pendingPresetExportJson;
         clearPendingVirtualPresetExport();
-        if (kind == null || json == null) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (kind == null || (cachedJson == null && (presetId == null || presetId.isEmpty()))) {
             showStreamToast("导出失败：无法确定预设内容");
             return;
         }
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
-            if (out == null) throw new IOException("无法写入文件");
-            out.write(json.getBytes(StandardCharsets.UTF_8));
-            out.flush();
-            showVirtualPresetMessage("已导出预设「" + name + "」");
-        } catch (IOException | SecurityException e) {
-            String message = e.getMessage();
-            showVirtualPresetMessage("导出失败：" + ((message == null || message.isEmpty()) ? "无法写入文件" : message));
-        }
+        final Uri uri = data.getData();
+        final int gen = virtualPresetIoGeneration.incrementAndGet();
+        final Context appContext = getApplicationContext();
+        new Thread(() -> {
+            try {
+                String json = cachedJson;
+                String exportName = initialName;
+                if (json == null) {
+                    VirtualControlPresetStore.Preset target = null;
+                    for (VirtualControlPresetStore.Preset p : VirtualControlPresetStore.getPresets(appContext, kind)) {
+                        if (p.id.equals(presetId)) {
+                            target = p;
+                            break;
+                        }
+                    }
+                    if (target == null) {
+                        throw new IOException("预设不存在");
+                    }
+                    exportName = target.name;
+                    json = VirtualControlPresetStore.exportJson(kind, target.name, target.data);
+                }
+                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    if (out == null) throw new IOException("无法写入文件");
+                    out.write(json.getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                }
+                final String finalName = exportName != null ? exportName : "";
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || virtualPresetIoGeneration.get() != gen) {
+                        return;
+                    }
+                    showVirtualPresetMessage("已导出预设「" + finalName + "」");
+                });
+            } catch (JSONException | IOException | SecurityException e) {
+                String message = e.getMessage();
+                String finalMsg = "导出失败：" + ((message == null || message.isEmpty()) ? "无法写入文件" : message);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || virtualPresetIoGeneration.get() != gen) {
+                        return;
+                    }
+                    showVirtualPresetMessage(finalMsg);
+                });
+            }
+        }, "piulink-preset-export").start();
     }
 
     private String readVirtualPresetText(Uri uri) throws IOException {
@@ -7915,6 +8079,10 @@ private String hudModeKey(int mode) {
             return;
         }
         if (!television && connected && !leavingStream) {
+            if (StreamLayout.leftHandleHidden(layoutPrefs)) {
+                showStreamMenu();
+                return;
+            }
             confirmLeaveStream();
             return;
         }

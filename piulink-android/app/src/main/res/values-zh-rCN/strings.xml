@@ -11,6 +11,8 @@
     <string name="add_host">添加主机</string>
     <string name="app_running">正在运行</string>
     <string name="settings_label">设置</string>
+    <string name="nav_phone_host">本机被控</string>
+    <string name="phone_host_accessibility_desc">允许已配对的 PiuLink 主控端在本机执行远程触控、鼠标和键盘输入。</string>
     <string name="view_logs_title">查看日志</string>
     <string name="view_logs_summary">查看保存在本机的连接与串流诊断信息</string>
     <string name="scan_from_gallery">从相册选择</string>
