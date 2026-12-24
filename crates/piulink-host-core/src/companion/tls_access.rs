@@ -33,14 +33,38 @@ fn verify_optional_nonce_proof(
     let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(sig_b64) else {
         return false;
     };
-    let Ok((_, cert)) = x509_parser::parse_x509_certificate(peer_cert) else {
-        return false;
-    };
-    let spki_key = cert.tbs_certificate.subject_pki.subject_public_key.data.as_ref();
     let v1_msg = format!("piulink-device-access-v1\n{host_fp}\n{nonce}\n{peer_fp}");
     let algs = rustls::crypto::ring::default_provider()
         .signature_verification_algorithms
         .all;
+    // Prefer the device-access ECDSA P-256 public key sent in `proof.key` (matches Android/macOS/Linux clients).
+    if let Some(key_b64) = proof
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(pub_spki) = base64::engine::general_purpose::STANDARD.decode(key_b64) {
+            if pub_spki.len() >= 65 {
+                let point = &pub_spki[pub_spki.len() - 65..];
+                if point[0] == 0x04
+                    && algs.iter().any(|alg| {
+                        alg.verify_signature(point, v1_msg.as_bytes(), &sig_bytes)
+                            .is_ok()
+                            || alg
+                                .verify_signature(point, nonce.as_bytes(), &sig_bytes)
+                                .is_ok()
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(peer_cert) else {
+        return false;
+    };
+    let spki_key = cert.tbs_certificate.subject_pki.subject_public_key.data.as_ref();
     algs.iter().any(|alg| {
         alg.verify_signature(spki_key, v1_msg.as_bytes(), &sig_bytes)
             .is_ok()

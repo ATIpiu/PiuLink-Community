@@ -24,6 +24,7 @@ const RTLD_LOCAL: c_int = 0;
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 #[allow(non_snake_case)]
@@ -59,7 +60,9 @@ fn libx11_test() -> Option<&'static LibX11Test> {
         impl Drop for DlGuard {
             fn drop(&mut self) {
                 if !self.0.is_null() {
-                    let _ = dlclose(self.0);
+                    unsafe {
+                        let _ = dlclose(self.0);
+                    }
                 }
             }
         }

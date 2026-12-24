@@ -18,13 +18,54 @@ pub struct DisplayCompanionServer {
     thread: Option<JoinHandle<()>>,
 }
 
+fn bind_companion_listener(bind_addr: SocketAddr) -> Result<TcpListener> {
+    #[cfg(windows)]
+    if bind_addr.is_ipv4() && bind_addr.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) {
+        use std::os::windows::io::FromRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            bind, closesocket, listen, setsockopt, socket, AF_INET6, INVALID_SOCKET,
+            IPPROTO_IPV6, IPV6_V6ONLY, SOCKADDR_IN6, SOCK_STREAM, SOMAXCONN,
+        };
+        unsafe {
+            // Ensure Winsock is initialized before raw socket() call.
+            let _wsa_init = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0));
+            let sock = socket(AF_INET6 as i32, SOCK_STREAM, 0);
+            if sock != INVALID_SOCKET {
+                let off: i32 = 0;
+                let opt_rc = setsockopt(
+                    sock,
+                    IPPROTO_IPV6 as i32,
+                    IPV6_V6ONLY as i32,
+                    &off as *const i32 as *const u8,
+                    std::mem::size_of::<i32>() as i32,
+                );
+                let mut addr6: SOCKADDR_IN6 = std::mem::zeroed();
+                addr6.sin6_family = AF_INET6 as u16;
+                addr6.sin6_port = bind_addr.port().to_be();
+                if opt_rc == 0
+                    && bind(
+                        sock,
+                        &addr6 as *const SOCKADDR_IN6 as *const _,
+                        std::mem::size_of::<SOCKADDR_IN6>() as i32,
+                    ) == 0
+                    && listen(sock, SOMAXCONN as i32) == 0
+                {
+                    return Ok(TcpListener::from_raw_socket(sock as _));
+                }
+                let _ = closesocket(sock);
+            }
+        }
+    }
+    Ok(TcpListener::bind(bind_addr)?)
+}
+
 impl DisplayCompanionServer {
     pub fn start(bind_addr: SocketAddr, host_fingerprint: String) -> Result<Self> {
         Self::start_with_context(bind_addr, CompanionContext::new(host_fingerprint))
     }
 
     pub fn start_with_context(bind_addr: SocketAddr, ctx: CompanionContext) -> Result<Self> {
-        let listener = TcpListener::bind(bind_addr)?;
+        let listener = bind_companion_listener(bind_addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));

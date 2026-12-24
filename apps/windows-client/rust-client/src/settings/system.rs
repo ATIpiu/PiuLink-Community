@@ -474,12 +474,20 @@ fn registered_bundle(path: &Path, bundle: &str, version: &str) -> bool {
     let Ok(program_data) = std::env::var("ProgramData") else {
         return false;
     };
-    let expected = Path::new(&program_data)
+    let cache_dir = Path::new(&program_data)
         .join("Package Cache")
-        .join(bundle)
-        .join(format!("PiuLink-Windows-{version}-win-x64.exe"));
-    same_path(path, &expected)
-        && expected.ancestors().all(|ancestor| {
+        .join(bundle);
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    let valid_bundle_exe = lower.starts_with("piulink-") && lower.ends_with(".exe");
+    valid_bundle_exe
+        && same_path(parent, &cache_dir)
+        && path.ancestors().all(|ancestor| {
             std::fs::symlink_metadata(ancestor)
                 .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
         })

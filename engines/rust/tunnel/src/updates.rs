@@ -1020,6 +1020,18 @@ fn prepare_from(
                 return Err((false, e.to_string()));
             }
         }
+        // Keep only the newly verified installer in the channel cache to prevent unbounded disk growth.
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if safe_name(name_str) && name_str != r.name && entry.file_type().is_ok_and(|t| t.is_file()) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         Ok(UpdateResult {
             path: target.to_string_lossy().into_owned(),
             downloaded: network,

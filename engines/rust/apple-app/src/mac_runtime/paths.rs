@@ -63,8 +63,6 @@ impl HelperPaths {
         let direct_bin = [
             helpers_root.join("../MacOS/piulink-direct"),
             helpers_root.join("piulink-direct"),
-            helpers_root.join("../Resources/managed/piulink-direct"),
-            PathBuf::from("/Applications/PiuLink.app/Contents/Resources/managed/piulink-direct"),
         ]
         .into_iter()
         .find(|p| p.exists());

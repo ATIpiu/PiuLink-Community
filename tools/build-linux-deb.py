@@ -62,6 +62,7 @@ After=graphical-session.target pipewire-pulse.service
 
 [Service]
 Type=simple
+ExecStartPre=-/usr/bin/piulink-linux-host repair-desktop
 ExecStart=/usr/bin/piulink-linux-host run
 Restart=on-failure
 RestartSec=3
@@ -185,6 +186,86 @@ def build_via_dpkg_deb(bin_dir: Path, out_dir: Path, version: str, arch: str, li
             f"Homepage: https://github.com/ATIpiu/PiuLink-Community\n"
             f"Description: PiuLink integrated pure-Rust remote desktop and streaming suite for Linux\n",
         )
+        postinst = root / "DEBIAN/postinst"
+        write_text(
+            postinst,
+            "#!/bin/sh\nset -e\n"
+            "if [ \"$1\" = \"configure\" ]; then\n"
+            "  if command -v udevadm >/dev/null 2>&1; then\n"
+            "    udevadm control --reload-rules >/dev/null 2>&1 || true\n"
+            "    udevadm trigger /dev/uinput >/dev/null 2>&1 || true\n"
+            "  fi\n"
+            "  if command -v gtk-update-icon-cache >/dev/null 2>&1; then\n"
+            "    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true\n"
+            "  fi\n"
+            "  if command -v update-desktop-database >/dev/null 2>&1; then\n"
+            "    update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true\n"
+            "  fi\n"
+            "  clean_user() {\n"
+            "    u=\"$1\"; uid=\"$2\"; home=\"$3\"\n"
+            "    [ -n \"$u\" ] && [ -n \"$home\" ] && [ -d \"$home\" ] || return 0\n"
+            "    link=\"$home/.local/bin/piulink-host\"\n"
+            "    if [ -L \"$link\" ] && [ ! -e \"$link\" ]; then rm -f \"$link\" >/dev/null 2>&1 || true; fi\n"
+            "    unit=\"$home/.config/systemd/user/piulink-host.service\"\n"
+            "    if [ -f \"$unit\" ] && grep -q 'piulink-host ' \"$unit\" 2>/dev/null && ! grep -q 'piulink-linux-host' \"$unit\" 2>/dev/null; then\n"
+            "      rm -f \"$unit\" >/dev/null 2>&1 || true\n"
+            "    fi\n"
+            "    if [ -n \"$uid\" ] && [ -d \"/run/user/$uid\" ] && command -v systemctl >/dev/null 2>&1; then\n"
+            "      if [ \"$(id -u)\" -eq 0 ] && command -v runuser >/dev/null 2>&1; then\n"
+            "        runuser -u \"$u\" -- env XDG_RUNTIME_DIR=\"/run/user/$uid\" DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" systemctl --user daemon-reload >/dev/null 2>&1 || true\n"
+            "        runuser -u \"$u\" -- env XDG_RUNTIME_DIR=\"/run/user/$uid\" DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" systemctl --user try-restart piulink-host.service >/dev/null 2>&1 || true\n"
+            "      elif [ \"$(id -u)\" -eq \"$uid\" ]; then\n"
+            "        XDG_RUNTIME_DIR=\"/run/user/$uid\" systemctl --user daemon-reload >/dev/null 2>&1 || true\n"
+            "        XDG_RUNTIME_DIR=\"/run/user/$uid\" systemctl --user try-restart piulink-host.service >/dev/null 2>&1 || true\n"
+            "      fi\n"
+            "    fi\n"
+            "  }\n"
+            "  if [ -n \"${SUDO_USER:-}\" ] && [ \"$SUDO_USER\" != \"root\" ]; then\n"
+            "    suid=$(id -u \"$SUDO_USER\" 2>/dev/null || true)\n"
+            "    shome=$(getent passwd \"$SUDO_USER\" 2>/dev/null | cut -d: -f6 || true)\n"
+            "    clean_user \"$SUDO_USER\" \"$suid\" \"$shome\"\n"
+            "  fi\n"
+            "  if command -v loginctl >/dev/null 2>&1; then\n"
+            "    loginctl list-users --no-legend 2>/dev/null | while read -r uid u _; do\n"
+            "      [ \"$uid\" -ge 1000 ] 2>/dev/null || continue\n"
+            "      [ \"$u\" = \"${SUDO_USER:-}\" ] && continue\n"
+            "      uhome=$(getent passwd \"$u\" 2>/dev/null | cut -d: -f6 || true)\n"
+            "      clean_user \"$u\" \"$uid\" \"$uhome\"\n"
+            "    done || true\n"
+            "  fi\n"
+            "fi\nexit 0\n",
+        )
+        postinst.chmod(0o755)
+        prerm = root / "DEBIAN/prerm"
+        write_text(
+            prerm,
+            "#!/bin/sh\nset -e\n"
+            "if [ \"$1\" = \"remove\" ] || [ \"$1\" = \"upgrade\" ]; then\n"
+            "  stop_user() {\n"
+            "    u=\"$1\"; uid=\"$2\"\n"
+            "    [ -n \"$u\" ] && [ -n \"$uid\" ] && [ -d \"/run/user/$uid\" ] && command -v systemctl >/dev/null 2>&1 || return 0\n"
+            "    if [ \"$(id -u)\" -eq 0 ] && command -v runuser >/dev/null 2>&1; then\n"
+            "      runuser -u \"$u\" -- env XDG_RUNTIME_DIR=\"/run/user/$uid\" DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" systemctl --user stop piulink-host.service >/dev/null 2>&1 || true\n"
+            "    elif [ \"$(id -u)\" -eq \"$uid\" ]; then\n"
+            "      XDG_RUNTIME_DIR=\"/run/user/$uid\" systemctl --user stop piulink-host.service >/dev/null 2>&1 || true\n"
+            "    fi\n"
+            "  }\n"
+            "  if [ -n \"${XDG_RUNTIME_DIR:-}\" ] && command -v systemctl >/dev/null 2>&1; then\n"
+            "    systemctl --user stop piulink-host.service >/dev/null 2>&1 || true\n"
+            "  fi\n"
+            "  if [ -n \"${SUDO_USER:-}\" ] && [ \"$SUDO_USER\" != \"root\" ]; then\n"
+            "    suid=$(id -u \"$SUDO_USER\" 2>/dev/null || true)\n"
+            "    stop_user \"$SUDO_USER\" \"$suid\"\n"
+            "  fi\n"
+            "  if command -v loginctl >/dev/null 2>&1; then\n"
+            "    loginctl list-users --no-legend 2>/dev/null | while read -r uid u _; do\n"
+            "      [ \"$uid\" -ge 1000 ] 2>/dev/null || continue\n"
+            "      stop_user \"$u\" \"$uid\"\n"
+            "    done || true\n"
+            "  fi\n"
+            "fi\nexit 0\n",
+        )
+        prerm.chmod(0o755)
 
         with tempfile.TemporaryDirectory(dir=out_dir) as staging:
             pending = Path(staging) / output.name

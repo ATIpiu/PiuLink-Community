@@ -140,6 +140,7 @@ pub fn render_systemd_unit(host_exec: &str) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
+         ExecStartPre=-{host_exec} repair-desktop\n\
          ExecStart={host_exec} run\n\
          Restart=on-failure\n\
          RestartSec=3\n\

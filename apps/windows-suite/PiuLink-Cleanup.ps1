@@ -257,9 +257,18 @@ function Remove-Product {
         $id = $bundle.PSChildName
         $version = [version]$bundle.DisplayVersion
         if ($id -notmatch '^\{[\da-f-]{36}\}$') { throw '安装记录无效。' }
-        $expected = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "Package Cache\$id\PiuLink-Windows-$version-win-x64.exe"
+        $cacheDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "Package Cache\$id"
+        $expected = $bundle.BundleCachePath
+        if (!$expected -or !(Test-Path -LiteralPath $expected -PathType Leaf)) {
+            $expected = Join-Path $cacheDir "PiuLink-Windows-$version-win-x64.exe"
+        }
+        $expectedParent = Split-Path -Parent $expected
+        $expectedLeaf = Split-Path -Leaf $expected
+        if ($expectedParent -ne $cacheDir -or $expectedLeaf -notmatch '^PiuLink-.*\.exe$') {
+            throw '安装记录中的卸载程序路径异常，请用对应版本的 PiuLink 安装包修复后再卸载。'
+        }
         Assert-PlainPath $expected
-        if ($bundle.BundleCachePath -ne $expected -or !(Test-Path -LiteralPath $expected -PathType Leaf)) { throw '原卸载程序缺失。请用对应版本的 PiuLink 安装包修复，然后再卸载。' }
+        if (!(Test-Path -LiteralPath $expected -PathType Leaf)) { throw '原卸载程序缺失。请用对应版本的 PiuLink 安装包修复，然后再卸载。' }
         $bundleStart = @{ FilePath = $expected; ArgumentList = @('/uninstall','/quiet','/norestart'); PassThru = $true; Wait = $true; WindowStyle = 'Hidden' }
         if (!(Is-Elevated)) { $bundleStart.Verb = 'RunAs' }
         $exitCode = (Start-Process @bundleStart).ExitCode

@@ -343,6 +343,15 @@ pub fn uninstall_user(opts: &UninstallUserOptions) -> Result<UninstallUserResult
         .map(|bin| home_dir.join(".local/bin").join(bin))
         .collect();
 
+    for legacy in [
+        "piulink-host",
+        "piulink-client",
+        "piulink-host-setup-user",
+        "piulink-suite-setup",
+    ] {
+        targets.push(home_dir.join(".local/bin").join(legacy));
+    }
+
     targets.push(home_dir.join(".local/share/applications").join(DESKTOP_ENTRY_NAME));
     targets.push(home_dir.join(".local/share/applications/piulink-client.desktop"));
     targets.push(home_dir.join(".local/share/applications/piulink-suite-setup.desktop"));
@@ -350,6 +359,10 @@ pub fn uninstall_user(opts: &UninstallUserOptions) -> Result<UninstallUserResult
         home_dir
             .join(".local/share/icons/hicolor/512x512/apps")
             .join(ICON_FILENAME),
+    );
+    targets.push(
+        home_dir
+            .join(".local/share/icons/hicolor/512x512/apps/piulink-client.png"),
     );
     targets.push(
         home_dir

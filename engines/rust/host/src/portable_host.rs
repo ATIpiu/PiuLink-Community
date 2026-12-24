@@ -659,11 +659,16 @@ impl PortableHost {
                 stream.read_exact(dst)?;
                 Ok(())
             })?;
-            let parsed_req = crate::session::rtsp::Request::parse_any(&request)?;
-            let is_play = parsed_req.method == "PLAY";
-            let client_close = parsed_req
-                .header("Connection")
-                .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+            let request_line = request.lines().next().unwrap_or_default();
+            let method = request_line.split_whitespace().next().unwrap_or_default();
+            let is_play = method == "PLAY";
+            let client_close = request.lines().skip(1).any(|line| {
+                let Some((name, val)) = line.split_once(':') else {
+                    return false;
+                };
+                name.trim().eq_ignore_ascii_case("Connection")
+                    && val.trim().eq_ignore_ascii_case("close")
+            });
             let still_active = self
                 .pending_session
                 .lock()

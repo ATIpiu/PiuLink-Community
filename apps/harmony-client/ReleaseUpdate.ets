@@ -236,7 +236,8 @@ async function checkCatalog(origin: string, installed: string): Promise<HapRelea
   const r = catalog['harmony-client'];
   const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
   if (!isPlainObject(r as Object) || !version.test(r.version) || !version.test(installed) ||
-      r.name !== 'PiuLink-HarmonyOS-' + r.version + '-unsigned.hap' ||
+      (r.name !== 'PiuLink-HarmonyOS-' + r.version + '-unsigned.hap' &&
+       r.name !== 'PiuLink-v' + r.version + '-harmonyos-unsigned.hap') ||
       (r.tag !== 'harmony-' + r.version && r.tag !== 'v' + r.version) ||
       !hashPattern.test(r.sha256) || !hashPattern.test(r.mapSha256) ||
       !Number.isSafeInteger(r.bytes) || r.bytes < 1 || r.bytes > maxHapBytes ||
@@ -636,22 +637,47 @@ async function prepare(r: HapRelease, cache: string, installed: string, bundleDi
       return { path: path, downloaded: 0, reused: r.bytes };
     }
   } catch { /* ignore unreadable cached target and redownload */ }
-  const cached = dir + '/PiuLink-HarmonyOS-' + installed + '-unsigned.hap';
+  const cachedLegacy = dir + '/PiuLink-HarmonyOS-' + installed + '-unsigned.hap';
+  const cachedCurrent = dir + '/PiuLink-v' + installed + '-harmonyos-unsigned.hap';
   const installedHap = bundleDir + '/entry.hap';
   const baseCandidates: string[] = [];
   if (selected) {
     baseCandidates.push(selected);
   } else {
-    if (canAccess(cached)) baseCandidates.push(cached);
+    if (canAccess(cachedCurrent)) baseCandidates.push(cachedCurrent);
+    if (canAccess(cachedLegacy)) baseCandidates.push(cachedLegacy);
+    try {
+      const entries = fs.listFileSync(dir);
+      for (const name of entries) {
+        if (name.endsWith('.hap') && name !== r.name) {
+          const candidate = dir + '/' + name;
+          if (!baseCandidates.includes(candidate)) baseCandidates.push(candidate);
+        }
+      }
+    } catch { /* ignore listing errors */ }
     if (canAccess(installedHap)) baseCandidates.push(installedHap);
   }
   const tmp = dir + '/.part-' + util.generateRandomUUID();
+  const pruneOldHaps = (): void => {
+    try {
+      for (const name of fs.listFileSync(dir)) {
+        if (name.endsWith('.hap') && name !== r.name) {
+          try { fs.unlinkSync(dir + '/' + name); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+  };
   try {
-    try { return await reconstruct(r, dir, baseCandidates, tmp, progress, cdn + assets); }
-    catch (cdnErr) {
+    try {
+      const res = await reconstruct(r, dir, baseCandidates, tmp, progress, cdn + assets);
+      pruneOldHaps();
+      return res;
+    } catch (cdnErr) {
       progress('CDN 下载失败，正在尝试 GitHub 备用源');
       try {
-        return await reconstruct(r, dir, baseCandidates, tmp, progress, assets);
+        const res = await reconstruct(r, dir, baseCandidates, tmp, progress, assets);
+        pruneOldHaps();
+        return res;
       } catch (ghErr) {
         const cdnMsg = (cdnErr as Error).message || String(cdnErr);
         const ghMsg = (ghErr as Error).message || String(ghErr);

@@ -74,9 +74,9 @@ Update-FileRegex 'piulink-android/app/build.gradle' '(versionName\s+")[^"]+(")' 
 Update-FileRegex 'piulink-android/app/build.gradle' '(versionCode\s*=\s*)\d+' "`${1}$AndroidVersionCode" 'android versionCode'
 
 # iOS
-Update-FileRegex 'apps/ios-client/prepare.py' '(MARKETING_VERSION\s*=\s*)\d+\.\d+\.\d+;' "`${1}$Version;" 'ios MARKETING_VERSION' -AllowMultiple
+Update-FileRegex 'apps/ios-client/prepare.py' '(MARKETING_VERSION = 0\.1\.6;", "MARKETING_VERSION = )\d+\.\d+\.\d+(;")' "`${1}$Version`${2}" 'ios MARKETING_VERSION'
 if ($IosBuildNumber -gt 0) {
-    Update-FileRegex 'apps/ios-client/prepare.py' '(CURRENT_PROJECT_VERSION\s*=\s*)\d+;' "`${1}$IosBuildNumber;" 'ios CURRENT_PROJECT_VERSION' -AllowMultiple
+    Update-FileRegex 'apps/ios-client/prepare.py' '(r"\\g<1>)\d+(\\2")' "`${1}$IosBuildNumber`${2}" 'ios prepare.py build number'
 }
 
 # HarmonyOS

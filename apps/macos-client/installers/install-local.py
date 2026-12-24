@@ -151,8 +151,22 @@ def main() -> int:
         )
         built_app = out / rid / "PiuLink.app"
 
-    # Stop running PiuLink instances before replacing /Applications/PiuLink.app
-    for proc_name in ("piulink-mac", "PiuLinkHost", "PiuLinkStream", "PiuLinkCapture"):
+    # Stop running PiuLink instances and all helper binaries before replacing /Applications/PiuLink.app
+    for proc_name in (
+        "piulink-mac",
+        "PiuLink.Mac",
+        "PiuLinkHost",
+        "PiuLinkStream",
+        "PiuLinkCapture",
+        "PiuLinkAudioCapture",
+        "PiuLinkClipboard",
+        "PiuLinkDirectoryTransfer",
+        "PiuLinkMicrophone",
+        "PiuLinkVirtualDisplay",
+        "PiuLinkMicrophoneCapture",
+        "PiuLinkDeviceSigner",
+        "piulink-direct",
+    ):
         subprocess.run(["pkill", "-x", proc_name], check=False)
 
     dest = args.dest
